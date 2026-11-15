@@ -23,6 +23,7 @@ import * as TagConstants from "../../plugs/index/constants.ts";
 import { parseHtmlTag } from "../codemirror/syntax/html_element.ts";
 import { iconSvg } from "../../plug-api/ui/icons/registry.ts";
 import { pageByPath } from "../lib/page_meta.ts";
+import { markdownLinkParts } from "../markdown_parser/markdown_link.ts";
 import { Fragment, RawHtml, renderHtml, type Tag } from "./html_render.ts";
 import { CustomSyntaxRenderedHtmlType, createMediaElement } from "./inline.ts";
 import { attributeTag, wikiLinkTag } from "./inline_tags.ts";
@@ -324,14 +325,14 @@ function render(t: ParseTree, options: MarkdownRenderOptions = {}): Tag | null {
       };
     case "Link": {
       const linkTextChildren = t.children!.slice(1, -4);
-      const urlNode = findNodeOfType(t, "URL");
-      if (!urlNode) {
+      const parts = markdownLinkParts(t.children!);
+      if (!parts) {
         return renderToText(t);
       }
       return {
         name: "a",
         attrs: {
-          href: stripMarkdownLinkBrackets(urlNode.children![0].text!),
+          href: stripMarkdownLinkBrackets(renderToText(parts.url)),
           target: "_blank",
         },
         body: cleanTags(mapRender(linkTextChildren)),

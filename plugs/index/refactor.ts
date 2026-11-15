@@ -579,14 +579,17 @@ async function rewrittenText(
               ? undefined
               : plan.wikiNames.get(oldTargetPath),
           pageToEdit: finalName,
+          tree,
         }),
     });
   }
   if (splices.length === 0) {
     return text;
   }
-  const regions = yamlRegions(await markdown.parseMarkdown(text));
-  const applied = applySplices(text, splices, regions);
+  // Parsed only once there is something to splice; the splices read it when
+  // applied below
+  const tree = await markdown.parseMarkdown(text);
+  const applied = applySplices(text, splices, yamlRegions(tree));
   if (applied.changed > 0) {
     result.linksUpdated += applied.changed;
     result.pagesUpdated++;
@@ -917,15 +920,19 @@ export async function updateBacklinks(
             newName,
             newWikiName,
             pageToEdit,
+            tree,
           }),
       });
     }
-    if (splices.length > 0) {
-      const regions = yamlRegions(await markdown.parseMarkdown(text));
-      const applied = applySplices(text, splices, regions);
-      text = applied.text;
-      updatedReferences += applied.changed;
+    if (splices.length === 0) {
+      continue;
     }
+    // Parsed only once there is something to splice; the splices read it
+    // when applied below
+    const tree = await markdown.parseMarkdown(text);
+    const applied = applySplices(text, splices, yamlRegions(tree));
+    text = applied.text;
+    updatedReferences += applied.changed;
     // Nothing changed (every splice was a no-op): don't churn the file's
     // mtime with a byte-identical write.
     if (text !== original) {
