@@ -18,7 +18,10 @@ vi.mock("@silverbulletmd/silverbullet/syscalls", () => ({
 
 const { clickNavigate, linkNavigate } = await import("./navigate.ts");
 
-beforeEach(() => vi.clearAllMocks());
+beforeEach(() => {
+  vi.clearAllMocks();
+  editor.getCurrentPage.mockResolvedValue("Notes/Source");
+});
 
 test.each([
   "https://example.com/path?q=a%20b#heading",
@@ -70,3 +73,51 @@ test.each(["Local%20note", "<Local note>", "<../Local note>"])(
     expect(editor.openUrl).not.toHaveBeenCalled();
   },
 );
+
+async function clickAt(text: string, marker: string) {
+  vi.clearAllMocks();
+  editor.getCurrentPage.mockResolvedValue("Notes");
+  editor.getText.mockResolvedValue(text);
+  await clickNavigate({
+    page: "Notes",
+    pos: text.indexOf(marker),
+    metaKey: false,
+    ctrlKey: false,
+    altKey: false,
+  });
+  return {
+    navigate: editor.navigate.mock.calls,
+    openUrl: editor.openUrl.mock.calls,
+  };
+}
+
+const nested = "[![Report|300](/preview.png)](/Report.pdf)";
+
+test("a click on a link around an image opens the link target", async () => {
+  const { navigate, openUrl } = await clickAt(nested, "](/Report");
+  expect(navigate.map(([ref]) => ref.path)).toEqual(["Report.pdf"]);
+  expect(openUrl).toEqual([]);
+});
+
+test("a click on the image inside a link opens the image", async () => {
+  const { navigate, openUrl } = await clickAt(nested, "/preview");
+  expect(navigate.map(([ref]) => ref.path)).toEqual(["preview.png"]);
+  expect(openUrl).toEqual([]);
+});
+
+test("plain links and images open their url", async () => {
+  expect(
+    (await clickAt("[text](Page.md)", "text")).navigate.map(([r]) => r.path),
+  ).toEqual(["Page.md"]);
+  expect(
+    (await clickAt("![alt|300](image.png)", "alt")).navigate.map(
+      ([r]) => r.path,
+    ),
+  ).toEqual(["image.png"]);
+  const { navigate, openUrl } = await clickAt(
+    "[home](https://example.com)",
+    "home",
+  );
+  expect(navigate).toEqual([]);
+  expect(openUrl).toEqual([["https://example.com"]]);
+});
