@@ -85,7 +85,12 @@ export function inlineContentPlugin(client: Client) {
             Decoration.widget({
               widget: new LuaWidget({
                 client,
-                cacheKey: keys.key(`widget:${client.currentPath()}:${text}`),
+                // The resolved target is part of the key: on a cold load the
+                // file list arrives after the first render, and a key that only
+                // names the source text would keep the unresolved widget
+                cacheKey: keys.key(
+                  `widget:${client.currentPath()}:${transclusion.url}:${text}`,
+                ),
                 expressionText: text,
                 host: {
                   kind: "transclusion",
