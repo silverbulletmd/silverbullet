@@ -39,6 +39,13 @@ test("frontmatter created on a page without it leaves the body byte-identical, i
   }
 });
 
+test("update edits JSON frontmatter in place", () => {
+  const text = `---\n{\n  "title": "Develop API",\n  "priority": 1,\n  "tags": ["task"]\n}\n---\nBody\n`;
+  expect(
+    applyEdits(text, planPageUpdate(planCtx(text), { priority: 2 }, [])),
+  ).toBe(text.replace('"priority": 1', '"priority": 2'));
+});
+
 test("an unchanged value produces no edit", () => {
   const text = "---\nstage: lead\n---\nBody\n";
   expect(planPageUpdate(planCtx(text), { stage: "lead" }, [])).toEqual([]);
