@@ -193,6 +193,26 @@ if merged then
 end
 ```
 
+## space.nextNumberedPageName
+`space.nextNumberedPageName(prefix, options?)`
+
+Suggests the next numbered page name with the given prefix (highest existing numeric suffix + 1, or `start`, default 1). Pass `{ pad = N }` to zero-pad the number to at least N digits. The name is computed from the current page list and is not reserved: if you create a page with it, handle a collision (e.g. re-check `space.pageExists` before writing).
+
+**Parameters:**
+
+- `prefix` (`string`) — Page-name prefix, e.g. `"ADR/ADR-"`.
+- `options?` (`table`) — Optional `{ pad?: number, start?: number }`: non-negative integers (defaults: no padding, start at 1). Other values raise an error.
+
+**Returns:**
+
+- `string` — Suggested page name; not reserved.
+
+**Example:**
+
+```lua
+space.nextNumberedPageName("ADR/ADR-", { pad = 4 })
+```
+
 ## space.pageExists
 `space.pageExists(name)`
 
