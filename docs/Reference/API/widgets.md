@@ -2,6 +2,7 @@
 tags: api/space-lua
 references:
 - libraries/Library/Std/Widgets/Widgets.md
+- libraries/Library/Std/Widgets/Orderable List.md
 ---
 Ready-made buttons and sub-page lists. Use them in a [[Reference/Space Lua#Ex]]essions|`${...}` expression]] or return them from a [[API/widget#Content functions|widget's `content` function]]. They are built with the [[API/dom|DOM builder]] and implemented in [[^Library/Std/Widgets/Widgets]].
 
@@ -22,6 +23,9 @@ ${widgets.commandButton("Reload", "System: Reload")}
 
 ## widgets.subPages(pageName?)
 A list of the pages below `pageName` (default: the current page).
+
+## widgets.orderableList(opts)
+A list of objects that you reorder by dragging rows. Each move saves a numeric `rank` attribute (or `opts.rankField`) on the objects through [[API/object#object.update|object.update]], usually on the moved object alone. The list sorts the items by that attribute itself, so the query needs no `order by` for it; the query's own order decides between unranked items. Options and an example are in [[^Library/Std/Widgets/Orderable List]].
 
 ## Input widgets
 `widgets.textInput`, `numberInput`, `booleanInput`, `dateInput`, `selectInput`, `listInput`, `chipsInput`, `tagsInput`, `identitiesInput`, `refInput`, `refListInput`, `schemaInput`, `menu` and `openMenu` (opens a `menu` node from the keyboard) are form controls for your own widgets and forms. `widgets.inputFormats` registers inputs for custom formats. They are documented in [[^Library/Std/Widgets/Inputs]].
