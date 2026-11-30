@@ -642,6 +642,28 @@ impl MultiManager {
         Ok((id, outcome))
     }
 
+    /// Gives `username` a private space of their own at `/<username>`, with
+    /// the defaults a new space gets, unless they're already a member of one.
+    pub fn ensure_personal_space(&self, username: &str) -> Result<(), ApiError> {
+        let is_member = {
+            let inner = self.state.lock().unwrap();
+            inner
+                .instances
+                .values()
+                .any(|inst| inst.config.members.contains_key(username))
+        };
+        if is_member {
+            return Ok(());
+        }
+        let cfg: SpaceConfig = serde_json::from_value(serde_json::json!({
+            "name": username,
+            "binding": { "prefix": format!("/{username}") },
+            "members": { username: {} },
+        }))
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+        self.create(cfg, PreparedStarter::None).map(|_| ())
+    }
+
     pub fn update(&self, id: &str, mut cfg: SpaceConfig) -> Result<(), ApiError> {
         cfg.normalize();
         let mut retired = Retired::default();
@@ -1565,6 +1587,28 @@ mod tests {
             "other space untouched"
         );
         assert!(dir.path().join("spaces.json").exists(), "data folder kept");
+    }
+
+    #[tokio::test]
+    async fn ensure_personal_space_creates_one_private_space_per_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = boot(dir.path());
+        m.set_known_users(["morgan".to_string()].into_iter().collect());
+
+        m.ensure_personal_space("morgan").unwrap();
+        m.ensure_personal_space("morgan").unwrap();
+
+        let cfg = crate::multi::config::MultiConfig::load(&dir.path().join("spaces.json")).unwrap();
+        assert_eq!(cfg.spaces.len(), 1);
+        let space = cfg.spaces.values().next().unwrap();
+        assert_eq!(
+            space.binding,
+            Binding::Prefix {
+                prefix: "/morgan".into()
+            }
+        );
+        assert_eq!(space.access(), SpaceAccess::None);
+        assert!(space.members.contains_key("morgan"));
     }
 
     #[tokio::test]
