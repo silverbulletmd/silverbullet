@@ -27,6 +27,7 @@ import { AddAttributeRow, AttributeRowView } from "./attribute_row.tsx";
 import { defaultTemplateName, pageTemplateText } from "./page_template.ts";
 import type { SchemaDrafts } from "./schema_drafts.ts";
 import { objectsFilter, type SchemaLink } from "./schema_links.ts";
+import type { TagSource } from "./tag_sources.ts";
 import {
   buildRows,
   type DraftRow,
@@ -111,6 +112,16 @@ export function SchemaView({
   }, [loaded, invalid]);
 
   const ownership = schemas.ownership(tag);
+  // The block's config.set replaces the whole property, hiding later library changes
+  const libraryOverrides =
+    ownership === "external"
+      ? schemas.libraryOverrides(tag)
+      : new Map<string, TagSource>();
+  const overrides = rows.flatMap((row) => {
+    const name = row.renamedFrom ?? row.name;
+    const source = libraryOverrides.get(name);
+    return source && !row.reset ? [{ name, source }] : [];
+  });
   const creating = ownership === "none" && !entry?.builtIn;
   const draft = schemas.draft(tag);
   const conflict = schemas.conflict(tag);
@@ -201,7 +212,16 @@ export function SchemaView({
                     </Fragment>
                   ))
                 : "a script"}
-              ; your changes are kept separately in Library/Config
+              ; your changes are kept separately in{" "}
+              <a
+                href="#"
+                onClick={(e) => {
+                  e.preventDefault();
+                  void openRef(client, { path: `${CONFIG_PAGE}.md` });
+                }}
+              >
+                {CONFIG_PAGE}
+              </a>
             </>
           ) : (
             "No schema yet"
@@ -290,6 +310,32 @@ export function SchemaView({
           that part doesn't take effect.
         </BlockNote>
       ) : null}
+      {overrides.map(({ name, source }) => (
+        <BlockNote key={name}>
+          <code>{name}</code> overrides the definition from{" "}
+          <a
+            href="#"
+            title="Open the definition"
+            onClick={(e) => {
+              e.preventDefault();
+              const ref = parseToRef(source.ref);
+              if (ref) void openRef(client, ref);
+            }}
+          >
+            {source.page}
+          </a>
+          ; later library changes to this property won't apply.{" "}
+          {writable ? (
+            <button
+              type="button"
+              className="sb-wbq-link"
+              onClick={() => schemas.reset(tag, name)}
+            >
+              Reset to library
+            </button>
+          ) : null}
+        </BlockNote>
+      ))}
       {creating && !draft ? (
         <BlockNote>
           Found in this tag's objects. Pick the attributes to declare, then
