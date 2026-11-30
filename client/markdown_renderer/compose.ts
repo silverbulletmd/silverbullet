@@ -10,6 +10,7 @@ import {
   type WidgetObject,
 } from "../codemirror/widgets/widget_body.ts";
 import { renderLiteralMarkdown } from "../codemirror/widgets/widget_markdown.ts";
+import { DELEGATED_CLICK_TARGETS } from "../codemirror/widgets/widget_util.ts";
 import { parseHtmlString } from "../lib/dom.ts";
 import { parse } from "../markdown_parser/parse_tree.ts";
 import { buildExtendedMarkdownLanguage } from "../markdown_parser/parser.ts";
@@ -378,12 +379,21 @@ export function disposeRendered(root: Element): void {
   }
 }
 
+const DELEGATED_WIDGET_TARGET = Object.values(DELEGATED_CLICK_TARGETS).join(
+  ", ",
+);
+
 // Keeps clicks on a nested interactive widget from reaching host handlers
-// (table click-to-edit, CodeMirror selection).
+// (table click-to-edit, CodeMirror selection), while still letting delegated
+// links/mentions/commands/tasks reach attachWidgetEventHandlers so wiki links
+// navigate in-app instead of triggering a native full-page reload.
 function isolateEvents(el: HTMLElement) {
-  for (const type of ["mousedown", "click"]) {
-    el.addEventListener(type, (e) => e.stopPropagation());
-  }
+  el.addEventListener("mousedown", (e) => e.stopPropagation());
+  el.addEventListener("click", (e) => {
+    const delegated =
+      e.target instanceof Element && e.target.closest(DELEGATED_WIDGET_TARGET);
+    if (!delegated) e.stopPropagation();
+  });
 }
 
 async function hydrate(

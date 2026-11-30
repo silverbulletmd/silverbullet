@@ -281,6 +281,76 @@ test("a bare DOM node in a table cell is mounted with its listeners", async () =
   expect(t.env.get("cellClicked")).toBe(true);
 });
 
+test("clicking a wiki link inside a list of fragments with DOM slots still bubbles to the host click handler", async () => {
+  const t = await buildTestEnv();
+  await t.run(`
+    function chip(label)
+      local s = js.window.document.createElement("button")
+      s.className = "chip"
+      s.textContent = label
+      return { _isWidget = true, html = s }
+    end
+    function row(name, label)
+      return "* " .. chip("open") .. " [[" .. name .. "|" .. label .. "]]\\n"
+    end
+    LIST = { row("Issues/ISS-00001", "First"), row("Issues/ISS-00002", "Second") }
+  `);
+  const ctx = createRenderContext(testHost(t), { hostPage: { name: "Host" } });
+  const r = await renderValue(t.env.get("LIST"), ctx);
+  // Adjacent bullet fragments render as one tight <ul> with two <li> items, not separate lists
+  expect(r.node.querySelectorAll("ul")).toHaveLength(1);
+  expect(r.node.querySelectorAll("li")).toHaveLength(2);
+  expect(r.node.querySelectorAll("br")).toHaveLength(0);
+  const hostLinkClicks: string[] = [];
+  let hostButtonClicks = 0;
+  r.node.addEventListener("click", (e) => {
+    const link = (e.target as Element)?.closest("a[data-ref]");
+    if (link) {
+      e.preventDefault();
+      hostLinkClicks.push(link.getAttribute("data-ref") ?? "");
+      return;
+    }
+    if ((e.target as Element)?.closest("button.chip")) {
+      hostButtonClicks++;
+    }
+  });
+  const link = r.node.querySelector(
+    'a.wiki-link[data-ref="Issues/ISS-00001"]',
+  ) as HTMLAnchorElement;
+  expect(link).not.toBeNull();
+  link.click();
+  expect(hostLinkClicks).toEqual(["Issues/ISS-00001"]);
+
+  // Nested interactive DOM widgets still isolate their own clicks from host handlers
+  (r.node.querySelector("button.chip") as HTMLButtonElement).click();
+  expect(hostButtonClicks).toBe(0);
+});
+
+test("a wiki link inside a slotted fragment with its own events still reaches the host link handler", async () => {
+  const t = await buildTestEnv();
+  await t.run(`
+    ROW = {
+      _isWidget = true,
+      parts = { "[[Projects/Alpha|Alpha]] ", T.btn("x") },
+      events = { mouseover = function() end },
+    }
+  `);
+  const ctx = createRenderContext(testHost(t), { hostPage: { name: "Host" } });
+  // In a list, a fragment with events is not inlined: it becomes an isolated slot
+  const r = await renderValue([t.env.get("ROW")], ctx);
+  const hostLinkClicks: string[] = [];
+  r.node.addEventListener("click", (e) => {
+    const link = (e.target as Element)?.closest("a[data-ref]");
+    if (link) hostLinkClicks.push(link.getAttribute("data-ref") ?? "");
+  });
+  const link = r.node.querySelector(
+    'a[data-ref="Projects/Alpha"]',
+  ) as HTMLAnchorElement;
+  expect(link).not.toBeNull();
+  link.click();
+  expect(hostLinkClicks).toEqual(["Projects/Alpha"]);
+});
+
 const QUERY_IN_FRAGMENT =
   'spacelua.interpolate("Hi ${x}", { x = { { name = "a", w = T.md("**b**") } } })';
 const GFM = "|name|w|\n|--|--|\n|a|**b**|";

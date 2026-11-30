@@ -63,6 +63,17 @@ export function moveCursorToWidgetStart(
   client.focus();
 }
 
+/**
+ * Click targets `attachWidgetEventHandlers` handles by delegation. Nested
+ * widgets that isolate their clicks must still let these through.
+ */
+export const DELEGATED_CLICK_TARGETS = {
+  link: "a[data-ref]",
+  mention: "[data-mention-name]",
+  command: "button[data-onclick]",
+  task: "span[data-external-task-ref]",
+} as const;
+
 export function attachWidgetEventHandlers(
   div: HTMLElement,
   client: Client,
@@ -128,7 +139,7 @@ export function attachWidgetEventHandlers(
       // Ctrl/meta-click navigates in a new window: we can't rely on the
       // browser's native "open in new tab" for the anchor's href, because
       // inside the desktop app's webview that just navigates in place.
-      const link = within(e, "a[data-ref]");
+      const link = within(e, DELEGATED_CLICK_TARGETS.link);
       if (link) {
         e.preventDefault();
         e.stopPropagation();
@@ -142,7 +153,7 @@ export function attachWidgetEventHandlers(
 
       // Like a mention in the editor: open the Mention Inbox on that
       // recipient, leaving focus where it is.
-      const mention = within(e, "[data-mention-name]");
+      const mention = within(e, DELEGATED_CLICK_TARGETS.mention);
       if (mention) {
         e.preventDefault();
         e.stopPropagation();
@@ -153,7 +164,7 @@ export function attachWidgetEventHandlers(
         return;
       }
 
-      const button = within(e, "button[data-onclick]");
+      const button = within(e, DELEGATED_CLICK_TARGETS.command);
       if (button) {
         const parsedOnclick = JSON.parse(button.dataset.onclick!);
         if (parsedOnclick[0] === "command") {
@@ -170,7 +181,7 @@ export function attachWidgetEventHandlers(
         return;
       }
 
-      const task = within(e, "span[data-external-task-ref]");
+      const task = within(e, DELEGATED_CLICK_TARGETS.task);
       if (!task) return;
       if (within(e, "input[type=checkbox]")) {
         e.stopPropagation();
@@ -197,7 +208,7 @@ export function attachWidgetEventHandlers(
     });
 
     div.addEventListener("change", (e) => {
-      const task = within(e, "span[data-external-task-ref]");
+      const task = within(e, DELEGATED_CLICK_TARGETS.task);
       const input = within(e, "input[type=checkbox]");
       if (!task || !input) return;
       e.stopPropagation();
