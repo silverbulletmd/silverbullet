@@ -94,6 +94,55 @@ export function choiceFor(
   }
 }
 
+/** An entry of an array's item type menu */
+export type ItemKind =
+  | "string"
+  | "number"
+  | "integer"
+  | "boolean"
+  | "object"
+  | "ref";
+
+export const ITEM_KINDS: readonly ItemKind[] = [
+  "string",
+  "number",
+  "integer",
+  "boolean",
+  "object",
+  "ref",
+];
+
+/**
+ * The item type menu's entry for an array's `items`, or null when they hold
+ * more than the menu shows (a format, an enum, a nested array…)
+ */
+export function itemKindOf(items: JsonSchema | undefined): ItemKind | null {
+  if (!items) return null;
+  const c = readTypeChoice(items);
+  if (c.kind !== "type" && c.kind !== "ref") return null;
+  if (c.nullable) return null;
+  if (c.kind === "ref") return "ref";
+  if (c.format !== undefined || c.enum || c.items !== undefined) return null;
+  return (ITEM_KINDS as readonly string[]).includes(c.type)
+    ? (c.type as ItemKind)
+    : null;
+}
+
+/** An array's `items` for an item menu pick, keeping their annotations */
+export function itemsFor(
+  kind: ItemKind,
+  prev: JsonSchema | undefined,
+  tag?: string,
+): JsonSchema {
+  const choice: TypeChoice =
+    kind === "ref"
+      ? tag
+        ? { kind: "ref", tag, nullable: false }
+        : { kind: "ref", nullable: false }
+      : { kind: "type", type: kind, nullable: false };
+  return applyTypeChoice(prev ?? {}, choice);
+}
+
 /** Keys a type choice owns; everything else is an annotation it keeps */
 const STRUCTURAL = new Set(["type", "format", "enum", "items", "anyOf", "tag"]);
 const COMPOSITION = ["oneOf", "allOf", "not", "$ref", "if"];

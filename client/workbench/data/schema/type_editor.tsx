@@ -8,6 +8,10 @@ import { CommitInput } from "./commit_input.tsx";
 import {
   applyTypeChoice,
   choiceFor,
+  ITEM_KINDS,
+  type ItemKind,
+  itemKindOf,
+  itemsFor,
   readTypeChoice,
   TYPE_KINDS,
   type TypeChoice,
@@ -20,6 +24,9 @@ const FORMATS = ["", "date", "date-time", "uri", "email"];
 
 /** The type menu's way into the Lua editor, for any schema the controls don't cover */
 const CUSTOM = "custom";
+
+/** The item type menu's entry for an array without `items` */
+const ANY = "any";
 
 export /** Type, format, enum values, ref target and nullability of one rule */
 function TypeEditor({
@@ -131,20 +138,24 @@ function TypeEditor({
         </>
       ) : null}
       {choice.kind === "ref" ? (
-        <input
-          className="sb-wbd-input"
-          aria-label="Target tag"
-          placeholder="any tag"
+        <TargetTagInput
+          tag={choice.tag}
           disabled={disabled}
-          value={choice.tag ?? ""}
-          onChange={(e) => {
-            const tag = e.currentTarget.value.trim().replace(/^#/, "");
+          onChange={(tag) =>
             set(
               tag
                 ? { ...choice, tag }
                 : { kind: "ref", nullable: choice.nullable },
-            );
-          }}
+            )
+          }
+        />
+      ) : null}
+      {choice.kind === "type" && choice.type === "array" ? (
+        <ArrayItemsEditor
+          items={choice.items}
+          disabled={disabled}
+          onChange={(items) => set({ ...choice, items })}
+          onEditLua={onEditLua}
         />
       ) : null}
       <label
@@ -162,6 +173,85 @@ function TypeEditor({
         allow empty
       </label>
     </span>
+  );
+}
+
+/** The tag a ref points at; empty for any */
+function TargetTagInput({
+  tag,
+  disabled,
+  onChange,
+}: {
+  tag: string | undefined;
+  disabled: boolean;
+  onChange: (tag: string | undefined) => void;
+}) {
+  return (
+    <input
+      className="sb-wbd-input"
+      aria-label="Target tag"
+      placeholder="any tag"
+      disabled={disabled}
+      value={tag ?? ""}
+      onChange={(e) =>
+        onChange(e.currentTarget.value.trim().replace(/^#/, "") || undefined)
+      }
+    />
+  );
+}
+
+/** An array's item type, and the target tag when its items are refs */
+function ArrayItemsEditor({
+  items,
+  disabled,
+  onChange,
+  onEditLua,
+}: {
+  items: JsonSchema | undefined;
+  disabled: boolean;
+  onChange: (items: JsonSchema | undefined) => void;
+  onEditLua: () => void;
+}) {
+  const kind = items === undefined ? ANY : itemKindOf(items);
+  const itemChoice = items ? readTypeChoice(items) : null;
+  return (
+    <>
+      <span className="sb-wbd-of">of</span>
+      <select
+        className="sb-select"
+        aria-label="Item type"
+        value={kind ?? CUSTOM}
+        disabled={disabled}
+        onChange={(e) => {
+          const value = e.currentTarget.value;
+          if (value === CUSTOM) {
+            e.currentTarget.value = kind ?? CUSTOM;
+            onEditLua();
+            return;
+          }
+          onChange(
+            value === ANY ? undefined : itemsFor(value as ItemKind, items),
+          );
+        }}
+      >
+        <option value={ANY}>anything</option>
+        {ITEM_KINDS.map((k) => (
+          <option key={k} value={k}>
+            {k}
+          </option>
+        ))}
+        <option value={CUSTOM}>
+          {kind || !items ? "custom (Lua)…" : `${typeLabel(items)} (Lua)…`}
+        </option>
+      </select>
+      {kind === "ref" && itemChoice?.kind === "ref" ? (
+        <TargetTagInput
+          tag={itemChoice.tag}
+          disabled={disabled}
+          onChange={(tag) => onChange(itemsFor("ref", items, tag))}
+        />
+      ) : null}
+    </>
   );
 }
 

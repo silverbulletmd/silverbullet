@@ -2,6 +2,8 @@ import { describe, expect, test } from "vitest";
 import {
   applyTypeChoice,
   choiceFor,
+  itemKindOf,
+  itemsFor,
   readTypeChoice,
   typeKindOf,
   typeLabel,
@@ -220,5 +222,52 @@ describe("type menu", () => {
       kind: "ref",
       nullable: true,
     });
+  });
+});
+
+describe("array item menu", () => {
+  test("reads simple item types and refs, nothing richer", () => {
+    expect(itemKindOf({ type: "number" })).toBe("number");
+    expect(itemKindOf({ type: "string", format: "ref", tag: "person" })).toBe(
+      "ref",
+    );
+    expect(itemKindOf({ type: "string", format: "date" })).toBeNull();
+    expect(itemKindOf({ type: "string", enum: ["a"] })).toBeNull();
+    expect(itemKindOf({ type: "array", items: { type: "string" } })).toBeNull();
+    expect(itemKindOf(undefined)).toBeNull();
+  });
+
+  test("an array of refs to a tag round-trips through the rule", () => {
+    const items = itemsFor("ref", { type: "string" }, "person");
+    expect(items).toEqual({ type: "string", format: "ref", tag: "person" });
+    const choice = choiceFor("array", true, readTypeChoice({ type: "string" }));
+    if (choice.kind !== "type") throw new Error("expected a type choice");
+    const schema = applyTypeChoice(
+      { description: "Who" },
+      { ...choice, items },
+    );
+    expect(schema).toEqual({
+      anyOf: [
+        {
+          type: "array",
+          items: { type: "string", format: "ref", tag: "person" },
+        },
+        { type: "null" },
+      ],
+      description: "Who",
+    });
+    expect(readTypeChoice(schema)).toMatchObject({ kind: "type", items });
+    expect(typeLabel(schema)).toBe("array of ref → person?");
+  });
+
+  test("a pick keeps the items' annotations and drops the old tag", () => {
+    expect(
+      itemsFor("integer", {
+        type: "string",
+        format: "ref",
+        tag: "person",
+        description: "x",
+      }),
+    ).toEqual({ type: "integer", description: "x" });
   });
 });

@@ -198,6 +198,11 @@
     }
   }
 
+  .sb-wbd-of {
+    color: var(--subtle-color);
+    font-size: 12px;
+  }
+
   .sb-wbd-nullable {
     display: inline-flex;
     align-items: center;
@@ -209,6 +214,11 @@
   .sb-wbd-origin {
     color: var(--subtle-color);
     font-size: 12px;
+  }
+
+  // Rows are plain <tr>s, not .sb-wb-row, so reveal the ⋯ menu here
+  tr:hover .sb-wb-menu {
+    opacity: 1;
   }
 
   .sb-wbd-inferred .sb-wbd-name-input {
