@@ -30,6 +30,14 @@ test("makeFragment flattens nested fragments and merges strings", () => {
   const f = makeFragment(["a", inner, "c", 3, null]);
   expect(isFragmentValue(f)).toBe(true);
   expect(fragmentParts(f)).toEqual(["ab", w, "c3"]);
+
+  // A fragment with its own chrome stays one part, keeping its classes
+  const styled = new LuaTable({
+    _isWidget: true,
+    parts: new LuaTable(["b"]),
+    cssClasses: new LuaTable(["hl"]),
+  });
+  expect(fragmentParts(makeFragment(["a", styled]))).toEqual(["a", styled]);
 });
 
 test("`..` with a widget yields a fragment; strings stay strings", async () => {

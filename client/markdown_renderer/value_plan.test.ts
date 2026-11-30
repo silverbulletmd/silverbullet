@@ -49,6 +49,17 @@ test("fragments flatten to one markdown string with markers", () => {
     kind: "markdown",
     markdown: `* ${slotMarker(0)}\n* next`,
   });
+
+  // A list of plain fragments inlines their parts into one tight markdown list
+  const list = planValue([
+    { _isWidget: true, parts: ["* ", btn, " first\n"] },
+    { _isWidget: true, parts: ["* ", btn, " second\n"] },
+  ]);
+  expect(list).toMatchObject({
+    kind: "markdown",
+    markdown: `* ${slotMarker(0)} first\n* ${slotMarker(1)} second`,
+    slots: [btn, btn],
+  });
 });
 
 test("widget kinds", () => {

@@ -35,6 +35,18 @@ export function isFragmentValue(v: unknown): boolean {
   return parts !== undefined && parts !== null;
 }
 
+const FRAGMENT_CHROME = ["display", "cssClasses", "events"];
+
+/**
+ * A fragment without its own display, classes or events: its parts can be
+ * spliced into a surrounding fragment or list without losing anything.
+ */
+export function isPlainFragment(v: unknown): boolean {
+  return (
+    isFragmentValue(v) && FRAGMENT_CHROME.every((k) => luaField(v, k) == null)
+  );
+}
+
 export function fragmentParts(v: unknown): unknown[] {
   const parts = partsField(v);
   if (parts instanceof LuaTable) {
@@ -57,7 +69,7 @@ export function makeFragment(parts: unknown[]): LuaTable {
   const flat: unknown[] = [];
   const push = (p: unknown) => {
     if (p === null || p === undefined) return;
-    if (isFragmentValue(p)) {
+    if (isPlainFragment(p)) {
       for (const q of fragmentParts(p)) push(q);
       return;
     }
