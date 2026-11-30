@@ -24,6 +24,9 @@ There are three things to take care of, in this order:
 2. Deploy a [[TLS]] layer in front of SilverBullet for encrypted connections and the full feature set. Plain LAN `http://` also works (mostly) but only in online-only mode, see [[TLS#LAN HTTP (no TLS)]] for limitations.
 3. Follow [[Getting Started]] to learn the basics of using SilverBullet itself.
 
+## Kubernetes
+If you deploy to Kubernetes, there is a community-maintained [Helm chart for SilverBullet](https://github.com/stone/helm-charts/tree/master/charts/silverbullet). It is not part of the SilverBullet project, so check its README and values before using it, and report chart problems in its repository. The [[TLS]] and [[Authentication]] guidance still applies.
+
 # Cloud
 If you’d rather not run a server yourself, a hosting provider can run SilverBullet Server for you. See [Hosted SilverBullet](https://silverbullet.md/hosting) for the options.
 
