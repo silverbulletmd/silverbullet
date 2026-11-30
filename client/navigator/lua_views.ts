@@ -3,6 +3,7 @@ import { normalizeDescription } from "../../plug-api/ui/description.ts";
 import { openTracker, type Tracker } from "../space_lua/dependencies.ts";
 import {
   type ILuaFunction,
+  jsToLuaValue,
   type LuaEnv,
   LuaStackFrame,
   luaValueToJS,
@@ -209,8 +210,8 @@ async function rowState(
 
 /**
  * One batch per load, like rowState: the options are re-evaluated here (not
- * at define time, so a dynamic set stays fresh), and every row is masked
- * against every option's value, failing predicates closed.
+ * at define time, so a dynamic set stays fresh) from the loaded rows, and
+ * every row is masked against every option's value, failing predicates closed.
  */
 async function dropdownState(
   sf: LuaStackFrame,
@@ -224,7 +225,11 @@ async function dropdownState(
   if (!truthy(dropdown)) return undefined;
   const listed =
     luaType(field(dropdown, "options")) === "function"
-      ? await callLua(sf, field(dropdown, "options") as ILuaFunction)
+      ? await callLua(
+          sf,
+          field(dropdown, "options") as ILuaFunction,
+          jsToLuaValue(args.objs ?? []),
+        )
       : field(dropdown, "options");
   const options: DropdownOption[] = [];
   for (const entry of sequence(listed)) {

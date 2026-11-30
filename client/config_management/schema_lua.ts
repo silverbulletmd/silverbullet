@@ -23,6 +23,7 @@ export type JsonSchema = {
   anyOf?: JsonSchema[];
   items?: JsonSchema;
   enum?: unknown[];
+  values?: Record<string, unknown>;
   format?: string;
   tag?: string;
   description?: string;
@@ -40,6 +41,10 @@ type SchemaHelper = {
 
 const isObject = (v: unknown): v is JsonSchema =>
   !!v && typeof v === "object" && !Array.isArray(v);
+
+/** An object literal: not an array, nor an instance of some class */
+export const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  isObject(v) && [Object.prototype, null].includes(Object.getPrototypeOf(v));
 
 function typeOrSchema(a: unknown): JsonSchema | undefined {
   if (typeof a === "string") return { type: a };
@@ -78,6 +83,43 @@ function listOrString(name: string, item: string, list: string): SchemaHelper {
   };
 }
 
+/** An enum value's metadata: presentation keys and custom flags */
+export type EnumValueMeta = Record<string, unknown>;
+/** An enum's `values`: metadata by allowed value */
+export type EnumValues = Record<string, EnumValueMeta>;
+
+/**
+ * An enum's `values` as `schema.enum { { value = …, … } }` can write them:
+ * entries for allowed values only, each a non-empty table without a `value`
+ * key. `canonical` says whether `raw` already was exactly that; when it isn't,
+ * the schema is written as a plain table so nothing is lost.
+ */
+export function enumValues(
+  allowed: readonly string[],
+  raw: unknown,
+): { values?: EnumValues; canonical: boolean } {
+  if (raw === undefined) return { canonical: true };
+  if (!isPlainObject(raw)) return { canonical: false };
+  const allowedSet = new Set(allowed);
+  const values: EnumValues = {};
+  let canonical = true;
+  for (const [k, v] of Object.entries(raw)) {
+    if (
+      allowedSet.has(k) &&
+      isPlainObject(v) &&
+      Object.keys(v).length > 0 &&
+      !("value" in v)
+    ) {
+      values[k] = { ...v };
+    } else {
+      canonical = false;
+    }
+  }
+  // An empty `values` is no `values` to `schema.enum`
+  if (Object.keys(values).length === 0) return { canonical: false };
+  return { values, canonical };
+}
+
 /**
  * The `schema.*` helpers of `Library/Std/APIs/Schema`, in the order they are
  * preferred when writing a schema back.
@@ -101,12 +143,41 @@ const HELPERS: SchemaHelper[] = [
   },
   {
     name: "enum",
-    build: ([values]) =>
-      Array.isArray(values) ? { type: "string", enum: values } : undefined,
-    argsFor: (s) =>
-      Array.isArray(s.enum) && s.enum.every((v) => typeof v === "string")
-        ? [s.enum]
-        : undefined,
+    build: ([entries, ...rest]) => {
+      if (!Array.isArray(entries) || rest.length > 0) return undefined;
+      const allowed: string[] = [];
+      const values: EnumValues = {};
+      for (const entry of entries) {
+        if (typeof entry === "string") {
+          allowed.push(entry);
+        } else if (isPlainObject(entry) && typeof entry.value === "string") {
+          const { value, ...meta } = entry;
+          allowed.push(value);
+          if (Object.keys(meta).length > 0) values[value] = meta;
+        } else {
+          return undefined;
+        }
+      }
+      return Object.keys(values).length > 0
+        ? { type: "string", enum: allowed, values }
+        : { type: "string", enum: allowed };
+    },
+    argsFor: (s) => {
+      if (
+        !Array.isArray(s.enum) ||
+        !s.enum.every((v): v is string => typeof v === "string")
+      ) {
+        return undefined;
+      }
+      const { values, canonical } = enumValues(s.enum, s.values);
+      if (!canonical) return undefined;
+      return [
+        s.enum.map((v) => {
+          const meta = values?.[v];
+          return meta ? { value: v, ...meta } : v;
+        }),
+      ];
+    },
   },
   listOrString("tags", "tag", "tags"),
   listOrString("identities", "identity", "identities"),

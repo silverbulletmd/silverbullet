@@ -4,7 +4,7 @@ import {
   schemaFromLuaText,
   schemaToLua,
 } from "../../../config_management/schema_lua.ts";
-import { CommitInput } from "./commit_input.tsx";
+import { EnumChipsEditor } from "./enum_editor.tsx";
 import {
   applyTypeChoice,
   choiceFor,
@@ -62,32 +62,119 @@ function TypeEditor({
     );
   }
   const set = (c: TypeChoice) => onChange(applyTypeChoice(schema, c));
+
+  const typeSelect = (
+    <select
+      className="sb-select"
+      aria-label="Type"
+      value={kind}
+      disabled={disabled}
+      onChange={(e) => {
+        const value = e.currentTarget.value;
+        if (value === CUSTOM) {
+          // The select keeps showing the current type until Lua replaces it
+          e.currentTarget.value = kind;
+          onEditLua();
+          return;
+        }
+        set(choiceFor(value as TypeKind, choice.nullable, choice, values));
+      }}
+    >
+      {TYPE_KINDS.map((k) => (
+        <option key={k} value={k}>
+          {k}
+        </option>
+      ))}
+      <option value={CUSTOM}>custom (Lua)…</option>
+    </select>
+  );
+
+  const nullableControl = (
+    <label
+      className="sb-wbd-nullable"
+      title="Also accept the attribute left empty, like `due:` with nothing after it (a null value)"
+    >
+      <input
+        type="checkbox"
+        checked={choice.nullable}
+        disabled={disabled}
+        onChange={(e) => set({ ...choice, nullable: e.currentTarget.checked })}
+      />
+      allow empty
+    </label>
+  );
+
+  if (choice.kind === "type" && choice.enum !== undefined) {
+    return (
+      <span className="sb-wbd-type sb-wbd-type-enum">
+        <span className="sb-wbd-type-controls">
+          {typeSelect}
+          {nullableControl}
+        </span>
+        <EnumChipsEditor
+          enumList={choice.enum}
+          values={choice.values}
+          disabled={disabled}
+          onChange={(nextEnum, nextValues) => {
+            const { values: _, ...rest } = choice;
+            set(
+              nextValues
+                ? { ...rest, enum: nextEnum, values: nextValues }
+                : { ...rest, enum: nextEnum },
+            );
+          }}
+          onValue={onValue}
+        />
+      </span>
+    );
+  }
+
+  if (choice.kind === "identities") {
+    const mentionEnabled = choice.mention !== undefined;
+    return (
+      <span className="sb-wbd-type sb-wbd-type-identities">
+        <span className="sb-wbd-type-controls">
+          {typeSelect}
+          {nullableControl}
+        </span>
+        <span className="sb-wbd-identities-mention">
+          <label
+            className="sb-wbd-nullable"
+            title="Surface objects with this attribute in the Mention Inbox"
+          >
+            <input
+              type="checkbox"
+              aria-label="Mention in inbox"
+              checked={mentionEnabled}
+              disabled={disabled}
+              onChange={(e) => {
+                if (e.currentTarget.checked) {
+                  set({ ...choice, mention: true });
+                } else {
+                  const { mention: _, ...rest } = choice;
+                  set(rest);
+                }
+              }}
+            />
+            Mention in inbox
+          </label>
+          {choice.mention === "callback" ? (
+            <span
+              className="sb-wbd-of"
+              title="Filtered by a Lua callback function in the tag definition"
+            >
+              (custom callback)
+            </span>
+          ) : null}
+        </span>
+      </span>
+    );
+  }
+
   return (
     <span className="sb-wbd-type">
-      <select
-        className="sb-select"
-        aria-label="Type"
-        value={kind}
-        disabled={disabled}
-        onChange={(e) => {
-          const value = e.currentTarget.value;
-          if (value === CUSTOM) {
-            // The select keeps showing the current type until Lua replaces it
-            e.currentTarget.value = kind;
-            onEditLua();
-            return;
-          }
-          set(choiceFor(value as TypeKind, choice.nullable, choice, values));
-        }}
-      >
-        {TYPE_KINDS.map((k) => (
-          <option key={k} value={k}>
-            {k}
-          </option>
-        ))}
-        <option value={CUSTOM}>custom (Lua)…</option>
-      </select>
-      {choice.kind === "type" && choice.type === "string" && !choice.enum ? (
+      {typeSelect}
+      {choice.kind === "type" && choice.type === "string" ? (
         <select
           className="sb-select"
           aria-label="Format"
@@ -105,37 +192,6 @@ function TypeEditor({
             </option>
           ))}
         </select>
-      ) : null}
-      {choice.kind === "type" && choice.enum ? (
-        <>
-          <CommitInput
-            className="sb-wbd-input"
-            label="Allowed values"
-            placeholder="planned, active, done"
-            disabled={disabled}
-            value={choice.enum.join(", ")}
-            onCommit={(text) =>
-              set({
-                ...choice,
-                enum: text
-                  .split(",")
-                  .map((v) => v.trim())
-                  .filter(Boolean),
-              })
-            }
-          />
-          {choice.enum.map((v) => (
-            <button
-              key={v}
-              type="button"
-              className="sb-wbq-link"
-              title={`Show objects with ${v}`}
-              onClick={() => onValue(v)}
-            >
-              {v}
-            </button>
-          ))}
-        </>
       ) : null}
       {choice.kind === "ref" ? (
         <TargetTagInput
@@ -158,20 +214,7 @@ function TypeEditor({
           onEditLua={onEditLua}
         />
       ) : null}
-      <label
-        className="sb-wbd-nullable"
-        title="Also accept the attribute left empty, like `due:` with nothing after it (a null value)"
-      >
-        <input
-          type="checkbox"
-          checked={choice.nullable}
-          disabled={disabled}
-          onChange={(e) =>
-            set({ ...choice, nullable: e.currentTarget.checked })
-          }
-        />
-        allow empty
-      </label>
+      {nullableControl}
     </span>
   );
 }
@@ -255,7 +298,7 @@ function ArrayItemsEditor({
   );
 }
 
-export /** A rule as Lua, for shapes the type controls can't show */
+export /** A rule as Lua, for shapes the type controls don't show */
 function LuaSchemaEditor({
   schema,
   onApply,

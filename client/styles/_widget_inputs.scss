@@ -51,6 +51,12 @@
   background: none;
   color: var(--subtle-color);
   cursor: pointer;
+
+  svg {
+    display: block;
+    width: 14px;
+    height: 14px;
+  }
 }
 .sb-in-date-button:hover { border-color: var(--ui-surface-border-color); color: var(--root-color); }
 /* The real date input, invisible over the calendar icon */
@@ -93,6 +99,96 @@
   outline: none;
 }
 .sb-in-select option { background: var(--root-background-color); color: var(--root-color); }
+
+.sb-in-enum-chip {
+  display: inline-flex;
+  // The label sets the chip's baseline, so it lines up with text beside it
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 1px 8px;
+  border-radius: var(--ui-radius-pill);
+  background: var(--sb-enum-color-soft, var(--tone-neutral-soft));
+  color: var(--sb-enum-color, var(--tone-neutral));
+  font-family: var(--ui-font);
+  font-size: 0.92em;
+  font-weight: 500;
+  line-height: 1.4;
+  vertical-align: middle;
+}
+.sb-in-enum-chip[role="button"] { cursor: pointer; }
+.sb-in-enum-chip[role="button"]:hover { filter: brightness(0.95); }
+.sb-in-enum-chip[role="button"]:focus-visible { outline: var(--ui-focus-ring); outline-offset: 1px; }
+.sb-in-enum-icon {
+  display: inline-flex;
+  align-self: center;
+  align-items: center;
+  flex-shrink: 0;
+
+  svg {
+    display: block;
+    width: 1em;
+    height: 1em;
+  }
+}
+.sb-in-enum-label {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+#sb-main .cm-editor .sb-lua-directive-inline:has(> .sb-in-enum-chip) {
+  border: none;
+  box-shadow: none;
+  border-radius: 0;
+  padding: 0;
+}
+
+.sb-in-select-styled {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+.sb-in-select-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--ui-radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.sb-in-select-trigger:hover { border-color: var(--ui-surface-border-color); }
+.sb-in-select-trigger:focus { border-color: var(--text-field-focus-color); outline: none; }
+.sb-in-select-value {
+  display: inline-flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.sb-in-select-empty { color: var(--subtle-color); }
+.sb-in-select-chevron {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  color: var(--subtle-color);
+
+  svg {
+    display: block;
+    width: 14px;
+    height: 14px;
+  }
+}
 .sb-in-text::placeholder,
 .sb-in-number::placeholder,
 .sb-in-chip-input::placeholder { color: var(--subtle-color); opacity: 0.6; }
@@ -201,6 +297,7 @@
 .sb-in-menu { left: auto; right: 0; min-width: 9em; }
 .sb-in-option {
   display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
   padding: 3px 10px;
@@ -287,6 +384,87 @@
 .sb-in-option.sb-in-danger { color: var(--danger-color); }
 .sb-in-add { align-self: flex-start; padding: 0 6px; }
 
+// Orderable list widget (Library/Std/Widgets/Orderable List)
+.sb-orderable-list {
+  display: flex;
+  flex-direction: column;
+}
+.sb-orderable-empty {
+  padding: 4px 2px;
+  color: var(--subtle-color);
+  font-style: italic;
+}
+.sb-orderable-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 4px;
+  border-radius: var(--ui-radius-sm);
+
+  &:hover {
+    background-color: var(--ui-surface-hover-background-color);
+  }
+
+  &.sb-orderable-dragging {
+    opacity: 0.45;
+  }
+
+  // A straight line between rows (a box-shadow would follow the rounded corners)
+  &.sb-orderable-drop-before::before,
+  &.sb-orderable-drop-after::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 2px;
+    background-color: var(--ui-accent-color);
+    pointer-events: none;
+  }
+
+  &.sb-orderable-drop-before::before {
+    top: -1px;
+  }
+
+  &.sb-orderable-drop-after::after {
+    bottom: -1px;
+  }
+
+  // Below the last row the line would overflow the widget and add a scrollbar
+  &:last-child.sb-orderable-drop-after::after {
+    bottom: 0;
+  }
+}
+.sb-orderable-handle {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: var(--subtle-color);
+  opacity: 0.45;
+  cursor: grab;
+  user-select: none;
+
+  svg {
+    display: block;
+    width: 14px;
+    height: 14px;
+  }
+}
+.sb-orderable-row:hover .sb-orderable-handle {
+  opacity: 0.9;
+}
+.sb-orderable-handle:active {
+  cursor: grabbing;
+}
+.sb-orderable-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 // Object Form
 .sb-fm-form {
   display: grid;
@@ -316,6 +494,7 @@
 }
 .sb-fm-value > .sb-in-text,
 .sb-fm-value > .sb-in-linkfield,
+.sb-fm-value > .sb-in-select-styled,
 .sb-fm-value > .sb-in-chips,
 .sb-fm-value > .sb-in-list,
 .sb-fm-value > .sb-in-plain { flex: 1 1 auto; }
@@ -362,7 +541,17 @@
 .sb-data-block-preview .sb-fm-form { background-color: var(--editor-code-background-color); }
 .sb-frontmatter-preview .sb-fm-key { font-weight: 500; color: var(--ui-label-color); }
 .sb-fm-add-row { grid-column: 1 / -1; padding: 2px 0 4px; }
-.sb-fm-warning { display: inline-flex; color: var(--alert-warning-color); cursor: help; }
+.sb-fm-warning {
+  display: inline-flex;
+  color: var(--alert-warning-color);
+  cursor: help;
+
+  svg {
+    display: block;
+    width: 13px;
+    height: 13px;
+  }
+}
 .sb-fm-locked {
   display: flex;
   align-items: baseline;
@@ -372,10 +561,16 @@
   color: var(--subtle-color);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+
+  svg {
+    display: block;
+    width: 12px;
+    height: 12px;
+    flex-shrink: 0;
+    align-self: center;
+  }
 }
-.sb-fm-locked .sb-fm-icon { flex-shrink: 0; align-self: center; }
 .sb-fm-complex { padding: 2px 6px; color: var(--subtle-color); font-style: italic; }
-.sb-fm-icon { display: block; }
 /* Too narrow for three columns: each key goes above its full-width value,
    with its warning and menu at the end of the key's line */
 @media (max-width: 600px) {
@@ -391,7 +586,8 @@
   .sb-in-text,
   .sb-in-number,
   .sb-in-date,
-  .sb-in-select {
+  .sb-in-select,
+  .sb-in-select-trigger {
     font-family: var(--ui-font);
     font-size: 0.85em;
     padding: 0.3em 0.75em;
@@ -406,7 +602,7 @@
     }
   }
 
-  :is(.sb-in-text, .sb-in-select, .sb-in-number, .sb-in-linkfield, .sb-in-date-field, .sb-in-chips) {
+  :is(.sb-in-text, .sb-in-select, .sb-in-select-styled, .sb-in-number, .sb-in-linkfield, .sb-in-date-field, .sb-in-chips) {
     width: auto;
     min-width: 9em;
     max-width: 100%;
@@ -417,7 +613,7 @@
     display: inline-block;
   }
 
-  :is(.sb-in-date-field, .sb-in-chips) {
+  :is(.sb-in-date-field, .sb-in-select-styled, .sb-in-chips) {
     display: inline-flex;
   }
 

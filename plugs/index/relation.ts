@@ -36,7 +36,7 @@ import {
 import { collectAnchor } from "./anchor.ts";
 import { asDataBlock, dataDocuments } from "./data.ts";
 import type { FrontMatter } from "./frontmatter.ts";
-import { identityId, parseDeclaredNames } from "./identity.ts";
+import { declaredIdentityNames, identityId } from "./identity.ts";
 import { buildLineIndex, extractSnippet } from "./snippet.ts";
 
 // ---- Types ----
@@ -644,11 +644,7 @@ function emitDeclaredNames(
   kind: string,
   mentioned: Map<string, string>,
 ): void {
-  for (const entry of parseDeclaredNames(value)) {
-    wikiLinkRegex.lastIndex = 0;
-    if (wikiLinkRegex.exec(entry)) continue;
-    const name = entry.replaceAll(" ", "");
-    if (name === "") continue;
+  for (const name of declaredIdentityNames(value)) {
     ctx.out.push({
       ref: `${ctx.pageMeta.name}@${kind}/${name.toLowerCase()}`,
       tag: "relation",

@@ -14,6 +14,7 @@ local filterOptions = widgets.inputCompletion.filterOptions
 local linkOptionsFetcher = widgets.inputCompletion.linkOptionsFetcher
 
 local dropdown = widgets.inputMenus.dropdown
+local onOutsideClick = widgets.inputMenus.onOutsideClick
 
 local function plain(text)
   return dom.span { class = "sb-in-plain", dom.text(text or "") }
@@ -299,8 +300,6 @@ local function isoDateProblem(text)
   return nil
 end
 
-local calendarIcon = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>'
-
 -- A text field holding the ISO date, so dates never show in the browser's
 -- locale format, plus a button opening the native picker
 --- A date field holding `YYYY-MM-DD`, with a calendar button; `onChange` receives the date string, or nil when cleared.
@@ -363,40 +362,275 @@ function widgets.dateInput(opts)
   }
   local button = dom.span {
     class = "sb-in-date-button",
-    widget.html(calendarIcon),
+    widget.icon("calendar"),
     picker,
   }
   return dom.span { class = "sb-in-date-field", text, button }
 end
 
---- A dropdown over a list of values; `onChange` receives the picked value, or nil for the empty choice.
---- @param opts table { options: table, value?: any, onChange: function(value), readOnly?: boolean }
+-- Keep these rules in step with the Workbench's chip (client/workbench/data/schema/enum_values.ts);
+-- both are checked against the same cases
+local function validCssColor(value)
+  if type(value) ~= "string" then return nil end
+  value = value:match("^%s*(.-)%s*$")
+  if value == "" or value:find("[;{}<>]") or value:find("\\", 1, true) then
+    return nil
+  end
+  local css = js.window and js.window.CSS
+  if not css or not css.supports then return nil end
+  local ok, supported = pcall(function() return css.supports("color", value) end)
+  if ok and supported == true then return value end
+  return nil
+end
+
+local function appendSafeClasses(classes, cssClass)
+  local items = type(cssClass) == "string" and { cssClass }
+    or type(cssClass) == "table" and cssClass
+    or {}
+  for _, item in ipairs(items) do
+    if type(item) == "string" then
+      for tok in item:gmatch("[^%s,]+") do
+        if tok:match("^[A-Za-z0-9_%-]+$") then table.insert(classes, tok) end
+      end
+    end
+  end
+end
+
+local function enumChipNode(value, meta, opts)
+  local raw = value ~= nil and tostring(value) or ""
+  meta = type(meta) == "table" and meta or {}
+  opts = type(opts) == "table" and opts or {}
+
+  local classes = { "sb-in-enum-chip" }
+  local style
+  local color = validCssColor(meta.color)
+  if color then
+    style = {
+      ["--sb-enum-color"] = color,
+      ["--sb-enum-color-soft"] = "color-mix(in srgb, " .. color .. " 16%, transparent)",
+    }
+  end
+  appendSafeClasses(classes, meta.cssClass)
+
+  local iconContent = (type(opts.iconSvg) == "string" and opts.iconSvg ~= "")
+    and widget.html(opts.iconSvg)
+    or widget.icon(meta.icon)
+  local iconNode = iconContent and dom.span {
+    class = "sb-in-enum-icon",
+    ["aria-hidden"] = "true",
+    iconContent,
+  } or nil
+
+  local onClick = type(opts.onClick) == "function" and opts.onClick or nil
+  local label = (type(meta.label) == "string" and meta.label:find("%S")) and meta.label or raw
+
+  return dom.span {
+    class = classes,
+    style = style,
+    ["data-enum-value"] = raw,
+    title = opts.title,
+    role = onClick and "button" or nil,
+    tabindex = onClick and "0" or nil,
+    onclick = onClick and function(e)
+      e.stopPropagation()
+      onClick(e)
+    end or nil,
+    onkeydown = onClick and function(e)
+      if e.key == "Enter" or e.key == " " then
+        e.preventDefault()
+        e.stopPropagation()
+        onClick(e)
+      end
+    end or nil,
+    iconNode,
+    dom.span { class = "sb-in-enum-label", dom.text(label) },
+  }
+end
+
+--- Renders an enum value as an inline chip with optional icon, color, label, CSS classes, and click handler.
+--- @param value string|nil the raw enum value
+--- @param meta? table optional presentation metadata `{ icon?, color?, cssClass?, label? }`
+--- @param opts? table optional `{ onClick?: function(event), title?: string, iconSvg?: string }`
+--- @return table an inline widget
+--- @see API/widgets
+function widgets.enumChip(value, meta, opts)
+  return widget.html(enumChipNode(value, meta, opts))
+end
+
+local function hasPresentationMeta(meta)
+  if type(meta) ~= "table" then return false end
+  if type(meta.icon) == "string" and meta.icon ~= "" then return true end
+  if type(meta.color) == "string" and meta.color ~= "" then return true end
+  if type(meta.label) == "string" and meta.label ~= "" then return true end
+  if type(meta.cssClass) == "string" and meta.cssClass ~= "" then return true end
+  if type(meta.cssClass) == "table" and #meta.cssClass > 0 then return true end
+  return false
+end
+
+local function metaFor(valueMeta, v)
+  if type(valueMeta) ~= "table" or v == nil then return nil end
+  return valueMeta[v] or valueMeta[tostring(v)]
+end
+
+local function isStyledEnum(options, value, valueMeta)
+  if type(valueMeta) ~= "table" then return false end
+  for _, v in ipairs(options) do
+    if hasPresentationMeta(metaFor(valueMeta, v)) then return true end
+  end
+  if value ~= nil and value ~= "" and hasPresentationMeta(metaFor(valueMeta, value)) then
+    return true
+  end
+  return false
+end
+
+--- A dropdown over a list of values; `onChange` receives the picked value, or nil for the empty choice. Uses styled chips when `opts.values` carries presentation metadata.
+--- @param opts table { options: table, values?: table, value?: any, onChange: function(value), readOnly?: boolean }
 --- @return table an inline widget
 --- @see API/widgets
 function widgets.selectInput(opts)
   local values = opts.options or {}
+  local valueMeta = opts.values
+  if not isStyledEnum(values, opts.value, valueMeta) then
+    if opts.readOnly then
+      return plain(opts.value ~= nil and tostring(opts.value) or "")
+    end
+    local options = { dom.option { value = "", dom.text("—") } }
+    for _, v in ipairs(values) do
+      table.insert(options, dom.option {
+        value = tostring(v),
+        selected = (opts.value ~= nil and tostring(v) == tostring(opts.value)) and "selected" or nil,
+        dom.text(tostring(v)),
+      })
+    end
+    return dom.select {
+      class = "sb-in-select",
+      onchange = function(e)
+        local text = e.target.value
+        for _, v in ipairs(values) do
+          if tostring(v) == text then return opts.onChange(v) end
+        end
+        opts.onChange(nil)
+      end,
+      options,
+    }
+  end
+
   if opts.readOnly then
-    return plain(opts.value ~= nil and tostring(opts.value) or "")
+    if opts.value == nil or opts.value == "" then return plain("") end
+    return enumChipNode(opts.value, metaFor(valueMeta, opts.value))
   end
-  local options = { dom.option { value = "", dom.text("—") } }
-  for _, v in ipairs(values) do
-    table.insert(options, dom.option {
-      value = tostring(v),
-      selected = (opts.value ~= nil and tostring(v) == tostring(opts.value)) and "selected" or nil,
-      dom.text(tostring(v)),
-    })
+
+  local current = opts.value
+  local wrapper, trigger, list
+  local stopOutside = nil
+  -- Rendering the options can wait on icon lookups; a close() meanwhile
+  -- (another click on the trigger) clears this, and the list stays shut
+  local opening = false
+  local valueSlot = dom.span { class = "sb-in-select-value" }
+
+  local function renderCurrent()
+    if current ~= nil and current ~= "" then
+      valueSlot.replaceChildren(enumChipNode(current, metaFor(valueMeta, current)))
+    else
+      valueSlot.replaceChildren(dom.span { class = "sb-in-select-empty", dom.text("—") })
+    end
   end
-  return dom.select {
-    class = "sb-in-select",
-    onchange = function(e)
-      local text = e.target.value
-      for _, v in ipairs(values) do
-        if tostring(v) == text then return opts.onChange(v) end
+
+  local function close()
+    opening = false
+    if stopOutside then
+      stopOutside()
+      stopOutside = nil
+    end
+    if list.open then list.hide() end
+    trigger.setAttribute("aria-expanded", "false")
+  end
+
+  local function pick(item)
+    local nextVal = nil
+    if not item.clear then nextVal = item.value end
+    current = nextVal
+    renderCurrent()
+    close()
+    if opts.onChange then opts.onChange(nextVal) end
+  end
+
+  local function open()
+    if list.open or opening then return end
+    opening = true
+    local items = {
+      {
+        clear = true,
+        render = function()
+          return dom.span { class = "sb-in-select-empty", dom.text("—") }
+        end,
+      },
+    }
+    local hasCurrent = current ~= nil and current ~= ""
+    local selectedIndex = hasCurrent and 0 or 1
+    for i, v in ipairs(values) do
+      if hasCurrent and tostring(v) == tostring(current) then
+        selectedIndex = i + 1
       end
-      opts.onChange(nil)
+      table.insert(items, {
+        value = v,
+        render = function()
+          return enumChipNode(v, metaFor(valueMeta, v))
+        end,
+      })
+    end
+    list.show(items, selectedIndex)
+    if not opening then
+      list.hide()
+      return
+    end
+    opening = false
+    trigger.setAttribute("aria-expanded", "true")
+    stopOutside = onOutsideClick(wrapper, close)
+  end
+
+  list = dropdown(pick)
+  trigger = dom.button {
+    type = "button",
+    class = "sb-in-select-trigger",
+    ["aria-haspopup"] = "listbox",
+    ["aria-expanded"] = "false",
+    onclick = function(e)
+      e.preventDefault()
+      if list.open or opening then close() else open() end
     end,
-    options,
+    onkeydown = function(e)
+      local key = e.key
+      if list.open then
+        if key == "ArrowDown" or key == "ArrowUp" then
+          e.preventDefault()
+          list.move(key == "ArrowDown" and 1 or -1)
+        elseif key == "Enter" or key == " " then
+          e.preventDefault()
+          local item = list.selected()
+          if item then pick(item) end
+        elseif key == "Escape" then
+          e.preventDefault()
+          e.stopPropagation()
+          close()
+        elseif key == "Tab" then
+          close()
+        end
+      elseif key == "ArrowDown" or key == "Enter" or key == " " then
+        e.preventDefault()
+        open()
+      end
+    end,
+    valueSlot,
+    dom.span {
+      class = "sb-in-select-chevron",
+      ["aria-hidden"] = "true",
+      widget.icon("chevron-down"),
+    },
   }
+  renderCurrent()
+  wrapper = dom.span { class = "sb-in-select-styled", trigger, list.node }
+  return wrapper
 end
 
 

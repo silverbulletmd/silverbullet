@@ -469,11 +469,6 @@ end
 
 -- Editors
 
-local icons = {
-  lock = '<svg class="sb-fm-icon" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>',
-  warning = '<svg class="sb-fm-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>',
-}
-
 
 local function refTag(s)
   if s.items then return unwrap(s.items).tag end
@@ -638,7 +633,7 @@ local function rowNode(row, ctx, page, opts)
     value = dom.span {
       class = "sb-fm-locked",
       title = "Computed by the index; edit in source",
-      widget.html(icons.lock),
+      widget.icon("lock"),
       dom.text(displayValue(row.value)),
     }
   else
@@ -647,7 +642,7 @@ local function rowNode(row, ctx, page, opts)
   local warning = row.warning and dom.span {
     class = "sb-fm-warning",
     title = row.warning,
-    widget.html(icons.warning),
+    widget.icon("triangle-alert"),
   }
   local node
   local actions = {

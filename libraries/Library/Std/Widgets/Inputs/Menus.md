@@ -26,6 +26,15 @@ local function dropdown(onPick, sigil)
     self.items, self.index = items, index or 0
     local rows = {}
     for i, item in ipairs(items) do
+      local body
+      if type(item.render) == "function" then
+        body = item.render()
+      else
+        body = dom.span {
+          class = "sb-in-option-label",
+          dom.text((sigil or "") .. tostring(item.label or item.value)),
+        }
+      end
       rows[i] = dom.button {
         type = "button",
         tabindex = "-1",
@@ -37,10 +46,7 @@ local function dropdown(onPick, sigil)
           e.preventDefault()
           onPick(item)
         end,
-        dom.span {
-          class = "sb-in-option-label",
-          dom.text((sigil or "") .. tostring(item.label or item.value)),
-        },
+        body,
         item.description and dom.span {
           class = "sb-in-option-description",
           dom.text(tostring(item.description)),
@@ -80,7 +86,7 @@ end
 local function onOutsideClick(within, close)
   local controller = js.new(js.window.AbortController)
   js.window.document.addEventListener("mousedown", function(e)
-    if not within.contains(e.target) then close() end
+    if not within.isConnected or not within.contains(e.target) then close() end
   end, { capture = true, signal = controller.signal })
   return function() controller.abort() end
 end
@@ -244,5 +250,6 @@ end
 widgets.inputMenus = {
   dropdown = dropdown,
   cycleIndex = cycleIndex,
+  onOutsideClick = onOutsideClick,
 }
 ```

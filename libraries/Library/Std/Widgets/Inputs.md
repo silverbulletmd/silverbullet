@@ -58,7 +58,18 @@ A checkbox. `onChange` receives `true` or `false`.
 A date field for a `YYYY-MM-DD` `value`, always shown as `YYYY-MM-DD` (never in the browser's locale format), with a calendar button that opens the browser's date picker. `onChange` receives the date as a `YYYY-MM-DD` string, or `nil` when the field is cleared. Typed text that isn't a real `YYYY-MM-DD` date is marked invalid (the reason shows as the field's tooltip) and not passed on.
 
 ## widgets.selectInput(opts)
-A dropdown over `opts.options`, a list of values. `onChange` receives the picked value, or `nil` for the empty choice.
+A dropdown over `opts.options`, a list of values. `onChange` receives the picked value, or `nil` for the empty choice. When `opts.values` provides per-value presentation metadata (`icon`, `color`, `cssClass`, or `label`) for any option or the current value, the control renders a styled chip trigger and dropdown popover instead of a native `<select>` (and a styled chip in `readOnly` mode). Plain enums without presentation metadata keep the native `<select>`.
+
+## widgets.enumChip(value, meta?, opts?)
+Renders an enum value as an inline widget (`widget.html(...)`) so it can be concatenated directly into query templates and table cells (for example, `"* " .. widgets.enumChip(item.status, meta)`). `meta` is an optional table with `icon` (a Lucide icon name), `color` (any CSS color supported by `CSS.supports`), `cssClass` (a safe class token or list of tokens), and `label` (display text overriding `value`). `opts` is an optional table with `onClick` (makes the chip focusable with `role="button"` and activates on click, Enter, or Space), `title`, and `iconSvg`.
+
+```lua
+widgets.enumChip("done", {
+  icon = "check",
+  color = "#16a34a",
+  label = "Done",
+})
+```
 
 ## widgets.listInput(opts)
 A list of strings, one text field per item. Items show and complete `[[links]]` like `widgets.textInput` (`links = false` turns that off). Each item has a `widgets.menu` (Move up, Move down, Insert below, Remove), and "+ add item" appends one. Keys: Enter inserts an item below, Shift-Enter inserts a newline in the item, Backspace in an empty item removes it, Alt+ArrowUp and Alt+ArrowDown move the item. `onChange` receives the new list, or `nil` when it's empty.

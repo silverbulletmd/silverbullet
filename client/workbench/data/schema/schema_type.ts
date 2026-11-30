@@ -5,7 +5,10 @@
  */
 import { deepEqual } from "@silverbulletmd/silverbullet/lib/json";
 import {
+  type EnumValues,
+  enumValues,
   helperSchema,
+  isPlainObject,
   type JsonSchema,
 } from "../../../config_management/schema_lua.ts";
 
@@ -34,11 +37,13 @@ export type TypeChoice =
       type: JsonType;
       format?: string;
       enum?: string[];
+      values?: EnumValues;
       items?: JsonSchema;
       nullable: boolean;
     }
   | { kind: "ref"; tag?: string; nullable: boolean }
-  | { kind: "tags" | "identities"; nullable: boolean }
+  | { kind: "tags"; nullable: boolean }
+  | { kind: "identities"; nullable: boolean; mention?: true | "callback" }
   | { kind: "advanced"; reason: string };
 
 /** An entry of the type menu: a JSON type, or a shape the editor has controls for */
@@ -73,13 +78,20 @@ export function choiceFor(
     case "ref":
       return { kind: "ref", nullable };
     case "tags":
-    case "identities":
       return { kind, nullable };
+    case "identities":
+      // Keeps a `mention` rule when only nullable changes
+      return prev.kind === "identities"
+        ? { ...prev, nullable }
+        : { kind, nullable };
     case "enum":
       return {
         kind: "type",
         type: "string",
         enum: prev.kind === "type" && prev.enum ? prev.enum : [...inUse],
+        ...(prev.kind === "type" && prev.enum && prev.values
+          ? { values: prev.values }
+          : {}),
         nullable,
       };
     case "array":
@@ -144,10 +156,41 @@ export function itemsFor(
 }
 
 /** Keys a type choice owns; everything else is an annotation it keeps */
-const STRUCTURAL = new Set(["type", "format", "enum", "items", "anyOf", "tag"]);
+const STRUCTURAL = new Set([
+  "type",
+  "format",
+  "enum",
+  "values",
+  "items",
+  "anyOf",
+  "tag",
+  "mention",
+]);
 const COMPOSITION = ["oneOf", "allOf", "not", "$ref", "if"];
 
 const NULL = helperSchema("null");
+
+/**
+ * A nullable enum with its `values` beside the `anyOf`, moved into the enum
+ * where `schema.nullable(schema.enum { … })` keeps them. Writes always put
+ * them there.
+ */
+function withInnerEnumValues(schema: JsonSchema): JsonSchema {
+  if (!Array.isArray(schema.anyOf) || schema.values === undefined) {
+    return schema;
+  }
+  const { values, ...outer } = schema;
+  return {
+    ...outer,
+    anyOf: schema.anyOf.map((branch) =>
+      isPlainObject(branch) &&
+      Array.isArray(branch.enum) &&
+      branch.values === undefined
+        ? { ...branch, values }
+        : branch,
+    ),
+  };
+}
 
 function annotations(schema: JsonSchema): JsonSchema {
   return Object.fromEntries(
@@ -177,16 +220,32 @@ function readSimple(schema: JsonSchema): TypeChoice {
     nullable: false,
   };
   if (typeof schema.format === "string") choice.format = schema.format;
-  if (Array.isArray(schema.enum)) choice.enum = [...schema.enum] as string[];
+  if (Array.isArray(schema.enum)) {
+    choice.enum = [...schema.enum] as string[];
+    const { values } = enumValues(choice.enum, schema.values);
+    if (values) choice.values = values;
+  }
   if (schema.items !== undefined) choice.items = schema.items;
   return choice;
 }
 
-export function readTypeChoice(schema: JsonSchema): TypeChoice {
+function readMentionOption(raw: unknown): true | "callback" | undefined {
+  if (raw === true) return true;
+  if (typeof raw === "function") return "callback";
+  return undefined;
+}
+
+export function readTypeChoice(raw: JsonSchema): TypeChoice {
+  const schema = withInnerEnumValues(raw);
   if (Array.isArray(schema.anyOf)) {
     for (const kind of ["tags", "identities"] as const) {
       if (deepEqual(schema.anyOf, helperSchema(kind).anyOf)) {
-        return { kind, nullable: schema.nullable === true };
+        const nullable = schema.nullable === true;
+        const mention =
+          kind === "identities" && readMentionOption(schema.mention);
+        return mention
+          ? { kind: "identities", nullable, mention }
+          : { kind, nullable };
       }
     }
     const [a, b, ...rest] = schema.anyOf;
@@ -220,7 +279,11 @@ function core(choice: Exclude<TypeChoice, { kind: "advanced" }>): JsonSchema {
     case "type": {
       const out: JsonSchema = { type: choice.type };
       if (choice.format !== undefined) out.format = choice.format;
-      if (choice.enum !== undefined) out.enum = [...choice.enum];
+      if (choice.enum !== undefined) {
+        out.enum = [...choice.enum];
+        const { values } = enumValues(choice.enum, choice.values);
+        if (values) out.values = values;
+      }
       if (choice.items !== undefined) out.items = choice.items;
       return out;
     }
@@ -234,12 +297,17 @@ export function applyTypeChoice(
   if (choice.kind === "advanced") return schema;
   const kept = annotations(schema);
   if (choice.kind === "tags" || choice.kind === "identities") {
-    // The helpers take nullable as one of their extra keys
+    // The helpers take nullable (and mention for identities) as extra keys
     const { nullable: _, ...rest } = kept;
+    // A callback can't be edited here, so it is the schema's own
+    const mention = choice.kind === "identities" && choice.mention;
     return {
       ...core(choice),
       ...rest,
       ...(choice.nullable ? { nullable: true } : {}),
+      ...(mention
+        ? { mention: mention === "callback" ? schema.mention : true }
+        : {}),
     };
   }
   if (choice.nullable) return { anyOf: [core(choice), NULL], ...kept };

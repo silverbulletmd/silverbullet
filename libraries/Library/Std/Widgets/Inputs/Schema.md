@@ -8,20 +8,7 @@ Schema normalization and dispatch to the public input widgets. Internal implemen
 widgets = widgets or {}
 widgets.inputFormats = widgets.inputFormats or {}
 -- The non-null branch of a nullable `anyOf`, keeping the outer annotations
-local function unwrap(s)
-  if type(s) ~= "table" or not s.anyOf then return s end
-  local branches = {}
-  for _, branch in ipairs(s.anyOf) do
-    if branch.type ~= "null" then table.insert(branches, branch) end
-  end
-  if #branches ~= 1 then return s end
-  local result = {}
-  for k, v in pairs(unwrap(branches[1])) do result[k] = v end
-  for _, k in ipairs({ "title", "description", "readOnly" }) do
-    if result[k] == nil then result[k] = s[k] end
-  end
-  return result
-end
+local unwrap = schema.unwrap
 
 
 -- Formats with a built-in kind, even without a registered widget
@@ -103,7 +90,10 @@ function widgets.schemaInput(schema, opts)
     return widgets.inputFormats[s.format](o)
   end
   local kind = kindOf(s)
-  if kind == "enum" then o.options = o.options or s.enum end
+  if kind == "enum" then
+    o.options = o.options or s.enum
+    o.values = o.values or s.values
+  end
   if kind == "ref" then o.tag = o.tag or s.tag end
   if kind == "refs" then o.tag = o.tag or unwrap(s.items or {}).tag end
   local name = kindWidgets[kind]

@@ -43,8 +43,16 @@ An array of the given type, or null.
 ## schema.ref(tagName?)
 A reference to a page or object, stored as a single wikilink such as `"[[Person/Alice]]"` or `"[[$task1]]"`. Returns `{type = "string", format = "ref", tag = tagName}`. The optional `tagName` names the tag the referenced object is expected to have.
 
-## schema.enum(values)
-A string restricted to the given list of values. Returns `{type = "string", enum = values}`.
+## schema.enum(entries)
+A string restricted to the given list of values. Each entry in `entries` is either a value string or a table `{ value = "...", ... }` carrying per-value metadata: the presentation keys `icon` (a Lucide icon name), `color` (any CSS color), `label` and `cssClass`, plus custom flags like `done = true`. Returns `{ type = "string", enum = { ... } }`, attaching `values = { ... }` only when at least one entry has metadata.
+
+```lua
+schema.enum { "open", "done" }
+schema.enum {
+    "open",
+    { value = "done", icon = "check", color = "green", done = true },
+}
+```
 
 ## schema.date()
 A date string. Returns `{type = "string", format = "date"}`.
@@ -57,7 +65,7 @@ schema.tags { description = "Topics" }
 ```
 
 ## schema.identities(extra?)
-`@names`, as a list or one string, like `schema.tags()`; a leading `@` is optional. Uses the formats `identity` and `identities`. The form edits these as `@name` chips that complete from known identities.
+`@names`, as a list or one string, like `schema.tags()`; a leading `@` is optional. Uses the formats `identity` and `identities`. The form edits these as `@name` chips that complete from known identities. Pass `mention = true` to surface matching objects in the Mention Inbox unconditionally, or `mention = function(obj)` for a state-dependent predicate (e.g. `function(o) return not o.done end`).
 
 ## schema.func()
 Marker for function-typed values.
@@ -67,6 +75,13 @@ Marker for any object values.
 
 ## schema.schema()
 Marker for schema-typed values.
+
+## schema.property(tagName, propName)
+Returns the JSON Schema defined for `propName` on tag `tagName`, unwrapping `schema.nullable(...)` while keeping outer annotations (`title`, `description`, `readOnly`, `values`, `mention`). Returns `nil` when the tag or property has no schema.
+
+```lua
+local statusSchema = schema.property("issue", "status")
+```
 
 # Implementation
 
@@ -122,12 +137,25 @@ function schema.ref(tagName)
   return { type = "string", format = "ref", tag = tagName }
 end
 
---- Schema for a string restricted to the given values.
---- @param values string[] the allowed values
---- @return table `{ type = "string", enum = values }`
+--- Schema for a string restricted to the given values, with optional per-value metadata.
+--- @param entries (string|table)[] allowed value strings or `{ value = string, ... }` metadata tables
+--- @return table `{ type = "string", enum = string[], values? = table }`
 --- @see Schema
-function schema.enum(values)
-  return { type = "string", enum = values }
+function schema.enum(entries)
+  local enum, values = {}, {}
+  for _, entry in ipairs(entries or {}) do
+    if type(entry) == "table" then
+      table.insert(enum, entry.value)
+      local meta = {}
+      for k, v in pairs(entry) do
+        if k ~= "value" then meta[k] = v end
+      end
+      if next(meta) ~= nil then values[entry.value] = meta end
+    else
+      table.insert(enum, entry)
+    end
+  end
+  return { type = "string", enum = enum, values = next(values) ~= nil and values or nil }
 end
 
 --- Schema for a date string.
@@ -236,5 +264,36 @@ end
 --- @see Schema
 function schema.null()
   return { type = "null" }
+end
+
+--- Unwraps a single-branch `schema.nullable(...)` schema, keeping outer annotations (`title`, `description`, `readOnly`, `values`, `mention`).
+--- @param s table JSON Schema table
+--- @return table unwrapped schema
+--- @see Schema
+function schema.unwrap(s)
+  if type(s) ~= "table" or not s.anyOf then return s end
+  local branches = {}
+  for _, branch in ipairs(s.anyOf) do
+    if branch.type ~= "null" then table.insert(branches, branch) end
+  end
+  if #branches ~= 1 then return s end
+  local result = {}
+  for k, v in pairs(schema.unwrap(branches[1])) do result[k] = v end
+  for _, k in ipairs({ "title", "description", "readOnly", "values", "mention" }) do
+    if result[k] == nil then result[k] = s[k] end
+  end
+  return result
+end
+
+--- Returns the JSON Schema for `propName` on tag `tagName` (unwrapping `schema.nullable`), or nil when undefined.
+--- @param tagName string tag name without `#`
+--- @param propName string property name
+--- @return table? the property schema, or nil
+--- @see Schema
+function schema.property(tagName, propName)
+  if type(tagName) ~= "string" or type(propName) ~= "string" then return nil end
+  local prop = config.get({ "tags", tagName, "schema", "properties", propName })
+  if type(prop) ~= "table" then return nil end
+  return schema.unwrap(prop)
 end
 ```

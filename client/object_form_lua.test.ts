@@ -1,6 +1,7 @@
+// @vitest-environment happy-dom
 import { readdir, readFile } from "node:fs/promises";
+import path from "node:path";
 import { beforeAll, expect, test } from "vitest";
-import { extractSpaceLuaFromPageText } from "./space_lua_blocks_test_util.ts";
 import { wikiLink } from "./lib/wiki_link.ts";
 import { evalStatement } from "./space_lua/eval.ts";
 import { parseBlock } from "./space_lua/parse.ts";
@@ -11,11 +12,13 @@ import {
   luaValueToJS,
 } from "./space_lua/runtime.ts";
 import { luaBuildStandardEnv } from "./space_lua/stdlib.ts";
+import { extractSpaceLuaFromPageText } from "./space_lua_blocks_test_util.ts";
 
 const env = new LuaEnv(luaBuildStandardEnv());
+
 async function inputLibrary() {
   const names = await readdir(
-    new URL("../libraries/Library/Std/Widgets/Inputs/", import.meta.url),
+    path.resolve("libraries/Library/Std/Widgets/Inputs"),
   );
   const scripts = await Promise.all(
     names
@@ -33,9 +36,9 @@ async function inputLibrary() {
     .map(({ code }) => code);
 }
 
-async function libraryCode(path: string) {
+async function libraryCode(libPath: string) {
   const source = await readFile(
-    new URL(`../libraries/Library/${path}.md`, import.meta.url),
+    path.resolve(`libraries/Library/${libPath}.md`),
     "utf8",
   );
   return extractSpaceLuaFromPageText(source);
@@ -44,11 +47,28 @@ async function libraryCode(path: string) {
 async function lua(code: string) {
   const block = parseBlock(code);
   const frame = LuaStackFrame.createWithGlobalEnv(env, block.ctx);
-  await evalStatement(block, new LuaEnv(env), frame);
+  try {
+    await evalStatement(block, new LuaEnv(env), frame);
+  } catch (e: any) {
+    throw new Error(String(e?.message ?? e));
+  }
   return luaValueToJS(env.get("out"), frame);
 }
 
+async function luaRaw(code: string) {
+  const block = parseBlock(code);
+  const frame = LuaStackFrame.createWithGlobalEnv(env, block.ctx);
+  try {
+    await evalStatement(block, new LuaEnv(env), frame);
+  } catch (e: any) {
+    throw new Error(String(e?.message ?? e));
+  }
+  return env.get("out");
+}
+
 beforeAll(async () => {
+  // No icons in this harness: widget.icon gives nil, as for an unknown name
+  env.set("icon", jsToLuaValue({ svg: () => null }));
   env.set(
     "jsonschema",
     jsToLuaValue({
@@ -73,11 +93,10 @@ beforeAll(async () => {
         wikiLink(luaValueToJS(target, LuaStackFrame.lostFrame), alias),
     }),
   );
+  await lua(await libraryCode("Std/APIs/DOM"));
+  await lua(await libraryCode("Std/APIs/Widget"));
   await lua(await libraryCode("Std/APIs/Schema"));
   await lua(`
-    function schema.ref(t) return { type = "string", format = "ref", tag = t } end
-    function schema.enum(v) return { type = "string", enum = v } end
-    function schema.date() return { type = "string", format = "date" } end
     store = { tags = {} }
     config = {
       get = function(path, default)
@@ -897,6 +916,7 @@ test("every public input function has a doc block, private helpers have none", a
       "booleanInput",
       "chipsInput",
       "dateInput",
+      "enumChip",
       "identitiesInput",
       "listInput",
       "menu",

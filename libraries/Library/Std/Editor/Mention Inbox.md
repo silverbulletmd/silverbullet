@@ -20,10 +20,12 @@ end
 local function inboxRows()
   local rows = {}
   for _, m in ipairs(identity.mentions().mentions) do
-    local declared = m.kind == "page"
+    local declared = m.kind == "page" or m.kind == "attribute"
     local recipient = "@" .. (m.nickname or m.target:sub(2))
     local snippet = recipient
-    if type(m.snippet) == "string" then
+    if m.kind == "attribute" then
+      snippet = m.snippet or (m.attribute .. ": " .. recipient)
+    elseif type(m.snippet) == "string" then
       snippet = declared and m.snippet or stripMarker(m.snippet)
     end
     local authors = {}
@@ -31,7 +33,9 @@ local function inboxRows()
       table.insert(authors, "@" .. name)
     end
     table.insert(rows, {
-      name = m.page .. SEP .. snippet .. "\30" .. (declared and (m.ref .. m.target) or m.pos),
+      name = m.page .. SEP .. snippet .. "\30" .. (declared and (m.ref .. (m.attribute or "") .. m.target) or m.pos),
+      kind = m.kind,
+      attribute = m.attribute,
       snippet = snippet,
       excerpt = m.snippet,
       recipient = declared and recipient or nil,
@@ -87,7 +91,7 @@ view.define {
       end,
       decorations = function(obj)
         if obj.declared then
-          return { { text = obj.recipient, position = "right" } }
+          return { { text = obj.attribute or obj.recipient, position = "right" } }
         end
         -- Who asked, without opening the page.
         if obj.by then
@@ -97,6 +101,12 @@ view.define {
       icon = function(obj)
         if obj.isFolder then
           return "file-text"
+        end
+        if obj.kind == "attribute" then
+          local tagIcon = config.get({ "tags", obj.fromTag, "icon" })
+          if type(tagIcon) == "string" and tagIcon ~= "" then
+            return tagIcon
+          end
         end
         if obj.declared then
           return "at-sign"
@@ -114,11 +124,25 @@ view.define {
   dropdown = {
     placeholder = "Recipient",
     allLabel = "All Recipients",
-    options = function()
+    options = function(rows)
+      local byId = {}
       local result = {}
       for _, r in ipairs(system.invokeFunction("index.listIdentities")) do
+        byId[r.id] = true
         table.insert(result, { label = r.name, value = r.id })
       end
+      -- Attribute recipients need not be mentioned anywhere else, so
+      -- listIdentities may not know them.
+      for _, row in ipairs(rows or {}) do
+        if row.target and not byId[row.target] then
+          byId[row.target] = true
+          table.insert(result, {
+            label = row.nickname or row.target:sub(2),
+            value = row.target,
+          })
+        end
+      end
+      table.sort(result, function(a, b) return a.label < b.label end)
       return result
     end,
     default = ownTarget,

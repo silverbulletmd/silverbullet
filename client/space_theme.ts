@@ -47,6 +47,23 @@ function toHexColor(value: string): string | undefined {
   return undefined;
 }
 
+/** Any CSS color (`teal`, `hsl(…)`, `#abc`…) as `#rrggbb`, or undefined when the browser can't resolve it */
+export function cssColorToHex(
+  value: string,
+  doc: Document = document,
+): string | undefined {
+  const direct = toHexColor(value);
+  if (direct) return direct;
+  const probe = doc.createElement("div");
+  probe.style.display = "none";
+  probe.style.color = value.trim();
+  if (!probe.style.color) return undefined;
+  doc.body.append(probe);
+  const computed = doc.defaultView?.getComputedStyle(probe).color ?? "";
+  probe.remove();
+  return toHexColor(computed);
+}
+
 /** A custom property resolved to a color as `#rrggbb`; the property itself computes to its unresolved `color-mix()`. */
 export function resolvedColor(
   doc: Document,

@@ -124,6 +124,33 @@ test("the dropdown hook evaluates options fresh and masks rows per option, faili
   });
 });
 
+test("the dropdown hook passes the loaded rows to an options function", async () => {
+  const spec = luaSpec(`{
+    name = "v",
+    ${SOURCE},
+    ${ON_SELECT},
+    dropdown = {
+      options = function(rows)
+        local out = {}
+        for _, row in ipairs(rows) do
+          table.insert(out, { label = row.target, value = row.target })
+        end
+        return out
+      end,
+      key = function(obj) return obj.target end,
+    },
+  }`);
+
+  const state = await luaHandle(spec, "dropdown", {
+    objs: [{ target: "a" }, { target: "b" }],
+  });
+
+  expect(state.options).toEqual([
+    { label: "a", value: "a" },
+    { label: "b", value: "b" },
+  ]);
+});
+
 test("the dropdown hook takes a static options list and skips malformed entries", async () => {
   const spec = luaSpec(`{
     name = "v",

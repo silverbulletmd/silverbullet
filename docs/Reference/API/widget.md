@@ -293,7 +293,7 @@ An action’s `label` is its tooltip and accessible name. `run(obj)` performs it
 
 In client search mode, `segments[i].where(obj)` filters before fuzzy ranking. In source search mode, use `ctx.segment` instead. The active segment is remembered per view. A segment’s empty `helpText` hides the panel help for that segment. `Ctrl-Left` and `Ctrl-Right` switch segments from a table panel’s filter input.
 
-`dropdown.options` is a list of `{ label, value }` entries or a function called on each source load or refresh. `dropdown.key(obj)` supplies a row’s value. `where(obj, value)` is an alternative predicate, and `key` wins if both are present. `placeholder` labels the selector. `allLabel` labels its always-available unfiltered choice. `default` is an initial value or a function evaluated with the options. Saved selection takes precedence. An unavailable choice falls back to the default and then to All.
+`dropdown.options` is a list of `{ label, value }` entries or a function called with the loaded rows on each source load or refresh. `dropdown.key(obj)` supplies a row’s value. `where(obj, value)` is an alternative predicate, and `key` wins if both are present. `placeholder` labels the selector. `allLabel` labels its always-available unfiltered choice. `default` is an initial value or a function evaluated with the options. Saved selection takes precedence. An unavailable choice falls back to the default and then to All.
 
 `onMove` receives the target folder plus the dragged row’s last path segment as `newName`. Hovering a collapsed tree folder opens it. Duplicate destinations abort with an error. `presentation.uploadFiles` and `onMove` apply to panel trees, not inline views.
 
@@ -368,6 +368,9 @@ Creates a composable inline widget for a short Markdown excerpt. It keeps emphas
 Shortcut for `widget.new { html = htmlOrDOM }`
 
 Usually used in conjunction with [[API/dom]].
+
+## widget.icon(name)
+An inline widget showing the [Lucide](https://lucide.dev/icons) icon `name` (see [[API/icon#icon.svg]]), or nil when there is no such icon, so `widget.icon("lock") or dom.text("🔒")` gives a fallback.
 
 ## widget.htmlBlock(htmlOrDOM)
 Shortcut for `widget.new { html = htmlOrDOM, display = "block" }`

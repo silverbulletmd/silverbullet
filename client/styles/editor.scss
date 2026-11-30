@@ -1105,6 +1105,11 @@ $comment-border: 1px;
     .content {
       overflow-y: auto;
     }
+
+    // An open ⋯ menu drops below its row; don't clip it at the widget's edge
+    .content:has(.sb-in-menu-open) {
+      overflow: visible;
+    }
   }
 
   .sb-lua-directive-block {

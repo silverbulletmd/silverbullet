@@ -7,6 +7,7 @@ import { parseExpressionString } from "../space_lua/parse.ts";
 import { scanStatements, toLua } from "./managed_lua.ts";
 import {
   defineStatement,
+  enumValues,
   helperSchema,
   requireStatement,
   SCHEMA_LITERALS,
@@ -40,6 +41,35 @@ describe("schemaFromLua", () => {
     expect(read('schema.enum({"a", "b"})')).toEqual({
       type: "string",
       enum: ["a", "b"],
+    });
+    expect(
+      read(
+        'schema.enum({"open", { value = "done", icon = "circle-check", color = "#16a34a", done = true }})',
+      ),
+    ).toEqual({
+      type: "string",
+      enum: ["open", "done"],
+      values: { done: { icon: "circle-check", color: "#16a34a", done: true } },
+    });
+    expect(read('schema.enum({{ value = "open" }, "done"})')).toEqual({
+      type: "string",
+      enum: ["open", "done"],
+    });
+    // One spelling only: a second argument isn't schema.enum's
+    expect(read('schema.enum({"open", "done"}, {})')).toBeUndefined();
+    expect(
+      read(
+        'schema.nullable(schema.enum({"open", { value = "done", icon = "circle-check" }}))',
+      ),
+    ).toEqual({
+      anyOf: [
+        {
+          type: "string",
+          enum: ["open", "done"],
+          values: { done: { icon: "circle-check" } },
+        },
+        { type: "null" },
+      ],
     });
     expect(read("schema.ref()")).toEqual({ type: "string", format: "ref" });
     expect(read('schema.ref("person")')).toEqual({
@@ -91,6 +121,17 @@ describe("schemaFromLua", () => {
   test("anything else is unreadable", () => {
     expect(read("makeSchema()")).toBeUndefined();
     expect(read("schema.enum(values)")).toBeUndefined();
+    expect(read("schema.enum()")).toBeUndefined();
+    expect(read("schema.enum({1, 2})")).toBeUndefined();
+    expect(read('schema.enum({{ icon = "check" }})')).toBeUndefined();
+    expect(
+      read('schema.enum({{ value = 42, icon = "check" }})'),
+    ).toBeUndefined();
+    expect(read('schema.enum({{"nested"}})')).toBeUndefined();
+    expect(read('schema.enum({"a"}, "bad")')).toBeUndefined();
+    expect(read('schema.enum({"a"}, {"bad"})')).toBeUndefined();
+    expect(read('schema.enum({"a"}, { a = "bad" })')).toBeUndefined();
+    expect(read('schema.enum({"a"}, {}, {})')).toBeUndefined();
     expect(read("{ x = y }")).toBeUndefined();
   });
 });
@@ -108,6 +149,57 @@ describe("schemaToLua", () => {
     expect(schemaToLua({ anyOf: [{ type: "number" }, { type: "null" }] })).toBe(
       'schema.nullable("number")',
     );
+    const richEnum = {
+      type: "string",
+      enum: ["open", "done"],
+      values: { done: { icon: "circle-check", color: "#16a34a", done: true } },
+    };
+    const richEnumLua = schemaToLua(richEnum);
+    expect(richEnumLua).toMatch(/^schema\.enum\s*\{/);
+    expect(read(richEnumLua)).toEqual(richEnum);
+    const nullableRichEnum = { anyOf: [richEnum, { type: "null" }] };
+    const nullableRichEnumLua = schemaToLua(nullableRichEnum);
+    expect(nullableRichEnumLua).toMatch(/^schema\.nullable\(schema\.enum\s*\{/);
+    expect(read(nullableRichEnumLua)).toEqual(nullableRichEnum);
+  });
+
+  test("enumValues keeps what schema.enum can write and says when that is all", () => {
+    expect(enumValues(["a"], undefined)).toEqual({ canonical: true });
+    expect(enumValues(["a", "b"], { a: { icon: "x", done: true } })).toEqual({
+      values: { a: { icon: "x", done: true } },
+      canonical: true,
+    });
+    for (const raw of [
+      {},
+      "a",
+      { b: { icon: "x" } },
+      { a: {} },
+      { a: "x" },
+      { a: { value: "other" } },
+    ]) {
+      expect(enumValues(["a"], raw)).toEqual({ canonical: false });
+    }
+    expect(enumValues(["a"], { a: { icon: "x" }, b: { icon: "y" } })).toEqual({
+      values: { a: { icon: "x" } },
+      canonical: false,
+    });
+  });
+
+  test("non-canonical enum values fall back to a literal table and round-trip", () => {
+    for (const schema of [
+      { type: "string", enum: ["a"], values: { b: { icon: "x" } } },
+      { type: "string", enum: ["a"], values: { a: {} } },
+      {
+        type: "string",
+        enum: ["a"],
+        values: { a: { value: "other", icon: "x" } },
+      },
+      { type: "string", enum: ["a"], values: {} },
+    ]) {
+      const lua = schemaToLua(schema);
+      expect(lua).not.toContain("schema.enum");
+      expect(read(lua)).toEqual(schema);
+    }
   });
 
   test("a shape a helper doesn't produce is written as a literal table", () => {
@@ -288,6 +380,25 @@ describe("schema helpers", () => {
     ["ref", []],
     ["ref", ["person"]],
     ["enum", [["a", "b"]]],
+    [
+      "enum",
+      [
+        [
+          "open",
+          {
+            value: "done",
+            icon: "circle-check",
+            color: "#16a34a",
+            done: true,
+          },
+        ],
+      ],
+    ],
+    [
+      "enum",
+      [["open", { value: "done", icon: "circle-check", done: true }]],
+    ],
+    ["enum", [[{ value: "open" }, "done"]]],
     ["tags", []],
     ["tags", [{ description: "d", nullable: true }]],
     ["identities", []],
@@ -296,6 +407,16 @@ describe("schema helpers", () => {
     ["array", [{ type: "object", properties: { n: { type: "string" } } }]],
     ["nullable", ["number"]],
     ["nullable", [{ type: "string", format: "date" }]],
+    [
+      "nullable",
+      [
+        {
+          type: "string",
+          enum: ["open", "done"],
+          values: { done: { icon: "circle-check", color: "#16a34a" } },
+        },
+      ],
+    ],
     ["nullableArray", ["string"]],
     ["nullableArray", [{ type: "number", minimum: 1 }]],
   ];

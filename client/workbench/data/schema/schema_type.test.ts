@@ -8,6 +8,7 @@ import {
   typeKindOf,
   typeLabel,
 } from "./schema_type.ts";
+import { schemaToLua } from "../../../config_management/schema_lua.ts";
 
 const tagsSchema = (extra = {}) => ({
   anyOf: [
@@ -91,6 +92,89 @@ describe("readTypeChoice", () => {
     });
   });
 
+  test("enum values metadata is read on plain and nullable enums", () => {
+    expect(
+      readTypeChoice({
+        type: "string",
+        enum: ["open", "done"],
+        values: {
+          done: { icon: "circle-check", color: "#16a34a", done: true },
+          ignored: "not-an-object",
+        },
+      }),
+    ).toEqual({
+      kind: "type",
+      type: "string",
+      enum: ["open", "done"],
+      values: { done: { icon: "circle-check", color: "#16a34a", done: true } },
+      nullable: false,
+    });
+    expect(
+      readTypeChoice({
+        type: "string",
+        enum: ["open", "done"],
+        values: {},
+      }),
+    ).toEqual({
+      kind: "type",
+      type: "string",
+      enum: ["open", "done"],
+      nullable: false,
+    });
+    // Inner values on nullable anyOf (schema.nullable(schema.enum { ... }))
+    expect(
+      readTypeChoice({
+        anyOf: [
+          {
+            type: "string",
+            enum: ["open", "done"],
+            values: { done: { icon: "circle-check", done: true } },
+          },
+          { type: "null" },
+        ],
+      }),
+    ).toEqual({
+      kind: "type",
+      type: "string",
+      enum: ["open", "done"],
+      values: { done: { icon: "circle-check", done: true } },
+      nullable: true,
+    });
+    // Fallback to outer values on nullable anyOf when inner has none
+    expect(
+      readTypeChoice({
+        anyOf: [{ type: "string", enum: ["open", "done"] }, { type: "null" }],
+        values: { done: { icon: "circle-check" } },
+      }),
+    ).toEqual({
+      kind: "type",
+      type: "string",
+      enum: ["open", "done"],
+      values: { done: { icon: "circle-check" } },
+      nullable: true,
+    });
+    // Inner values win over outer values when both are present
+    expect(
+      readTypeChoice({
+        anyOf: [
+          {
+            type: "string",
+            enum: ["open", "done"],
+            values: { done: { icon: "inner" } },
+          },
+          { type: "null" },
+        ],
+        values: { done: { icon: "outer" } },
+      }),
+    ).toEqual({
+      kind: "type",
+      type: "string",
+      enum: ["open", "done"],
+      values: { done: { icon: "inner" } },
+      nullable: true,
+    });
+  });
+
   test("an anyOf that isn't a helper or nullable is advanced", () => {
     expect(
       readTypeChoice({ anyOf: [{ type: "number" }, { type: "string" }] }),
@@ -116,13 +200,106 @@ describe("applyTypeChoice", () => {
     });
   });
 
-  test("a type change drops the old type's format and enum", () => {
+  test("a type change drops the old type's format, enum, and values", () => {
     expect(
       applyTypeChoice(
-        { type: "string", format: "date", enum: ["x"] },
+        {
+          type: "string",
+          format: "date",
+          enum: ["x"],
+          values: { x: { icon: "check" } },
+          description: "d",
+        },
         { kind: "type", type: "boolean", nullable: false },
       ),
-    ).toEqual({ type: "boolean" });
+    ).toEqual({ type: "boolean", description: "d" });
+  });
+
+  test("enum values keep custom keys on surviving entries and prune removed ones", () => {
+    expect(
+      applyTypeChoice(
+        {
+          type: "string",
+          enum: ["open", "done", "dropped"],
+          values: {
+            done: { icon: "circle-check", color: "#16a34a", done: true },
+            dropped: { icon: "x" },
+          },
+        },
+        {
+          kind: "type",
+          type: "string",
+          enum: ["open", "done"],
+          values: {
+            done: { icon: "circle-check", color: "#16a34a", done: true },
+            dropped: { icon: "x" },
+          },
+          nullable: false,
+        },
+      ),
+    ).toEqual({
+      type: "string",
+      enum: ["open", "done"],
+      values: {
+        done: { icon: "circle-check", color: "#16a34a", done: true },
+      },
+    });
+    expect(
+      applyTypeChoice(
+        {
+          type: "string",
+          enum: ["open", "done"],
+          values: { done: { icon: "circle-check" } },
+        },
+        {
+          kind: "type",
+          type: "string",
+          enum: ["open"],
+          values: { done: { icon: "circle-check" } },
+          nullable: false,
+        },
+      ),
+    ).toEqual({
+      type: "string",
+      enum: ["open"],
+    });
+  });
+
+  test("nullable rich enum writes values inside the inner branch and drops outer values", () => {
+    const outer = {
+      anyOf: [{ type: "string", enum: ["open", "done"] }, { type: "null" }],
+      values: { done: { icon: "circle-check", done: true } },
+      description: "Status",
+    };
+    expect(applyTypeChoice(outer, readTypeChoice(outer))).toEqual({
+      anyOf: [
+        {
+          type: "string",
+          enum: ["open", "done"],
+          values: { done: { icon: "circle-check", done: true } },
+        },
+        { type: "null" },
+      ],
+      description: "Status",
+    });
+  });
+
+  test("what the editor writes for an enum always reads as schema.enum", () => {
+    const schema = {
+      type: "string",
+      enum: ["open", "done"],
+      values: {
+        done: { icon: "circle-check" },
+        gone: { icon: "x" },
+        open: {},
+      },
+    };
+    const choice = readTypeChoice(schema);
+    expect(choice).toMatchObject({
+      values: { done: { icon: "circle-check" } },
+    });
+    const written = applyTypeChoice(schema, choice);
+    expect(schemaToLua(written)).toMatch(/^schema\.enum \{/);
   });
 
   test("nullable wraps the type in an anyOf with null, keeping annotations outside", () => {
@@ -168,9 +345,57 @@ describe("applyTypeChoice", () => {
       tagsSchema({ description: "Topics" }),
       { anyOf: [{ type: "number" }, { type: "null" }], description: "d" },
       { type: "string", enum: ["a", "b"] },
+      {
+        type: "string",
+        enum: ["open", "done"],
+        values: {
+          done: { icon: "circle-check", color: "#16a34a", done: true },
+        },
+      },
+      {
+        anyOf: [
+          {
+            type: "string",
+            enum: ["open", "done"],
+            values: { done: { icon: "circle-check", done: true } },
+          },
+          { type: "null" },
+        ],
+        description: "Status",
+      },
+      { ...identitiesSchema, mention: true },
+      { ...identitiesSchema, mention: true, nullable: true },
     ]) {
       expect(applyTypeChoice(schema, readTypeChoice(schema))).toEqual(schema);
     }
+  });
+
+  test("identities preserves mention across nullability edits and drops it when switching away", () => {
+    const withMention = { ...identitiesSchema, mention: true };
+    const choice = readTypeChoice(withMention);
+    expect(choice).toEqual({
+      kind: "identities",
+      nullable: false,
+      mention: true,
+    });
+    expect(choiceFor("identities", true, choice)).toEqual({
+      kind: "identities",
+      nullable: true,
+      mention: true,
+    });
+    expect(
+      applyTypeChoice(withMention, choiceFor("string", false, choice)),
+    ).toEqual({ type: "string" });
+
+    const cb = () => true;
+    const withCb = { ...identitiesSchema, mention: cb };
+    const cbChoice = readTypeChoice(withCb);
+    expect(cbChoice).toEqual({
+      kind: "identities",
+      nullable: false,
+      mention: "callback",
+    });
+    expect(applyTypeChoice(withCb, cbChoice)).toEqual(withCb);
   });
 });
 
@@ -182,6 +407,18 @@ describe("typeLabel", () => {
     );
     expect(typeLabel(tagsSchema())).toBe("tags");
     expect(typeLabel({ type: "string", enum: ["a", "b"] })).toBe("enum");
+    expect(
+      typeLabel({
+        anyOf: [
+          {
+            type: "string",
+            enum: ["open", "done"],
+            values: { done: { icon: "circle-check" } },
+          },
+          { type: "null" },
+        ],
+      }),
+    ).toBe("enum?");
     expect(typeLabel({ anyOf: [{ type: "number" }, { type: "null" }] })).toBe(
       "number?",
     );
@@ -221,6 +458,30 @@ describe("type menu", () => {
     expect(choiceFor("ref", true, prev)).toEqual({
       kind: "ref",
       nullable: true,
+    });
+  });
+
+  test("staying on enum preserves values metadata; switching away drops it", () => {
+    const prev = readTypeChoice({
+      type: "string",
+      enum: ["open", "done"],
+      values: { done: { icon: "circle-check", done: true } },
+    });
+    expect(choiceFor("enum", true, prev)).toEqual({
+      kind: "type",
+      type: "string",
+      enum: ["open", "done"],
+      values: { done: { icon: "circle-check", done: true } },
+      nullable: true,
+    });
+    expect(choiceFor("string", false, prev)).toEqual({
+      kind: "type",
+      type: "string",
+      nullable: false,
+    });
+    expect(choiceFor("ref", false, prev)).toEqual({
+      kind: "ref",
+      nullable: false,
     });
   });
 });
