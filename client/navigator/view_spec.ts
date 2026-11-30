@@ -516,7 +516,10 @@ export function tableColumns(spec: ViewSpec): TableColumn[] | undefined {
   });
 }
 
-function hierarchy(spec: ViewSpec): { field: string; separator: string } {
+export function hierarchy(spec: ViewSpec): {
+  field: string;
+  separator: string;
+} {
   const h = field(or(field(spec, "presentation"), {}), "hierarchy");
   if (h === undefined || h === null) return { field: "name", separator: "/" };
   if (

@@ -402,6 +402,22 @@ test("the rows hook runs the spec's own closures", async () => {
   ]);
 });
 
+test("a tree's hierarchy.field becomes each row's path", async () => {
+  const spec = luaSpec(`{
+    name = "v",
+    source = function() return {
+      { name = "Intro", treePath = "Book/Intro" },
+      { name = "Loose" },
+    } end,
+    presentation = { mode = "tree", hierarchy = { field = "treePath", separator = "/" } },
+    ${ON_SELECT},
+  }`);
+
+  const rows = await luaHandle(spec, "rows", {});
+
+  expect(rows.map((r: any) => r.path)).toEqual(["Book/Intro", undefined]);
+});
+
 // A source returning nil must surface an error, not an apparently empty view.
 test("a source that returns no list at all comes back as an error", async () => {
   const spec = luaSpec(`{ name = "v", source = function() end, ${ON_SELECT} }`);

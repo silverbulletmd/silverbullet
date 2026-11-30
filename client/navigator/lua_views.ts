@@ -12,6 +12,7 @@ import type { DropdownOption, NavigatorHook } from "./types.ts";
 
 import {
   field,
+  hierarchy,
   luaType,
   or,
   present,
@@ -103,6 +104,11 @@ async function buildRows(
   const columns = tableColumns(spec);
   const definitions = sequence(field(field(spec, "presentation"), "columns"));
   const isTable = presentationMode(spec) === "table";
+  // A tree nests by `name` unless told otherwise (see `rowPath`), so only
+  // another field needs to travel with the row
+  const treeField =
+    presentationMode(spec) === "tree" ? hierarchy(spec).field : "name";
+  const pathField = treeField === "name" ? undefined : treeField;
   const rows: any[] = [];
   // A Lua table with no array part converts to an object, which is what `ipairs` walks zero times.
   for (const obj of Array.isArray(objs) ? objs : []) {
@@ -119,8 +125,10 @@ async function buildRows(
         )
       : undefined;
     const summary = await resolveField(sf, field(row, "summary"), obj);
+    const path = pathField === undefined ? undefined : obj?.[pathField];
     rows.push({
       obj,
+      ...(present(path) ? { path: String(path) } : {}),
       ...(cells ? { cells } : {}),
       primary:
         (await resolveField(sf, field(row, "primary"), obj)) ??

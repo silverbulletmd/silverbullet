@@ -178,7 +178,7 @@ ${widget.new {
 
 * `row`: List/tree row display: `primary`, `label`, `description`, `decorations`, `cssClass`, and `icon`.
 * `limit`: Maximum displayed rows. Defaults to 200. Inline and page-docked trees are uncapped.
-* `hierarchy`: Tree path field and separator. Defaults to `{ field = "name", separator = "/" }`. Duplicate paths merge into one node.
+* `hierarchy`: Tree path field and separator. Defaults to `{ field = "name", separator = "/" }`. Duplicate paths merge into one node. With another `field`, objects nest by that attribute (objects without it fall back to `name`) and keep their own `name`, so a tree can build a hierarchy that isn't the folder structure. Folders that no object fills reach callbacks with the path as their `name`, so `view.moveByRename` only fits trees that nest by `name`.
 * `foldersFirst`: Group tree folders first. Defaults to `true`.
 * `expandAll`: Start all tree folders open and remember those closed.
 * `expansionScope`: Registered tree expansion scope: `"view"` (default, persisted) or `"page"` (transient while on the page). Inline trees use `stateKey`.
