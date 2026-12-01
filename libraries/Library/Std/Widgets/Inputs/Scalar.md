@@ -544,6 +544,8 @@ function widgets.selectInput(opts)
     end
     if list.open then list.hide() end
     trigger.setAttribute("aria-expanded", "false")
+    -- Lets the block widget show the list past its edge (see editor.scss)
+    wrapper.classList.remove("sb-in-menu-open")
   end
 
   local function pick(item)
@@ -586,6 +588,7 @@ function widgets.selectInput(opts)
     end
     opening = false
     trigger.setAttribute("aria-expanded", "true")
+    wrapper.classList.add("sb-in-menu-open")
     stopOutside = onOutsideClick(wrapper, close)
   end
 

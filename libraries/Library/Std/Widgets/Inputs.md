@@ -76,11 +76,11 @@ A list of strings, one text field per item. Items show and complete `[[links]]` 
 
 ## widgets.menu(opts)
 A "..." context button that opens a context menu. `opts.items` is a list, or a function returning one when the menu opens, of:
-* `{ label = …, onSelect = function() … end }`, plus optionally `disabled = true` with a `reason` (shown muted, the reason as tooltip; picking it flashes the reason) and `danger = true` (for Delete and the like);
+* `{ label = …, onSelect = function() … end }`, plus optionally `disabled = true` with a `reason` (shown muted, the reason as tooltip; picking it flashes the reason) and `danger = true` (for Delete and the like), and `render = function() … end` returning the item's content (shown instead of the label; `label` is still required, as the accessible name and in messages);
 * `{ header = "…" }`: a muted line that can't be picked;
 * `{ separator = true }`.
 
-`opts.title` is the button's tooltip; with `opts.keepFocus`, clicking the button leaves focus where it was (in a field being edited). The button shows when the mouse rests on the nearest element with class `sb-in-menu-owner` (after a moment, fading again once the mouse is still, like every ⋯ menu), when that element has focus, and always on touch screens. Keys: Enter or Space on the button opens it with focus on the first item; ArrowUp/ArrowDown move, Enter picks, Esc closes (and returns focus to the button when focus was in the menu). A click outside closes it. `widgets.openMenu(node)` opens a menu node the same way, e.g. for a keyboard shortcut.
+`opts.title` is the button's tooltip; with `opts.keepFocus`, clicking the button leaves focus where it was (in a field being edited). With `opts.trigger = "span"` the button is a `span` with `role="button"` (keys and clicks work the same), for a ⋯ that is also dragged: Firefox doesn't start a drag from a `<button>`. `opts.icon` names a Lucide icon to show instead of ⋯ (⋯ stays when it doesn't resolve). The button shows when the mouse rests on the nearest element with class `sb-in-menu-owner` (after a moment, fading again once the mouse is still, like every ⋯ menu), when that element has focus, and always on touch screens. Keys: Enter or Space on the button opens it with focus on the first item; ArrowUp/ArrowDown move, Enter picks, Esc closes (and returns focus to the button when focus was in the menu). A click outside closes it. `widgets.openMenu(node)` opens a menu node the same way, e.g. for a keyboard shortcut.
 
 ```lua
 dom.div {
