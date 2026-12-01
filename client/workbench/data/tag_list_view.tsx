@@ -60,7 +60,6 @@ export function TagListView({
         >
           <TagIcon icon={e.icon} />
           <span className="sb-wbd-name">{e.name}</span>
-          {e.data ? <span className="sb-wbd-pill">data</span> : null}
           {e.invalid ? (
             <span
               className="sb-wbd-invalid"
