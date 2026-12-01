@@ -7,6 +7,7 @@ An attempt at documenting the changes/new features introduced in each release.
 * New `widgets.board` ([[API/widgets]]): a Kanban-style card board of query results grouped by a tag schema enum or single-value attribute, with drag-and-drop across columns, optional rank reordering, inline card editing, collapsible lanes (remembered per device), per-card actions, and `+ Add` hooks.
 * New `widget.icon(name)` for an inline [Lucide](https://lucide.dev/icons) icon.
 * Wiki links built with `markdown.link` now show the target's `displayName` when no alias is given.
+* Fix: `assert` now behaves as in standard Lua: it returns all its arguments (so `local n = assert(tonumber(s))` works), only `nil` and `false` fail it (no longer `0` or `""`), and it raises its message as given, or `assertion failed!`.
 * [[Integrations/CLI]]: `sb` reads the token from the `SB_TOKEN` environment variable when `--token` is not given, so secret managers can supply it without exposing it on the command line.
 
 ## 3.0.1

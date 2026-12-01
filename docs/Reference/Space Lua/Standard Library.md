@@ -14,7 +14,7 @@ The following functions are available globally (no module prefix needed):
 * `type(v)`: Returns the type of a value as a string
 * `tostring(v)`: Converts a value to its string representation
 * `tonumber(s)`: Converts a string to a number
-* `assert(expr, msg?)`: Raises an error if `expr` is falsy
+* `assert(v, msg?, ...)`: Raises `msg` (default "assertion failed!") if `v` is nil or false, otherwise returns all its arguments
 * `error(msg)`: Throws an error
 * `pcall(fn, ...)`: Calls a function in protected mode, catching errors
 * `xpcall(fn, handler)`: Like `pcall` but with a custom error handler
