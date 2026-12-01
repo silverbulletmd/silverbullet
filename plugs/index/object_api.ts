@@ -220,21 +220,58 @@ async function editPage(
   return { text: p.updated, edits: p.edits };
 }
 
+async function objectsIn(
+  text: string,
+  page: string,
+  spans: [number, number][],
+): Promise<ObjectValue<any>[]> {
+  return (await freshObjects(text, page)).filter(
+    (o) =>
+      kindOf(o) !== null &&
+      o.range &&
+      spans.some(
+        ([from, to]) =>
+          o.range[0] < Math.max(to, from + 1) && from <= o.range[1],
+      ),
+  );
+}
+
+async function objectsValid(page: string, objects: ObjectValue<any>[]) {
+  if (objects.length === 0) return;
+  const result = await index.validateObjects(page, [...objects]);
+  if (result) throw new ObjectEditError(result.error);
+}
+
 function objectValidator(page: string): Validator {
   return async (updated, edits) => {
-    const spans = editedSpans(edits);
-    const touched = (await freshObjects(updated, page)).filter(
-      (o) =>
-        kindOf(o) !== null &&
-        o.range &&
-        spans.some(
-          ([from, to]) =>
-            o.range[0] < Math.max(to, from + 1) && from <= o.range[1],
-        ),
+    await objectsValid(
+      page,
+      await objectsIn(updated, page, editedSpans(edits)),
     );
-    if (touched.length === 0) return;
-    const result = await index.validateObjects(page, [...touched]);
-    if (result) throw new ObjectEditError(result.error);
+  };
+}
+
+/**
+ * Like `objectValidator`, but objects that already broke their schema can
+ * still be edited, or a form couldn't fill in their required attributes one
+ * at a time
+ */
+function updateValidator(page: string): Validator {
+  const validate = objectValidator(page);
+  return async (updated, edits, original) => {
+    const before = await objectsIn(
+      original,
+      page,
+      edits.map((e) => [e.from, e.to]),
+    );
+    const wasValid = await objectsValid(page, before).then(
+      () => true,
+      (e) => {
+        if (e instanceof ObjectEditError) return false;
+        throw e;
+      },
+    );
+    if (wasValid) await validate(updated, edits, original);
   };
 }
 
@@ -335,7 +372,7 @@ export function updateObject(
     }
     await editPages(
       [...byPage].map(([page, group]) => {
-        const validateObjects = objectValidator(page);
+        const validateObjects = updateValidator(page);
         return {
           page,
           plan: async (ctx: PlanContext) => {
