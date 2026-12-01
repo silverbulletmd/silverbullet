@@ -435,11 +435,15 @@ $comment-border: 1px;
   }
 
   // Hashtags as soft accent pills
+  // Small text on the baseline leaves a pill's centre low against the text
+  // around it; a nudge up centres it on the line's glyphs. Shared with
+  // attribute pills, so the two line up side by side.
   .sb-hashtag[data-tag-name] {
     font-size: 0.8em;
     font-weight: 500;
     padding: 2px 10px;
     margin: 0 2px;
+    vertical-align: 0.1em;
   }
 
   a.sb-hashtag {
@@ -746,11 +750,15 @@ $comment-border: 1px;
     border-radius: var(--ui-radius-pill);
     padding: 2px 10px;
     margin: 0 2px;
+    vertical-align: 0.1em;
     white-space: nowrap;
 
+    // Its parts carry .sb-frontmatter, whose tint would show as a darker
+    // box behind the text inside the pill
     >* {
       font-family: var(--editor-font);
       color: inherit;
+      background: none;
     }
 
     .sb-meta {
@@ -1106,9 +1114,32 @@ $comment-border: 1px;
       overflow-y: auto;
     }
 
-    // An open ⋯ menu drops below its row; don't clip it at the widget's edge
-    .content:has(.sb-in-menu-open) {
+    // An open ⋯ menu (or a table's cell editor) drops below its row; don't
+    // clip it at the widget's edge
+    .content:has(.sb-in-menu-open, .sb-table .sb-table-editor) {
       overflow: visible;
+    }
+
+    // A table that scrolls sideways (widgets.table marks it) would lose its
+    // scroll position if unclipped. Instead its area stays a scroll area that
+    // reaches 20em further down, over what follows, while a menu or cell
+    // editor is open (the table caps its menus to fit); clicks on that extra
+    // room go through to the page underneath. Its scrollbar, which would
+    // float down there and can't be used meanwhile, is hidden
+    .content:has(.sb-table-scrolls :is(.sb-in-menu-open, .sb-table-editor)) {
+      overflow: auto;
+      padding-bottom: 20em;
+      margin-bottom: -20em;
+      pointer-events: none;
+      scrollbar-width: none;
+
+      &::-webkit-scrollbar {
+        display: none;
+      }
+
+      > * {
+        pointer-events: auto;
+      }
     }
   }
 

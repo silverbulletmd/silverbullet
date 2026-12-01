@@ -7,6 +7,7 @@ Widgets, dashboards, custom block rendering and styling. This page covers choosi
 # Pick the mechanism
 * Plain Markdown and `${query[[...]]}` expressions first. A query result renders as a table and updates by itself when the pages it reads change, with links and hover previews intact. For a simple table of pages or tasks, this is the whole answer: `${query[[from p = index.pages("book") where p.status == "unread" select {Book = markdown.link(p), Author = p.author}]]}`.
 * A live widget, `widget.new { source = ..., presentation = { mode = "table" } }`, only when the table needs more: a filter box, selection, actions, or columns of `ref` type. What its source reads is tracked, so `refreshOn` is only for things SilverBullet does not track, such as your own events.
+* `widgets.table(query[[...]], { columns = {...} })` for a table of pages or tasks with inline editing, sorting, filtering or drag-to-reorder, with columns taken from the tag's schema.
 * Custom HTML: `widget.htmlBlock(dom.div { ... })` or `widget.html(...)`. Isolated JavaScript: `widget.sandbox`.
 * Fenced data blocks: a fence whose language is a hash-tag name (for example a fence opened with `#contact`) holds YAML. Each document becomes a queryable object with that tag.
 * Code widgets: `codeWidget.define { language = "#contact", render = function(body, pageName) ... end }` draws every fenced block of that language. `render` returns Markdown or a widget.
