@@ -566,3 +566,16 @@ test("Markdown table cells with long text are marked to wrap", () => {
   expect(html).toContain("<td>Shed</td>");
   expect(html).toContain('<td data-table-cell-wrap="">Ask about');
 });
+
+test("a link around an image links to its own target and shows the image", () => {
+  vi.stubGlobal("document", mediaTestDocument());
+  try {
+    const html = renderMarkdownToHtml(
+      parse(extendedMarkdownLanguage, "[![Report](preview.png)](Report.pdf)"),
+    );
+    expect(html).toMatch(/^<span class="p"><a href="Report\.pdf"[^>]*><img /i);
+    expect(html).toContain("preview.png");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
