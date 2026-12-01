@@ -66,8 +66,7 @@ export async function renamePageCommand(cmdDef: any) {
     return false;
   }
   const pageList: [string, string][] = [[`${oldName}.md`, `${newName}.md`]];
-  await batchRenameFiles(pageList);
-  return true;
+  return await batchRenameFiles(pageList);
 }
 
 export async function renamePageLinkCommand() {
@@ -605,6 +604,16 @@ async function deleteRenamedFrom(oldPath: string, newPath: string) {
       ? await existsWithExactCasing(newPath)
       : false;
   if (!shouldDeleteOldPath(oldPath, newPath, existsExact)) {
+    return;
+  }
+  if (existsExact) {
+    // A re-cased file still answers to its old casing on a case-insensitive
+    // file system, so deleting it by page or document name (which first
+    // looks it up) would register the old casing as a new file and index it
+    // again, a page no later listing removes. Deleting the path drops it from
+    // the client's file list and index without that lookup; the server
+    // ignores a delete addressed to a stale casing.
+    await space.deleteFile(oldPath);
     return;
   }
   if (isPagePath(oldPath)) {
