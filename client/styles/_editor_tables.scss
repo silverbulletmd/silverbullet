@@ -39,7 +39,7 @@
   // a transform would leave its untransformed box in the editor's scroll
   // width. Top-level only: a nested table would spill out of its parent.
   .cm-content > .sb-table-frame,
-  .cm-line > .sb-lua-wrapper:has(> .sb-lua-directive-block > div > .content > table:only-child, > .sb-lua-directive-block > div > .content > .wrapper:only-child > table:only-child) {
+  .cm-line > .sb-lua-wrapper:has(> .sb-lua-directive-block > div > .content > table:only-child, > .sb-lua-directive-block > div > .content > .wrapper:only-child > table:only-child, > .sb-lua-directive-block > div > .content > .sb-board:only-child) {
     display: inline-flex;
     justify-content: center;
     vertical-align: top;

@@ -3,7 +3,8 @@ An attempt at documenting the changes/new features introduced in each release.
 ## Edge
 * Enum values can now be styled: give each value an `icon`, `color`, `label` or `cssClass`. Forms and `widgets.selectInput` then show values as chips, and `widgets.enumChip` renders one anywhere. There's Workbench support for this as well in the schema editor.
 * `schema.identities { mention = true }` (or a function of the object) puts objects whose attribute names someone, such as an issue's `assignee`, in that person's [[^Library/Std/Editor/Mention Inbox|Mention Inbox]]. New `identity.list` and `identity.includes` read identity attributes in queries ([[API/identity]]).
-* New `widgets.table` ([[API/widgets]]): a table of query results whose columns come from the tag's schema, with per-column inline editing, sorting and filtering, and optional drag-to-reorder.
+* New `widgets.table` ([[API/widgets]]): a table of query results whose columns come from the tag's schema, with per-column inline editing, sorting and filtering (remembered per device), and optional drag-to-reorder.
+* New `widgets.board` ([[API/widgets]]): a Kanban-style card board of query results grouped by a tag schema enum or single-value attribute, with drag-and-drop across columns, optional rank reordering, inline card editing, collapsible lanes (remembered per device), per-card actions, and `+ Add` hooks.
 * New `widget.icon(name)` for an inline [Lucide](https://lucide.dev/icons) icon.
 * Wiki links built with `markdown.link` now show the target's `displayName` when no alias is given.
 * [[Integrations/CLI]]: `sb` reads the token from the `SB_TOKEN` environment variable when `--token` is not given, so secret managers can supply it without exposing it on the command line.

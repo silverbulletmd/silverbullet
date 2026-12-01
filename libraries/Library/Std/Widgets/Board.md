@@ -1,0 +1,452 @@
+---
+description: Kanban board widget for query results, with lanes, card editing, and drag-and-drop taken from the tag schema when there is one.
+tags: meta/api
+---
+Render query results as an interactive Kanban board grouped into columns by a single-value attribute, with inline card editing, card actions, collapsible lanes, and 2D drag-and-drop.
+
+When the items share a tag with a schema, `widgets.board` automatically picks the first `enum` property as `groupBy` (inheriting column order, labels, icons, colors, and tones from the schema), shows clickable titles and key-value card fields, and lets you drag cards across columns or edit fields inline.
+
+# Example
+```lua
+${widgets.board(query[[from i = index.pages("issue") order by i.priorityOrder asc, i.name asc]], {
+  groupBy = "status",
+  columns = {
+    "open",
+    "in-progress",
+    "blocked",
+    { value = "done", collapsed = true },
+    { value = "canceled", collapsed = true },
+  },
+  subtitle = function(i) return issues.key(i) end,
+  fields = {
+    { attribute = "priority", editable = true },
+    { attribute = "assignee", editable = true },
+    { attribute = "due", editable = true },
+  },
+  reorder = { attribute = "rank" },
+  onAdd = function(status) issues.new(nil, { status = status }) end,
+})}
+```
+
+A bare `${widgets.board(query[[from i = index.pages("issue")]])}` already renders a working status board with no extra options.
+
+# API
+
+## widgets.board(items, opts)
+Returns a block widget (`widget.htmlBlock(...)`). Options:
+
+| option | meaning |
+|---|---|
+| `tag` | tag whose schema describes the items (must have a schema). When omitted, auto-resolves the shared tag across `items`, preferring a custom tag with a schema over generic tags (`page`, `task`, `item`, `data`) |
+| `groupBy` | single-value attribute name that determines each card's column. When omitted, defaults to the first `enum` property in the resolved tag schema. Multi-value/list attributes are rejected |
+| `columns` | optional list of column specs defining which columns appear and in what order: a scalar value (e.g. `"open"`) or `{ value, label?, icon?, color?, tone?, collapsed? }`. Scalar entries inherit `icon`, `color`, and `tone` from the schema enum's `values` metadata when present; table entries override them |
+| `title` | how each card's title renders. Defaults to a clickable page link (`displayName` when non-empty, else `name`) for page items, or `displayName`/`name`/`title`/`ref` for non-page items. Accepts an attribute name, field spec, or `function(obj)` |
+| `subtitle` | optional metadata shown in the card's top-left corner beside the drag/actions handle. Accepts an attribute name, field spec, `function(obj)`, or `false` |
+| `fields` | optional list of field specs shown in the card's 2-column key-value grid (`{ attribute?, value?, label?, render?, editable?, schema?, type? }`). Defaults to schema properties (or item attributes without a schema) present in `items`, excluding `groupBy`, `name`, `displayName`, `reorder.attribute`, and internal/page metadata |
+| `editable` | `true` makes every card field in `fields` editable that the schema allows; a field's own `editable` takes precedence. Cross-column drag is enabled whenever `groupBy` is editable in the schema (and not `readOnly`), regardless of `opts.editable` |
+| `reorder` | `{ attribute = "rank" }` or `true` (same as `{ attribute = "rank" }`) enables positional ordering within and across columns backed by that numeric attribute |
+| `actions` | per-card actions in the card's `⋯` menu: list of `{ label, run(obj), icon?, when(obj)?, requireMode? }`, matching `widgets.table` |
+| `onAdd` | optional `function(columnValue)` called when clicking `+` in a column header or `+ Add` at the bottom of a column. Hidden in read-only mode, when `opts.readOnly` is set, and on fallback lanes (`No <label>` / `Other`) |
+| `empty` | message shown when `#items == 0` (unless `onAdd` is set and columns can be resolved from `opts.columns` or `opts.tag`'s schema enum, in which case empty lanes render so the first card can be added) |
+| `readOnly` | `true` disables cross-column drag, within-column reorder, inline editing, `onAdd`, and `requireMode = "rw"` actions (identical to read-only mode). Cards still display in rank order when `reorder` is set |
+| `stateKey` | saves the board's view state (collapsed columns, horizontal scroll position, and any open inline editor draft), scoped to the containing page and this key. Give it when two boards on one page would otherwise share one. Collapsed columns are remembered on this device across reloads; the rest is kept for the session |
+
+## Behavior
+
+- **Columns and fallback lanes:** when `columns` is omitted and `groupBy` is a schema enum, all enum columns render in schema order (including empty ones); items with empty/nil values go into a dynamic `No <label>` lane (shown only when non-empty) and unknown values go into a dynamic `Other` lane (dropping into `Other` is disallowed, and dropping into `No <label>` is disallowed when `groupBy` is `required`). When `columns` is provided, items outside those columns are excluded.
+- **Collapsing:** each column header has a collapse toggle that shrinks the lane into a vertical rail showing its indicator, count, and label. Clicking or pressing Enter/Space expands it, and dropping a card onto a collapsed rail prepends it to the top of that lane. Which lanes are collapsed is remembered on this device, also after a reload.
+- **Cards and inline editing:** cards render an optional subtitle + `⋮⋮`/`⋯` handle, clickable title, and a 2-column field grid. Read-only empty fields are omitted; editable empty fields keep a quiet `—` placeholder so missing values can be populated inline. While an inline editor is open, dragging pauses.
+- **Drag-and-drop and keyboard moves:** cards can be dragged from anywhere on the card chrome (excluding interactive controls like links, buttons, selects, and open editors) or from the `⋮⋮` handle. Cross-column ranked drops update both `groupBy` and the rank attribute in a single `object.update` call (and roll back optimistically on failure). The `⋯` menu (also opened with `Shift+F10` or `ContextMenu`) provides `actions`, `Move to <label>`, and rank moves (`Move up`, `Move down`, `Move to top`, `Move to bottom`).
+
+# Implementation
+```space-lua
+-- priority: 20
+widgets = widgets or {}
+
+local function makeIndicator(col)
+  local toneClass = type(col.tone) == "string" and col.tone:match("^[A-Za-z0-9_%-]+$")
+    and ("sb-board-tone-" .. col.tone) or nil
+  local hasIcon = type(col.icon) == "string" and col.icon ~= ""
+  local hasColor = type(col.color) == "string" and col.color ~= ""
+  local iconWidget = hasIcon and widget.icon(col.icon) or nil
+  if iconWidget then
+    return dom.span {
+      class = { "sb-board-lane-icon", toneClass },
+      style = hasColor and { color = col.color } or nil,
+      ["aria-hidden"] = "true",
+      iconWidget,
+    }
+  end
+  if hasColor or toneClass or hasIcon then
+    return dom.span {
+      class = { "sb-board-lane-dot", toneClass },
+      style = hasColor and { ["background-color"] = col.color } or nil,
+      ["aria-hidden"] = "true",
+    }
+  end
+  return nil
+end
+
+--- Renders a schema-aware Kanban board of objects grouped by an attribute.
+--- @param items table the items, usually a query result
+--- @param opts? table `{ tag?, groupBy?, columns?, title?, subtitle?, fields?, editable?, reorder?, actions?, onAdd?, empty?, readOnly?, stateKey? }`
+--- @return table a block widget
+--- @see API/widgets
+function widgets.board(items, opts)
+  opts = opts or {}
+  items = items or {}
+
+  local function failure(message)
+    return widget.htmlBlock(dom.div { class = "sb-board-error", dom.text(message) })
+  end
+
+  local checked, optionsError = dataKit.model.options("widgets.board", opts)
+  if not checked then return failure(optionsError) end
+  opts = checked.opts
+  local ranked, rankAttribute, actions = checked.ranked, checked.rankAttribute, checked.actions
+
+  if opts.onAdd ~= nil and type(opts.onAdd) ~= "function" then
+    return failure("widgets.board: onAdd must be a function")
+  end
+
+  local tag, groupSpec, baseColumns
+
+  if #items == 0 then
+    local resolved = false
+    if opts.onAdd ~= nil and not opts.readOnly then
+      tag = dataKit.model.resolveTag(items, opts.tag)
+      local gSpec = boardKit.lanes.resolveGroupBy(tag, items, opts)
+      if gSpec then
+        local cols = boardKit.lanes.buildColumns(gSpec, items, opts.columns)
+        if cols and #cols > 0 then
+          groupSpec, baseColumns = gSpec, cols
+          resolved = true
+        end
+      end
+    end
+    if not resolved then
+      if type(opts.empty) == "string" and opts.empty ~= "" then
+        return widget.htmlBlock(dom.div {
+          class = "sb-board-empty",
+          dom.text(opts.empty),
+        })
+      end
+      return widget.htmlBlock(dom.div { class = "sb-board" })
+    end
+  end
+
+  if not groupSpec then
+    tag = dataKit.model.resolveTag(items, opts.tag)
+    local groupErr
+    groupSpec, groupErr = boardKit.lanes.resolveGroupBy(tag, items, opts)
+    if not groupSpec then return failure(groupErr) end
+    local colErr
+    baseColumns, colErr = boardKit.lanes.buildColumns(groupSpec, items, opts.columns)
+    if not baseColumns then return failure(colErr) end
+  end
+
+  local titleSpec, titleErr = boardKit.cards.resolveTitle(tag, items, opts.title)
+  if not titleSpec then return failure(titleErr) end
+  local subtitleSpec, subtitleErr = boardKit.cards.resolveSubtitle(tag, items, opts.subtitle)
+  if subtitleErr then return failure(subtitleErr) end
+  local fields, fieldsErr = boardKit.cards.resolveFields(
+    tag,
+    items,
+    opts,
+    groupSpec.attribute,
+    ranked and rankAttribute or nil
+  )
+  if not fields then return failure(fieldsErr) end
+
+  local root
+  local function markScrolling() dataKit.screen.markScrolling(root) end
+  local boardLabel = (tag and (tostring(tag) .. " board")) or (tostring(groupSpec.label) .. " board")
+  root = dom.div {
+    class = "sb-board sb-data-widget",
+    role = "region",
+    ["aria-label"] = boardLabel,
+    onpointerdown = markScrolling,
+    onfocusin = markScrolling,
+  }
+
+  local function viewKey()
+    if opts.stateKey ~= nil then
+      return "board\nstateKey\n" .. dataKit.screen.currentPage() .. "\n" .. tostring(opts.stateKey)
+    end
+    local colKeys = {}
+    for i, col in ipairs(baseColumns) do
+      colKeys[i] = tostring(col.key) .. "=" .. tostring(col.label or "")
+    end
+    return table.concat({
+      "board",
+      "page",
+      dataKit.screen.currentPage(),
+      tostring(tag or ""),
+      groupSpec.attribute,
+      table.concat(colKeys, ","),
+    }, "\n")
+  end
+
+  local view = dataKit.screen.claimView(viewKey(), root, function()
+    return { collapsed = {}, editor = nil }
+  end, { "collapsed" })
+  dataKit.screen.trackScroll(view, root)
+
+  local lanes = boardKit.lanes.model {
+    items = items,
+    groupSpec = groupSpec,
+    columns = baseColumns,
+    explicitColumns = opts.columns ~= nil,
+    view = view,
+    ranked = ranked,
+    rankAttribute = rankAttribute,
+    readOnly = opts.readOnly == true,
+  }
+  local state = {
+    overlay = lanes.overlay,
+    view = view,
+    editors = 0,
+    editing = false,
+  }
+
+  local cardHandles = {}
+  local laneEntries = {}
+  local cardLaneKey = {}
+  local cardCanMove = {}
+  local colDroppable = {}
+  local drag
+  local sync
+
+  local function runOnAdd(colVal)
+    local ok, err = pcall(opts.onAdd, colVal)
+    if not ok then
+      editor.flashNotification("Failed to add item: " .. tostring(err), "error")
+    end
+  end
+
+  -- Moves `item` into lane `col` at `position` (see the lanes model's
+  -- moveToLane). From the ⋯ menu (`fromMenu`), focus returns to the card's
+  -- handle afterwards, also when the move re-renders the board
+  local function move(item, col, position, fromMenu)
+    if fromMenu then view.refocus = lanes.overlay.key(item) end
+    local ok, err = lanes.moveToLane(item, col, position, function()
+      cardHandles[item].refresh()
+      sync()
+    end)
+    if err ~= nil then
+      editor.flashNotification("Failed to move card: " .. tostring(err), "error")
+    end
+    if fromMenu then
+      if ok then cardHandles[item].focusWhenShown() else view.refocus = nil end
+    end
+    return ok
+  end
+
+  drag = boardKit.drag.controller {
+    enabled = function() return not opts.readOnly and not state.editing end,
+    canMoveCard = function(item) return cardCanMove[item] == true end,
+    canDropInLane = function(col) return col ~= nil and colDroppable[col.key] == true end,
+    laneOf = function(item) return cardLaneKey[item] end,
+    columnByKey = function(key)
+      local entry = key and laneEntries[key] or nil
+      return entry and entry.col or nil
+    end,
+    ranked = ranked,
+    onDrop = function(item, col, position) move(item, col, position, false) end,
+  }
+
+  local function ensureLane(col)
+    local existing = laneEntries[col.key]
+    if existing then return existing end
+
+    local headCountEl = dom.span { class = "sb-board-count", dom.text("0") }
+    local railCountEl = dom.span { class = "sb-board-count", dom.text("0") }
+    local bodyEl = dom.div { class = "sb-board-lane-body" }
+
+    local collapseBtn, railEl
+    local function collapse()
+      local refocus = js.window.document.activeElement == collapseBtn
+      lanes.toggleCollapsed(col)
+      dataKit.screen.keep(view)
+      sync()
+      if refocus and railEl.isConnected then railEl.focus() end
+    end
+    local function expand()
+      local refocus = js.window.document.activeElement == railEl
+      lanes.toggleCollapsed(col)
+      dataKit.screen.keep(view)
+      sync()
+      if refocus and collapseBtn.isConnected then collapseBtn.focus() end
+    end
+
+    collapseBtn = dom.button {
+      class = "sb-board-icon-btn sb-board-collapse-btn",
+      type = "button",
+      ["aria-expanded"] = "true",
+      ["aria-label"] = "Collapse " .. col.label,
+      title = "Collapse column",
+      onclick = function() collapse() end,
+      widget.icon("chevron-left") or dom.text("‹"),
+    }
+
+    local canAdd = opts.onAdd ~= nil and not opts.readOnly and col.kind == "normal"
+    local addHeadBtn, addFootBtn
+    if canAdd then
+      addHeadBtn = dom.button {
+        class = "sb-board-icon-btn sb-board-add-btn",
+        type = "button",
+        ["aria-label"] = "Add to " .. col.label,
+        title = "Add",
+        onclick = function() runOnAdd(col.value) end,
+        widget.icon("plus") or dom.text("+"),
+      }
+      local plusIcon = widget.icon("plus")
+      addFootBtn = dom.button {
+        class = "sb-board-add",
+        type = "button",
+        ["aria-label"] = "Add to " .. col.label,
+        onclick = function() runOnAdd(col.value) end,
+        plusIcon and { plusIcon, dom.text(" Add") } or dom.text("+ Add"),
+      }
+    end
+
+    local headEl = dom.div {
+      class = "sb-board-lane-head",
+      makeIndicator(col),
+      dom.span { class = "sb-board-lane-title", dom.text(col.label) },
+      headCountEl,
+      dom.span { class = "sb-board-lane-spacer" },
+      collapseBtn,
+      addHeadBtn,
+    }
+
+    local laneEl = dom.div {
+      class = "sb-board-lane",
+      ["data-column"] = col.key,
+      role = "region",
+      ["aria-label"] = col.label,
+      headEl,
+      bodyEl,
+      addFootBtn,
+    }
+
+    railEl = dom.div {
+      class = "sb-board-lane-collapsed",
+      ["data-column"] = col.key,
+      role = "button",
+      tabindex = "0",
+      ["aria-expanded"] = "false",
+      ["aria-label"] = "Expand " .. col.label,
+      title = "Expand " .. col.label,
+      onclick = function() expand() end,
+      onkeydown = function(e)
+        if e.key == "Enter" or e.key == " " then
+          e.preventDefault()
+          expand()
+        end
+      end,
+      makeIndicator(col),
+      railCountEl,
+      dom.span { class = "sb-board-vert-label", dom.text(col.label) },
+    }
+
+    drag.attachLane(col, laneEl, bodyEl, railEl)
+    local entry = {
+      col = col,
+      laneEl = laneEl,
+      bodyEl = bodyEl,
+      railEl = railEl,
+      headCountEl = headCountEl,
+      railCountEl = railCountEl,
+    }
+    laneEntries[col.key] = entry
+    return entry
+  end
+
+  sync = function()
+    local cols = lanes.columns()
+    local rootChildren = {}
+    local nextDroppable = {}
+    local nextCardLane = {}
+    local droppableCount = 0
+    for _, col in ipairs(cols) do
+      local entry = ensureLane(col)
+      local droppable = lanes.canDropInLane(col) == true
+      nextDroppable[col.key] = droppable
+      if droppable then droppableCount = droppableCount + 1 end
+      local colCards = lanes.cards(col.key)
+      local countText = tostring(#colCards)
+      if entry.headCountEl.textContent ~= countText then
+        entry.headCountEl.textContent = countText
+      end
+      if entry.railCountEl.textContent ~= countText then
+        entry.railCountEl.textContent = countText
+      end
+      local cardNodes = {}
+      for _, item in ipairs(colCards) do
+        nextCardLane[item] = col.key
+        local ch = cardHandles[item]
+        if ch then cardNodes[#cardNodes + 1] = ch.el end
+      end
+      dataKit.screen.reconcile(entry.bodyEl, cardNodes)
+      rootChildren[#rootChildren + 1] = lanes.isCollapsed(col) and entry.railEl or entry.laneEl
+    end
+    local nextCanMove = {}
+    for item, key in pairs(nextCardLane) do
+      if opts.readOnly then
+        nextCanMove[item] = false
+      elseif ranked then
+        nextCanMove[item] = true
+      else
+        nextCanMove[item] = droppableCount >= 2 or (droppableCount == 1 and not nextDroppable[key])
+      end
+    end
+    colDroppable = nextDroppable
+    cardLaneKey = nextCardLane
+    cardCanMove = nextCanMove
+    dataKit.screen.reconcile(root, rootChildren)
+    drag.refresh()
+    markScrolling()
+  end
+
+  state.onSaved = function(item)
+    if cardHandles[item] then cardHandles[item].refresh() end
+    sync()
+  end
+  state.onBusy = function()
+    drag.refresh()
+  end
+  state.onIdle = function()
+    drag.refresh()
+  end
+
+  local cardCtx = {
+    state = state,
+    opts = opts,
+    titleSpec = titleSpec,
+    subtitleSpec = subtitleSpec,
+    fields = fields,
+    actions = actions,
+    lanes = lanes,
+    ranked = ranked,
+    onMove = function(item, col, position) move(item, col, position, true) end,
+    dragging = function() return drag.dragging() end,
+  }
+
+  local editorKept = false
+  for _, item in ipairs(items) do
+    local ch = boardKit.cards.card(cardCtx, item)
+    cardHandles[item] = ch
+    if ch.editorReopened then editorKept = true end
+    if view.refocus ~= nil and view.refocus == lanes.overlay.key(item) and ch.handle then
+      view.refocus = nil
+      ch.focusWhenShown()
+    end
+    drag.attachCard(item, ch.el, ch.handle, ch.setDraggable)
+  end
+  if not editorKept then view.editor = nil end
+
+  sync()
+  return widget.htmlBlock(root)
+end
+```
