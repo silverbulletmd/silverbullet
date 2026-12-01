@@ -295,6 +295,9 @@
 }
 .sb-in-dropdown[hidden] { display: none; }
 .sb-in-menu { left: auto; right: 0; min-width: 9em; }
+// Would run off the left edge right-aligned (Inputs/Menus measures that).
+// Specific enough to win over a widget's own alignment of its menu
+.sb-in-dropdown.sb-in-menu.sb-in-menu-start { left: 0; right: auto; }
 .sb-in-option {
   display: flex;
   align-items: center;
@@ -483,10 +486,10 @@ span.sb-in-more { display: inline-block; line-height: normal; user-select: none;
 .sb-table-row-stale { opacity: 0.55; }
 // Opacity makes the row a stacking context: an editor or menu in it would
 // show through, and under the rows below
-.sb-table-row-stale:has(.sb-table-editor, .sb-in-menu-open) { opacity: 1; }
+.sb-table-row-stale:has(.sb-data-editor, .sb-in-menu-open) { opacity: 1; }
 // A table that scrolls sideways unclips only 20em below its widget
 // (editor.scss); its menus scroll within that
-.sb-table-scrolls .sb-in-dropdown:not(.sb-table-filter-popover) {
+.sb-data-scrolls .sb-in-dropdown:not(.sb-table-filter-popover) {
   max-height: 18em;
   overflow-y: auto;
 }
@@ -547,7 +550,7 @@ span.sb-in-more { display: inline-block; line-height: normal; user-select: none;
   color: var(--subtle-color);
   font-style: italic;
 }
-.sb-table-cell {
+.sb-data-cell {
   position: relative;
   min-width: 0;
   overflow-wrap: anywhere;
@@ -581,8 +584,8 @@ span.sb-in-more { display: inline-block; line-height: normal; user-select: none;
 // stays underneath, hidden, keeping the row's height; lists and chips grow
 // downwards. Anchored to the cell's right edge when it would run out of the
 // table's visible area (Table/Screen measures that)
-.sb-table-cell-editing > :not(.sb-table-editor) { visibility: hidden; }
-.sb-table .sb-table-editor {
+.sb-data-cell-editing > :not(.sb-data-editor) { visibility: hidden; }
+.sb-data-widget .sb-data-editor {
   position: absolute;
   top: 0;
   left: 0;
@@ -595,11 +598,11 @@ span.sb-in-more { display: inline-block; line-height: normal; user-select: none;
   background-color: var(--root-background-color);
   box-shadow: var(--ui-shadow-card);
 
-  &.sb-table-editor-end { left: auto; right: 0; }
+  &.sb-data-editor-end { left: auto; right: 0; }
   > * { width: 100%; max-width: none; box-sizing: border-box; }
 }
 // Editing a cell whose value is a link: clicking the link navigates
-.sb-table-edit {
+.sb-data-edit {
   position: absolute;
   top: 0;
   right: 0;
@@ -616,19 +619,19 @@ span.sb-in-more { display: inline-block; line-height: normal; user-select: none;
   &:hover { border-color: var(--ui-surface-border-color); color: var(--root-color); }
   svg { display: block; width: 14px; height: 14px; }
 }
-.sb-table-cell:hover > .sb-table-edit,
-.sb-table-cell:focus-within > .sb-table-edit { display: inline-flex; }
+.sb-data-cell:hover > .sb-data-edit,
+.sb-data-cell:focus-within > .sb-data-edit { display: inline-flex; }
 @media (hover: none) {
-  .sb-table-cell > .sb-table-edit { display: inline-flex; }
+  .sb-data-cell > .sb-data-edit { display: inline-flex; }
   // Always shown: make room for it rather than cover the link's end
-  .sb-table-cell:has(> .sb-table-edit) { padding-right: 1.6em; }
+  .sb-data-cell:has(> .sb-data-edit) { padding-right: 1.6em; }
 }
-.sb-table-list {
+.sb-data-list {
   display: inline-flex;
   flex-wrap: wrap;
   gap: 2px 6px;
 }
-.sb-table-identity {
+.sb-data-identity {
   color: var(--subtle-color);
 }
 .sb-table-error {

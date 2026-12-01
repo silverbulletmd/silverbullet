@@ -54,7 +54,7 @@ test("renders a header and one row per item with cells per column", async () => 
     (r) => !r.classList.contains("sb-table-header"),
   );
   expect(body.length).toBe(2);
-  const cells = Array.from(body[0].querySelectorAll(".sb-table-cell"));
+  const cells = Array.from(body[0].querySelectorAll(".sb-data-cell"));
   expect(cells.map((c) => c.getAttribute("data-attribute"))).toEqual([
     "name",
     "status",
@@ -69,7 +69,7 @@ test("enum cells are chips", async () => {
   env.setSchema("issue", issueSchema);
   const el = await render(`widgets.table(${twoIssues})`);
   const cell = el.querySelector(
-    ".sb-table-cell[data-attribute=status]",
+    ".sb-data-cell[data-attribute=status]",
   ) as HTMLElement;
   expect(cell.querySelector(".sb-in-enum-chip")?.textContent).toBe("open");
 });
@@ -81,7 +81,7 @@ test("a value that fails its schema shows as text marked invalid", async () => {
     { tag = "page", tags = { "issue" }, name = "a", ref = "a", owner = "Bob" } },
     { columns = { { attribute = "owner" } } })`);
   const cell = el.querySelector(
-    ".sb-table-cell[data-attribute=owner]",
+    ".sb-data-cell[data-attribute=owner]",
   ) as HTMLElement;
   expect(cell.textContent).toBe("Bob");
   expect(cell.querySelector("[aria-invalid=true]")).not.toBeNull();
@@ -115,7 +115,7 @@ test("rows without a schema'd tag render with inferred columns", async () => {
   expect(headers).toEqual(["name", "score"]);
   expect(
     el
-      .querySelector(".sb-table-cell[data-attribute=name] a")
+      .querySelector(".sb-data-cell[data-attribute=name] a")
       ?.getAttribute("data-ref"),
   ).toBe("a");
 });
@@ -147,7 +147,7 @@ test("a column the schema lacks but the rows have shows with an inferred type", 
   );
   expect(el.classList.contains("sb-table-error")).toBe(false);
   expect(
-    el.querySelector(".sb-table-cell[data-attribute=extra]")?.textContent,
+    el.querySelector(".sb-data-cell[data-attribute=extra]")?.textContent,
   ).toBe("5");
 });
 
@@ -162,7 +162,7 @@ test("render-only columns show their render output", async () => {
   );
   expect(headers).toEqual(["Key", "Node"]);
   const cells = el.querySelectorAll(
-    ".sb-table-row:not(.sb-table-header) .sb-table-cell",
+    ".sb-table-row:not(.sb-table-header) .sb-data-cell",
   );
   expect(Array.from(cells).map((c) => c.textContent)).toEqual([
     "K-a",
@@ -179,9 +179,9 @@ test("identities, booleans and refs render by kind", async () => {
     { tag = "page", tags = { "issue" }, name = "a", ref = "a", assignee = { "@ann", "@bob" }, done = true, owner = "[[Zed|Z]]" } },
     { columns = { { attribute = "assignee" }, { attribute = "done" }, { attribute = "owner" } } })`);
   const q = (a: string) =>
-    el.querySelector(`.sb-table-cell[data-attribute=${a}]`) as HTMLElement;
+    el.querySelector(`.sb-data-cell[data-attribute=${a}]`) as HTMLElement;
   expect(
-    Array.from(q("assignee").querySelectorAll(".sb-table-identity")).map(
+    Array.from(q("assignee").querySelectorAll(".sb-data-identity")).map(
       (n) => n.textContent,
     ),
   ).toEqual(["@ann", "@bob"]);
@@ -202,7 +202,7 @@ test("a non-boolean value in a boolean column shows as invalid text", async () =
     { tag = "page", tags = { "issue" }, name = "a", ref = "a", done = "yes" } },
     { columns = { { attribute = "done" } } })`);
   const cell = el.querySelector(
-    ".sb-table-cell[data-attribute=done]",
+    ".sb-data-cell[data-attribute=done]",
   ) as HTMLElement;
   expect(cell.textContent).toBe("yes");
   expect(cell.querySelector("[aria-invalid=true]")).not.toBeNull();
@@ -216,7 +216,7 @@ test("an enum value outside the enum shows as invalid text, not a chip", async (
     { tag = "page", tags = { "issue" }, name = "a", ref = "a", status = "weird" } },
     { columns = { { attribute = "status" } } })`);
   const cell = el.querySelector(
-    ".sb-table-cell[data-attribute=status]",
+    ".sb-data-cell[data-attribute=status]",
   ) as HTMLElement;
   expect(cell.textContent).toBe("weird");
   expect(cell.querySelector("[aria-invalid=true]")).not.toBeNull();
@@ -233,7 +233,7 @@ test("a render function that errors only breaks its own cell", async () => {
       end },
   } })`);
   const cells = Array.from(
-    el.querySelectorAll(".sb-table-row:not(.sb-table-header) .sb-table-cell"),
+    el.querySelectorAll(".sb-table-row:not(.sb-table-header) .sb-data-cell"),
   ) as HTMLElement[];
   expect(cells.length).toBe(4);
   expect(cells[1].querySelector("[aria-invalid=true]")?.textContent).toContain(
@@ -256,7 +256,7 @@ test("empty values render as blank cells even when the schema rejects them", asy
     { tag = "page", tags = { "issue" }, name = "a", ref = "a", status = "", points = "" } },
     { columns = { { attribute = "status" }, { attribute = "points" } } })`);
   const cells = Array.from(
-    el.querySelectorAll(".sb-table-row:not(.sb-table-header) .sb-table-cell"),
+    el.querySelectorAll(".sb-table-row:not(.sb-table-header) .sb-data-cell"),
   ) as HTMLElement[];
   expect(cells.length).toBe(2);
   for (const cell of cells) {
@@ -275,7 +275,7 @@ test("a render function returning an unsupported value only breaks its own cell"
       end },
   } })`);
   const cells = Array.from(
-    el.querySelectorAll(".sb-table-row:not(.sb-table-header) .sb-table-cell"),
+    el.querySelectorAll(".sb-table-row:not(.sb-table-header) .sb-data-cell"),
   ) as HTMLElement[];
   expect(cells.length).toBe(4);
   expect(cells[1].querySelector("[aria-invalid=true]")).not.toBeNull();
@@ -289,7 +289,7 @@ async function editTable(row: string, attrs: string, extra = "") {
     `widgets.table({ ${row} }, { columns = { ${attrs} }${extra} })`,
   );
   const cell = (a: string) =>
-    el.querySelector(`.sb-table-cell[data-attribute=${a}]`) as HTMLElement;
+    el.querySelector(`.sb-data-cell[data-attribute=${a}]`) as HTMLElement;
   return { el, cell };
 }
 
@@ -545,14 +545,14 @@ test("a saved value survives rebuilding the cell with the same state", async () 
   env.setSchema("issue", issueSchema);
   await env.lua(`
     rebuildState = { overlay = tableKit.data.rows({ items = {}, columns = {},
-      view = { filters = {}, edited = {} } }).overlay, editors = 0, editing = false }
+      view = { filters = {}, edited = {} } }).overlay, view = {}, editors = 0, editing = false }
     rebuildItem = ${pageRow(`note = "A"`)}
     rebuildColumn = { attribute = "note", label = "Note", kind = "string",
       schema = { type = "string" }, editable = true }
     out = true`);
   const build = async () =>
     (await env.luaRaw(
-      `out = tableKit.cells.cell(rebuildState, {}, rebuildColumn, rebuildItem)`,
+      `out = dataKit.fields.cell(rebuildState, {}, rebuildColumn, rebuildItem, { role = "cell" })`,
     )) as HTMLElement;
   const first = await build();
   first.click();
@@ -789,6 +789,33 @@ test("a values filter shows the enum values as checkboxes", async () => {
   await setChecked(boxes[1], false);
   expect(visibleRows(el)).toEqual(["r1", "r2", "r3"]);
   expect(filterButton(el, "State").getAttribute("aria-pressed")).toBe("false");
+});
+
+test("filters outlive a reload on this device", async () => {
+  const el = await filterTable();
+  document.body.append(el);
+  let next: HTMLElement | undefined;
+  try {
+    const states = await openFilter(el, "State");
+    await setChecked(states.querySelectorAll("input[type=checkbox]")[0], true);
+    const people = await openFilter(el, "assignee");
+    await setChecked(people.querySelectorAll("input[type=checkbox]")[0], true);
+    const shownBefore = visibleRows(el);
+    env.reload();
+    next = await filterTable();
+    el.replaceWith(next);
+    expect(visibleRows(next)).toEqual(shownBefore);
+    expect(filterButton(next, "State").getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+    const reopened = await openFilter(next, "State");
+    const boxes = reopened.querySelectorAll("input[type=checkbox]");
+    expect((boxes[0] as HTMLInputElement).checked).toBe(true);
+    expect((boxes[1] as HTMLInputElement).checked).toBe(false);
+  } finally {
+    el.remove();
+    next?.remove();
+  }
 });
 
 test("a people filter lists the distinct names in the rows", async () => {
@@ -1352,6 +1379,30 @@ test("rows keep their rank order when readOnly turns dragging off", async () => 
   }
 });
 
+test("a filter popover closes once when Escape and an outside click race", async () => {
+  const el = await filterTable();
+  document.body.appendChild(el);
+  try {
+    expect(await openFilter(el, "State")).not.toBeNull();
+    // Both close the popover before either has finished
+    document.dispatchEvent(
+      new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    document.body.dispatchEvent(
+      new window.MouseEvent("mousedown", { bubbles: true }),
+    );
+    await env.flush();
+    await env.flush();
+    expect(el.querySelector(".sb-table-filter-popover")).toBeNull();
+    expect(filterButton(el, "State").getAttribute("aria-expanded")).toBe(
+      "false",
+    );
+    expect(await openFilter(el, "State")).not.toBeNull();
+  } finally {
+    el.remove();
+  }
+});
+
 test("Clear filters closes an open filter popover", async () => {
   const el = await filterTable();
   document.body.appendChild(el);
@@ -1516,6 +1567,33 @@ test("tables with different stateKeys keep separate view state", async () => {
   }
 });
 
+test("the sort outlives a reload on this device, also when turned off", async () => {
+  env.setSchema("issue", issueSchema);
+  const code = `widgets.table(${sortRows}, { columns = ${sortColumns} })`;
+  const el = await render(code);
+  document.body.append(el);
+  let next: HTMLElement | undefined;
+  try {
+    await clickSort(el, "note");
+    await clickSort(el, "note");
+    env.reload();
+    next = await render(code);
+    el.replaceWith(next);
+    expect(ariaSorts(next)).toEqual([null, "descending", "none"]);
+    expect(bodyOrder(next)).toEqual(["r2", "r1", "r3"]);
+    // Turned off, it stays off after the next reload
+    await clickSort(next, "note");
+    env.reload();
+    const third = await render(code);
+    next.replaceWith(third);
+    next = third;
+    expect(ariaSorts(third)).toEqual([null, "none", "none"]);
+  } finally {
+    el.remove();
+    next?.remove();
+  }
+});
+
 test("a render column with an attribute shows its render and still edits the attribute", async () => {
   env.setSchema("issue", issueSchema);
   const { cell } = await editTable(
@@ -1593,7 +1671,7 @@ test("a column of mixed value types is text", async () => {
   const notes = await openFilter(el, "v");
   expect(notes.querySelector("input[type=text]")).not.toBeNull();
   expect(
-    Array.from(el.querySelectorAll(".sb-table-cell[data-attribute=v]")).map(
+    Array.from(el.querySelectorAll(".sb-data-cell[data-attribute=v]")).map(
       (c) => [c.textContent, c.querySelector("[aria-invalid]") === null],
     ),
   ).toEqual([
@@ -1700,9 +1778,7 @@ test("a column of objects renders text, sorts and filters without throwing", asy
   input.value = "1";
   await fire(input, "input");
   expect(el.classList.contains("sb-table-error")).toBe(false);
-  expect(el.querySelectorAll(".sb-table-cell[data-attribute=o]").length).toBe(
-    2,
-  );
+  expect(el.querySelectorAll(".sb-data-cell[data-attribute=o]").length).toBe(2);
 });
 
 test("book pages without a schema show name and their own attributes", async () => {
@@ -1864,7 +1940,7 @@ test("a value column shows its computed value, and sorts by it", async () => {
     { label = "Shout", value = function(obj) return string.upper(obj.note) end, sortable = true } } })`);
   const shown = Array.from(
     el.querySelectorAll(".sb-table-row:not(.sb-table-header)"),
-  ).map((r) => r.querySelectorAll(".sb-table-cell")[1].textContent);
+  ).map((r) => r.querySelectorAll(".sb-data-cell")[1].textContent);
   expect(shown).toEqual(["B", "C", "A"]);
   await clickSort(el, "Shout");
   expect(bodyOrder(el)).toEqual(["r3", "r1", "r2"]);
@@ -1880,7 +1956,7 @@ test("a value column filters by its computed value, and render only changes the 
       render = function(obj) return "<" .. obj.note .. ">" end } } })`);
   const shown = Array.from(
     el.querySelectorAll(".sb-table-row:not(.sb-table-header)"),
-  ).map((r) => r.querySelectorAll(".sb-table-cell")[1].textContent);
+  ).map((r) => r.querySelectorAll(".sb-data-cell")[1].textContent);
   expect(shown).toEqual(["<b>", "<c>", "<a>"]);
   const body = await openFilter(el, "Shout");
   const input = body.querySelector("input[type=text]") as HTMLInputElement;
@@ -1974,7 +2050,7 @@ test("a value column is read-only even when editable is asked for", async () => 
     await render(`widgets.table(${sortRows}, { editable = true, columns = {
     { label = "Shout", value = function(obj) return string.upper(obj.note) end, editable = true } } })`);
   const cell = el.querySelector(
-    ".sb-table-row:not(.sb-table-header) .sb-table-cell",
+    ".sb-table-row:not(.sb-table-header) .sb-data-cell",
   ) as HTMLElement;
   cell.click();
   await env.flush();
@@ -1991,7 +2067,7 @@ test("a value that errors only breaks its own cell", async () => {
         return obj.name
       end } } })`);
   const cells = Array.from(
-    el.querySelectorAll(".sb-table-row:not(.sb-table-header) .sb-table-cell"),
+    el.querySelectorAll(".sb-table-row:not(.sb-table-header) .sb-data-cell"),
   ) as HTMLElement[];
   expect(cells[1].querySelector("[aria-invalid=true]")?.textContent).toContain(
     "boom",
@@ -2379,7 +2455,7 @@ test("no menu opens from inside an open cell editor", async () => {
   (row.querySelector("[data-attribute=note]") as HTMLElement).click();
   await env.flush();
   const input = row.querySelector(
-    ".sb-table-editor input, input.sb-table-editor, .sb-table-editor",
+    ".sb-data-editor input, input.sb-data-editor, .sb-data-editor",
   ) as HTMLElement;
   expect(input).not.toBeNull();
   const e = rightClick(input);
@@ -2545,7 +2621,7 @@ test("a string identities cell reads one @name per person", async () => {
     `{ attribute = "assignee" }`,
   );
   expect(
-    Array.from(cell("assignee").querySelectorAll(".sb-table-identity")).map(
+    Array.from(cell("assignee").querySelectorAll(".sb-data-identity")).map(
       (n) => n.textContent,
     ),
   ).toEqual(["@ana", "@ben"]);
@@ -2555,21 +2631,21 @@ test("an open cell editor is an unclipped overlay over the cell's hidden value",
   // happy-dom can't lay out CSS; this checks the classes the rules key on
   const t = await openChips(`"@ana"`);
   const cell = t.cell("assignee");
-  const box = cell.querySelector(".sb-table-editor") as HTMLElement;
+  const box = cell.querySelector(".sb-data-editor") as HTMLElement;
   expect(box).not.toBeNull();
   expect(t.el.classList.contains("sb-table")).toBe(true);
   expect(box.parentElement).toBe(cell);
-  // editor.scss unclips `.content` on `.sb-table-editor` itself; it doesn't
+  // editor.scss unclips `.content` on `.sb-data-editor` itself; it doesn't
   // carry sb-in-menu-open, which would show every list item's ⋯ button
   expect(box.classList.contains("sb-in-menu-open")).toBe(false);
-  // The value stays underneath (hidden by .sb-table-cell-editing), so the
+  // The value stays underneath (hidden by .sb-data-cell-editing), so the
   // row and the column keep their size
-  expect(cell.classList.contains("sb-table-cell-editing")).toBe(true);
-  expect(cell.querySelector(":scope > .sb-table-list")).not.toBeNull();
+  expect(cell.classList.contains("sb-data-cell-editing")).toBe(true);
+  expect(cell.querySelector(":scope > .sb-data-list")).not.toBeNull();
   key(t.input, "Escape");
   await env.flush();
-  expect(cell.classList.contains("sb-table-cell-editing")).toBe(false);
-  expect(cell.querySelector(".sb-table-editor")).toBeNull();
+  expect(cell.classList.contains("sb-data-cell-editing")).toBe(false);
+  expect(cell.querySelector(".sb-data-editor")).toBeNull();
 });
 
 test("a chips editor focuses its text box, not a chip's remove button", async () => {
@@ -2653,7 +2729,7 @@ test("an editor overlay hangs from the cell's right edge only when it would over
   const area = document.createElement("div");
   area.className = "content";
   const tableEl = document.createElement("div");
-  tableEl.className = "sb-table";
+  tableEl.className = "sb-table sb-data-widget";
   const cell = document.createElement("div");
   const box = document.createElement("span");
   cell.appendChild(box);
@@ -2670,9 +2746,9 @@ test("an editor overlay hangs from the cell's right edge only when it would over
   const hangsFromEnd = async (left: number) => {
     fakeRect(cell, left, 60);
     await env.lua(
-      `tableKit.screen.placeEditor(js.window.placeBox, js.window.placeCell)`,
+      `dataKit.screen.placeEditor(js.window.placeBox, js.window.placeCell)`,
     );
-    return box.classList.contains("sb-table-editor-end");
+    return box.classList.contains("sb-data-editor-end");
   };
   expect({
     fits: await hangsFromEnd(100),
@@ -2702,7 +2778,7 @@ test("opening an editor near the table's visible right edge anchors it to the ce
   const proto = window.HTMLElement.prototype;
   const original = proto.getBoundingClientRect;
   proto.getBoundingClientRect = function (this: HTMLElement) {
-    if (this.classList.contains("sb-table-editor")) {
+    if (this.classList.contains("sb-data-editor")) {
       return {
         left: 0,
         right: 192,
@@ -2717,10 +2793,8 @@ test("opening an editor near the table's visible right edge anchors it to the ce
   try {
     t.cell("note").click();
     await env.flush();
-    const near = t
-      .cell("note")
-      .querySelector(".sb-table-editor") as HTMLElement;
-    expect(near.classList.contains("sb-table-editor-end")).toBe(false);
+    const near = t.cell("note").querySelector(".sb-data-editor") as HTMLElement;
+    expect(near.classList.contains("sb-data-editor-end")).toBe(false);
     key(near.querySelector("input, textarea") as Element, "Escape");
     await env.flush();
 
@@ -2728,8 +2802,8 @@ test("opening an editor near the table's visible right edge anchors it to the ce
     await env.flush();
     const far = t
       .cell("priority")
-      .querySelector(".sb-table-editor") as HTMLElement;
-    expect(far.classList.contains("sb-table-editor-end")).toBe(true);
+      .querySelector(".sb-data-editor") as HTMLElement;
+    expect(far.classList.contains("sb-data-editor-end")).toBe(true);
   } finally {
     proto.getBoundingClientRect = original;
   }
@@ -2743,17 +2817,17 @@ test("an editable link cell has an edit button that opens the editor; the link s
      { attribute = "owner", label = "Read", editable = false }`,
   );
   const owner = t.el.querySelectorAll(
-    ".sb-table-cell[data-attribute=owner]",
+    ".sb-data-cell[data-attribute=owner]",
   )[0] as HTMLElement;
   const readOnly = t.el.querySelectorAll(
-    ".sb-table-cell[data-attribute=owner]",
+    ".sb-data-cell[data-attribute=owner]",
   )[1] as HTMLElement;
   // Only editable cells showing a link get one
-  expect(t.cell("note").querySelector(".sb-table-edit")).toBeNull();
+  expect(t.cell("note").querySelector(".sb-data-edit")).toBeNull();
   expect(readOnly.querySelector("a.wiki-link")).not.toBeNull();
-  expect(readOnly.querySelector(".sb-table-edit")).toBeNull();
+  expect(readOnly.querySelector(".sb-data-edit")).toBeNull();
 
-  const button = owner.querySelector(".sb-table-edit") as HTMLButtonElement;
+  const button = owner.querySelector(".sb-data-edit") as HTMLButtonElement;
   expect(button).not.toBeNull();
   expect(button.getAttribute("aria-label")).toBe("Edit owner");
   expect(button.getAttribute("type")).toBe("button");
@@ -2763,22 +2837,22 @@ test("an editable link cell has an edit button that opens the editor; the link s
   // A click on the link doesn't open the editor
   (owner.querySelector("a.wiki-link") as HTMLElement).click();
   await env.flush();
-  expect(owner.querySelector(".sb-table-editor")).toBeNull();
+  expect(owner.querySelector(".sb-data-editor")).toBeNull();
 
   button.click();
   await env.flush();
-  expect(owner.querySelector(".sb-table-editor")).not.toBeNull();
-  expect(owner.querySelector(".sb-table-edit")).toBeNull();
+  expect(owner.querySelector(".sb-data-editor")).not.toBeNull();
+  expect(owner.querySelector(".sb-data-edit")).toBeNull();
   // Closing the editor brings the button back
   key(
     owner.querySelector(
-      ".sb-table-editor input, .sb-table-editor textarea",
+      ".sb-data-editor input, .sb-data-editor textarea",
     ) as Element,
     "Escape",
   );
   await env.flush();
-  expect(owner.querySelector(".sb-table-editor")).toBeNull();
-  expect(owner.querySelector(".sb-table-edit")).not.toBeNull();
+  expect(owner.querySelector(".sb-data-editor")).toBeNull();
+  expect(owner.querySelector(".sb-data-edit")).not.toBeNull();
 });
 
 // Renaming pages from their name cell
@@ -2801,12 +2875,12 @@ const editableName = `{ attribute = "name", editable = true }`;
 
 // Opens the name cell's editor with its pencil, types `value` and presses Enter
 async function rename(cell: HTMLElement, value: string) {
-  const pencil = cell.querySelector(".sb-table-edit") as HTMLButtonElement;
+  const pencil = cell.querySelector(".sb-data-edit") as HTMLButtonElement;
   expect(pencil).not.toBeNull();
   pencil.click();
   await env.flush();
   const input = cell.querySelector(
-    ".sb-table-editor input, .sb-table-editor textarea",
+    ".sb-data-editor input, .sb-data-editor textarea",
   ) as HTMLInputElement | HTMLTextAreaElement;
   expect(input.value).toBe("a");
   input.value = value;
@@ -2821,18 +2895,18 @@ test("an editable name column on page rows renames the page instead of writing n
   const { cell } = await nameTable(editableName);
   const name = cell("name");
   expect(name.getAttribute("tabindex")).toBe("0");
-  const pencil = name.querySelector(".sb-table-edit") as HTMLButtonElement;
+  const pencil = name.querySelector(".sb-data-edit") as HTMLButtonElement;
   expect(pencil.getAttribute("aria-label")).toBe("Edit name");
   // A click on the link navigates; it doesn't open the editor
   (name.querySelector("a.wiki-link") as HTMLElement).click();
   await env.flush();
-  expect(name.querySelector(".sb-table-editor")).toBeNull();
+  expect(name.querySelector(".sb-data-editor")).toBeNull();
   // Enter on the focused cell opens it too
   key(name, "Enter");
   await env.flush();
-  expect(name.querySelector(".sb-table-editor")).not.toBeNull();
+  expect(name.querySelector(".sb-data-editor")).not.toBeNull();
   key(
-    name.querySelector(".sb-table-editor input, .sb-table-editor textarea")!,
+    name.querySelector(".sb-data-editor input, .sb-data-editor textarea")!,
     "Escape",
   );
   await env.flush();
@@ -2855,11 +2929,11 @@ test("an editable name column on page rows renames the page instead of writing n
 test("a second rename before the re-query starts from the name shown", async () => {
   const { cell } = await nameTable(editableName);
   await rename(cell("name"), "b");
-  const pencil = cell("name").querySelector(".sb-table-edit") as HTMLElement;
+  const pencil = cell("name").querySelector(".sb-data-edit") as HTMLElement;
   pencil.click();
   await env.flush();
   const input = cell("name").querySelector(
-    ".sb-table-editor input, .sb-table-editor textarea",
+    ".sb-data-editor input, .sb-data-editor textarea",
   ) as HTMLTextAreaElement;
   expect(input.value).toBe("b");
   input.value = "c";
@@ -2878,10 +2952,10 @@ test("table-level editable alone leaves page names read-only", async () => {
   );
   expect(cell("note").getAttribute("tabindex")).toBe("0");
   expect(cell("name").getAttribute("tabindex")).toBeNull();
-  expect(cell("name").querySelector(".sb-table-edit")).toBeNull();
+  expect(cell("name").querySelector(".sb-data-edit")).toBeNull();
   key(cell("name"), "Enter");
   await env.flush();
-  expect(cell("name").querySelector(".sb-table-editor")).toBeNull();
+  expect(cell("name").querySelector(".sb-data-editor")).toBeNull();
 });
 
 test("a per-row editable function opts page names in too", async () => {
@@ -2964,11 +3038,11 @@ test("a failed rename takes back the row's key, so an editor opened after it reo
   const first = await table();
   await rename(first.cell("name"), "b");
   // The refused name isn't the key: an editor opened now is the row "a"'s
-  (first.cell("name").querySelector(".sb-table-edit") as HTMLElement).click();
+  (first.cell("name").querySelector(".sb-data-edit") as HTMLElement).click();
   await env.flush();
   const input = first
     .cell("name")
-    .querySelector(".sb-table-editor textarea, .sb-table-editor input") as
+    .querySelector(".sb-data-editor textarea, .sb-data-editor input") as
     | HTMLTextAreaElement
     | HTMLInputElement;
   input.value = "draft";
@@ -2976,7 +3050,7 @@ test("a failed rename takes back the row's key, so an editor opened after it reo
   const again = await table();
   const reopened = again
     .cell("name")
-    .querySelector(".sb-table-editor textarea, .sb-table-editor input") as
+    .querySelector(".sb-data-editor textarea, .sb-data-editor input") as
     | HTMLTextAreaElement
     | HTMLInputElement
     | null;
@@ -3010,7 +3084,7 @@ test("a renamed row keeps its view state when the re-query arrives", async () =>
 
     // Renamed out of the filter: it stays, dimmed
     const cell = nameCell(el, "apple");
-    (cell.querySelector(".sb-table-edit") as HTMLElement).click();
+    (cell.querySelector(".sb-data-edit") as HTMLElement).click();
     await env.flush();
     let input = cell.querySelector("textarea, input") as HTMLTextAreaElement;
     input.value = "kiwi";
@@ -3022,7 +3096,7 @@ test("a renamed row keeps its view state when the re-query arrives", async () =>
     expect(shownNames(el)).toEqual(["kiwi"]);
 
     // A second rename is being typed when the re-query arrives
-    (cell.querySelector(".sb-table-edit") as HTMLElement).click();
+    (cell.querySelector(".sb-data-edit") as HTMLElement).click();
     await env.flush();
     input = cell.querySelector("textarea, input") as HTMLTextAreaElement;
     input.value = "kiwis";
@@ -3035,7 +3109,7 @@ test("a renamed row keeps its view state when the re-query arrives", async () =>
     const row = nameCell(next, "kiwi").closest(".sb-table-row")!;
     expect(row.classList.contains("sb-table-row-stale")).toBe(true);
     const reopened = nameCell(next, "kiwi").querySelector(
-      ".sb-table-editor textarea, .sb-table-editor input",
+      ".sb-data-editor textarea, .sb-data-editor input",
     ) as HTMLTextAreaElement;
     expect(reopened).not.toBeNull();
     expect(reopened.value).toBe("kiwis");
@@ -3049,11 +3123,11 @@ test("page names aren't editable in read-only mode or with readOnly", async () =
   env.setMode("ro");
   const ro = await nameTable(editableName);
   expect(ro.cell("name").getAttribute("tabindex")).toBeNull();
-  expect(ro.cell("name").querySelector(".sb-table-edit")).toBeNull();
+  expect(ro.cell("name").querySelector(".sb-data-edit")).toBeNull();
   env.setMode("rw");
   const opt = await nameTable(editableName, ", readOnly = true");
   expect(opt.cell("name").getAttribute("tabindex")).toBeNull();
-  expect(opt.cell("name").querySelector(".sb-table-edit")).toBeNull();
+  expect(opt.cell("name").querySelector(".sb-data-edit")).toBeNull();
 });
 
 test("no cell is editable in read-only mode", async () => {
@@ -3068,12 +3142,12 @@ test("no cell is editable in read-only mode", async () => {
   key(cell("note"), "Enter");
   await env.flush();
   expect(cell("note").getAttribute("tabindex")).toBeNull();
-  expect(cell("note").querySelector(".sb-table-editor")).toBeNull();
+  expect(cell("note").querySelector(".sb-data-editor")).toBeNull();
   expect(cell("status").querySelector("select")).toBeNull();
   expect(
     (cell("done").querySelector("input") as HTMLInputElement).disabled,
   ).toBe(true);
-  expect(cell("owner").querySelector(".sb-table-edit")).toBeNull();
+  expect(cell("owner").querySelector(".sb-data-edit")).toBeNull();
   expect(env.updatesLog).toEqual([]);
 });
 
@@ -3191,31 +3265,31 @@ async function tableInArea(tableWidth: number, clientWidth: number) {
   return { ...t, area };
 }
 
-test("a table wider than its scroll area is marked sb-table-scrolls on pointerdown and focus", async () => {
+test("a table wider than its scroll area is marked sb-data-scrolls on pointerdown and focus", async () => {
   // editor.scss keeps such a table's area scrollable while a menu is open
   // (overflow: visible would drop its scroll position); others unclip as before
   const wide = await tableInArea(1200, 700);
-  expect(wide.el.classList.contains("sb-table-scrolls")).toBe(false);
+  expect(wide.el.classList.contains("sb-data-scrolls")).toBe(false);
   wide
     .cell("note")
     .dispatchEvent(new window.Event("pointerdown", { bubbles: true }));
   await env.flush();
-  expect(wide.el.classList.contains("sb-table-scrolls")).toBe(true);
+  expect(wide.el.classList.contains("sb-data-scrolls")).toBe(true);
 
   const fits = await tableInArea(700, 700);
   fits
     .cell("note")
     .dispatchEvent(new window.FocusEvent("focusin", { bubbles: true }));
   await env.flush();
-  expect(fits.el.classList.contains("sb-table-scrolls")).toBe(false);
+  expect(fits.el.classList.contains("sb-data-scrolls")).toBe(false);
 });
 
 test("opening an editor marks a scrolling table, and it is re-measured while open", async () => {
   const t = await tableInArea(1200, 700);
   t.cell("note").click();
   await env.flush();
-  expect(t.cell("note").querySelector(".sb-table-editor")).not.toBeNull();
-  expect(t.el.classList.contains("sb-table-scrolls")).toBe(true);
+  expect(t.cell("note").querySelector(".sb-data-editor")).not.toBeNull();
+  expect(t.el.classList.contains("sb-data-scrolls")).toBe(true);
   // The window grew while the editor is open: the next pointerdown unmarks
   // it (the table's own width doesn't count absolutely placed popups)
   fakeWidths(t.area, 700, 700);
@@ -3223,7 +3297,7 @@ test("opening an editor marks a scrolling table, and it is re-measured while ope
     new window.Event("pointerdown", { bubbles: true }),
   );
   await env.flush();
-  expect(t.el.classList.contains("sb-table-scrolls")).toBe(false);
+  expect(t.el.classList.contains("sb-data-scrolls")).toBe(false);
 });
 
 test("a live re-render with an editor open in a scrolling table marks the new table", async () => {
@@ -3236,21 +3310,21 @@ test("a live re-render with an editor open in a scrolling table marks the new ta
   field.value = "draft";
   field.dispatchEvent(new window.Event("input", { bubbles: true }));
   await env.flush();
-  expect(t.el.classList.contains("sb-table-scrolls")).toBe(true);
+  expect(t.el.classList.contains("sb-data-scrolls")).toBe(true);
 
   // The re-query builds a new table, detached, and reopens the editor in it
   const next = await render(tableCode);
   expect(next).not.toBe(t.el);
-  expect(next.classList.contains("sb-table-scrolls")).toBe(false);
+  expect(next.classList.contains("sb-data-scrolls")).toBe(false);
   t.el.replaceWith(next);
   await env.flush();
   await new Promise((r) => setTimeout(r, 30));
   await env.flush();
   const reopened = next.querySelector(
-    ".sb-table-editor textarea, .sb-table-editor input",
+    ".sb-data-editor textarea, .sb-data-editor input",
   ) as HTMLInputElement;
   expect(reopened?.value).toBe("draft");
-  expect(next.classList.contains("sb-table-scrolls")).toBe(true);
+  expect(next.classList.contains("sb-data-scrolls")).toBe(true);
 });
 
 // A plain scroll position for an element (happy-dom doesn't lay out, so it
@@ -3675,6 +3749,91 @@ test("without icons the row control falls back to text: ⋮⋮ while it drags, �
     expect(handleOf(el, "a").textContent).toBe("⋯");
   } finally {
     el.remove();
+  }
+});
+
+test("widgets.menu closes once when Escape and an outside click race", async () => {
+  const errors: string[] = [];
+  const onError = (e: ErrorEvent | PromiseRejectionEvent) => {
+    e.preventDefault();
+    const err = "reason" in e ? e.reason : e.error;
+    errors.push(String(err?.message ?? err));
+  };
+  window.addEventListener("error", onError);
+  window.addEventListener("unhandledrejection", onError);
+  const root = (await env.luaRaw(
+    `out = widgets.menu { items = { { label = "One", onSelect = function() end } } }`,
+  )) as HTMLElement;
+  document.body.appendChild(root);
+  try {
+    const trigger = root.querySelector(".sb-in-more") as HTMLElement;
+    trigger.click();
+    await env.flush();
+    expect(root.querySelector(".sb-in-menu")).not.toBeNull();
+    // Both close the menu before either has finished
+    document.dispatchEvent(
+      new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    document.body.dispatchEvent(
+      new window.MouseEvent("mousedown", { bubbles: true }),
+    );
+    await env.flush();
+    await env.flush();
+    expect(root.querySelector(".sb-in-menu")).toBeNull();
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(errors).toEqual([]);
+    // And it still opens again afterwards
+    trigger.click();
+    await env.flush();
+    expect(root.querySelector(".sb-in-menu")).not.toBeNull();
+  } finally {
+    root.remove();
+    window.removeEventListener("error", onError);
+    window.removeEventListener("unhandledrejection", onError);
+  }
+});
+
+test("widgets.menu left-aligns its list only when right-aligned would run off the left", async () => {
+  const proto = window.HTMLElement.prototype;
+  const original = proto.getBoundingClientRect;
+  // The list as laid out right-aligned under a trigger at `menuLeft`
+  let menuLeft = 0;
+  proto.getBoundingClientRect = function (this: Element) {
+    if (this.classList.contains("sb-in-menu")) {
+      return { left: menuLeft, right: menuLeft + 150, width: 150 } as DOMRect;
+    }
+    if (this.classList.contains("content")) {
+      return { left: 20, right: 355, width: 335 } as DOMRect;
+    }
+    return original.call(this);
+  };
+  const area = document.createElement("div");
+  area.className = "content";
+  document.body.appendChild(area);
+  const openAt = async (left: number) => {
+    menuLeft = left;
+    const root = (await env.luaRaw(
+      `out = widgets.menu { items = { { label = "One", onSelect = function() end } } }`,
+    )) as HTMLElement;
+    area.replaceChildren(root);
+    (root.querySelector(".sb-in-more") as HTMLElement).click();
+    await env.flush();
+    return root.querySelector(".sb-in-menu") as HTMLElement;
+  };
+  try {
+    expect((await openAt(-74)).classList.contains("sb-in-menu-start")).toBe(
+      true,
+    );
+    // Past the area's left edge, though still on screen
+    expect((await openAt(10)).classList.contains("sb-in-menu-start")).toBe(
+      true,
+    );
+    expect((await openAt(120)).classList.contains("sb-in-menu-start")).toBe(
+      false,
+    );
+  } finally {
+    proto.getBoundingClientRect = original;
+    area.remove();
   }
 });
 

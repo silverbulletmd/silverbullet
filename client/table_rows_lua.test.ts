@@ -21,7 +21,7 @@ async function withRows(opts: string, body: string) {
       { name = "b", ref = "b", n = 1 },
       { name = "c", ref = "c", n = 2, rank = 1000 },
     }
-    local columns = tableKit.data.columns(nil, items, {
+    local columns = dataKit.model.fields("widgets.table", nil, items, {
       { attribute = "name", filter = true }, { attribute = "n", sortable = true } })
     local view = { filters = {}, edited = {} }
     local rows = tableKit.data.rows({ items = items, columns = columns, view = view ${opts} })
@@ -93,13 +93,13 @@ test("visible() applies filters but keeps edited rows that stopped matching, unt
   const res = await withRows(
     "",
     `
-    rows.setFilter(tableKit.data.stateKey(columns[1]), { text = "a" })
+    rows.setFilter(dataKit.model.stateKey(columns[1]), { text = "a" })
     local filtered = names(rows.visible())
     rows.overlay.set(items[1], "name", "z")
     rows.markEdited(items[1])
     local _, stale = rows.shows(items[1])
     local kept = names(rows.visible())
-    rows.setFilter(tableKit.data.stateKey(columns[1]), { text = "a" })
+    rows.setFilter(dataKit.model.stateKey(columns[1]), { text = "a" })
     out = { filtered = filtered, kept = kept, stale = stale,
       after = #rows.visible(), filtering = rows.filtering() }
     rows.clearFilters()

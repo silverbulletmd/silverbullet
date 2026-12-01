@@ -49,7 +49,7 @@ test("resolveTag prefers the custom tag all rows share", async () => {
   });
   env.setSchema("issue", issueSchema);
   expect(
-    await env.lua(`out = tableKit.data.resolveTag({
+    await env.lua(`out = dataKit.model.resolveTag({
     { tag = "page", tags = { "issue" } }, { tag = "page", tags = { "issue", "x" } } })`),
   ).toBe("issue");
 });
@@ -61,7 +61,7 @@ test("resolveTag falls back to page for mixed results", async () => {
   });
   env.setSchema("issue", issueSchema);
   expect(
-    await env.lua(`out = tableKit.data.resolveTag({
+    await env.lua(`out = dataKit.model.resolveTag({
     { tag = "page", tags = { "issue" } }, { tag = "page", tags = {} } })`),
   ).toBe("page");
 });
@@ -70,25 +70,25 @@ test("resolveTag is nil when no shared tag has a schema", async () => {
   env.setSchema("page", null);
   expect(
     await env.lua(
-      `out = tableKit.data.resolveTag({ { tag = "page", tags = { "nope" } } }) == nil`,
+      `out = dataKit.model.resolveTag({ { tag = "page", tags = { "nope" } } }) == nil`,
     ),
   ).toBe(true);
 });
 
 test("resolveTag returns a given tag only when it has a schema", async () => {
   env.setSchema("issue", issueSchema);
-  expect(await env.lua(`out = tableKit.data.resolveTag({}, "issue")`)).toBe(
+  expect(await env.lua(`out = dataKit.model.resolveTag({}, "issue")`)).toBe(
     "issue",
   );
   expect(
-    await env.lua(`out = tableKit.data.resolveTag({}, "nope") == nil`),
+    await env.lua(`out = dataKit.model.resolveTag({}, "nope") == nil`),
   ).toBe(true);
 });
 
 test("default columns: name first for pages, then present schema properties in order", async () => {
   env.setSchema("issue", issueSchema);
   const cols = await env.lua(`
-    local cols = tableKit.data.columns("issue", {
+    local cols = dataKit.model.fields("widgets.table", "issue", {
       { tag = "page", name = "a", status = "open", due = "2026-01-01" } })
     local attrs, kinds = {}, {}
     for i, c in ipairs(cols) do attrs[i] = c.attribute; kinds[i] = c.kind end
@@ -101,7 +101,7 @@ test("default columns: name first for pages, then present schema properties in o
 test("a column schema overrides the property schema and allows extra attributes", async () => {
   env.setSchema("issue", issueSchema);
   const res = await env.lua(`
-    local cols, err = tableKit.data.columns("issue", {},
+    local cols, err = dataKit.model.fields("widgets.table", "issue", {},
       { { attribute = "estimate", schema = { type = "number" } } })
     out = { kind = cols[1].kind, err = err == nil }
   `);
@@ -112,7 +112,7 @@ test("an attribute no row has and the schema lacks is an error naming it", async
   env.setSchema("issue", issueSchema);
   expect(
     await env.lua(
-      `local c, err = tableKit.data.columns("issue", {}, { { attribute = "bogus" } }); out = err`,
+      `local c, err = dataKit.model.fields("widgets.table", "issue", {}, { { attribute = "bogus" } }); out = err`,
     ),
   ).toBe("widgets.table: the issue schema has no property bogus");
 });
@@ -120,7 +120,7 @@ test("an attribute no row has and the schema lacks is an error naming it", async
 test("an attribute the schema lacks but a row has is an inferred column", async () => {
   env.setSchema("issue", issueSchema);
   const res = await env.lua(`
-    local cols, err = tableKit.data.columns("issue", { { bogus = 4 } }, { { attribute = "bogus" } })
+    local cols, err = dataKit.model.fields("widgets.table", "issue", { { bogus = 4 } }, { { attribute = "bogus" } })
     out = { err = err == nil, kind = cols[1].kind, inferred = cols[1].inferred }
   `);
   expect(res).toEqual({ err: true, kind: "number", inferred: true });
@@ -129,7 +129,7 @@ test("an attribute the schema lacks but a row has is an inferred column", async 
 test("declared and column-schema properties are not inferred", async () => {
   env.setSchema("issue", issueSchema);
   const res = await env.lua(`
-    local cols = tableKit.data.columns("issue", { { x = 1 } },
+    local cols = dataKit.model.fields("widgets.table", "issue", { { x = 1 } },
       { { attribute = "status" }, { attribute = "x", schema = { type = "number" } } })
     out = { cols[1].inferred == true, cols[2].inferred == true }
   `);
@@ -143,7 +143,7 @@ test("without a tag the columns are the rows' keys in first-seen order, minus in
         ["$x"] = 1, text = "t", done = false, tags = { "a" } },
       { ref = "s", tag = "task", late = 5, text = "u" },
     }
-    local cols = tableKit.data.columns(nil, rows)
+    local cols = dataKit.model.fields("widgets.table", nil, rows)
     local attrs, kinds = {}, {}
     for i, c in ipairs(cols) do attrs[i] = c.attribute; kinds[i] = c.kind end
     out = { attrs = attrs, kinds = kinds }
@@ -154,7 +154,7 @@ test("without a tag the columns are the rows' keys in first-seen order, minus in
 
 test("without a tag, pages put name first as a link column", async () => {
   const res = await env.lua(`
-    local cols = tableKit.data.columns(nil, { { tag = "page", ref = "a", name = "a", author = "x" } })
+    local cols = dataKit.model.fields("widgets.table", nil, { { tag = "page", ref = "a", name = "a", author = "x" } })
     out = { cols[1].attribute, cols[1].inferred == true, cols[2].attribute, cols[2].inferred == true }
   `);
   expect(res).toEqual(["name", false, "author", true]);
@@ -177,10 +177,10 @@ test("book pages with no book schema show name and their own attributes only", a
       { tag = "page", tags = { "book" }, ref = "b", name = "b", author = "y", pages = 5,
         created = "c", lastModified = "m", size = 1, perm = "rw", contentType = "text/markdown" },
     }
-    local cols = tableKit.data.columns("page", rows)
+    local cols = dataKit.model.fields("widgets.table", "page", rows)
     local attrs = {}
     for i, c in ipairs(cols) do attrs[i] = c.attribute end
-    local explicit = tableKit.data.columns("page", rows,
+    local explicit = dataKit.model.fields("widgets.table", "page", rows,
       { { attribute = "lastModified" }, { attribute = "perm" } })
     out = { attrs = attrs, explicit = { explicit[1].attribute, explicit[2].attribute },
       declared = explicit[1].inferred == true, inferred = explicit[2].inferred == true }
@@ -200,7 +200,7 @@ test("a custom schema lists its properties, then the rows' other user attributes
   const res = await env.lua(`
     local rows = { { tag = "page", tags = { "issue" }, ref = "a", name = "a", extra = 1,
       due = "2026-01-01", status = "open", size = 3, itags = { "issue" } } }
-    local cols = tableKit.data.columns("issue", rows)
+    local cols = dataKit.model.fields("widgets.table", "issue", rows)
     local attrs, inferred = {}, {}
     for i, c in ipairs(cols) do attrs[i] = c.attribute; inferred[i] = c.inferred == true end
     out = { attrs = attrs, inferred = inferred }
@@ -216,7 +216,7 @@ test("a custom schema lists its properties, then the rows' other user attributes
 test("columns of objects or lists of non-strings sort and filter without throwing", async () => {
   const res = await env.lua(`
     local rows = { { id = "a", o = { k = 1 }, l = { 1, 2 } }, { id = "b", o = { k = 2 }, l = { 3 } } }
-    local cols = tableKit.data.columns(nil, rows, { { attribute = "o" }, { attribute = "l" } })
+    local cols = dataKit.model.fields("widgets.table", nil, rows, { { attribute = "o" }, { attribute = "l" } })
     local sorted = sortRows(rows, cols[2], "asc")
     local sortedO = sortRows(rows, cols[1], "desc")
     local hits = 0
@@ -240,7 +240,7 @@ test("inference: agreeing values give one kind, disagreeing ones text, empties a
     for _, a in ipairs({ "n", "d", "mix", "flag", "links", "l", "e" }) do
       specs[#specs + 1] = { attribute = a }
     end
-    local cols = tableKit.data.columns(nil, rows, specs)
+    local cols = dataKit.model.fields("widgets.table", nil, rows, specs)
     local kinds = {}
     for _, c in ipairs(cols) do kinds[c.attribute] = c.kind end
     out = kinds
@@ -260,7 +260,7 @@ test("an inferred number column sorts numerically and a date column filters by r
   const res = await env.lua(`
     local rows = { { id = "a", n = 10, d = "2026-01-01" }, { id = "b", n = 9, d = "2026-03-01" },
       { id = "c", n = 100, d = "2026-02-01" } }
-    local cols = tableKit.data.columns(nil, rows, { { attribute = "n" }, { attribute = "d" } })
+    local cols = dataKit.model.fields("widgets.table", nil, rows, { { attribute = "n" }, { attribute = "d" } })
     local ids = {}
     for i, r in ipairs(sortRows(rows, cols[1], "asc")) do ids[i] = r.id end
     local hits = {}
@@ -278,7 +278,7 @@ test("an inferred number column sorts numerically and a date column filters by r
 test("a render-only column has kind render and no schema", async () => {
   env.setSchema("issue", issueSchema);
   const res = await env.lua(`
-    local cols = tableKit.data.columns("issue", {},
+    local cols = dataKit.model.fields("widgets.table", "issue", {},
       { { label = "Key", render = function(obj) return obj.name end } })
     out = { kind = cols[1].kind, noSchema = cols[1].schema == nil, label = cols[1].label,
       width = cols[1].width }
@@ -294,7 +294,7 @@ test("a render-only column has kind render and no schema", async () => {
 test("labels default to the property title, then the attribute; widths follow the kind", async () => {
   env.setSchema("issue", issueSchema);
   const res = await env.lua(`
-    local cols = tableKit.data.columns("issue", {},
+    local cols = dataKit.model.fields("widgets.table", "issue", {},
       { { attribute = "status" }, { attribute = "due" },
         { attribute = "assignee", width = "10em" } })
     out = { labels = { cols[1].label, cols[2].label },
@@ -330,7 +330,7 @@ async function sortedSeq(
 ) {
   env.setSchema("t", sortSchema);
   return await env.lua(`
-    local cols = tableKit.data.columns("t", {}, { { attribute = "${attr}" } })
+    local cols = dataKit.model.fields("widgets.table", "t", {}, { { attribute = "${attr}" } })
     local sorted = sortRows(${rows}, cols[1], "${direction}")
     local ids = {}
     for i, r in ipairs(sorted) do ids[i] = r.${seq} end
@@ -413,7 +413,7 @@ test("sortRows does not mutate its input", async () => {
   env.setSchema("t", sortSchema);
   const res = await env.lua(`
     local rows = { { id = "a", n = 2 }, { id = "b", n = 1 } }
-    local cols = tableKit.data.columns("t", rows, { { attribute = "n" } })
+    local cols = dataKit.model.fields("widgets.table", "t", rows, { { attribute = "n" } })
     local sorted = sortRows(rows, cols[1], "asc")
     out = { first = sorted[1].id, input = rows[1].id }
   `);
@@ -423,18 +423,18 @@ test("sortRows does not mutate its input", async () => {
 test("a value column sorts, matches and infers its type from the computed values", async () => {
   const res = await env.lua(`
     local rows = { { id = "a", a = 3, b = 7 }, { id = "b", a = 10, b = 1 }, { id = "c", a = 2, b = 2 } }
-    local cols = tableKit.data.columns(nil, rows, {
+    local cols = dataKit.model.fields("widgets.table", nil, rows, {
       { label = "Sum", value = function(obj) return obj.a + obj.b end } })
     local ids = {}
     for i, r in ipairs(sortRows(rows, cols[1], "asc")) do ids[i] = r.id end
     local hits = {}
-    local filters = { [tableKit.data.stateKey(cols[1])] = { from = 10, to = 11 } }
+    local filters = { [dataKit.model.stateKey(cols[1])] = { from = 10, to = 11 } }
     for _, r in ipairs(rows) do
       if matches(r, cols, filters) then hits[#hits + 1] = r.id end
     end
     out = { ids = ids, hits = hits, kind = cols[1].kind, inferred = cols[1].inferred,
       attribute = cols[1].attribute, label = cols[1].label,
-      editable = tableKit.data.isEditable(cols[1], rows[1], { editable = true }) }
+      editable = dataKit.model.isEditable(cols[1], rows[1], { editable = true }) }
   `);
   expect(res).toEqual({
     ids: ["c", "a", "b"],
@@ -449,12 +449,12 @@ test("a value column sorts, matches and infers its type from the computed values
 test("a value column's type comes from schema or type when given, and valueOf reads attribute or value", async () => {
   const res = await env.lua(`
     local rows = { { n = 1 } }
-    local cols = tableKit.data.columns(nil, rows, {
+    local cols = dataKit.model.fields("widgets.table", nil, rows, {
       { label = "A", value = function(obj) return tostring(obj.n) end, type = "number" },
       { label = "B", value = function(obj) return obj.n end, schema = { type = "string" }, type = "number" },
       { attribute = "n" } })
     out = { a = cols[1].kind, aInferred = cols[1].inferred == nil, b = cols[2].kind,
-      v = { tableKit.data.valueOf(cols[1], rows[1]), tableKit.data.valueOf(cols[3], rows[1]) } }
+      v = { dataKit.model.valueOf(cols[1], rows[1]), dataKit.model.valueOf(cols[3], rows[1]) } }
   `);
   expect(res).toEqual({
     a: "number",
@@ -468,11 +468,11 @@ test("sortable and filter take booleans only, and need an attribute or value", a
   const res = await env.lua(`
     local rows = { { n = 1 } }
     local function err(spec)
-      local cols, e = tableKit.data.columns(nil, rows, { spec })
+      local cols, e = dataKit.model.fields("widgets.table", nil, rows, { spec })
       return cols == nil and e or "ok"
     end
     out = {
-      ok = tableKit.data.columns(nil, rows, {
+      ok = dataKit.model.fields("widgets.table", nil, rows, {
         { attribute = "n", sortable = true }, { attribute = "n", sortable = false },
         { label = "V", value = function() return 1 end, sortable = true, filter = true } })[3].sortable,
       str = err({ attribute = "n", sortable = "alt" }),
@@ -499,7 +499,7 @@ test("sortable and filter take booleans only, and need an attribute or value", a
 test("type shorthand maps to schemas, and an unknown type is an error", async () => {
   const res = await env.lua(`
     local rows = { { a = "x", b = "x", c = "x", d = "x", e = "x", f = "x" } }
-    local cols = tableKit.data.columns(nil, rows, {
+    local cols = dataKit.model.fields("widgets.table", nil, rows, {
       { attribute = "a", type = "number" }, { attribute = "b", type = "boolean" },
       { attribute = "c", type = "ref" }, { attribute = "d", type = "text" },
       { attribute = "e", type = "markdown" }, { attribute = "f", type = "url" } })
@@ -508,7 +508,7 @@ test("type shorthand maps to schemas, and an unknown type is an error", async ()
       kinds[i] = c.kind
       if c.inferred then declared = false end
     end
-    local bad, err = tableKit.data.columns(nil, rows, { { attribute = "a", type = "nope" } })
+    local bad, err = dataKit.model.fields("widgets.table", nil, rows, { { attribute = "a", type = "nope" } })
     out = { kinds = kinds, declared = declared, urlFormat = cols[6].schema.format,
       bad = bad == nil, err = err }
   `);
@@ -565,7 +565,7 @@ test("filter controls by kind", async () => {
 test("matches combines filters with AND", async () => {
   env.setSchema("t", sortSchema);
   const res = await env.lua(`
-    local cols = tableKit.data.columns("t", {},
+    local cols = dataKit.model.fields("widgets.table", "t", {},
       { { attribute = "status" }, { attribute = "title" } })
     local filters = { status = { values = { "open" } }, title = { text = "fix" } }
     local m = matches
@@ -584,7 +584,7 @@ test("an active range rejects rows without a value and is inclusive", async () =
     properties: { due: { type: "string", format: "date" } },
   });
   const res = await env.lua(`
-    local cols = tableKit.data.columns("t", {}, { { attribute = "due" } })
+    local cols = dataKit.model.fields("widgets.table", "t", {}, { { attribute = "due" } })
     local f = { due = { from = "2026-01-01", to = "2026-01-31" } }
     local m = matches
     out = {
@@ -607,7 +607,7 @@ test("a range filter doesn't match values of another type than its bounds", asyn
     },
   });
   const res = await env.lua(`
-    local cols = tableKit.data.columns("t", {}, { { attribute = "due" }, { attribute = "n" } })
+    local cols = dataKit.model.fields("widgets.table", "t", {}, { { attribute = "due" }, { attribute = "n" } })
     local m = matches
     local dates = { due = { from = "2026-01-01", to = "2026-01-31" } }
     local numbers = { n = { from = 1, to = 10 } }
@@ -632,7 +632,7 @@ test("people filter matches any listed identity case-insensitively", async () =>
     },
   });
   const res = await env.lua(`
-    local cols = tableKit.data.columns("t", {}, { { attribute = "assignee" } })
+    local cols = dataKit.model.fields("widgets.table", "t", {}, { { attribute = "assignee" } })
     local m = matches
     local row = { assignee = "@Sam @lee" }
     out = {
@@ -647,7 +647,7 @@ test("people filter matches any listed identity case-insensitively", async () =>
 test("boolean and list-contains filters", async () => {
   env.setSchema("t", sortSchema);
   const res = await env.lua(`
-    local cols = tableKit.data.columns("t", {},
+    local cols = dataKit.model.fields("widgets.table", "t", {},
       { { attribute = "done" }, { attribute = "labels" } })
     local m = matches
     out = {
@@ -663,7 +663,7 @@ test("boolean and list-contains filters", async () => {
 
 test("isEditable: readOnly schema, unknown kind, render column, page name, opts.readOnly and per-row functions", async () => {
   const res = await env.lua(`
-    local e = tableKit.data.isEditable
+    local e = dataKit.model.isEditable
     local col = { attribute = "title", kind = "string", schema = { type = "string" } }
     local function with(extra)
       local c = {}
@@ -715,7 +715,7 @@ test("isEditable gives the hint for an inferred column asked to edit, and only t
   const res = await env.lua(`
     local col = { attribute = "x", kind = "string", schema = { type = "string" }, inferred = true }
     local function hint(c, opts)
-      local ok, h = tableKit.data.isEditable(c, { x = 1 }, opts)
+      local ok, h = dataKit.model.isEditable(c, { x = 1 }, opts)
       return { ok = ok, hint = h or false }
     end
     local asked = {}

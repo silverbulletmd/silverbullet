@@ -39,7 +39,7 @@ Returns a block widget (`widget.htmlBlock(...)`). Options:
 | `empty` | message shown when there are no rows |
 | `readOnly` | `true` turns off editing and reordering whatever the columns say; with `reorder` the rows still show in rank order. Read-only mode has the same effect |
 | `actions` | per-row actions, opt-in: a list of `{ label, run(obj), icon?, when(obj)?, requireMode? }` (below). Each row gets a ⋯ menu at its start listing them; with `reorder` they replace the move items, and the ⋯ is still dragged to move the row |
-| `stateKey` | saves the table's view state (sort, filters, edited rows, an open editor and the sideways scroll position), scoped to the containing page and this key. Give it when two tables on one page would otherwise share one: same tag, same columns. Kept for the session, reset on reload |
+| `stateKey` | saves the table's view state (sort, filters, edited rows, an open editor and the sideways scroll position), scoped to the containing page and this key. Give it when two tables on one page would otherwise share one: same tag, same columns. The sort and filters are remembered on this device across reloads; the rest is kept for the session |
 
 ### Row actions
 
@@ -81,7 +81,7 @@ A value that doesn't satisfy a declared schema is shown as plain text and marked
 - **Filtering:** a filterable column's header gets a filter button: a checklist of values for enums, a checklist of the people in the rows for identities, yes / no / any for booleans, from–to for numbers and dates, and contains (ignoring case) for everything else. Filters combine with AND, and "Clear filters" resets them. A row that stops matching because you edited it stays visible, dimmed, until you change a filter.
 - **Reordering:** with `reorder`, rows show in rank order (rank ascending, unranked last) and each row starts with a ⋯: drag it to move the row, or click it for Move up, Move down, Move to top and Move to bottom (with `actions`, the menu lists those instead). Moves go by the visible rows: with a filter active, hidden rows keep their places. While a column is sorted the ⋯ only opens the menu, and its moves are disabled ("Turn off sorting to reorder") until the sort is turned off. Dragging pauses while a cell is being edited. In read-only mode there is nothing to move: without `actions` the ⋯ is gone.
 - **Row actions:** with `actions`, each row starts with a ⋯ menu (Shift+F10 or the ContextMenu key on a focused cell open it too). It lists the actions that apply to the row (`when`, `requireMode`). Picking one runs it; the row's actions are disabled while its action runs (a live update of the table may re-enable them early).
-- **View state:** saving or dragging makes the table re-render with fresh data. The sort, the filters, the dimmed rows, how far the table is scrolled sideways and an input you're typing in (with what you typed) carry over. They are kept for the session (the cursor passing through the expression or navigating away and back doesn't reset them) and reset on reload.
+- **View state:** saving or dragging makes the table re-render with fresh data. The sort, the filters, the dimmed rows, how far the table is scrolled sideways and an input you're typing in (with what you typed) carry over. They are kept for the session (the cursor passing through the expression or navigating away and back doesn't reset them). The sort and the filters are also remembered on this device after a reload; the rest resets.
 
 # Implementation
 ```space-lua
@@ -101,12 +101,6 @@ end
 function widgets.table(items, opts)
   opts = opts or {}
   items = items or {}
-  if not opts.readOnly and system.getMode() ~= "rw" then
-    local copy = {}
-    for k, v in pairs(opts) do copy[k] = v end
-    copy.readOnly = true
-    opts = copy
-  end
 
   if #items == 0 then
     if type(opts.empty) == "string" and opts.empty ~= "" then
@@ -122,37 +116,24 @@ function widgets.table(items, opts)
     return widget.htmlBlock(dom.div { class = "sb-table-error", dom.text(message) })
   end
 
-  if opts.tag and not index.tagSchema(opts.tag) then
-    return failure("widgets.table: the tag " .. opts.tag .. " has no schema")
-  end
-  local tag = tableKit.data.resolveTag(items, opts.tag)
-  local columns, errorText = tableKit.data.columns(tag, items, opts.columns)
+  local checked, optionsError = dataKit.model.options("widgets.table", opts)
+  if not checked then return failure(optionsError) end
+  opts = checked.opts
+  local ranked, rankAttribute, actions = checked.ranked, checked.rankAttribute, checked.actions
+  local tag = dataKit.model.resolveTag(items, opts.tag)
+  local columns, errorText = dataKit.model.fields("widgets.table", tag, items, opts.columns)
   if not columns then return failure(errorText) end
 
-  local reorderOpt = opts.reorder
-  if reorderOpt ~= nil and reorderOpt ~= false and reorderOpt ~= true then
-    local valid = type(reorderOpt) == "table" and next(reorderOpt) == "attribute"
-      and next(reorderOpt, "attribute") == nil
-      and type(reorderOpt.attribute) == "string" and reorderOpt.attribute ~= ""
-    if not valid then
-      return failure('widgets.table: reorder takes true or { attribute = "…" }')
-    end
-  end
-
-  local ranked = opts.reorder and true or false
   local reorder = ranked and not opts.readOnly
-  local rankAttribute = type(opts.reorder) == "table" and opts.reorder.attribute or "rank"
-  local actions, actionsError = tableKit.controls.validate(opts.actions)
-  if not actions then return failure(actionsError) end
   local hasActions = #actions > 0
   local leading = reorder or hasActions
   local tracks = {}
   if leading then tracks[1] = "auto" end
   for _, column in ipairs(columns) do tracks[#tracks + 1] = trackOf(column.width) end
   local root
-  local function markScrolling() tableKit.screen.markScrolling(root) end
+  local function markScrolling() dataKit.screen.markScrolling(root) end
   root = dom.div {
-    class = "sb-table",
+    class = "sb-table sb-data-widget",
     role = "table",
     style = { ["grid-template-columns"] = table.concat(tracks, " ") },
     onpointerdown = markScrolling,
@@ -180,9 +161,10 @@ function widgets.table(items, opts)
   noMatch.setAttribute("hidden", "")
 
   local function filterControl(column)
-    local key = tableKit.data.stateKey(column)
+    local key = dataKit.model.stateKey(column)
     local control, close = tableKit.cells.filterControl(column, items, rows.filter(key), function(filter)
       rows.setFilter(key, filter)
+      dataKit.screen.keep(view)
       applyFilter()
     end)
     controlEls[column], closers[column] = control, close
@@ -294,6 +276,7 @@ function widgets.table(items, opts)
           ["aria-label"] = "Sort by " .. label,
           onclick = function()
             rows.cycle(column)
+            dataKit.screen.keep(view)
             applySort()
           end,
           dom.text(label),
@@ -344,7 +327,7 @@ function widgets.table(items, opts)
       end
     end
     for _, column in ipairs(columns) do
-      local cell, reopened = tableKit.cells.cell(state, opts, column, item)
+      local cell, reopened = dataKit.fields.cell(state, opts, column, item, { role = "cell" })
       if reopened then editorKept = true end
       cells[#cells + 1] = cell
     end

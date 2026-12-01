@@ -39,7 +39,11 @@ export type TableEnv = {
   onInvoke(fn: (name: string, ...args: any[]) => unknown): void;
   /** The pages `space.pageExists` knows of */
   setPages(names: string[]): void;
-  /** Clears the table views registry, schemas, rejected values, the mode and its read count, the pages, the failure counter, all logs, the `system` and `space` mocks (a test may have replaced a function on them) and the Lua global `out` */
+  /** What `clientStore` holds on this "device", by key, as JS */
+  stored: Map<string, unknown>;
+  /** Forgets the session's views, as a reload does; the client store stays */
+  reload(): void;
+  /** Clears the table views registry, the client store, schemas, rejected values, the mode and its read count, the pages, the failure counter, all logs, the `system` and `space` mocks (a test may have replaced a function on them) and the Lua global `out` */
   reset(): void;
   /** Waits for asynchronous Lua DOM event handlers */
   flush(): Promise<void>;
@@ -102,6 +106,7 @@ export async function setupTableEnv(): Promise<TableEnv> {
   const defaultInvoke = () => true;
   let invoke: (name: string, ...args: any[]) => unknown = defaultInvoke;
   let pages = new Set<string>();
+  const stored = new Map<string, unknown>();
 
   const toJs = (v: unknown) => luaValueToJS(v, LuaStackFrame.lostFrame);
 
@@ -213,6 +218,18 @@ export async function setupTableEnv(): Promise<TableEnv> {
   };
   installSystem();
   env.set(
+    "clientStore",
+    jsToLuaValue({
+      get: (key: string) => jsToLuaValue(stored.get(key) ?? null),
+      set: (key: string, value: unknown) => {
+        stored.set(key, toJs(value));
+      },
+      delete: (key: string) => {
+        stored.delete(key);
+      },
+    }),
+  );
+  env.set(
     "editor",
     jsToLuaValue({
       flashNotification: (msg: string, kind?: string) => {
@@ -227,14 +244,30 @@ export async function setupTableEnv(): Promise<TableEnv> {
   await run("widgets = widgets or {}");
   for (const code of await folderLibrary("Std/Widgets/Inputs")) await run(code);
   await run(await libraryCode("Std/Widgets/Object Form"));
+  for (const code of await folderLibrary("Std/Widgets/DataKit"))
+    await run(code);
   for (const code of await folderLibrary("Std/Widgets/Table")) await run(code);
   if (await pageExists("Std/Widgets/Table")) {
     await run(await libraryCode("Std/Widgets/Table"));
   }
+  for (const code of await folderLibrary("Std/Widgets/Board")) await run(code);
+  if (await pageExists("Std/Widgets/Board")) {
+    await run(await libraryCode("Std/Widgets/Board"));
+  }
+
+  // The views registry lives for the session, as a reload would drop it
+  const dropViews = () => {
+    const screen = (env.get("dataKit") as LuaTable | undefined)?.rawGet(
+      "screen",
+    );
+    if (screen instanceof LuaTable) screen.rawSet("views", new LuaTable());
+  };
 
   return {
     lua,
     luaRaw,
+    stored,
+    reload: dropViews,
     updatesLog,
     flashes,
     setSchema: (tag, schema) => {
@@ -271,11 +304,8 @@ export async function setupTableEnv(): Promise<TableEnv> {
       updatesLog.length = 0;
       flashes.length = 0;
       env.set("out", null);
-      // The views registry lives for the session; each test starts without it
-      const screen = (env.get("tableKit") as LuaTable | undefined)?.rawGet(
-        "screen",
-      );
-      if (screen instanceof LuaTable) screen.rawSet("views", new LuaTable());
+      stored.clear();
+      dropViews();
     },
     flush: () => new Promise((r) => setTimeout(r, 0)),
   };

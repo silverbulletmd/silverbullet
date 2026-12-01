@@ -1114,19 +1114,20 @@ $comment-border: 1px;
       overflow-y: auto;
     }
 
-    // An open ⋯ menu (or a table's cell editor) drops below its row; don't
-    // clip it at the widget's edge
-    .content:has(.sb-in-menu-open, .sb-table .sb-table-editor) {
+    // An open ⋯ menu (or a table's/board's cell editor) drops below its
+    // row/card; don't clip it at the widget's edge
+    .content:has(.sb-in-menu-open, .sb-data-widget .sb-data-editor) {
       overflow: visible;
     }
 
-    // A table that scrolls sideways (widgets.table marks it) would lose its
-    // scroll position if unclipped. Instead its area stays a scroll area that
-    // reaches 20em further down, over what follows, while a menu or cell
-    // editor is open (the table caps its menus to fit); clicks on that extra
-    // room go through to the page underneath. Its scrollbar, which would
-    // float down there and can't be used meanwhile, is hidden
-    .content:has(.sb-table-scrolls :is(.sb-in-menu-open, .sb-table-editor)) {
+    // A table or board that scrolls sideways (widgets.table / widgets.board
+    // marks it) would lose its scroll position if unclipped. Instead its area
+    // stays a scroll area that reaches 20em further down, over what follows,
+    // while a menu or cell editor is open (the widget caps its menus to fit);
+    // clicks on that extra room go through to the page underneath. Its
+    // scrollbar, which would float down there and can't be used meanwhile, is
+    // hidden
+    .content:has(.sb-data-scrolls :is(.sb-in-menu-open, .sb-data-editor)) {
       overflow: auto;
       padding-bottom: 20em;
       margin-bottom: -20em;
@@ -1223,6 +1224,13 @@ $comment-border: 1px;
       content: "";
       position: absolute;
       inset: -10px -8px;
+    }
+
+    // Always shown, the ⋯ covers the widget's top-right corner, where a
+    // board or table keeps controls (a lane's +, a header's filter), and its
+    // content scrolls sideways under it. They start below its touch target
+    .content:has(> .sb-data-widget) {
+      padding-top: 36px;
     }
   }
 

@@ -125,10 +125,12 @@ function widgets.menu(opts)
 
   local function close(refocus)
     if not list then return end
-    for _, stop in ipairs(stops) do stop() end
-    stops = {}
-    list.remove()
-    list, entries, index = nil, {}, 0
+    -- Claim the menu before anything that can yield: Escape and an outside
+    -- click may both close it, and the second must find it already closed
+    local closing, stopping = list, stops
+    list, stops, entries, index = nil, {}, {}, 0
+    for _, stop in ipairs(stopping) do stop() end
+    closing.remove()
     root.classList.remove("sb-in-menu-open")
     button.setAttribute("aria-expanded", "false")
     if refocus then button.focus() end
@@ -184,6 +186,13 @@ function widgets.menu(opts)
     end
     list = dom.div { class = "sb-in-dropdown sb-in-menu", role = "menu", nodes }
     root.appendChild(list)
+    -- It hangs right-aligned under its trigger; when that runs it off the
+    -- left of the screen (or of the scrolling area it is in), left-aligned
+    local area = root.closest(".content")
+    local minLeft = area and math.max(0, area.getBoundingClientRect().left) or 0
+    if list.getBoundingClientRect().left < minLeft then
+      list.classList.add("sb-in-menu-start")
+    end
     root.classList.add("sb-in-menu-open")
     button.setAttribute("aria-expanded", "true")
     index = preselect and cycleIndex(0, #entries, 1) or 0
