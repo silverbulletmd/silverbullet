@@ -47,15 +47,20 @@ export function cacheStorageToolingCache(
 }
 
 /**
- * Where boot keeps its copy of the tooling payload. None with client
- * encryption (the payload is plain page text) or in a "Shared computer"
- * session (nothing may stay on the device).
+ * Where boot keeps its copy of the tooling payload. None when this device
+ * uses client encryption (the payload is plain page text) or in a "Shared
+ * computer" session (nothing may stay on the device).
+ *
+ * The server's `enableClientEncryption` only says encryption is available;
+ * `encryptionOptedIn` is whether this device turned it on.
  */
 export function bootToolingCache(
   config: { enableClientEncryption?: boolean; ephemeralStorage?: boolean },
   baseURI: string,
+  encryptionOptedIn: boolean,
 ): ToolingCache | undefined {
-  return config.enableClientEncryption || config.ephemeralStorage
+  return (config.enableClientEncryption && encryptionOptedIn) ||
+    config.ephemeralStorage
     ? undefined
     : cacheStorageToolingCache(baseURI);
 }
