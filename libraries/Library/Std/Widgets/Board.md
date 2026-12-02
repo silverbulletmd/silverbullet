@@ -45,16 +45,18 @@ Returns a block widget (`widget.htmlBlock(...)`). Options:
 | `fields` | optional list of field specs shown in the card's 2-column key-value grid (`{ attribute?, value?, label?, render?, editable?, schema?, type? }`). Defaults to schema properties (or item attributes without a schema) present in `items`, excluding `groupBy`, `name`, `displayName`, `reorder.attribute`, and internal/page metadata |
 | `editable` | `true` makes every card field in `fields` editable that the schema allows; a field's own `editable` takes precedence. Cross-column drag is enabled whenever `groupBy` is editable in the schema (and not `readOnly`), regardless of `opts.editable` |
 | `reorder` | `{ attribute = "rank" }` or `true` (same as `{ attribute = "rank" }`) enables positional ordering within and across columns backed by that numeric attribute |
-| `actions` | per-card actions in the card's `⋯` menu: list of `{ label, run(obj), icon?, when(obj)?, requireMode? }`, matching `widgets.table` |
-| `onAdd` | optional `function(columnValue)` called when clicking `+` in a column header or `+ Add` at the bottom of a column. Hidden in read-only mode, when `opts.readOnly` is set, and on fallback lanes (`No <label>` / `Other`) |
+| `actions` | per-card actions in the card's `⋯` menu: list of `{ label, run(obj), icon?, when(obj)?, requireMode?, destructive? }`, matching `widgets.table`. Destructive actions are listed after the move items, at the bottom |
+| `onAdd` | optional `function(columnValue)` called when clicking `+` in a column header or `+ Add` at the bottom of a column. Hidden in read-only mode, when `opts.readOnly` is set, and on fallback lanes (`No <label>` / `Other`). When it creates the item and returns its `ref`, the new card opens its title editor as soon as it shows up, provided `title` is an editable attribute |
 | `empty` | message shown when `#items == 0` (unless `onAdd` is set and columns can be resolved from `opts.columns` or `opts.tag`'s schema enum, in which case empty lanes render so the first card can be added) |
 | `readOnly` | `true` disables cross-column drag, within-column reorder, inline editing, `onAdd`, and `requireMode = "rw"` actions (identical to read-only mode). Cards still display in rank order when `reorder` is set |
 | `stateKey` | saves the board's view state (collapsed columns, horizontal scroll position, and any open inline editor draft), scoped to the containing page and this key. Give it when two boards on one page would otherwise share one. Collapsed columns are remembered on this device across reloads; the rest is kept for the session |
+| `laneLimit` | how many cards a column shows before a "Show N more" button (default `50`); `false` shows them all. Each click shows that many more, kept for the session |
 
 ## Behavior
 
 - **Columns and fallback lanes:** when `columns` is omitted and `groupBy` is a schema enum, all enum columns render in schema order (including empty ones); items with empty/nil values go into a dynamic `No <label>` lane (shown only when non-empty) and unknown values go into a dynamic `Other` lane (dropping into `Other` is disallowed, and dropping into `No <label>` is disallowed when `groupBy` is `required`). When `columns` is provided, items outside those columns are excluded.
-- **Collapsing:** each column header has a collapse toggle that shrinks the lane into a vertical rail showing its indicator, count, and label. Clicking or pressing Enter/Space expands it, and dropping a card onto a collapsed rail prepends it to the top of that lane. Which lanes are collapsed is remembered on this device, also after a reload.
+- **Collapsing:** each column header has a collapse toggle that shrinks the lane into a vertical rail showing its indicator, count, and label. Clicking or pressing Enter/Space expands it, and dropping a card onto a collapsed rail prepends it to the top of that lane. Which lanes are collapsed is remembered on this device, also after a reload. A collapsed lane's cards aren't built until it is expanded, so a long `done` lane costs nothing while collapsed.
+- **Long columns:** a column shows its first `laneLimit` cards and a "Show N more" button; the count in its header is always the full count. A card moved or edited here, or with an editor open, stays visible wherever it now sorts. A card dropped below the last one shown goes to the end of the column and shows just above "Show N more".
 - **Cards and inline editing:** cards render an optional subtitle + `⋮⋮`/`⋯` handle, clickable title, and a 2-column field grid. Read-only empty fields are omitted; editable empty fields keep a quiet `—` placeholder so missing values can be populated inline. While an inline editor is open, dragging pauses.
 - **Drag-and-drop and keyboard moves:** cards can be dragged from anywhere on the card chrome (excluding interactive controls like links, buttons, selects, and open editors) or from the `⋮⋮` handle. Cross-column ranked drops update both `groupBy` and the rank attribute in a single `object.update` call (and roll back optimistically on failure). The `⋯` menu (also opened with `Shift+F10` or `ContextMenu`) provides `actions`, `Move to <label>`, and rank moves (`Move up`, `Move down`, `Move to top`, `Move to bottom`).
 
@@ -62,6 +64,10 @@ Returns a block widget (`widget.htmlBlock(...)`). Options:
 ```space-lua
 -- priority: 20
 widgets = widgets or {}
+
+-- Cards built per lane before "Show more": the cost of a render grows with
+-- every card
+local DEFAULT_LANE_LIMIT = 50
 
 local function makeIndicator(col)
   local toneClass = type(col.tone) == "string" and col.tone:match("^[A-Za-z0-9_%-]+$")
@@ -89,7 +95,7 @@ end
 
 --- Renders a schema-aware Kanban board of objects grouped by an attribute.
 --- @param items table the items, usually a query result
---- @param opts? table `{ tag?, groupBy?, columns?, title?, subtitle?, fields?, editable?, reorder?, actions?, onAdd?, empty?, readOnly?, stateKey? }`
+--- @param opts? table `{ tag?, groupBy?, columns?, title?, subtitle?, fields?, editable?, reorder?, actions?, onAdd?, empty?, readOnly?, stateKey?, laneLimit? }`
 --- @return table a block widget
 --- @see API/widgets
 function widgets.board(items, opts)
@@ -108,6 +114,9 @@ function widgets.board(items, opts)
   if opts.onAdd ~= nil and type(opts.onAdd) ~= "function" then
     return failure("widgets.board: onAdd must be a function")
   end
+  local laneLimit, limitError = dataKit.model.limitOption("widgets.board", "laneLimit",
+    opts.laneLimit, DEFAULT_LANE_LIMIT)
+  if not laneLimit then return failure(limitError) end
 
   local tag, groupSpec, baseColumns
 
@@ -202,6 +211,9 @@ function widgets.board(items, opts)
     rankAttribute = rankAttribute,
     readOnly = opts.readOnly == true,
   }
+  local pager = dataKit.screen.pager(view, laneLimit, lanes.overlay.key)
+  -- A card added with `+` opens its title editor on the first render that has it
+  dataKit.screen.takeAdded(view, items, lanes.overlay.key)
   local state = {
     overlay = lanes.overlay,
     view = view,
@@ -216,18 +228,17 @@ function widgets.board(items, opts)
   local colDroppable = {}
   local drag
   local sync
+  local cardFor
 
   local function runOnAdd(colVal)
-    local ok, err = pcall(opts.onAdd, colVal)
-    if not ok then
-      editor.flashNotification("Failed to add item: " .. tostring(err), "error")
-    end
+    dataKit.screen.runAdd(view, opts.onAdd, colVal, titleSpec.attribute)
   end
 
   -- Moves `item` into lane `col` at `position` (see the lanes model's
   -- moveToLane). From the ⋯ menu (`fromMenu`), focus returns to the card's
   -- handle afterwards, also when the move re-renders the board
   local function move(item, col, position, fromMenu)
+    pager.pin(item)
     if fromMenu then view.refocus = lanes.overlay.key(item) end
     local ok, err = lanes.moveToLane(item, col, position, function()
       cardHandles[item].refresh()
@@ -350,6 +361,15 @@ function widgets.board(items, opts)
       dom.span { class = "sb-board-vert-label", dom.text(col.label) },
     }
 
+    local moreBtn = dom.button {
+      class = "sb-board-more",
+      type = "button",
+      onclick = function()
+        pager.more(col.key)
+        sync()
+      end,
+    }
+
     drag.attachLane(col, laneEl, bodyEl, railEl)
     local entry = {
       col = col,
@@ -358,6 +378,7 @@ function widgets.board(items, opts)
       railEl = railEl,
       headCountEl = headCountEl,
       railCountEl = railCountEl,
+      moreBtn = moreBtn,
     }
     laneEntries[col.key] = entry
     return entry
@@ -382,14 +403,20 @@ function widgets.board(items, opts)
       if entry.railCountEl.textContent ~= countText then
         entry.railCountEl.textContent = countText
       end
-      local cardNodes = {}
-      for _, item in ipairs(colCards) do
-        nextCardLane[item] = col.key
-        local ch = cardHandles[item]
-        if ch then cardNodes[#cardNodes + 1] = ch.el end
+      for _, item in ipairs(colCards) do nextCardLane[item] = col.key end
+      -- A collapsed lane builds no cards until it is expanded
+      local collapsed = lanes.isCollapsed(col)
+      if not collapsed then
+        local shown, hidden = pager.window(colCards, col.key)
+        local cardNodes = {}
+        for _, item in ipairs(shown) do cardNodes[#cardNodes + 1] = cardFor(item).el end
+        if hidden > 0 then
+          entry.moreBtn.textContent = pager.moreLabel(hidden)
+          cardNodes[#cardNodes + 1] = entry.moreBtn
+        end
+        dataKit.screen.reconcile(entry.bodyEl, cardNodes)
       end
-      dataKit.screen.reconcile(entry.bodyEl, cardNodes)
-      rootChildren[#rootChildren + 1] = lanes.isCollapsed(col) and entry.railEl or entry.laneEl
+      rootChildren[#rootChildren + 1] = collapsed and entry.railEl or entry.laneEl
     end
     local nextCanMove = {}
     for item, key in pairs(nextCardLane) do
@@ -410,6 +437,7 @@ function widgets.board(items, opts)
   end
 
   state.onSaved = function(item)
+    pager.pin(item)
     if cardHandles[item] then cardHandles[item].refresh() end
     sync()
   end
@@ -434,8 +462,10 @@ function widgets.board(items, opts)
   }
 
   local editorKept = false
-  for _, item in ipairs(items) do
-    local ch = boardKit.cards.card(cardCtx, item)
+  cardFor = function(item)
+    local ch = cardHandles[item]
+    if ch then return ch end
+    ch = boardKit.cards.card(cardCtx, item)
     cardHandles[item] = ch
     if ch.editorReopened then editorKept = true end
     if view.refocus ~= nil and view.refocus == lanes.overlay.key(item) and ch.handle then
@@ -443,10 +473,11 @@ function widgets.board(items, opts)
       ch.focusWhenShown()
     end
     drag.attachCard(item, ch.el, ch.handle, ch.setDraggable)
+    return ch
   end
-  if not editorKept then view.editor = nil end
 
   sync()
+  if not editorKept then view.editor = nil end
   return widget.htmlBlock(root)
 end
 ```

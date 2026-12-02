@@ -542,6 +542,45 @@ span.sb-in-more { display: inline-block; line-height: normal; user-select: none;
 
   &:focus-visible { outline: 2px solid var(--ui-accent-color, currentColor); outline-offset: 2px; }
 }
+.sb-table-add {
+  grid-column: 1 / -1;
+  padding: 2px 0;
+}
+.sb-table-add-button {
+  all: unset;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border-radius: var(--ui-radius-sm);
+  font-family: var(--ui-font);
+  font-size: 0.85em;
+  color: var(--subtle-color);
+  cursor: pointer;
+
+  svg { display: block; width: 14px; height: 14px; flex: none; }
+  &:hover { color: var(--root-color); background-color: var(--ui-surface-hover-background-color); }
+  &:focus-visible { outline: 2px solid var(--ui-accent-color, currentColor); outline-offset: 1px; }
+}
+.sb-table-more {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 4px 2px;
+  font-size: 0.9em;
+  color: var(--subtle-color);
+}
+.sb-table-more-button {
+  all: unset;
+  cursor: pointer;
+  color: var(--ui-accent-color, currentColor);
+  text-decoration: underline;
+  border-radius: var(--ui-radius-sm);
+
+  &[hidden] { display: none; }
+  &:focus-visible { outline: 2px solid var(--ui-accent-color, currentColor); outline-offset: 2px; }
+}
 .sb-table-no-match {
   grid-column: 1 / -1;
   display: flex;
@@ -556,6 +595,16 @@ span.sb-in-more { display: inline-block; line-height: normal; user-select: none;
   overflow-wrap: anywhere;
 
   min-height: 1.4em;
+
+  // A dropdown's value lines up with the text of the cells around it: its
+  // button's padding and border (2px 6px, 1px) sit in the gap before the
+  // column, which is wider (10px on a card, 12px in a table)
+  .sb-in-select-trigger {
+    margin-left: -7px;
+    width: calc(100% + 7px);
+  }
+  // Its empty value looks like the other cells' empty placeholder
+  .sb-in-select-empty { opacity: 0.55; }
 
   // A text baseline for an empty cell (its value shows as an empty span,
   // followed by the editor while one is open): rows align cells on their
@@ -803,4 +852,17 @@ span.sb-in-more { display: inline-block; line-height: normal; user-select: none;
   .sb-in-date.sb-in-invalid {
     border-color: var(--danger-color);
   }
+}
+
+// Read by screen readers, not shown (widgets.nameControls)
+.sb-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }

@@ -1260,13 +1260,13 @@ test("a drop with filters active plans against the full list", async () => {
     const input = popover.querySelector("input[type=text]") as HTMLInputElement;
     input.value = "x";
     await fire(input, "input");
-    expect(rowNamed(el, "b").hasAttribute("hidden")).toBe(true);
+    // b, hidden by the filter, isn't in the DOM
+    expect(rowNamed(el, "b")).toBeUndefined();
     await dragOnto(el, "c", "a", true);
     // Only c is written, and it lands below a's rank: b is untouched
     expect(env.updatesLog.map((u) => u.target.name)).toEqual(["c"]);
     expect(env.updatesLog[0].patch.rank).toBeLessThan(1000);
-    expect(bodyOrder(el)).toEqual(["c", "a", "b"]);
-    expect(rowNamed(el, "b").hasAttribute("hidden")).toBe(true);
+    expect(bodyOrder(el)).toEqual(["c", "a"]);
   } finally {
     el.remove();
   }
@@ -1479,7 +1479,8 @@ test("a live re-render keeps the sort, filters, dimmed rows and an open editor's
       null,
       null,
     ]);
-    expect(bodyOrder(next)).toEqual(["r1", "r3", "r2"]);
+    // A row the restored filter hides is never built
+    expect(bodyOrder(next)).toEqual(["r1", "r3"]);
     expect(filterButton(next, "note").getAttribute("aria-pressed")).toBe(
       "true",
     );
@@ -1509,9 +1510,8 @@ test("a live re-render keeps the sort, filters, dimmed rows and an open editor's
     field.value = "alph";
     await fire(field, "input");
     expect(visibleRows(next)).toEqual(["r3"]);
-    expect(
-      rowNamedIn(next, "r1").classList.contains("sb-table-row-stale"),
-    ).toBe(false);
+    // A row the filters hide leaves the DOM
+    expect(rowNamedIn(next, "r1")).toBeUndefined();
   } finally {
     el.remove();
     next?.remove();
@@ -1778,7 +1778,8 @@ test("a column of objects renders text, sorts and filters without throwing", asy
   input.value = "1";
   await fire(input, "input");
   expect(el.classList.contains("sb-table-error")).toBe(false);
-  expect(el.querySelectorAll(".sb-data-cell[data-attribute=o]").length).toBe(2);
+  // r2 is filtered out
+  expect(el.querySelectorAll(".sb-data-cell[data-attribute=o]").length).toBe(1);
 });
 
 test("book pages without a schema show name and their own attributes", async () => {
@@ -1812,7 +1813,8 @@ test("a render after the previous root was detached restores the sort and filter
     document.body.appendChild(next);
 
     expect(ariaSorts(next)[1]).toBe("ascending");
-    expect(bodyOrder(next)).toEqual(["r1", "r3", "r2"]);
+    // A row the restored filter hides is never built
+    expect(bodyOrder(next)).toEqual(["r1", "r3"]);
     expect(filterButton(next, "note").getAttribute("aria-pressed")).toBe(
       "true",
     );
@@ -3539,7 +3541,8 @@ test("with a filter active, moves go by the visible rows", async () => {
     const input = popover.querySelector("input[type=text]") as HTMLInputElement;
     input.value = "x";
     await fire(input, "input");
-    expect(rowNamed(el, "b").hasAttribute("hidden")).toBe(true);
+    // b, hidden by the filter, isn't in the DOM
+    expect(rowNamed(el, "b")).toBeUndefined();
     // c is the last visible row; a the first
     expect(await moveStates(el, "c")).toEqual([
       "Move up: ",
@@ -3550,8 +3553,7 @@ test("with a filter active, moves go by the visible rows", async () => {
     await pickMove(el, "c", "Move up");
     expect(env.updatesLog.map((u) => u.target.name)).toEqual(["c"]);
     expect(env.updatesLog[0].patch.rank).toBeLessThan(1000);
-    expect(bodyOrder(el)).toEqual(["c", "a", "b"]);
-    expect(rowNamed(el, "b").hasAttribute("hidden")).toBe(true);
+    expect(bodyOrder(el)).toEqual(["c", "a"]);
   } finally {
     el.remove();
   }
@@ -3853,4 +3855,215 @@ test("widgets.menu takes an icon for its trigger, falling back to ⋯", async ()
   } finally {
     await env.lua(`widget.icon = realIcon`);
   }
+});
+
+const moreRow = (el: HTMLElement) =>
+  el.querySelector(".sb-table-more") as HTMLElement | null;
+const moreButtons = (el: HTMLElement) =>
+  Array.from(
+    el.querySelectorAll(".sb-table-more-button:not([hidden])"),
+  ) as HTMLElement[];
+const fiveRanked = () =>
+  rankedRows(["a", 1000], ["b", 2000], ["c", 3000], ["d", 4000], ["e", 5000]);
+
+test("past its limit a table builds no more rows and offers to show more", async () => {
+  const el = await reorderTable(fiveRanked(), "reorder = true, limit = 2");
+  try {
+    expect(bodyRows(el).length).toBe(2);
+    expect(bodyOrder(el)).toEqual(["a", "b"]);
+    expect(moreRow(el)?.textContent).toContain("Showing 2 of 5");
+    expect(moreButtons(el).map((b) => b.textContent)).toEqual([
+      "Show 2 more",
+      "Show all",
+    ]);
+
+    moreButtons(el)[0].click();
+    await env.flush();
+    expect(bodyOrder(el)).toEqual(["a", "b", "c", "d"]);
+    expect(moreButtons(el).map((b) => b.textContent)).toEqual(["Show 1 more"]);
+
+    moreButtons(el)[0].click();
+    await env.flush();
+    expect(bodyOrder(el)).toEqual(["a", "b", "c", "d", "e"]);
+    expect(moreRow(el)).toBeNull();
+  } finally {
+    el.remove();
+  }
+});
+
+test("a row moved past the limit stays shown, and limit is checked", async () => {
+  const el = await reorderTable(fiveRanked(), "reorder = true, limit = 2");
+  try {
+    await pickMove(el, "a", "Move to bottom");
+    expect(env.updatesLog.map((u) => u.target.name)).toEqual(["a"]);
+    expect(bodyOrder(el)).toEqual(["b", "c", "a"]);
+    expect(moreRow(el)?.textContent).toContain("Showing 3 of 5");
+  } finally {
+    el.remove();
+  }
+  const bad = await reorderTable(fiveRanked(), "limit = 0");
+  expect(bad.textContent).toBe(
+    "widgets.table: limit takes a positive whole number or false",
+  );
+});
+
+test("a row with an open editor stays shown when a re-render sorts it past the limit", async () => {
+  const el = await reorderTable(fiveRanked(), "reorder = true, limit = 2");
+  let next: HTMLElement | undefined;
+  try {
+    const cell = rowNamed(el, "b").querySelector(
+      "[data-attribute=note]",
+    ) as HTMLElement;
+    cell.click();
+    await env.flush();
+    const editor = cell.querySelector("textarea") as HTMLTextAreaElement;
+    editor.value = "draft";
+    await fire(editor, "input");
+
+    // Someone else ranks b last
+    next = await reorderTable(
+      rankedRows(
+        ["a", 1000],
+        ["b", 9000],
+        ["c", 3000],
+        ["d", 4000],
+        ["e", 5000],
+      ),
+      "reorder = true, limit = 2",
+    );
+    el.replaceWith(next);
+    await env.flush();
+    expect(bodyOrder(next)).toEqual(["a", "c", "b"]);
+    const reopened = rowNamed(next, "b").querySelector(
+      "[data-attribute=note] textarea",
+    ) as HTMLTextAreaElement;
+    expect(reopened.value).toBe("draft");
+  } finally {
+    el.remove();
+    next?.remove();
+  }
+});
+
+test("a cell's checkbox keeps focus after its change is saved, and so does a cell after Enter", async () => {
+  env.setSchema("issue", issueSchema);
+  const el = await render(`widgets.table({
+    { tag = "page", tags = { "issue" }, name = "a", ref = "a", done = false, note = "x" } },
+    { columns = { { attribute = "done", editable = true }, { attribute = "note", editable = true } } })`);
+  document.body.appendChild(el);
+  try {
+    const cell = (a: string) =>
+      el.querySelector(`.sb-data-cell[data-attribute=${a}]`) as HTMLElement;
+    const box = cell("done").querySelector("input") as HTMLInputElement;
+    expect(box.disabled).toBe(false);
+    box.focus();
+    await setChecked(box, true);
+    await env.flush();
+    expect(env.updatesLog.map((u) => u.patch)).toEqual([{ done: true }]);
+    expect(cell("done").contains(document.activeElement)).toBe(true);
+    expect((document.activeElement as HTMLInputElement).checked).toBe(true);
+
+    cell("note").click();
+    await env.flush();
+    const editor = cell("note").querySelector(
+      "textarea",
+    ) as HTMLTextAreaElement;
+    editor.value = "y";
+    key(editor, "Enter");
+    await env.flush();
+    expect(env.updatesLog.map((u) => u.patch)).toEqual([
+      { done: true },
+      { note: "y" },
+    ]);
+    expect(document.activeElement).toBe(cell("note"));
+  } finally {
+    el.remove();
+  }
+});
+
+test("Tab from a cell editor opens the editor of the cell focus moves to", async () => {
+  env.setSchema("issue", issueSchema);
+  const el = await render(`widgets.table({
+    { tag = "page", tags = { "issue" }, name = "a", ref = "a", note = "x", owner = "z" } },
+    { columns = { { attribute = "note", editable = true }, { attribute = "name", editable = true } } })`);
+  document.body.appendChild(el);
+  try {
+    const cell = (a: string) =>
+      el.querySelector(`.sb-data-cell[data-attribute=${a}]`) as HTMLElement;
+    cell("note").click();
+    await env.flush();
+    const editor = cell("note").querySelector(
+      "textarea",
+    ) as HTMLTextAreaElement;
+    key(editor, "Tab");
+    // The browser moves focus to the next cell
+    cell("name").focus();
+    await env.flush();
+    expect(cell("name").querySelector(".sb-data-editor")).not.toBeNull();
+    // Focusing a cell without Tab from an editor only focuses it
+    const plain = await render(`widgets.table({
+      { tag = "page", tags = { "issue" }, name = "b", ref = "b", note = "x" } },
+      { columns = { { attribute = "note", editable = true } } })`);
+    document.body.appendChild(plain);
+    const other = plain.querySelector(".sb-data-cell") as HTMLElement;
+    other.focus();
+    await env.flush();
+    expect(other.querySelector(".sb-data-editor")).toBeNull();
+    plain.remove();
+  } finally {
+    el.remove();
+  }
+});
+
+test("onAdd adds a row: the new row opens its first text editor once it shows up, past the limit too", async () => {
+  env.setSchema("issue", issueSchema);
+  await env.lua(`addCalls = 0 out = 1`);
+  const table = (rows: string) =>
+    reorderTable(
+      rows,
+      `reorder = true, limit = 2, onAdd = function() addCalls = addCalls + 1 return "n" end`,
+    );
+  const el = await table(fiveRanked());
+  let next: HTMLElement | undefined;
+  try {
+    const add = el.querySelector(".sb-table-add-button") as HTMLElement;
+    expect(add.getAttribute("aria-label")).toBe("Add a row");
+    add.click();
+    await env.flush();
+    expect(await env.lua(`out = addCalls`)).toBe(1);
+
+    // The re-query has the new row, ranked last: shown anyway, its editor open
+    next = await table(
+      rankedRows(
+        ["a", 1000],
+        ["b", 2000],
+        ["c", 3000],
+        ["d", 4000],
+        ["e", 5000],
+        ["n", 9000],
+      ),
+    );
+    el.replaceWith(next);
+    await env.flush();
+    expect(bodyOrder(next)).toEqual(["a", "b", "n"]);
+    const editing = rowNamed(next, "n").querySelector(".sb-data-cell-editing");
+    expect(editing?.getAttribute("data-attribute")).toBe("note");
+  } finally {
+    el.remove();
+    next?.remove();
+  }
+});
+
+test("with onAdd an empty table shows its header and Add row; read-only shows neither", async () => {
+  env.setSchema("issue", issueSchema);
+  const empty = await render(
+    `widgets.table({}, { tag = "issue", columns = { { attribute = "note", editable = true } }, empty = "None", onAdd = function() end })`,
+  );
+  expect(headerLabels(empty).length).toBeGreaterThan(0);
+  expect(empty.querySelector(".sb-table-add-button")).not.toBeNull();
+  const readOnly = await render(
+    `widgets.table({}, { tag = "issue", columns = { { attribute = "note", editable = true } }, empty = "None", readOnly = true, onAdd = function() end })`,
+  );
+  expect(readOnly.textContent).toBe("None");
+  const bad = await reorderTable(fiveRanked(), `onAdd = "no"`);
+  expect(bad.textContent).toBe("widgets.table: onAdd must be a function");
 });

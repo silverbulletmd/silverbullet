@@ -2370,3 +2370,208 @@ test("empty-string col.icon and col.color omit indicator and stateKey is scoped 
     `);
   }
 });
+
+const cappedBoard = () => {
+  const card = (ref: string, status: string, rank: number) =>
+    `{ tag = "page", tags = { "issue" }, name = "${ref}", ref = "${ref}", status = "${status}", rank = ${rank} }`;
+  return `widgets.board({
+    ${card("o1", "open", 1000)}, ${card("o2", "open", 2000)}, ${card(
+      "o3",
+      "open",
+      3000,
+    )},
+    ${card("o4", "open", 4000)}, ${card("o5", "open", 5000)},
+    ${card("p1", "in-progress", 1000)},
+    ${card("d1", "done", 1000)}, ${card("d2", "done", 2000)},
+  }, { reorder = true, laneLimit = 2, columns = { "open", "in-progress", { value = "done", collapsed = true } } })`;
+};
+const moreIn = (board: HTMLElement, key: string) =>
+  laneNamed(board, key).querySelector(".sb-board-more") as HTMLElement | null;
+
+test("a lane shows its first laneLimit cards, and a collapsed lane builds none until expanded", async () => {
+  env.setSchema("issue", fiveStatusSchema);
+  const el = await renderBoard(cappedBoard());
+  document.body.appendChild(el);
+  try {
+    expect(cardRefsInLane(el, "string:open")).toEqual(["o1", "o2"]);
+    expect(laneCount(el, "string:open")).toBe(5);
+    expect(moreIn(el, "string:open")?.textContent).toBe("Show 2 more");
+    expect(moreIn(el, "string:in-progress")).toBeNull();
+    expect(el.querySelector('.sb-board-card[data-ref="d1"]')).toBeNull();
+
+    moreIn(el, "string:open")!.click();
+    await env.flush();
+    expect(cardRefsInLane(el, "string:open")).toEqual(["o1", "o2", "o3", "o4"]);
+    expect(moreIn(el, "string:open")?.textContent).toBe("Show 1 more");
+
+    (
+      el.querySelector(
+        '.sb-board-lane-collapsed[data-column="string:done"]',
+      ) as HTMLElement
+    ).click();
+    await env.flush();
+    expect(cardRefsInLane(el, "string:done")).toEqual(["d1", "d2"]);
+  } finally {
+    el.remove();
+  }
+});
+
+test("dropping on a capped ranked lane's body puts the card at its end, shown above Show more", async () => {
+  env.setSchema("issue", fiveStatusSchema);
+  const el = await renderBoard(cappedBoard());
+  document.body.appendChild(el);
+  try {
+    const body = laneNamed(el, "string:open").querySelector(
+      ".sb-board-lane-body",
+    ) as HTMLElement;
+    dragEv(cardByRef(el, "p1"), "dragstart");
+    dragEv(body, "dragover");
+    dragEv(body, "drop");
+    await env.flush();
+    expect(env.updatesLog.length).toBe(1);
+    expect(env.updatesLog[0].patch).toEqual({ status: "open", rank: 6000 });
+    // Pinned: it shows past the cap, before the button
+    expect(cardRefsInLane(el, "string:open")).toEqual(["o1", "o2", "p1"]);
+    const body2 = laneNamed(el, "string:open").querySelector(
+      ".sb-board-lane-body",
+    ) as HTMLElement;
+    expect(body2.lastElementChild?.classList.contains("sb-board-more")).toBe(
+      true,
+    );
+  } finally {
+    el.remove();
+  }
+});
+
+test("a card added with onAdd opens its title editor once it shows up, past the lane limit too", async () => {
+  env.setSchema("issue", fiveStatusSchema);
+  const card = (ref: string, rank: number) =>
+    `{ tag = "page", tags = { "issue" }, name = "${ref}", ref = "${ref}", status = "open", rank = ${rank} }`;
+  const board = (cards: string[]) =>
+    `widgets.board({ ${cards.join(", ")} }, { reorder = true, laneLimit = 2, columns = { "open" },
+      title = { attribute = "note", editable = true },
+      onAdd = function(status) return "n1" end })`;
+  const before = [card("o1", 1000), card("o2", 2000), card("o3", 3000)];
+  const el = await renderBoard(board(before));
+  document.body.appendChild(el);
+  const rendered: HTMLElement[] = [el];
+  try {
+    (
+      laneNamed(el, "string:open").querySelector(
+        ".sb-board-add-btn",
+      ) as HTMLButtonElement
+    ).click();
+    await env.flush();
+
+    // A render before the new item is indexed keeps waiting for it
+    const early = await renderBoard(board(before));
+    rendered.push(early);
+    el.replaceWith(early);
+    await env.flush();
+    expect(early.querySelector(".sb-data-cell-editing")).toBeNull();
+
+    // It sorts past the limit, and shows anyway with its title being edited
+    const next = await renderBoard(board([...before, card("n1", 9000)]));
+    rendered.push(next);
+    early.replaceWith(next);
+    await env.flush();
+    expect(cardRefsInLane(next, "string:open")).toEqual(["o1", "o2", "n1"]);
+    const editing = cardByRef(next, "n1").querySelector(
+      ".sb-board-card-title .sb-data-cell-editing",
+    );
+    expect(editing).not.toBeNull();
+    expect(editing!.contains(document.activeElement)).toBe(true);
+
+    // Only once: after the editor closes, a later render doesn't reopen it
+    (document.activeElement as HTMLElement).blur();
+    await env.flush();
+    const later = await renderBoard(board([...before, card("n1", 9000)]));
+    rendered.push(later);
+    next.replaceWith(later);
+    await env.flush();
+    expect(later.querySelector(".sb-data-cell-editing")).toBeNull();
+  } finally {
+    for (const r of rendered) r.remove();
+  }
+});
+
+test("destructive actions come last in a card's menu, after the moves", async () => {
+  env.setSchema("issue", fiveStatusSchema);
+  const card = (ref: string, rank: number) =>
+    `{ tag = "page", tags = { "issue" }, name = "${ref}", ref = "${ref}", status = "open", rank = ${rank} }`;
+  const el =
+    await renderBoard(`widgets.board({ ${card("a", 1000)}, ${card("b", 2000)} }, {
+    reorder = true, columns = { "open", "done" },
+    actions = {
+      { label = "Delete", destructive = true, run = function() end },
+      { label = "Ping", run = function() end },
+    } })`);
+  document.body.appendChild(el);
+  try {
+    (
+      cardByRef(el, "a").querySelector(
+        ".sb-board-card-menu .sb-in-more",
+      ) as HTMLElement
+    ).click();
+    await env.flush();
+    const labels = Array.from(
+      cardByRef(el, "a").querySelectorAll('.sb-in-menu [role="menuitem"]'),
+    ).map((m) => m.textContent);
+    expect(labels).toEqual([
+      "Ping",
+      "Move to done",
+      "Move up",
+      "Move down",
+      "Move to top",
+      "Move to bottom",
+      "Delete",
+    ]);
+  } finally {
+    el.remove();
+  }
+  const bad = await renderBoard(
+    `widgets.board({ ${card("a", 1000)} }, { actions = { { label = "X", run = function() end, destructive = "yes" } } })`,
+  );
+  expect(bad.textContent).toBe(
+    "widgets.board: an action's destructive must be true or false",
+  );
+});
+
+test("a card's fields are named for screen readers", async () => {
+  env.setSchema("issue", fiveStatusSchema);
+  const el = await renderBoard(`widgets.board({
+    { tag = "page", tags = { "issue" }, name = "a", ref = "a", status = "open", priority = "low", done = false, note = "hi" } },
+    { columns = { "open" }, fields = {
+      { attribute = "priority", editable = true, label = "Priority" },
+      { attribute = "done", editable = true, label = "Done" },
+      { attribute = "note", editable = true, label = "Note" },
+    } })`);
+  document.body.appendChild(el);
+  try {
+    const cell = (a: string) =>
+      el.querySelector(`.sb-data-cell[data-attribute=${a}]`) as HTMLElement;
+    // A plain dropdown is called by its field (a styled one adds its value,
+    // checked in the browser)
+    expect(
+      cell("priority").querySelector("select")!.getAttribute("aria-label"),
+    ).toBe("Priority");
+    expect(
+      cell("done").querySelector("input")!.getAttribute("aria-label"),
+    ).toBe("Done");
+    // A value that opens an editor says what it is and how
+    expect(cell("note").getAttribute("role")).toBe("button");
+    expect(cell("note").getAttribute("aria-label")).toBe("Note: hi");
+    expect(cell("note").getAttribute("aria-description")).toBe(
+      "Press Enter to edit",
+    );
+    cell("note").click();
+    await env.flush();
+    expect(
+      cell("note").querySelector("textarea")!.getAttribute("aria-label"),
+    ).toBe("Note");
+    // Not a button while it holds the text field
+    expect(cell("note").hasAttribute("role")).toBe(false);
+  } finally {
+    el.remove();
+  }
+});

@@ -25,6 +25,9 @@ local function validate(actions, prefix)
     if action.requireMode ~= nil and action.requireMode ~= "rw" then
       return nil, prefix .. ': an action\'s requireMode must be "rw"'
     end
+    if action.destructive ~= nil and type(action.destructive) ~= "boolean" then
+      return nil, prefix .. ": an action's destructive must be true or false"
+    end
   end
   return actions
 end
@@ -56,12 +59,16 @@ local function runner(actions, opts)
   local self = {}
 
   -- The menu items of the actions that apply to `shown` (the item as it is
-  -- shown); `item` is what each action's `run` gets
+  -- shown); `item` is what each action's `run` gets. Destructive ones come
+  -- last and are marked `destructive`, so a menu can list them after its own
+  -- items too
   function self.entries(item, shown)
-    local list = {}
+    local list, last = {}, {}
     for _, action in ipairs(applicable(actions, opts, shown)) do
       local label = action.label
-      list[#list + 1] = {
+      local into = action.destructive and last or list
+      into[#into + 1] = {
+        destructive = action.destructive or nil,
         label = label,
         disabled = running or nil,
         reason = running and "Running…" or nil,
@@ -77,6 +84,7 @@ local function runner(actions, opts)
         end,
       }
     end
+    for _, entry in ipairs(last) do list[#list + 1] = entry end
     return list
   end
 

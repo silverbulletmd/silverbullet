@@ -137,7 +137,63 @@ local function reconcile(parent, desired)
   end
 end
 
+local function pager(view, limit, keyOf)
+  view.shown = view.shown or {}
+  view.pinned = view.pinned or {}
+  local p = {}
+  local function cap(group) return math.max(view.shown[group] or limit, limit) end
+  function p.more(group) view.shown[group] = cap(group) + limit end
+  function p.all(group) view.shown[group] = math.huge end
+  function p.pin(item) view.pinned[keyOf(item)] = true end
+  function p.moreLabel(hidden) return "Show " .. tostring(math.min(limit, hidden)) .. " more" end
+  function p.window(list, group, passes)
+    local max, editing = cap(group), view.editor and view.editor.key
+    local shown, passing = {}, 0
+    for i = 1, #list do
+      local item = list[i]
+      if passes == nil or passes(item) then
+        passing = passing + 1
+        local key = passing > max and keyOf(item)
+        if not key or view.pinned[key] or key == editing then
+          shown[#shown + 1] = item
+        end
+      end
+    end
+    return shown, passing - #shown, passing
+  end
+  return p
+end
+
+local function runAdd(view, onAdd, arg, attribute)
+  local ok, result = pcall(onAdd, arg)
+  if not ok then
+    editor.flashNotification("Failed to add item: " .. tostring(result), "error")
+  elseif result ~= nil and attribute ~= nil then
+    view.adding = { key = result, attribute = attribute, expires = os.time() + 30 }
+  end
+end
+
+local function takeAdded(view, items, keyOf)
+  local adding = view.adding
+  if not adding then return nil end
+  if os.time() > adding.expires then
+    view.adding = nil
+    return nil
+  end
+  for i = 1, #items do
+    if keyOf(items[i]) == adding.key then
+      view.editor = { key = adding.key, attribute = adding.attribute }
+      view.adding = nil
+      return items[i]
+    end
+  end
+  return nil
+end
+
 dataKit.screen = {
+  pager = pager,
+  runAdd = runAdd,
+  takeAdded = takeAdded,
   reconcile = reconcile,
   whenShown = whenShown,
   markScrolling = markScrolling,

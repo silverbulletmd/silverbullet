@@ -134,7 +134,12 @@ local function card(ctx, item)
   end
 
   local function menuItems()
-    local list = runner.entries(item, lanes.overlay.view(item))
+    -- Destructive actions go after the moves, at the bottom
+    local list, last = {}, {}
+    for _, entry in ipairs(runner.entries(item, lanes.overlay.view(item))) do
+      local into = entry.destructive and last or list
+      into[#into + 1] = entry
+    end
     if not opts.readOnly then
       for _, col in ipairs(crossLaneTargets()) do
         local moveLabel = "Move to " .. col.label
@@ -153,6 +158,7 @@ local function card(ctx, item)
         for _, entry in ipairs(moves) do list[#list + 1] = entry end
       end
     end
+    for _, entry in ipairs(last) do list[#list + 1] = entry end
     if #list == 0 then
       list[1] = { label = "No actions for this card", disabled = true }
     end

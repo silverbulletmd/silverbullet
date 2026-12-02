@@ -345,8 +345,18 @@ local function options(name, opts)
   }
 end
 
+local function limitOption(name, key, value, default)
+  if value == nil then return default end
+  if value == false then return math.huge end
+  if type(value) ~= "number" or value < 1 or value ~= math.floor(value) then
+    return nil, name .. ": " .. key .. " takes a positive whole number or false"
+  end
+  return value
+end
+
 dataKit.model = {
   options = options,
+  limitOption = limitOption,
   resolveTag = resolveTag,
   isPageRows = isPageRows,
   hasAttribute = hasAttribute,

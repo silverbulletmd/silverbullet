@@ -38,7 +38,9 @@ Returns a block widget (`widget.htmlBlock(...)`). Options:
 | `header` | `false` hides the header row |
 | `empty` | message shown when there are no rows |
 | `readOnly` | `true` turns off editing and reordering whatever the columns say; with `reorder` the rows still show in rank order. Read-only mode has the same effect |
-| `actions` | per-row actions, opt-in: a list of `{ label, run(obj), icon?, when(obj)?, requireMode? }` (below). Each row gets a ⋯ menu at its start listing them; with `reorder` they replace the move items, and the ⋯ is still dragged to move the row |
+| `actions` | per-row actions, opt-in: a list of `{ label, run(obj), icon?, when(obj)?, requireMode?, destructive? }` (below). Each row gets a ⋯ menu at its start listing them; with `reorder` they replace the move items, and the ⋯ is still dragged to move the row |
+| `onAdd` | optional `function()` called by the "Add" row at the end of the table. When it creates the object and returns its `ref`, the new row shows (also past `limit` or a filter) with the editor of its first editable text column open. With `onAdd`, an empty table still shows its header and the Add row (given `tag` and `columns`). Hidden in read-only mode |
+| `limit` | how many rows the table shows before "Show N more" and "Show all" (default `200`); `false` shows them all. Sorting and filters work on every row, shown or not |
 | `stateKey` | saves the table's view state (sort, filters, edited rows, an open editor and the sideways scroll position), scoped to the containing page and this key. Give it when two tables on one page would otherwise share one: same tag, same columns. The sort and filters are remembered on this device across reloads; the rest is kept for the session |
 
 ### Row actions
@@ -52,6 +54,7 @@ Like the `actions` of navigator views. Each entry:
 | `icon` | a Lucide icon name shown before the label |
 | `when(obj)` | shows the action only for rows where it returns true, `obj` includes values saved by editing but not yet re-queried |
 | `requireMode` | `"rw"` hides the action in read-only mode, and when `readOnly` is set |
+| `destructive` | `true` lists the action last in the menu (in a board card's menu, after the move items), for an action such as Delete |
 
 A row where no action applies shows no ⋯ (the cell stays, so columns line up); in a reorderable table it keeps its ⋯ to drag, and its menu says "No actions for this row". The menu opens from the ⋯, or with Shift+F10 or the ContextMenu key on a focused cell (not in a link, an input, a select or an open cell editor). A right-click keeps the browser's own menu. The menu doesn't open from the keyboard while a row is dragged.
 
@@ -81,12 +84,16 @@ A value that doesn't satisfy a declared schema is shown as plain text and marked
 - **Filtering:** a filterable column's header gets a filter button: a checklist of values for enums, a checklist of the people in the rows for identities, yes / no / any for booleans, from–to for numbers and dates, and contains (ignoring case) for everything else. Filters combine with AND, and "Clear filters" resets them. A row that stops matching because you edited it stays visible, dimmed, until you change a filter.
 - **Reordering:** with `reorder`, rows show in rank order (rank ascending, unranked last) and each row starts with a ⋯: drag it to move the row, or click it for Move up, Move down, Move to top and Move to bottom (with `actions`, the menu lists those instead). Moves go by the visible rows: with a filter active, hidden rows keep their places. While a column is sorted the ⋯ only opens the menu, and its moves are disabled ("Turn off sorting to reorder") until the sort is turned off. Dragging pauses while a cell is being edited. In read-only mode there is nothing to move: without `actions` the ⋯ is gone.
 - **Row actions:** with `actions`, each row starts with a ⋯ menu (Shift+F10 or the ContextMenu key on a focused cell open it too). It lists the actions that apply to the row (`when`, `requireMode`). Picking one runs it; the row's actions are disabled while its action runs (a live update of the table may re-enable them early).
+- **Long tables:** past `limit` rows (counted after filtering), the table ends in "Showing 200 of 1341" with "Show 200 more" and, when more than that is left, "Show all". Rows beyond it aren't built, which keeps a render fast whatever the number of rows. A row edited or moved here, or with an editor open, stays visible wherever it now sorts, so "Move to bottom" doesn't make it disappear. How many rows show is kept for the session.
 - **View state:** saving or dragging makes the table re-render with fresh data. The sort, the filters, the dimmed rows, how far the table is scrolled sideways and an input you're typing in (with what you typed) carry over. They are kept for the session (the cursor passing through the expression or navigating away and back doesn't reset them). The sort and the filters are also remembered on this device after a reload; the rest resets.
 
 # Implementation
 ```space-lua
 -- priority: 20
 widgets = widgets or {}
+
+-- Rows built before "Show more": the cost of a render grows with every row
+local DEFAULT_LIMIT = 200
 
 local function trackOf(width)
   if width == "1fr" then return "minmax(0, 1fr)" end
@@ -95,14 +102,14 @@ end
 
 --- Renders a schema-aware table of objects.
 --- @param items table the rows, usually a query result
---- @param opts? table `{ tag?, columns?, editable?, reorder?, header?, empty?, readOnly?, stateKey?, actions? }`
+--- @param opts? table `{ tag?, columns?, editable?, reorder?, header?, empty?, readOnly?, stateKey?, actions?, limit?, onAdd? }`
 --- @return table a block widget
 --- @see API/widgets
 function widgets.table(items, opts)
   opts = opts or {}
   items = items or {}
 
-  if #items == 0 then
+  local function emptyTable()
     if type(opts.empty) == "string" and opts.empty ~= "" then
       return widget.htmlBlock(dom.div {
         class = "sb-table-empty",
@@ -111,6 +118,8 @@ function widgets.table(items, opts)
     end
     return widget.htmlBlock(dom.div { class = "sb-table" })
   end
+  -- With onAdd, an empty table still shows, so its first row can be added
+  if #items == 0 and opts.onAdd == nil then return emptyTable() end
 
   local function failure(message)
     return widget.htmlBlock(dom.div { class = "sb-table-error", dom.text(message) })
@@ -120,9 +129,26 @@ function widgets.table(items, opts)
   if not checked then return failure(optionsError) end
   opts = checked.opts
   local ranked, rankAttribute, actions = checked.ranked, checked.rankAttribute, checked.actions
+  local limit, limitError = dataKit.model.limitOption("widgets.table", "limit", opts.limit, DEFAULT_LIMIT)
+  if not limit then return failure(limitError) end
+  if opts.onAdd ~= nil and type(opts.onAdd) ~= "function" then
+    return failure("widgets.table: onAdd must be a function")
+  end
+  local canAdd = opts.onAdd ~= nil and not opts.readOnly
   local tag = dataKit.model.resolveTag(items, opts.tag)
   local columns, errorText = dataKit.model.fields("widgets.table", tag, items, opts.columns)
+  if #items == 0 and (not canAdd or not columns) then return emptyTable() end
   if not columns then return failure(errorText) end
+
+  -- The column a row added with onAdd opens its editor in: the first one it
+  -- can type in (an enum or a checkbox has no editor to open)
+  local addAttribute
+  for _, column in ipairs(columns) do
+    if not addAttribute and column.kind ~= "enum" and column.kind ~= "boolean"
+      and dataKit.model.isEditable(column, {}, opts) then
+      addAttribute = column.attribute
+    end
+  end
 
   local reorder = ranked and not opts.readOnly
   local hasActions = #actions > 0
@@ -144,15 +170,24 @@ function widgets.table(items, opts)
   local rows = tableKit.data.rows {
     items = items, columns = columns, view = view, ranked = ranked, rankAttribute = rankAttribute,
   }
+  local pager = dataKit.screen.pager(view, limit, rows.overlay.key)
   local state = { overlay = rows.overlay, view = view, editors = 0, editing = false }
+  -- A row added with onAdd opens its editor on the first render that has it,
+  -- and shows even when a filter would hide it (dimmed, like an edited row)
+  local added = dataKit.screen.takeAdded(view, items, rows.overlay.key)
+  if added then rows.markEdited(added) end
 
   local headEls, rowEls = {}, {}
   local actionRows = {}
   local pending = false
+  -- The row order shown; kept while a cell is edited, since moving the row
+  -- that holds the editor would take its focus
+  local order = {}
+  local headerRow
+  local layout
 
   local controlEls, closers, clearSlot = {}, {}, nil
   local clearShown = false
-  local applyFilter
   local noMatch = dom.div {
     class = "sb-table-no-match",
     role = "row",
@@ -160,12 +195,50 @@ function widgets.table(items, opts)
   }
   noMatch.setAttribute("hidden", "")
 
+  local moreText = dom.text("")
+  local moreButton = dom.button {
+    class = "sb-table-more-button",
+    type = "button",
+    onclick = function()
+      pager.more("rows")
+      layout()
+    end,
+  }
+  local allButton = dom.button {
+    class = "sb-table-more-button",
+    type = "button",
+    onclick = function()
+      pager.all("rows")
+      layout()
+    end,
+    dom.text("Show all"),
+  }
+  local plusIcon = widget.icon("plus")
+  local addRow = canAdd and dom.div {
+    class = "sb-table-add",
+    role = "row",
+    dom.button {
+      class = "sb-table-add-button",
+      type = "button",
+      ["aria-label"] = "Add a row",
+      onclick = function() dataKit.screen.runAdd(view, opts.onAdd, nil, addAttribute) end,
+      plusIcon and { plusIcon, dom.text(" Add") } or dom.text("+ Add"),
+    },
+  } or nil
+  local moreRow = dom.div {
+    class = "sb-table-more",
+    role = "row",
+    dom.span { moreText },
+    moreButton,
+    allButton,
+  }
+
   local function filterControl(column)
     local key = dataKit.model.stateKey(column)
     local control, close = tableKit.cells.filterControl(column, items, rows.filter(key), function(filter)
       rows.setFilter(key, filter)
       dataKit.screen.keep(view)
-      applyFilter()
+      layout()
     end)
     controlEls[column], closers[column] = control, close
     return control
@@ -177,7 +250,7 @@ function widgets.table(items, opts)
       closers[column]()
       old.replaceWith(filterControl(column))
     end
-    applyFilter()
+    layout()
   end
 
   local function clearButtonNode()
@@ -191,32 +264,92 @@ function widgets.table(items, opts)
   local clearButton = clearButtonNode()
   noMatch.appendChild(clearButtonNode())
 
-  applyFilter = function()
-    local active = rows.filtering()
-    local visible = 0
-    for _, item in ipairs(items) do
-      local row = rowEls[item]
-      local shown, stale = rows.shows(item, active)
-      if shown then
-        row.removeAttribute("hidden")
-        visible = visible + 1
-      else
-        row.setAttribute("hidden", "")
+  local drag, reorderTo
+  local editorKept = false
+  local moves = reorder and {
+    visible = rows.visible,
+    sorted = function() return rows.sorting() ~= nil end,
+    move = function(fromItem, targetItem, before)
+      view.refocus = rows.overlay.key(fromItem)
+      if not reorderTo(fromItem, targetItem, before) then view.refocus = nil end
+    end,
+  } or nil
+
+  local function rowFor(item)
+    local cells = {}
+    local actionRow
+    if leading then
+      actionRow = tableKit.controls.row {
+        actions = actions, opts = opts, item = item, view = rows.overlay.view, moves = moves,
+        dragging = function() return drag and drag.dragging() end,
+      }
+      cells[1] = actionRow.cell
+      actionRows[item] = actionRow
+      if view.refocus ~= nil and view.refocus == rows.overlay.key(item) and actionRow.handle then
+        view.refocus = nil
+        actionRow.focusWhenShown()
       end
-      row.classList.toggle("sb-table-row-stale", stale)
     end
+    for _, column in ipairs(columns) do
+      local cell, reopened = dataKit.fields.cell(state, opts, column, item, { role = "cell" })
+      if reopened then editorKept = true end
+      cells[#cells + 1] = cell
+    end
+    row = dom.div { class = "sb-table-row", role = "row", cells }
+    if actionRow then actionRow.attach(row) end
+    if drag then
+      assert(actionRow.handle, "widgets.table: a reorderable row has no handle")
+      drag.attach(item, row, actionRow.handle, actionRow.setDraggable)
+    end
+    rowEls[item] = row
+    return row
+  end
+
+  layout = function()
+    local active = rows.filtering()
+    local stale = {}
+    local shown, hidden, visible = pager.window(order, "rows", function(item)
+      local passes, isStale = rows.shows(item, active)
+      stale[item] = isStale == true
+      return passes
+    end)
+    local desired = {}
+    if headerRow then desired[1] = headerRow end
+    local built = false
+    for _, item in ipairs(shown) do
+      local row = rowEls[item]
+      if not row then
+        row = rowFor(item)
+        built = true
+      end
+      row.classList.toggle("sb-table-row-stale", stale[item])
+      desired[#desired + 1] = row
+    end
+    if hidden > 0 then
+      moreText.textContent = "Showing " .. tostring(visible - hidden) .. " of " .. tostring(visible)
+      moreButton.textContent = pager.moreLabel(hidden)
+      if hidden > limit then
+        allButton.removeAttribute("hidden")
+      else
+        allButton.setAttribute("hidden", "")
+      end
+      desired[#desired + 1] = moreRow
+    end
+    if addRow then desired[#desired + 1] = addRow end
     if visible == 0 and active then
       noMatch.removeAttribute("hidden")
     else
       noMatch.setAttribute("hidden", "")
     end
+    desired[#desired + 1] = noMatch
+    dataKit.screen.reconcile(root, desired)
     if clearSlot and active ~= clearShown then
       clearShown = active
       if active then clearSlot.replaceChildren(clearButton) else clearSlot.replaceChildren() end
     end
+    if built and drag then drag.refresh() end
   end
 
-  local drag
   local function applySort()
     pending = false
     if drag then drag.refresh() end
@@ -229,15 +362,20 @@ function widgets.table(items, opts)
           d == "asc" and "ascending" or d == "desc" and "descending" or "none")
       end
     end
-    for _, item in ipairs(rows.ordered()) do root.appendChild(rowEls[item]) end
-    root.appendChild(noMatch)
+    order = rows.ordered()
+    layout()
   end
 
   state.onSaved = function(item)
     rows.markEdited(item)
+    pager.pin(item)
     if actionRows[item] then actionRows[item].refresh() end
-    applyFilter()
-    if state.editing then pending = true else applySort() end
+    if state.editing then
+      pending = true
+      layout()
+    else
+      applySort()
+    end
   end
   state.onIdle = function()
     if pending then applySort() elseif drag then drag.refresh() end
@@ -246,10 +384,10 @@ function widgets.table(items, opts)
     if drag then drag.refresh() end
   end
 
-  local function reorderTo(fromItem, targetItem, before)
+  reorderTo = function(fromItem, targetItem, before)
+    pager.pin(fromItem)
     local ok, err = rows.move(fromItem, targetItem, before, function()
       applySort()
-      applyFilter()
     end)
     if err ~= nil then editor.flashNotification("Failed to reorder: " .. tostring(err), "error") end
     return ok
@@ -300,49 +438,11 @@ function widgets.table(items, opts)
       if column.sortable then headEls[column] = head end
       cells[#cells + 1] = head
     end
-    root.appendChild(dom.div { class = "sb-table-row sb-table-header", role = "row", cells })
+    headerRow = dom.div { class = "sb-table-row sb-table-header", role = "row", cells }
   end
-  local moves = reorder and {
-    visible = rows.visible,
-    sorted = function() return rows.sorting() ~= nil end,
-    move = function(fromItem, targetItem, before)
-      view.refocus = rows.overlay.key(fromItem)
-      if not reorderTo(fromItem, targetItem, before) then view.refocus = nil end
-    end,
-  } or nil
-  local editorKept = false
-  for _, item in ipairs(items) do
-    local cells = {}
-    local actionRow
-    if leading then
-      actionRow = tableKit.controls.row {
-        actions = actions, opts = opts, item = item, view = rows.overlay.view, moves = moves,
-        dragging = function() return drag and drag.dragging() end,
-      }
-      cells[1] = actionRow.cell
-      actionRows[item] = actionRow
-      if view.refocus ~= nil and view.refocus == rows.overlay.key(item) and actionRow.handle then
-        view.refocus = nil
-        actionRow.focusWhenShown()
-      end
-    end
-    for _, column in ipairs(columns) do
-      local cell, reopened = dataKit.fields.cell(state, opts, column, item, { role = "cell" })
-      if reopened then editorKept = true end
-      cells[#cells + 1] = cell
-    end
-    local row = dom.div { class = "sb-table-row", role = "row", cells }
-    if actionRow then actionRow.attach(row) end
-    if drag then
-      assert(actionRow.handle, "widgets.table: a reorderable row has no handle")
-      drag.attach(item, row, actionRow.handle, actionRow.setDraggable)
-    end
-    rowEls[item] = row
-  end
-  if not editorKept then view.editor = nil end
 
   applySort()
-  applyFilter()
+  if not editorKept then view.editor = nil end
   return widget.htmlBlock(root)
 end
 ```

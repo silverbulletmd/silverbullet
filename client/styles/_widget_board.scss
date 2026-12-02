@@ -172,6 +172,24 @@
   }
 }
 
+.sb-board-more {
+  all: unset;
+  padding: 4px 6px;
+  border-radius: var(--ui-radius-sm);
+  font-family: var(--ui-font);
+  font-size: 0.85em;
+  color: var(--ui-accent-color, currentColor);
+  text-align: center;
+  cursor: pointer;
+
+  &:hover { background-color: var(--ui-surface-hover-background-color); }
+
+  &:focus-visible {
+    outline: 2px solid var(--ui-accent-color, currentColor);
+    outline-offset: 1px;
+  }
+}
+
 .sb-board-lane-collapsed {
   flex: 0 0 36px;
   width: 36px;
@@ -361,6 +379,14 @@
 
 .sb-board-kv-value {
   min-width: 0;
+}
+
+// A card's field editor fits its field: the table's 12rem minimum (readable in
+// a narrow column) would run past the card's edge, taking the date field's
+// calendar button with it
+.sb-data-widget .sb-board-card .sb-data-editor {
+  min-width: 100%;
+  max-width: 100%;
 }
 
 .sb-data-placeholder {
