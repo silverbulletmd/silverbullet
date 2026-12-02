@@ -14,27 +14,42 @@ local function controller(ctx)
   local lanes = {}
   local lanesByKey = {}
   local dragged = nil
+  local draggedEl = nil
+  -- `{ el, class }` for each drop indicator shown, and the only way one is
+  -- added or removed: dragover fires many times a second, so clearing must
+  -- not walk every card
+  local marked = {}
 
-  local function clearCardDrop(cardEl)
-    cardEl.classList.remove("sb-board-drop-before")
-    cardEl.classList.remove("sb-board-drop-after")
+  -- Removes the indicators on `el` (all of them when nil). Numeric loops:
+  -- ipairs yields, and the rest of a drag handler would then run after the
+  -- event finished dispatching
+  local function unmark(el)
+    local kept = {}
+    for i = 1, #marked do
+      if el == nil or marked[i][1] == el then
+        marked[i][1].classList.remove(marked[i][2])
+      else
+        kept[#kept + 1] = marked[i]
+      end
+    end
+    marked = kept
   end
 
-  local function clearDropIndicators()
-    for i = 1, #cards do
-      clearCardDrop(cards[i].cardEl)
-    end
-    for i = 1, #lanes do
-      lanes[i].laneEl.classList.remove("sb-board-lane-drop")
-      lanes[i].railEl.classList.remove("sb-board-rail-drop")
-    end
+  local function clearDropIndicators() unmark(nil) end
+
+  -- Shows only `el`'s `class` indicator. Leaves the DOM alone when that is
+  -- already all that shows: a class change restyles the whole board
+  local function show(el, class)
+    if #marked == 1 and marked[1][1] == el and marked[1][2] == class then return end
+    clearDropIndicators()
+    marked[1] = { el, class }
+    el.classList.add(class)
   end
 
   local function clearAll()
     clearDropIndicators()
-    for i = 1, #cards do
-      cards[i].cardEl.classList.remove("sb-board-dragging")
-    end
+    if draggedEl then draggedEl.classList.remove("sb-board-dragging") end
+    draggedEl = nil
     dragged = nil
   end
 
@@ -139,6 +154,7 @@ local function controller(ctx)
 
       e.stopPropagation()
       dragged = item
+      draggedEl = cardEl
       if startedInHandle then draggedHere = true end
       cardEl.classList.add("sb-board-dragging")
       if e.dataTransfer then
@@ -158,24 +174,24 @@ local function controller(ctx)
       e.preventDefault()
       e.stopPropagation()
       if e.dataTransfer then e.dataTransfer.dropEffect = "move" end
-      clearDropIndicators()
-      if dragged == item then return end
-      if ctx.ranked then
-        local before = isBefore(cardEl, e)
-        cardEl.classList.toggle("sb-board-drop-before", before)
-        cardEl.classList.toggle("sb-board-drop-after", not before)
+      if dragged == item then
+        clearDropIndicators()
+      elseif ctx.ranked then
+        show(cardEl, isBefore(cardEl, e) and "sb-board-drop-before" or "sb-board-drop-after")
       elseif targetLaneEl then
-        targetLaneEl.classList.add("sb-board-lane-drop")
+        show(targetLaneEl, "sb-board-lane-drop")
+      else
+        clearDropIndicators()
       end
     end)
 
     cardEl.addEventListener("dragleave", function(e)
       if e.relatedTarget and cardEl.contains(e.relatedTarget) then return end
-      clearCardDrop(cardEl)
+      unmark(cardEl)
       if not ctx.ranked then
         local _, targetLaneEl, targetBodyEl = laneForCard(item)
         if targetLaneEl and targetBodyEl and (not e.relatedTarget or not targetBodyEl.contains(e.relatedTarget)) then
-          targetLaneEl.classList.remove("sb-board-lane-drop")
+          unmark(targetLaneEl)
         end
       end
     end)
@@ -220,13 +236,12 @@ local function controller(ctx)
       e.preventDefault()
       e.stopPropagation()
       if e.dataTransfer then e.dataTransfer.dropEffect = "move" end
-      clearDropIndicators()
-      laneEl.classList.add("sb-board-lane-drop")
+      show(laneEl, "sb-board-lane-drop")
     end)
 
     bodyEl.addEventListener("dragleave", function(e)
       if not e.relatedTarget or not bodyEl.contains(e.relatedTarget) then
-        laneEl.classList.remove("sb-board-lane-drop")
+        unmark(laneEl)
       end
     end)
 
@@ -249,13 +264,12 @@ local function controller(ctx)
       e.preventDefault()
       e.stopPropagation()
       if e.dataTransfer then e.dataTransfer.dropEffect = "move" end
-      clearDropIndicators()
-      railEl.classList.add("sb-board-rail-drop")
+      show(railEl, "sb-board-rail-drop")
     end)
 
     railEl.addEventListener("dragleave", function(e)
       if not e.relatedTarget or not railEl.contains(e.relatedTarget) then
-        railEl.classList.remove("sb-board-rail-drop")
+        unmark(railEl)
       end
     end)
 
