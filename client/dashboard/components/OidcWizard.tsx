@@ -365,8 +365,7 @@ export function OidcWizard({
             <p class="sb-help-text">
               Register a single-tenant application in Microsoft Entra ID, add
               the callback below as a Web redirect URI, and create a client
-              secret. Add the email and xms_edov optional claims to the ID
-              token.
+              secret. Add the xms_edov optional claim to the ID token.
             </p>
           ) : (
             <p class="sb-help-text">
