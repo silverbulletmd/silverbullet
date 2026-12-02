@@ -82,7 +82,15 @@ test("wizard UI tests a saved draft before activation and preserves the local ad
   await page.getByRole("button", { name: "Set up SSO" }).click();
   await expect(
     page.getByLabel("Provider", { exact: true }).locator("option"),
-  ).toHaveText(["Google Workspace", "OpenID Connect"]);
+  ).toHaveText(["Google Workspace", "Microsoft Entra ID", "OpenID Connect"]);
+  await page.getByLabel("Provider", { exact: true }).selectOption("entra");
+  await page
+    .getByLabel("Tenant ID")
+    .fill("11111111-2222-3333-4444-555555555555");
+  await expect(page.getByLabel("Issuer URL")).toHaveValue(
+    "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0",
+  );
+  await expect(page.getByLabel("Issuer URL")).toHaveAttribute("readonly", "");
   await page.getByLabel("Provider", { exact: true }).selectOption("oidc");
   await page.getByLabel("Issuer URL").fill("https://provider.test");
   await page.getByLabel("Server address").fill(origin);
