@@ -118,6 +118,21 @@
       text-align: left;
     }
 
+    // Column alignment from the delimiter row (`:---:`, `---:`), see
+    // justified_tables.ts. Repeated here to outrank the `text-align: left`
+    // above.
+    .sb-table-align-left {
+      text-align: left;
+    }
+
+    .sb-table-align-right {
+      text-align: right;
+    }
+
+    .sb-table-align-center {
+      text-align: center;
+    }
+
     thead td,
     thead th {
       background: var(--editor-table-head-background-color);
