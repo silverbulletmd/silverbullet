@@ -473,3 +473,73 @@ test("identical expressions keyed per occurrence each show their own element", a
   first.destroy();
   second.destroy();
 });
+
+test("a live update waits while one of the widget's menus is open, then applies when it closes", async () => {
+  const client = makeClient();
+  let n = 0;
+  const w = widget(
+    client,
+    tracked(() => `**${++n}**`),
+  );
+  mount(w);
+  await flush();
+  expect(text(w)).toBe("1");
+  // A dropdown in the widget is open (Library/Std/Widgets/Inputs: sb-in-menu-open)
+  const menu = document.createElement("span");
+  menu.className = "sb-in-menu-open";
+  w.contentDiv!.querySelector("strong")!.append(menu);
+
+  client.eventHook.emit("file:changed");
+  await debounce();
+  // Not re-run under the open menu: its DOM stays
+  expect(w.contentDiv!.contains(menu)).toBe(true);
+  expect(text(w)).toBe("1");
+
+  menu.classList.remove("sb-in-menu-open");
+  await debounce();
+  expect(text(w)).toBe("2");
+  w.destroy();
+});
+
+test("a live update waits while one of the widget's fields has focus, then applies when focus leaves", async () => {
+  const client = makeClient();
+  let n = 0;
+  const w = widget(
+    client,
+    tracked(() => `**${++n}**`),
+  );
+  mount(w);
+  await flush();
+  const input = document.createElement("input");
+  w.contentDiv!.querySelector("strong")!.append(input);
+  input.focus();
+
+  client.eventHook.emit("file:changed");
+  await debounce();
+  // Not re-run under the focused field: it keeps its focus
+  expect(document.activeElement).toBe(input);
+  expect(text(w)).toBe("1");
+
+  input.blur();
+  await debounce();
+  expect(text(w)).toBe("2");
+  w.destroy();
+});
+
+test("a focused button doesn't hold a live update back", async () => {
+  const client = makeClient();
+  let n = 0;
+  const w = widget(
+    client,
+    tracked(() => `**${++n}**`),
+  );
+  mount(w);
+  await flush();
+  const button = document.createElement("button");
+  w.contentDiv!.querySelector("strong")!.append(button);
+  button.focus();
+  client.eventHook.emit("file:changed");
+  await debounce();
+  expect(text(w)).toBe("2");
+  w.destroy();
+});

@@ -229,6 +229,19 @@ function renderSignature(
   return `${luaError}\n${rendered.chrome.cssClasses?.join(" ") ?? ""}\n${markup}`;
 }
 
+// A widget is in use while one of its menus is open (the class an open
+// dropdown or menu carries, Library/Std/Widgets/Inputs) or one of its fields
+// has focus: a text field, a checkbox, a table or card cell. A button isn't a
+// field: after a click on one (a board's +), the update it causes shows.
+const OPEN_MENU = ".sb-in-menu-open";
+const FIELD = "input, textarea, select, .sb-data-cell";
+
+function inUse(div: HTMLElement): boolean {
+  if (div.querySelector(OPEN_MENU)) return true;
+  const field = document.activeElement?.closest(FIELD);
+  return !!field && div.contains(field);
+}
+
 export class LuaWidget extends WidgetType {
   public dom?: HTMLElement;
   public contentDiv?: HTMLElement;
@@ -243,6 +256,8 @@ export class LuaWidget extends WidgetType {
   private shownSignature?: string;
   // Compared on every decoration rebuild; serialized once
   private readonly wrapperKey: string;
+  // Stops watching for the widget to be out of use (see liveReload)
+  private stopWaiting?: () => void;
 
   constructor(readonly opts: LuaWidgetOptions) {
     super();
@@ -250,11 +265,9 @@ export class LuaWidget extends WidgetType {
     this.wrapperKey = JSON.stringify(
       host.kind === "directive" ? host.wrappers : [],
     );
-    this.live = new LiveBinding(opts.client.eventInterest, () => {
-      this.reload({ keepIfUnchanged: true }).catch((e) =>
-        console.error("Live widget reload failed", e),
-      );
-    });
+    this.live = new LiveBinding(opts.client.eventInterest, () =>
+      this.liveReload(),
+    );
     if (this.cachesResult) {
       this.prewarm().catch(() => {
         // Ignore: rendering re-awaits the same promise and handles errors
@@ -314,6 +327,7 @@ export class LuaWidget extends WidgetType {
 
   private teardown(): void {
     this.renderVersion++;
+    this.stopWaiting?.();
     this.scope.dispose();
     this.live.dispose();
     if (this.dom) disposeRendered(this.dom);
@@ -366,6 +380,44 @@ export class LuaWidget extends WidgetType {
 
   async renderContent(div: HTMLElement): Promise<void> {
     await this.render(div).done;
+  }
+
+  /**
+   * A live update (what the widget read changed). It waits while the widget
+   * is in use (see inUse): new DOM would close the menu just opened or drop
+   * the focus, say on the field Tab moved to after an edit. It runs once
+   * the menu closes or focus leaves.
+   */
+  private liveReload(): void {
+    const div = this.contentDiv;
+    if (!div?.isConnected || !inUse(div)) {
+      this.reload({ keepIfUnchanged: true }).catch((e) =>
+        console.error("Live widget reload failed", e),
+      );
+      return;
+    }
+    if (this.stopWaiting) return;
+    const check = () => {
+      if (div.isConnected && inUse(div)) return;
+      this.stopWaiting?.();
+      this.liveReload();
+    };
+    // Focus has moved on only after focusout
+    const onFocusOut = () => setTimeout(check, 0);
+    // A menu closing, or the focused field taken out of the DOM
+    const observer = new MutationObserver(check);
+    observer.observe(div, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["class"],
+    });
+    div.addEventListener("focusout", onFocusOut);
+    this.stopWaiting = () => {
+      observer.disconnect();
+      div.removeEventListener("focusout", onFocusOut);
+      this.stopWaiting = undefined;
+    };
   }
 
   /**
