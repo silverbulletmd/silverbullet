@@ -19,6 +19,8 @@ test("index reads depend on their tag", () => {
     "index:tag:header",
   ]);
   expect(dep(m, "index.tags")).toEqual(["index"]);
+  // Schemas come from config: a widget reading one mustn't re-run on every file change
+  expect((m as any)["index.tagSchema"].dependsOn).toBeUndefined();
 });
 
 test("space reads depend on their file", () => {
