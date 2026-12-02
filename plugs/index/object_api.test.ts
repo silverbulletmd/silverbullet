@@ -63,6 +63,17 @@ test("update and delete a page", async () => {
   await expect(read("Contacts/Pete")).rejects.toThrow();
 });
 
+test("two updates to the same page at once both land", async () => {
+  const page = { page: "Probe", ref: "Probe", tag: "page" };
+  await write("Probe", "---\ntitle: old\nflag: true\n---\n");
+  // Like a field's save on blur and a checkbox clicked right after it
+  await Promise.all([
+    updateObject(page, { title: "new" }),
+    updateObject(page, { flag: false }),
+  ]);
+  expect(await read("Probe")).toBe("---\ntitle: new\nflag: false\n---\n");
+});
+
 test("update reorders page and data block keys", async () => {
   const page = { page: "Contacts/Pete", ref: "Contacts/Pete", tag: "page" };
   await write(

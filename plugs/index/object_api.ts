@@ -112,20 +112,35 @@ type Prepared = {
   release: () => void;
 };
 
-// Edits to the open page take turns from reading its text to changing it.
-// Checking the text is unchanged and then dispatching takes several awaits, so
-// two edits at once could both pass the check and the second would land on
-// text it wasn't planned for. Saving happens after the turn ends, because a
-// save listener may edit the page again.
-let editorTurn: Promise<void> = Promise.resolve();
+// Edits take turns at checking a text is unchanged and then changing it.
+// That takes several awaits, so two edits at once could both pass the check
+// and the second would land on text it wasn't planned for, or overwrite the
+// first. The open page's turn runs from reading its text to dispatching
+// (saving comes after, since a save listener may edit the page again); a
+// closed page's turn covers its check and claiming it (see `writing`).
+const turns = new Map<string, Promise<void>>();
+const EDITOR_TURN = "\u0000editor";
 
-async function takeEditorTurn(): Promise<() => void> {
+// The text being written to a closed page, until its write returns. Edits
+// read it in place of the file, so they build on it. The write runs outside
+// the page's turn: a page:saved listener may edit the page again
+const writing = new Map<string, string>();
+
+async function currentText(page: string): Promise<string> {
+  return writing.get(page) ?? (await space.readPage(page));
+}
+
+async function takeTurn(key: string): Promise<() => void> {
   let release!: () => void;
   const done = new Promise<void>((resolve) => (release = resolve));
-  const previous = editorTurn;
-  editorTurn = previous.then(() => done);
+  const previous = turns.get(key) ?? Promise.resolve();
+  const mine = previous.then(() => done);
+  turns.set(key, mine);
   await previous;
-  return release;
+  return () => {
+    release();
+    if (turns.get(key) === mine) turns.delete(key);
+  };
 }
 
 /** Plans and validates edits against the page's current text, writing nothing. */
@@ -135,7 +150,7 @@ async function preparePage(job: Job): Promise<Prepared> {
   let open = (await openPage()) === page;
   let release = () => {};
   if (open) {
-    release = await takeEditorTurn();
+    release = await takeTurn(EDITOR_TURN);
     // The user may have navigated away while this edit waited its turn
     if ((await openPage()) !== page) {
       release();
@@ -144,7 +159,7 @@ async function preparePage(job: Job): Promise<Prepared> {
     }
   }
   try {
-    const text = open ? await editor.getText() : await space.readPage(page);
+    const text = open ? await editor.getText() : await currentText(page);
     const tree: ParseTree = await markdown.parseMarkdown(text);
     const edits = await plan({ text, tree });
     const updated = applyEdits(text, edits);
@@ -179,8 +194,19 @@ async function applyPrepared(p: Prepared): Promise<boolean> {
     return true;
   }
   if (p.edits.length === 0) return true;
-  if ((await space.readPage(p.job.page)) !== p.text) return false;
-  await space.writePage(p.job.page, p.updated);
+  const page = p.job.page;
+  const release = await takeTurn(page);
+  try {
+    if ((await currentText(page)) !== p.text) return false;
+    writing.set(page, p.updated);
+  } finally {
+    release();
+  }
+  try {
+    await space.writePage(page, p.updated);
+  } finally {
+    if (writing.get(page) === p.updated) writing.delete(page);
+  }
   return true;
 }
 
