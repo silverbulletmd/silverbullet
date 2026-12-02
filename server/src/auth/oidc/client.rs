@@ -244,10 +244,8 @@ pub async fn finish(
                 "Provider UserInfo did not validate"
             })?;
         identity.email = info.email().map(|value| value.as_str().to_string());
-        // Entra's UserInfo has no verification claim.
-        if !entra {
-            identity.email_verified = info.email_verified() == Some(true);
-        }
+        // xms_edov only vouches for the ID token's email.
+        identity.email_verified = !entra && info.email_verified() == Some(true);
         if identity.full_name.is_none() {
             identity.full_name = info
                 .name()
