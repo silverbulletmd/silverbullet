@@ -76,6 +76,29 @@ local kindWidgets = {
   identities = "identitiesInput",
 }
 
+-- Names the controls in `node` after the field they edit, so a screen reader
+-- says which field it's on: a text field or checkbox without a name of its
+-- own is called `label`, and a dropdown says "label: value" (its value stays
+-- its own text, so the name follows a pick). Controls with a name already (a
+-- date's "Pick a date") keep it. Safe to call again on the same node
+local function nameControls(node, label)
+  if label == nil or label == "" or node == nil or not node.querySelectorAll then return end
+  local fields = node.querySelectorAll("input, textarea, select")
+  for i = 0, fields.length - 1 do
+    local el = fields.item(i)
+    if not el.hasAttribute("aria-label") and not el.hasAttribute("aria-labelledby") then
+      el.setAttribute("aria-label", label)
+    end
+  end
+  local triggers = node.querySelectorAll("button[aria-haspopup=listbox]")
+  for i = 0, triggers.length - 1 do
+    local el = triggers.item(i)
+    if not el.querySelector(".sb-sr-only") then
+      el.insertBefore(dom.span { class = "sb-sr-only", dom.text(label .. ": ") }, el.firstChild)
+    end
+  end
+end
+
 --- Picks the input for a JSON Schema property (a registered `widgets.inputFormats` entry, enum, ref, tags, identities, list, date or a plain type) and passes `opts` on.
 --- @param schema table the property schema
 --- @param opts? table { value?: any, onChange: function(value), readOnly?: boolean } plus any option of the chosen input; the schema's `description` becomes the tooltip
@@ -107,5 +130,6 @@ end
 widgets.inputSchema = {
   unwrap = unwrap,
   kindOf = kindOf,
+  nameControls = nameControls,
 }
 ```

@@ -655,7 +655,7 @@ local function rowNode(row, ctx, page, opts)
     end,
   }
   local menu = (opts.present or opts.pending) and not readOnly and widgets.menu {
-    title = "Attribute actions",
+    title = "Actions for " .. label,
     items = function()
       local items = objectForm.rowMenuItems(row, {
         position = opts.position,
@@ -673,6 +673,9 @@ local function rowNode(row, ctx, page, opts)
       return items
     end,
   }
+  -- Its controls are named after the attribute, for screen readers
+  local valueEl = dom.div { class = "sb-fm-value", value }
+  widgets.inputSchema.nameControls(valueEl, label)
   node = dom.div {
     class = {
       "sb-fm-row",
@@ -690,7 +693,7 @@ local function rowNode(row, ctx, page, opts)
       end
     end or nil,
     dom.div { class = "sb-fm-key", title = s.description, dom.text(label) },
-    dom.div { class = "sb-fm-value", value },
+    valueEl,
     dom.div { class = "sb-fm-aside", warning, menu },
   }
   return node

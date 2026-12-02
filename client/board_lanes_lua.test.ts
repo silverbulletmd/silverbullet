@@ -313,7 +313,9 @@ test("dataKit.fields.cell supports look (role, placeholder)", async () => {
     })
   `)) as HTMLElement;
   expect(cell.classList.contains("sb-data-cell")).toBe(true);
-  expect(cell.getAttribute("role")).toBeNull();
+  // Outside a table, a cell that opens an editor is a button named by its field
+  expect(cell.getAttribute("role")).toBe("button");
+  expect(cell.getAttribute("aria-label")).toBe("Note: empty");
   expect(cell.querySelector(".sb-data-placeholder")?.textContent).toBe(
     "Add note",
   );

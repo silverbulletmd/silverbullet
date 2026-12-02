@@ -107,6 +107,10 @@ local function display(field, obj)
   return text(cellValueText(value))
 end
 
+-- True from Tab in a cell editor until focus has moved: the cell it moves
+-- to opens its editor, so Tab goes from field to field as in a form
+local tabbing = false
+
 local function validationProblem(propSchema, value)
   if propSchema == nil then return nil end
   return jsonschema.validateObject(propSchema, value)
@@ -181,9 +185,36 @@ local function newCell(state, opts, field, item, look)
     role = look.role,
     ["data-attribute"] = attribute,
   }
-  local fill, openEditor
+  local fill, build, openEditor
+  -- Set while a pick commits: the control it came from keeps focus, also
+  -- when its list sat outside the cell (fill)
+  local picking = false
   local clickable = false
   local editorOpen = false
+  local fieldLabel = field.label or attribute
+
+  -- What a screen reader says for the cell: its controls are named after the
+  -- field, and a cell that opens an editor says so. In a table the column
+  -- header names a cell; elsewhere (a card) the cell names itself
+  local function nameCell()
+    widgets.inputSchema.nameControls(cell, fieldLabel)
+    if clickable and not editorOpen then
+      cell.setAttribute("aria-description", "Press Enter to edit")
+      -- Outside a table it acts as a button: Enter or a click opens its editor
+      if look.role == nil and fieldLabel then
+        cell.setAttribute("role", "button")
+        -- An empty value shows a placeholder; it's read as "empty"
+        local shown = cell.querySelector(".sb-data-placeholder") and "empty" or cell.textContent
+        cell.setAttribute("aria-label", fieldLabel .. ": " .. shown)
+      end
+    else
+      cell.removeAttribute("aria-description")
+      if look.role == nil then
+        cell.removeAttribute("role")
+        cell.removeAttribute("aria-label")
+      end
+    end
+  end
 
   local function fail(message)
     editor.flashNotification("Failed to save " .. attribute .. ": " .. message, "error")
@@ -214,7 +245,9 @@ local function newCell(state, opts, field, item, look)
       fill()
       return fail(tostring(problem))
     end
+    picking = true
     commit(value)
+    picking = false
   end
 
   local function leaveEditor()
@@ -227,6 +260,11 @@ local function newCell(state, opts, field, item, look)
   function openEditor(record)
     if editorOpen then return end
     editorOpen = true
+    -- While its editor is open, the cell isn't a Tab stop of its own: Shift+Tab
+    -- leaves for the field before it (fill makes it one again). Nor is it a
+    -- button: it holds a text field now
+    cell.removeAttribute("tabindex")
+    nameCell()
     state.editors = state.editors + 1
     state.editing = true
     if state.onBusy then state.onBusy() end
@@ -283,6 +321,9 @@ local function newCell(state, opts, field, item, look)
           if close() then fill() end
         elseif e.key == "Enter" and not e.shiftKey and e.target.tagName == "TEXTAREA" then
           if editorOpen and cell.getAttribute("aria-invalid") ~= "true" and close() then fill() end
+        elseif e.key == "Tab" then
+          tabbing = true
+          js.window.setTimeout(function() tabbing = false end, 0)
         end
       end,
       onfocusout = function()
@@ -299,13 +340,29 @@ local function newCell(state, opts, field, item, look)
     local editButton = cell.querySelector(".sb-data-edit")
     if editButton then editButton.remove() end
     cell.appendChild(box)
+    widgets.inputSchema.nameControls(box, fieldLabel)
     inputEl = box.querySelector("textarea, input, select") or box.querySelector("button")
     if not inputEl then return end
     if record.draft ~= nil then inputEl.value = record.draft end
     focusWhenShown(box, cell, inputEl, record.caret)
   end
 
+  -- Builds the cell's content for the item as now shown. A cell that had focus
+  -- (its checkbox just clicked, a pick, Enter or Escape in its editor) keeps
+  -- it: its new control has it, or the cell itself
   function fill()
+    local active = js.window.document.activeElement
+    local hadFocus = picking or (active ~= nil and cell.contains(active))
+    picking = false
+    build()
+    nameCell()
+    if hadFocus and not cell.contains(js.window.document.activeElement) then
+      local control = cell.querySelector("input, textarea, select, button:not(.sb-data-edit)")
+      if control then control.focus() elseif clickable then cell.focus() end
+    end
+  end
+
+  function build()
     local shown = overlay.view(item)
     local value = attribute and shown[attribute]
     local canEdit, hint = dataKit.model.isEditable(field, shown, opts)
@@ -361,6 +418,11 @@ local function newCell(state, opts, field, item, look)
     if not clickable or editorOpen then return end
     if e.target.closest("a") then return end
     openEditor()
+  end)
+  cell.addEventListener("focus", function()
+    if not tabbing then return end
+    tabbing = false
+    if clickable and not editorOpen then openEditor() end
   end)
   cell.addEventListener("keydown", function(e)
     if not clickable or editorOpen or e.key ~= "Enter" then return end
