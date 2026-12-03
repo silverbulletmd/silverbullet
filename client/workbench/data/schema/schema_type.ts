@@ -36,6 +36,7 @@ export type TypeChoice =
       kind: "type";
       type: JsonType;
       format?: string;
+      allowDate?: boolean;
       enum?: string[];
       values?: EnumValues;
       items?: JsonSchema;
@@ -169,6 +170,8 @@ const STRUCTURAL = new Set([
 const COMPOSITION = ["oneOf", "allOf", "not", "$ref", "if"];
 
 const NULL = helperSchema("null");
+/** The branches of `schema.dateTime { allowDate = true }` */
+const DATE_TIME_OR_DATE = helperSchema("dateTime", { allowDate: true }).anyOf;
 
 /**
  * A nullable enum with its `values` beside the `anyOf`, moved into the enum
@@ -200,6 +203,15 @@ function annotations(schema: JsonSchema): JsonSchema {
 
 /** A schema with nothing but a type and its type-specific keys */
 function readSimple(schema: JsonSchema): TypeChoice {
+  if (deepEqual(schema.anyOf, DATE_TIME_OR_DATE)) {
+    return {
+      kind: "type",
+      type: "string",
+      format: "date-time",
+      allowDate: true,
+      nullable: false,
+    };
+  }
   if (COMPOSITION.some((k) => k in schema)) {
     return { kind: "advanced", reason: COMPOSITION.find((k) => k in schema)! };
   }
@@ -237,7 +249,10 @@ function readMentionOption(raw: unknown): true | "callback" | undefined {
 
 export function readTypeChoice(raw: JsonSchema): TypeChoice {
   const schema = withInnerEnumValues(raw);
-  if (Array.isArray(schema.anyOf)) {
+  if (
+    Array.isArray(schema.anyOf) &&
+    !deepEqual(schema.anyOf, DATE_TIME_OR_DATE)
+  ) {
     for (const kind of ["tags", "identities"] as const) {
       if (deepEqual(schema.anyOf, helperSchema(kind).anyOf)) {
         const nullable = schema.nullable === true;
@@ -277,6 +292,7 @@ function core(choice: Exclude<TypeChoice, { kind: "advanced" }>): JsonSchema {
     case "identities":
       return helperSchema(choice.kind);
     case "type": {
+      if (choice.allowDate) return { anyOf: DATE_TIME_OR_DATE };
       const out: JsonSchema = { type: choice.type };
       if (choice.format !== undefined) out.format = choice.format;
       if (choice.enum !== undefined) {
@@ -331,7 +347,7 @@ export function typeLabel(schema: JsonSchema): string {
         return q(`array of ${typeLabel(choice.items)}`, choice.nullable);
       }
       const base = choice.format
-        ? `${choice.type} · ${choice.format}`
+        ? `${choice.type} · ${choice.format}${choice.allowDate ? " (or date)" : ""}`
         : choice.type;
       return q(base, choice.nullable);
     }

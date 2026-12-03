@@ -9,12 +9,7 @@ Each filterable column's filter control in the table widget (its cells are [[Lib
 tableKit = tableKit or {}
 
 local function filterKind(column)
-  local kind = column.kind
-  if kind == "enum" then return "values" end
-  if kind == "identities" then return "people" end
-  if kind == "boolean" then return "boolean" end
-  if kind == "number" or kind == "date" then return "range" end
-  return "contains"
+  return dataKit.kinds.of(column.kind).filter or "contains"
 end
 
 local function namesOf(value)
@@ -98,12 +93,10 @@ local function rangeBody(column, current, change)
     change({ from = range.from, to = range.to })
   end
   local function field(label, key)
-    local input
-    if column.kind == "date" then
-      input = widgets.dateInput { value = range[key], onChange = function(v) emit(key, v) end }
-    else
-      input = widgets.numberInput { value = range[key], onChange = function(v) emit(key, v) end }
-    end
+    local input = widgets[dataKit.kinds.of(column.kind).rangeInput] {
+      value = range[key],
+      onChange = function(v) emit(key, v) end,
+    }
     return dom.label {
       class = "sb-table-filter-field",
       dom.span { dom.text(label) },

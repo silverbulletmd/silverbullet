@@ -11,8 +11,8 @@ widgets.inputFormats = widgets.inputFormats or {}
 local unwrap = schema.unwrap
 
 
--- Formats with a built-in kind, even without a registered widget
-local builtinFormats = { ref = true, date = true }
+-- Formats with a built-in kind, mapped to their kind name
+local builtinFormats = { ref = "ref", date = "date", ["date-time"] = "datetime" }
 local itemFormatKinds = { tag = "tags", identity = "identities" }
 local stringFormatKinds = { tags = "tags", identities = "identities" }
 
@@ -34,10 +34,18 @@ end
 local function kindOf(s)
   s = unwrap(s or {})
   if s.anyOf then
+    local hasDate, hasDateTime, nonNullCount = false, false, 0
     local listKind, plain = nil, true
     for _, branch in ipairs(s.anyOf) do
       if branch.type ~= "null" then
-        local kind = nameListKind(unwrap(branch))
+        nonNullCount = nonNullCount + 1
+        local b = unwrap(branch)
+        if b.type == "string" and b.format == "date" then
+          hasDate = true
+        elseif b.type == "string" and b.format == "date-time" then
+          hasDateTime = true
+        end
+        local kind = nameListKind(b)
         if kind == nil or (listKind ~= nil and listKind ~= kind) then
           listKind = false
         elseif listKind ~= false then
@@ -46,14 +54,19 @@ local function kindOf(s)
         if not isStringOrStrings(branch) then plain = false end
       end
     end
+    -- `schema.dateTime { allowDate = true }`: still a date-time, see allowsDate
+    if nonNullCount == 2 and hasDate and hasDateTime then
+      return "datetime"
+    end
     if listKind then return listKind end
     if listKind == nil then return "unknown" end
     return plain and "strings" or "unknown"
   end
   local listKind = nameListKind(s)
   if listKind then return listKind end
-  if s.format and (widgets.inputFormats[s.format] or builtinFormats[s.format]) then
-    return s.format
+  if s.format then
+    if widgets.inputFormats[s.format] then return s.format end
+    if builtinFormats[s.format] then return builtinFormats[s.format] end
   end
   if s.enum then return "enum" end
   if s.type == "array" then
@@ -69,9 +82,24 @@ local function kindOf(s)
   return "unknown"
 end
 
+-- Whether `s` accepts a plain `YYYY-MM-DD` date: a date, or a date-time
+-- declared with `allowDate = true`
+local function allowsDate(s)
+  s = unwrap(s or {})
+  local kind = kindOf(s)
+  if kind == "date" then return true end
+  if kind ~= "datetime" then return false end
+  for _, branch in ipairs(s.anyOf or {}) do
+    local b = unwrap(branch)
+    if b.type == "string" and b.format == "date" then return true end
+  end
+  return false
+end
+
 local kindWidgets = {
   string = "textInput", number = "numberInput", boolean = "booleanInput",
-  date = "dateInput", enum = "selectInput", ref = "refInput",
+  date = "dateInput", datetime = "dateTimeInput",
+  enum = "selectInput", ref = "refInput",
   refs = "refListInput", strings = "listInput", tags = "tagsInput",
   identities = "identitiesInput",
 }
@@ -113,6 +141,7 @@ function widgets.schemaInput(schema, opts)
     return widgets.inputFormats[s.format](o)
   end
   local kind = kindOf(s)
+  if kind == "datetime" and o.allowDate == nil then o.allowDate = allowsDate(s) end
   if kind == "enum" then
     o.options = o.options or s.enum
     o.values = o.values or s.values
@@ -130,6 +159,7 @@ end
 widgets.inputSchema = {
   unwrap = unwrap,
   kindOf = kindOf,
+  allowsDate = allowsDate,
   nameControls = nameControls,
 }
 ```

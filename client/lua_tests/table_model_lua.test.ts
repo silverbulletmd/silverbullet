@@ -292,19 +292,34 @@ test("a render-only column has kind render and no schema", async () => {
 });
 
 test("labels default to the property title, then the attribute; widths follow the kind", async () => {
-  env.setSchema("issue", issueSchema);
+  env.setSchema("issue", {
+    ...issueSchema,
+    properties: {
+      ...issueSchema.properties,
+      scheduledAt: { type: "string", format: "date-time" },
+      when: {
+        anyOf: [
+          { type: "string", format: "date" },
+          { type: "string", format: "date-time" },
+        ],
+      },
+    },
+  });
   const res = await env.lua(`
     local cols = dataKit.model.fields("widgets.table", "issue", {},
       { { attribute = "status" }, { attribute = "due" },
-        { attribute = "assignee", width = "10em" } })
+        { attribute = "assignee", width = "10em" },
+        { attribute = "scheduledAt" }, { attribute = "when" } })
     out = { labels = { cols[1].label, cols[2].label },
-      widths = { cols[1].width, cols[2].width, cols[3].width } }
+      widths = { cols[1].width, cols[2].width, cols[3].width, cols[4].width, cols[5].width } }
   `);
   expect(res.labels).toEqual(["State", "due"]);
   expect(res.widths).toEqual([
     "minmax(max-content, auto)",
     "minmax(7rem, auto)",
     "10em",
+    "minmax(10rem, auto)",
+    "minmax(10rem, auto)",
   ]);
 });
 
@@ -498,11 +513,12 @@ test("sortable and filter take booleans only, and need an attribute or value", a
 
 test("type shorthand maps to schemas, and an unknown type is an error", async () => {
   const res = await env.lua(`
-    local rows = { { a = "x", b = "x", c = "x", d = "x", e = "x", f = "x" } }
+    local rows = { { a = "x", b = "x", c = "x", d = "x", e = "x", f = "x", g = "x", h = "x" } }
     local cols = dataKit.model.fields("widgets.table", nil, rows, {
       { attribute = "a", type = "number" }, { attribute = "b", type = "boolean" },
       { attribute = "c", type = "ref" }, { attribute = "d", type = "text" },
-      { attribute = "e", type = "markdown" }, { attribute = "f", type = "url" } })
+      { attribute = "e", type = "markdown" }, { attribute = "f", type = "url" },
+      { attribute = "g", type = "date" }, { attribute = "h", type = "datetime" } })
     local kinds, declared = {}, true
     for i, c in ipairs(cols) do
       kinds[i] = c.kind
@@ -510,12 +526,24 @@ test("type shorthand maps to schemas, and an unknown type is an error", async ()
     end
     local bad, err = dataKit.model.fields("widgets.table", nil, rows, { { attribute = "a", type = "nope" } })
     out = { kinds = kinds, declared = declared, urlFormat = cols[6].schema.format,
+      dateFormat = cols[7].schema.format, dateTimeFormat = cols[8].schema.format,
       bad = bad == nil, err = err }
   `);
   expect(res).toEqual({
-    kinds: ["number", "boolean", "ref", "string", "string", "string"],
+    kinds: [
+      "number",
+      "boolean",
+      "ref",
+      "string",
+      "string",
+      "string",
+      "date",
+      "datetime",
+    ],
     declared: true,
     urlFormat: "uri",
+    dateFormat: "date",
+    dateTimeFormat: "date-time",
     bad: true,
     err: "widgets.table: unknown column type nope",
   });
@@ -546,6 +574,7 @@ test("filter controls by kind", async () => {
     "boolean",
     "number",
     "date",
+    "datetime",
     "string",
     "tags",
   ];
@@ -555,6 +584,7 @@ test("filter controls by kind", async () => {
     "values",
     "people",
     "boolean",
+    "range",
     "range",
     "range",
     "contains",
@@ -622,6 +652,54 @@ test("a range filter doesn't match values of another type than its bounds", asyn
     }
   `);
   expect(res).toEqual([false, false, false, true, false, false, true]);
+});
+
+test("datetime columns, with or without allowDate, sort by epoch and filter by local YYYY-MM-DD range", async () => {
+  env.setSchema("t", {
+    type: "object",
+    properties: {
+      at: { type: "string", format: "date-time" },
+      when: {
+        anyOf: [
+          { type: "string", format: "date" },
+          { type: "string", format: "date-time" },
+        ],
+      },
+    },
+  });
+  const res = await env.lua(`
+    local cols = dataKit.model.fields("widgets.table", "t", {}, {
+      { attribute = "at" },
+      { attribute = "when" },
+    })
+    local mixed = {
+      { id = "mid", when = date.fromParts { year = 2026, month = 12, day = 2, hour = 12, min = 0, sec = 0 } },
+      { id = "day", when = "2026-12-02" },
+      { id = "bad", when = "not-a-date" },
+      { id = "none" },
+      { id = "next", when = "2026-12-03" },
+    }
+    local sortedIds = {}
+    for i, r in ipairs(sortRows(mixed, cols[2], "asc")) do sortedIds[i] = r.id end
+
+    local utcLate = "2026-12-02T23:30:00Z"
+    local localDay = date.parse(utcLate).date
+    local m = matches
+    out = {
+      sortedIds = sortedIds,
+      matchesLocal = m({ at = utcLate }, cols, { at = { from = localDay, to = localDay } }),
+      rejectsOther = m({ at = utcLate }, cols, { at = { from = "2026-12-01", to = "2026-12-01" } }),
+      rejectsBad = m({ at = "nope" }, cols, { at = { from = "2026-12-01", to = "2026-12-31" } }),
+      matchesDateOnly = m({ when = "2026-12-02" }, cols, { when = { from = "2026-12-02", to = "2026-12-02" } }),
+    }
+  `);
+  expect(res).toEqual({
+    sortedIds: ["day", "mid", "next", "bad", "none"],
+    matchesLocal: true,
+    rejectsOther: false,
+    rejectsBad: false,
+    matchesDateOnly: true,
+  });
 });
 
 test("people filter matches any listed identity case-insensitively", async () => {

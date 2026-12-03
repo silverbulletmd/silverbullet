@@ -57,6 +57,9 @@ A checkbox. `onChange` receives `true` or `false`.
 ## widgets.dateInput(opts)
 A date field for a `YYYY-MM-DD` `value`, always shown as `YYYY-MM-DD` (never in the browser's locale format), with a calendar button that opens the browser's date picker. `onChange` receives the date as a `YYYY-MM-DD` string, or `nil` when the field is cleared. Typed text that isn't a real `YYYY-MM-DD` date is marked invalid (the reason shows as the field's tooltip) and not passed on.
 
+## widgets.dateTimeInput(opts)
+A date-time field with side-by-side `YYYY-MM-DD` date and `HH:MM` time fields (always displayed and edited in local time), plus calendar and clock buttons opening the browser's native date and time pickers. `onChange` receives an RFC 3339 timestamp string with the target date's local UTC offset (preserving any original non-zero seconds when only the date is changed), or `nil` when cleared. Pass `allowDate = true` to let the time field remain empty and emit a plain `YYYY-MM-DD` date string; otherwise an empty time alongside a date is marked invalid. Typed text that isn't a valid date or time is marked invalid (the reason shows as the field's tooltip) and not passed on.
+
 ## widgets.selectInput(opts)
 A dropdown over `opts.options`, a list of values. `onChange` receives the picked value, or `nil` for the empty choice. When `opts.values` provides per-value presentation metadata (`icon`, `color`, `cssClass`, or `label`) for any option or the current value, the control renders a styled chip trigger and dropdown popover instead of a native `<select>` (and a styled chip in `readOnly` mode). Plain enums without presentation metadata keep the native `<select>`.
 
@@ -123,7 +126,7 @@ Chips for `@names`, completing from known identities. Values are names without `
 One or a list of references (`"[[Page]]"`, `"[[$anchor]]"`), as chips completing from pages and anchored objects. `opts.tag` limits them to that tag. Clicking a chip navigates to its target.
 
 ## widgets.schemaInput(schema, opts)
-Picks the input for a JSON Schema property and passes `opts` on (with `opts.schema` set): a registered format first, then `enum`, `ref` (`schema.ref()`), lists of refs, tags (`schema.tags()`), identities (`schema.identities()`), lists of strings, `date`, and the plain types. The schema's `description` becomes the input's tooltip.
+Picks the input for a JSON Schema property and passes `opts` on (with `opts.schema` set): a registered format first, then `enum`, `ref` (`schema.ref()`), lists of refs, tags (`schema.tags()`), identities (`schema.identities()`), lists of strings, `date`, `datetime` (`schema.dateTime()`), and the plain types. The schema's `description` becomes the input's tooltip.
 
 ## widgets.inputFormats
 Inputs for custom string formats, by format name. `widgets.schemaInput` (and so the object form) uses one for any property with that `format`:

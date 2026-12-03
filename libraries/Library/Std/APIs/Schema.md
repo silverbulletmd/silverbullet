@@ -57,6 +57,14 @@ schema.enum {
 ## schema.date()
 A date string. Returns `{type = "string", format = "date"}`.
 
+## schema.dateTime(opts?)
+An ISO date-time string (`{type = "string", format = "date-time"}`). Pass `allowDate = true` in `opts` to also allow a plain `YYYY-MM-DD` date (`{anyOf = {{type = "string", format = "date-time"}, {type = "string", format = "date"}}}`). Any other keys of `opts` (`title`, `description`, …) are copied onto the returned schema.
+
+```lua
+schema.dateTime()
+schema.dateTime { allowDate = true, description = "Event start" }
+```
+
 ## schema.tags(extra?)
 Tag names, written either as a YAML list or as one string separated by spaces or commas (`tags: project glossary`). A leading `#` is optional. Returns an `anyOf` of a list of `{type = "string", format = "tag"}` and a `{type = "string", format = "tags"}`. Keys of the optional `extra` table (`description`, `nullable`, …) are added to the result. The frontmatter form edits these as `#tag` chips with completion.
 
@@ -163,6 +171,28 @@ end
 --- @see Schema
 function schema.date()
   return { type = "string", format = "date" }
+end
+
+--- Schema for a date-time string, optionally also allowing a plain date string.
+--- @param opts? table `{ allowDate?: boolean, ... }` extra schema annotations (`description`, `title`, ...)
+--- @return table a date-time schema (or `anyOf` date-time / date when `allowDate = true`)
+--- @see Schema
+function schema.dateTime(opts)
+  local result
+  if opts and opts.allowDate then
+    result = {
+      anyOf = {
+        { type = "string", format = "date-time" },
+        { type = "string", format = "date" },
+      },
+    }
+  else
+    result = { type = "string", format = "date-time" }
+  end
+  for k, v in pairs(opts or {}) do
+    if k ~= "allowDate" then result[k] = v end
+  end
+  return result
 end
 
 local function listOrString(item, list, extra)

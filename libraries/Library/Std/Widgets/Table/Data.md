@@ -13,18 +13,8 @@ local function normalize(v, column)
     v = v[1]
     if dataKit.model.isEmpty(v) then return nil end
   end
-  local kind = column.kind
-  if kind == "number" then
-    return tonumber(v) or math.huge
-  elseif kind == "boolean" then
-    return v and 1 or 0
-  elseif kind == "enum" then
-    local values = column.schema and column.schema.enum or {}
-    for i, e in ipairs(values) do
-      if e == v then return i end
-    end
-    return #values + 1
-  end
+  local sortKey = dataKit.kinds.of(column.kind).sortKey
+  if sortKey then return sortKey(v, column) end
   return string.lower(tostring(v))
 end
 
@@ -79,7 +69,8 @@ local function matchesFilter(value, column, filter)
     return (value == true) == filter.value
   elseif filter.from ~= nil or filter.to ~= nil then
     if dataKit.model.isEmpty(value) then return false end
-    if column.kind == "number" then value = tonumber(value) end
+    local rangeValue = dataKit.kinds.of(column.kind).rangeValue
+    if rangeValue then value = rangeValue(value) end
     if value == nil then return false end
     if filter.from ~= nil and (type(value) ~= type(filter.from) or value < filter.from) then
       return false

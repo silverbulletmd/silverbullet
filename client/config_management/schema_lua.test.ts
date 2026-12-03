@@ -1,9 +1,9 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
 import { loadConfig } from "../boot_config.ts";
-import { extractSpaceLuaFromPageText } from "../space_lua_blocks_test_util.ts";
 import { CONFIG_UNSET } from "../config.ts";
 import { parseExpressionString } from "../space_lua/parse.ts";
+import { extractSpaceLuaFromPageText } from "../space_lua_blocks_test_util.ts";
 import { scanStatements, toLua } from "./managed_lua.ts";
 import {
   defineStatement,
@@ -38,6 +38,33 @@ describe("schemaFromLua", () => {
     expect(read("schema.null()")).toEqual({ type: "null" });
     expect(read("schema.object()")).toEqual({ type: "object" });
     expect(read("schema.date()")).toEqual({ type: "string", format: "date" });
+    expect(read("schema.dateTime()")).toEqual({
+      type: "string",
+      format: "date-time",
+    });
+    expect(read("schema.dateTime { allowDate = true }")).toEqual({
+      anyOf: [
+        { type: "string", format: "date-time" },
+        { type: "string", format: "date" },
+      ],
+    });
+    expect(read('schema.dateTime { description = "Meeting start" }')).toEqual({
+      type: "string",
+      format: "date-time",
+      description: "Meeting start",
+    });
+    expect(
+      read('schema.dateTime { allowDate = true, title = "Start" }'),
+    ).toEqual({
+      anyOf: [
+        { type: "string", format: "date-time" },
+        { type: "string", format: "date" },
+      ],
+      title: "Start",
+    });
+    expect(read("schema.nullable(schema.dateTime())")).toEqual({
+      anyOf: [{ type: "string", format: "date-time" }, { type: "null" }],
+    });
     expect(read('schema.enum({"a", "b"})')).toEqual({
       type: "string",
       enum: ["a", "b"],
@@ -132,6 +159,9 @@ describe("schemaFromLua", () => {
     expect(read('schema.enum({"a"}, {"bad"})')).toBeUndefined();
     expect(read('schema.enum({"a"}, { a = "bad" })')).toBeUndefined();
     expect(read('schema.enum({"a"}, {}, {})')).toBeUndefined();
+    expect(read('schema.dateTime("bad")')).toBeUndefined();
+    expect(read('schema.dateTime({ allowDate = "yes" })')).toBeUndefined();
+    expect(read("schema.dateTime({}, {})")).toBeUndefined();
     expect(read("{ x = y }")).toBeUndefined();
   });
 });
@@ -145,6 +175,14 @@ describe("schemaToLua", () => {
     expect(schemaToLua({ type: "string", format: "date" })).toBe(
       "schema.date()",
     );
+    expect(schemaToLua({ type: "string", format: "date-time" })).toBe(
+      "schema.dateTime()",
+    );
+    expect(
+      schemaToLua({
+        anyOf: [{ type: "string", format: "date-time" }, { type: "null" }],
+      }),
+    ).toBe("schema.nullable(schema.dateTime())");
     expect(schemaToLua(TAGS)).toBe("schema.tags()");
     expect(schemaToLua({ anyOf: [{ type: "number" }, { type: "null" }] })).toBe(
       'schema.nullable("number")',
@@ -356,6 +394,51 @@ describe("schemaFromLuaText", () => {
     });
   });
 
+  test("round-trips schema.dateTime variants through schemaFromLuaText and schemaToLua", () => {
+    const cases: [string, Record<string, unknown>][] = [
+      ["schema.dateTime()", { type: "string", format: "date-time" }],
+      [
+        "schema.dateTime { allowDate = true }",
+        {
+          anyOf: [
+            { type: "string", format: "date-time" },
+            { type: "string", format: "date" },
+          ],
+        },
+      ],
+      [
+        'schema.dateTime { description = "Meeting start" }',
+        {
+          type: "string",
+          format: "date-time",
+          description: "Meeting start",
+        },
+      ],
+      [
+        'schema.dateTime { allowDate = true, title = "Start" }',
+        {
+          anyOf: [
+            { type: "string", format: "date-time" },
+            { type: "string", format: "date" },
+          ],
+          title: "Start",
+        },
+      ],
+      [
+        "schema.nullable(schema.dateTime())",
+        {
+          anyOf: [{ type: "string", format: "date-time" }, { type: "null" }],
+        },
+      ],
+    ];
+    for (const [lua, schema] of cases) {
+      expect(schemaFromLuaText(lua)).toEqual({ schema });
+      const written = schemaToLua(schema);
+      expect(written).toMatch(/^schema\.(dateTime|nullable\(schema\.dateTime)/);
+      expect(schemaFromLuaText(written)).toEqual({ schema });
+    }
+  });
+
   test("explains what it can't read", () => {
     expect(schemaFromLuaText("{ type = ")).toMatchObject({
       error: expect.stringMatching(/Lua/),
@@ -377,6 +460,10 @@ describe("schema helpers", () => {
     ["schema", []],
     ["func", []],
     ["date", []],
+    ["dateTime", []],
+    ["dateTime", [{ allowDate: true }]],
+    ["dateTime", [{ description: "Meeting start" }]],
+    ["dateTime", [{ allowDate: true, title: "Start" }]],
     ["ref", []],
     ["ref", ["person"]],
     ["enum", [["a", "b"]]],
@@ -394,10 +481,7 @@ describe("schema helpers", () => {
         ],
       ],
     ],
-    [
-      "enum",
-      [["open", { value: "done", icon: "circle-check", done: true }]],
-    ],
+    ["enum", [["open", { value: "done", icon: "circle-check", done: true }]]],
     ["enum", [[{ value: "open" }, "done"]]],
     ["tags", []],
     ["tags", [{ description: "d", nullable: true }]],
@@ -407,6 +491,7 @@ describe("schema helpers", () => {
     ["array", [{ type: "object", properties: { n: { type: "string" } } }]],
     ["nullable", ["number"]],
     ["nullable", [{ type: "string", format: "date" }]],
+    ["nullable", [{ type: "string", format: "date-time" }]],
     [
       "nullable",
       [

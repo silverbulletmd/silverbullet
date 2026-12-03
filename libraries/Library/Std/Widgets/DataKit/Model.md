@@ -1,7 +1,7 @@
 ---
 description: Shared schema resolution, field metadata, value reading and editability for data widgets.
 ---
-Shared field model for `widgets.table` and `widgets.board`: tag schema resolution, field definitions and type inference, value lookup, and editability checks. Internal implementation of data widgets. Not a public API: it may change without notice.
+Shared field model for `widgets.table`, `widgets.board` and `widgets.calendar`: tag schema resolution, field definitions and type inference, value lookup, and editability checks. Internal implementation of data widgets. Not a public API: it may change without notice.
 
 ```space-lua
 -- priority: 30
@@ -16,16 +16,6 @@ local INTERNAL_ATTRIBUTES = {
 -- File metadata of pages, bookkeeping like the index's own keys
 local PAGE_METADATA = {
   perm = true, contentType = true, size = true, created = true, lastModified = true,
-}
--- Grid track sizes by kind: a floor wide enough to read a value, so many
--- columns scroll sideways instead of squeezing text to a letter per line
-local DEFAULT_WIDTHS = {
-  number = "minmax(4rem, auto)",
-  date = "minmax(7rem, auto)",
-  enum = "minmax(max-content, auto)",
-  tags = "minmax(6rem, auto)",
-  identities = "minmax(6rem, auto)",
-  boolean = "minmax(max-content, auto)",
 }
 local DEFAULT_WIDTH = "minmax(8rem, 1fr)"
 
@@ -144,6 +134,8 @@ end
 local function typeSchema(name)
   if name == "number" then return schema.number() end
   if name == "boolean" then return schema.boolean() end
+  if name == "date" then return schema.date() end
+  if name == "datetime" then return schema.dateTime() end
   if name == "ref" then return schema.ref() end
   if name == "text" or name == "markdown" then return schema.string() end
   if name == "url" then return { type = "string", format = "uri" } end
@@ -187,7 +179,7 @@ local function buildField(tagSchema, spec, items, pageRows, position)
   field.label = spec.label
     or (propSchema and propSchema.title)
     or spec.attribute
-  field.width = spec.width or DEFAULT_WIDTHS[field.kind] or DEFAULT_WIDTH
+  field.width = spec.width or dataKit.kinds.of(field.kind).width or DEFAULT_WIDTH
   return field
 end
 
@@ -277,6 +269,38 @@ local function fields(prefix, tag, items, specs, opts)
     result[#result + 1] = buildField(tagSchema, spec, items, pageRows, position)
   end
   return result
+end
+
+-- The one field option `name` (an attribute name, field spec, or
+-- `function(obj)`, such as a card's title) describes for `items` of `tag`;
+-- `prefix` starts the errors
+local function singleField(prefix, name, tag, items, opt)
+  local invalid = prefix .. ": " .. name .. " must be an attribute name, field spec, or function"
+  local pageRows = isPageRows(tag, items)
+  local tagSchema = tag and index.tagSchema(tag) or {}
+  if type(opt) == "string" then
+    if opt == "" then return nil, invalid end
+    return buildField(tagSchema, { attribute = opt }, items, pageRows, 1)
+  elseif type(opt) == "function" then
+    return buildField(tagSchema, { render = opt }, items, pageRows, 1)
+  elseif type(opt) == "table" then
+    local list, err = fields(prefix, tag, items, { opt }, { allowSortFilter = false })
+    if not list then return nil, err end
+    return list[1]
+  end
+  return nil, invalid
+end
+
+-- The first enum property of `tagSchema` that `accept` (when given) takes:
+-- its name and unwrapped schema
+local function firstEnum(tagSchema, accept)
+  for name, prop in pairs(tagSchema and tagSchema.properties or {}) do
+    local propSchema = schema.unwrap(prop)
+    if widgets.inputSchema.kindOf(propSchema) == "enum" and (accept == nil or accept(propSchema)) then
+      return name, propSchema
+    end
+  end
+  return nil
 end
 
 local function editRequested(field, obj, opts)
@@ -371,6 +395,8 @@ dataKit.model = {
   inferSchema = inferSchema,
   buildField = buildField,
   fields = fields,
+  singleField = singleField,
+  firstEnum = firstEnum,
   isEditable = isEditable,
   propertyRequired = propertyRequired,
 }

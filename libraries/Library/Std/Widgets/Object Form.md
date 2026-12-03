@@ -13,7 +13,8 @@ Every row has a kind that picks its input:
 | `string` | text, and any string without a better match | wrapping text field; Shift+Enter for a new line |
 | `number` | numbers | number field |
 | `boolean` | `true` or `false` | checkbox |
-| `date` | `schema.date()`, or a `YYYY-MM-DD` value, quoted or not (`2026-12-01`, `"2026-12-01"`); a date-time is a `string` | `YYYY-MM-DD` text field with a calendar button; written as a quoted string |
+| `date` | `schema.date()`, or a `YYYY-MM-DD` value, quoted or not (`2026-12-01`, `"2026-12-01"`) | `YYYY-MM-DD` text field with a calendar button; written as a quoted string |
+| `datetime` | `schema.dateTime()`, `schema.dateTime { allowDate = true }`, or a date-time value (`2026-12-02T14:30`, optionally with seconds and a zone such as `+01:00`) | local `YYYY-MM-DD` and `HH:MM` fields with calendar and clock buttons; written as an RFC 3339 string with the local offset |
 | `enum` | `schema.enum { ... }` | dropdown |
 | `ref` | `schema.ref("person")`, or a value that is exactly one wikilink | chip with completion |
 | `refs` | `schema.array(schema.ref("person"))`, or a list of wikilinks | chips with completion |
@@ -70,10 +71,10 @@ Returns a schema for a value without one. `yamlType` is the value's YAML type (`
 Returns the field kind of a property schema (see above); the kind of input `widgets.schemaInput` picks.
 
 ## objectForm.typeName(kind)
-Returns the type name shown in the type menu: `string`, `number`, `boolean`, `date`, `ref`, `string[]`, `ref[]`, `tag[]` or `identity[]`. Other kinds are returned as is.
+Returns the type name shown in the type menu: `string`, `number`, `boolean`, `date`, `datetime`, `ref`, `string[]`, `ref[]`, `tag[]` or `identity[]`. Other kinds are returned as is.
 
 ## objectForm.convert(value, typeName)
-Converts a value to the given type name. Returns the new value, or `nil` and a reason when the conversion can't work (`"abc"` to `number`). A `date` is returned as its `YYYY-MM-DD` string.
+Converts a value to the given type name. Returns the new value, or `nil` and a reason when the conversion can't work (`"abc"` to `number`). A `date` is returned as its local `YYYY-MM-DD` string, and a `datetime` as an RFC 3339 string with the local offset (defaulting `date` → `datetime` to `09:00:00`).
 
 ## objectForm.resolveField(key, object, ctx, tags)
 Returns `{ schema, kind, fromSchema, declared, warning }` for one attribute. `declared` is the property's schema as the tag declares it (before unwrapping `schema.nullable`), or `nil`. `tags` defaults to `objectForm.ownTags(object, ctx.kind)`.
@@ -103,7 +104,7 @@ local function isList(v, yamlType)
 end
 
 local function isIsoDate(value)
-  return type(value) == "string" and widgets.inputDate.isoDateProblem(value) == nil
+  return date.isDate(value)
 end
 
 function objectForm.infer(value, yamlType)
@@ -113,8 +114,9 @@ function objectForm.infer(value, yamlType)
   if t == "number" then return schema.number() end
   if t == "boolean" then return schema.boolean() end
   if t == "string" then
-    -- Quoted or bare, an ISO date is a date; a date-time is text
+    -- Quoted or bare, an ISO date is a date, and `YYYY-MM-DDTHH:MM…` is a date-time
     if isIsoDate(value) then return schema.date() end
+    if date.isDateTime(value) then return schema.dateTime() end
     if isWikilink(value) then return schema.ref() end
     return schema.string()
   end
@@ -134,10 +136,77 @@ function objectForm.fieldKind(s)
   return widgets.inputSchema.kindOf(s)
 end
 
-local typeNames = { strings = "string[]", refs = "ref[]", tags = "tag[]", identities = "identity[]" }
+-- Single values converted to each scalar type, or nil and why not
+local converters = {
+  string = function(value)
+    if isWikilink(value) then return value:sub(3, -3) end
+    return tostring(value)
+  end,
+  ref = function(value)
+    if isWikilink(value) then return value end
+    local s = tostring(value)
+    if s == "" then return nil, "empty" end
+    if s:find("[", 1, true) or s:find("]", 1, true) then
+      return nil, "contains brackets"
+    end
+    return markdown.link(s)
+  end,
+  number = function(value)
+    if type(value) == "number" then return value end
+    local n = type(value) == "string" and tonumber(value) or nil
+    if n == nil then return nil, "not a number" end
+    return n
+  end,
+  boolean = function(value)
+    if type(value) == "boolean" then return value end
+    if value == "true" then return true end
+    if value == "false" then return false end
+    return nil, "not true or false"
+  end,
+  date = function(value)
+    local p = date.parse(value)
+    if p then return p.date end
+    return nil, "not a YYYY-MM-DD date"
+  end,
+  datetime = function(value)
+    local p = date.parse(value)
+    if not p then return nil, "not a date or date-time" end
+    -- A date-time with its zone is kept as written; the rest gets the local offset
+    if p.hasZone then return value end
+    return date.fromParts { year = p.year, month = p.month, day = p.day, hour = p.hour or 9, min = p.min, sec = p.sec }
+  end,
+}
+
+-- The types a value can be given, in menu order: the field kind each one is,
+-- its schema, and for a list the type of its items. `detected` says why a
+-- value of the type can't become a string: the same text reads as it again
+local TYPES = {
+  { name = "string", kind = "string", schema = function() return schema.string() end },
+  { name = "number", kind = "number", schema = function() return schema.number() end },
+  { name = "boolean", kind = "boolean", schema = function() return schema.boolean() end },
+  {
+    name = "date", kind = "date", schema = function() return schema.date() end,
+    detected = "ISO dates are detected automatically — declare schema.string() to keep it as text",
+  },
+  {
+    name = "datetime", kind = "datetime", schema = function() return schema.dateTime() end,
+    detected = "Date-times (YYYY-MM-DDTHH:MM…) are detected automatically — declare schema.string() to keep it as text",
+  },
+  { name = "ref", kind = "ref", schema = function() return schema.ref() end },
+  { name = "string[]", kind = "strings", item = "string", schema = function() return schema.array("string") end },
+  { name = "ref[]", kind = "refs", item = "ref", schema = function() return schema.array(schema.ref()) end },
+}
+local typeByName, typeByKind = {}, {}
+for _, t in ipairs(TYPES) do
+  typeByName[t.name] = t
+  typeByKind[t.kind] = t
+end
+-- Kinds shown with a type name, though no value converts to them
+local otherTypeNames = { tags = "tag[]", identities = "identity[]" }
 
 function objectForm.typeName(kind)
-  return typeNames[kind] or kind
+  local t = typeByKind[kind]
+  return t and t.name or otherTypeNames[kind] or kind
 end
 
 local function toScalar(value, typeName)
@@ -146,46 +215,18 @@ local function toScalar(value, typeName)
     if #value ~= 1 then return nil, "not a single value" end
     value = value[1]
   end
-  if typeName == "string" then
-    if isWikilink(value) then return value:sub(3, -3) end
-    return tostring(value)
-  elseif typeName == "ref" then
-    if isWikilink(value) then return value end
-    local s = tostring(value)
-    if s == "" then return nil, "empty" end
-    if s:find("[", 1, true) or s:find("]", 1, true) then
-      return nil, "contains brackets"
-    end
-    return markdown.link(s)
-  elseif typeName == "number" then
-    if type(value) == "number" then return value end
-    local n = type(value) == "string" and tonumber(value) or nil
-    if n == nil then return nil, "not a number" end
-    return n
-  elseif typeName == "boolean" then
-    if type(value) == "boolean" then return value end
-    if value == "true" then return true end
-    if value == "false" then return false end
-    return nil, "not true or false"
-  elseif typeName == "date" then
-    if type(value) == "userdata" and value.toISOString then
-      value = value.toISOString():sub(1, 10)
-    end
-    if isIsoDate(value) then return value end
-    return nil, "not a YYYY-MM-DD date"
-  end
-  return nil, "unknown type " .. tostring(typeName)
+  return converters[typeName](value)
 end
 
 function objectForm.convert(value, typeName)
-  local itemType = typeName == "string[]" and "string"
-    or typeName == "ref[]" and "ref"
-  if not itemType then return toScalar(value, typeName) end
+  local t = typeByName[typeName]
+  if not t then return nil, "unknown type " .. tostring(typeName) end
+  if not t.item then return toScalar(value, typeName) end
   local items = type(value) == "table" and value or { value }
   if value == nil then items = {} end
   local out = {}
   for _, item in ipairs(items) do
-    local converted, reason = toScalar(item, itemType)
+    local converted, reason = toScalar(item, t.item)
     if converted == nil then return nil, reason end
     table.insert(out, converted)
   end
@@ -304,8 +345,6 @@ end
 
 -- Values and helpers
 
-local typeList = { "string", "number", "boolean", "date", "ref", "string[]", "ref[]" }
-local kindOfType = { ["string[]"] = "strings", ["ref[]"] = "refs" }
 
 -- The items of a list value as written: a list as is; a string split on
 -- commas, and for tags and @names also on spaces (a wikilink stays whole)
@@ -364,21 +403,19 @@ function objectForm.pickRef(tagName, label)
   return picked and picked.link
 end
 
-local dateStringReason =
-  "ISO dates are detected automatically — declare schema.string() to keep it as text"
-
 function objectForm.typeOptions(value, kind)
   local current = objectForm.typeName(kind)
+  local detected = typeByKind[kind] and typeByKind[kind].detected
   local options = {}
-  for i, name in ipairs(typeList) do
+  for i, t in ipairs(TYPES) do
+    local name = t.name
     local option = { name = name, orderId = i }
     if name == current then
       option.description = "current type"
       option.current = true
-    elseif kind == "date" and name == "string" then
-      -- Converting would write the same text, which reads as a date again
-      option.reason = dateStringReason
-      option.description = dateStringReason
+    elseif name == "string" and detected then
+      option.reason = detected
+      option.description = detected
     else
       local converted, reason = objectForm.convert(value, name)
       if converted == nil then
@@ -390,7 +427,7 @@ function objectForm.typeOptions(value, kind)
   end
   table.insert(options, {
     name = "remove",
-    orderId = #typeList + 1,
+    orderId = #TYPES + 1,
     description = "Delete this attribute",
     remove = true,
   })
@@ -797,22 +834,14 @@ function objectForm.render(object, ctx)
     local row = objectForm.resolveField(key, object, { kind = kind, values = {}, types = {} })
     if added.custom and not row.fromSchema then
       local typeOptions = {}
-      for i, name in ipairs(typeList) do
-        table.insert(typeOptions, { name = name, orderId = i })
+      for i, t in ipairs(TYPES) do
+        table.insert(typeOptions, { name = t.name, orderId = i })
       end
-      local t = editor.filterBox("Type of " .. key, typeOptions)
-      if not t then return end
-      local kind = kindOfType[t.name] or t.name
-      row.kind = kind
-      row.schema = ({
-        string = schema.string(),
-        number = schema.number(),
-        boolean = schema.boolean(),
-        date = schema.date(),
-        ref = schema.ref(),
-        strings = schema.array("string"),
-        refs = schema.array(schema.ref()),
-      })[kind]
+      local chosen = editor.filterBox("Type of " .. key, typeOptions)
+      if not chosen then return end
+      local t = typeByName[chosen.name]
+      row.kind = t.kind
+      row.schema = t.schema()
     end
     row.key = key
     if row.kind == "ref" or row.kind == "refs" then

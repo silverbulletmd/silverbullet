@@ -532,3 +532,97 @@ describe("array item menu", () => {
     ).toEqual({ type: "integer", description: "x" });
   });
 });
+
+describe("dateTime allowDate support", () => {
+  test("reads, labels, applies, and round-trips schema.dateTime { allowDate = true }", () => {
+    const raw = {
+      anyOf: [
+        { type: "string", format: "date-time" },
+        { type: "string", format: "date" },
+      ],
+      title: "Start",
+    };
+    const choice = readTypeChoice(raw);
+    expect(choice).toEqual({
+      kind: "type",
+      type: "string",
+      format: "date-time",
+      allowDate: true,
+      nullable: false,
+    });
+    expect(typeLabel(raw)).toBe("string · date-time (or date)");
+
+    const applied = applyTypeChoice(raw, choice);
+    expect(applied).toEqual(raw);
+    expect(schemaToLua(applied)).toBe(
+      'schema.dateTime {\n  allowDate = true,\n  title = "Start",\n}',
+    );
+
+    if (choice.kind !== "type") throw new Error("expected type choice");
+    const unchecked = applyTypeChoice(applied, { ...choice, allowDate: false });
+    expect(unchecked).toEqual({
+      type: "string",
+      format: "date-time",
+      title: "Start",
+    });
+    expect(schemaToLua(unchecked)).toBe('schema.dateTime {title = "Start"}');
+  });
+
+  test("reads nullable allowDate; anyOfs not written by schema.dateTime stay advanced", () => {
+    const reversed = {
+      anyOf: [
+        { type: "string", format: "date" },
+        { type: "string", format: "date-time" },
+      ],
+    };
+    expect(readTypeChoice(reversed)).toEqual({
+      kind: "advanced",
+      reason: "anyOf",
+    });
+
+    const nullableSchema = {
+      anyOf: [
+        {
+          anyOf: [
+            { type: "string", format: "date-time" },
+            { type: "string", format: "date" },
+          ],
+        },
+        { type: "null" },
+      ],
+      description: "Optional start",
+    };
+    const nullableChoice = readTypeChoice(nullableSchema);
+    expect(nullableChoice).toEqual({
+      kind: "type",
+      type: "string",
+      format: "date-time",
+      allowDate: true,
+      nullable: true,
+    });
+    expect(typeLabel(nullableSchema)).toBe("string · date-time (or date)?");
+    const appliedNullable = applyTypeChoice(nullableSchema, nullableChoice);
+    expect(appliedNullable).toEqual(nullableSchema);
+    expect(schemaToLua(appliedNullable)).toBe(
+      '{\n  anyOf = {\n    schema.dateTime {allowDate = true},\n    schema.null(),\n  },\n  description = "Optional start",\n}',
+    );
+    expect(
+      schemaToLua(
+        applyTypeChoice(
+          { anyOf: nullableSchema.anyOf },
+          readTypeChoice({ anyOf: nullableSchema.anyOf }),
+        ),
+      ),
+    ).toBe("schema.nullable(schema.dateTime {allowDate = true})");
+
+    expect(
+      readTypeChoice({
+        anyOf: [
+          { type: "string", format: "date-time" },
+          { type: "string", format: "date" },
+          { type: "null" },
+        ],
+      }),
+    ).toEqual({ kind: "advanced", reason: "anyOf" });
+  });
+});

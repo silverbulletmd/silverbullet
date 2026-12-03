@@ -4067,3 +4067,166 @@ test("with onAdd an empty table shows its header and Add row; read-only shows ne
   const bad = await reorderTable(fiveRanked(), `onAdd = "no"`);
   expect(bad.textContent).toBe("widgets.table: onAdd must be a function");
 });
+
+const eventSchema = {
+  type: "object",
+  properties: {
+    starts: { type: "string", format: "date-time" },
+    when: {
+      anyOf: [
+        { type: "string", format: "date" },
+        { type: "string", format: "date-time" },
+      ],
+    },
+  },
+};
+
+function formatLocalJs(iso: string): string {
+  const d = new Date(iso);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+test("datetime cells, with or without allowDate, display local time with raw string in title", async () => {
+  env.setSchema("event", eventSchema);
+  const ts = "2026-12-02T14:30:00+01:00";
+  const el = await render(`widgets.table({
+    { tag = "page", tags = { "event" }, name = "a", ref = "a", starts = "${ts}", when = "2026-12-02" },
+    { tag = "page", tags = { "event" }, name = "b", ref = "b", starts = "${ts}", when = "${ts}" },
+  }, { columns = { { attribute = "name" }, { attribute = "starts" }, { attribute = "when" } } })`);
+  const rows = Array.from(
+    el.querySelectorAll(".sb-table-row:not(.sb-table-header)"),
+  );
+  const startsA = rows[0].querySelector(
+    ".sb-data-cell[data-attribute=starts]",
+  ) as HTMLElement;
+  expect(startsA.textContent).toBe(formatLocalJs(ts));
+  expect(startsA.querySelector("[title]")?.getAttribute("title")).toBe(ts);
+
+  const whenA = rows[0].querySelector(
+    ".sb-data-cell[data-attribute=when]",
+  ) as HTMLElement;
+  expect(whenA.textContent).toBe("2026-12-02");
+  expect(whenA.querySelector("[title]")?.getAttribute("title")).toBe(
+    "2026-12-02",
+  );
+
+  const whenB = rows[1].querySelector(
+    ".sb-data-cell[data-attribute=when]",
+  ) as HTMLElement;
+  expect(whenB.textContent).toBe(formatLocalJs(ts));
+  expect(whenB.querySelector("[title]")?.getAttribute("title")).toBe(ts);
+
+  expect(el.style.getPropertyValue("grid-template-columns")).toBe(
+    "minmax(8rem, 1fr) minmax(10rem, auto) minmax(10rem, auto)",
+  );
+});
+
+test("inline editing a datetime cell opens dateTimeInput and saves RFC 3339", async () => {
+  env.setSchema("event", eventSchema);
+  const el = await render(`widgets.table({
+    { tag = "page", tags = { "event" }, name = "a", ref = "a",
+      starts = date.fromParts { year = 2026, month = 12, day = 2, hour = 14, min = 30, sec = 0 },
+      when = "2026-12-02" } },
+    { columns = {
+      { attribute = "starts", editable = true },
+      { attribute = "when", editable = true },
+    } })`);
+  document.body.appendChild(el);
+  try {
+    const startsCell = el.querySelector(
+      ".sb-data-cell[data-attribute=starts]",
+    ) as HTMLElement;
+    startsCell.click();
+    await env.flush();
+    const dtField = startsCell.querySelector(
+      ".sb-in-datetime-field",
+    ) as HTMLElement | null;
+    expect(dtField).not.toBeNull();
+    const dateInput = dtField!.querySelector(
+      "input.sb-in-date",
+    ) as HTMLInputElement;
+    const timeInput = dtField!.querySelector(
+      "input.sb-in-time",
+    ) as HTMLInputElement;
+    expect(dateInput.value).toBe("2026-12-02");
+    expect(timeInput.value).toBe("14:30");
+
+    timeInput.value = "16:45";
+    await fire(timeInput, "change");
+    expect(env.updatesLog.length).toBe(1);
+    expect(env.updatesLog[0].patch.starts).toMatch(
+      /^2026-12-02T16:45:00[+-]\d{2}:\d{2}$/,
+    );
+    expect(startsCell.textContent).toBe("2026-12-02 16:45");
+
+    // allowDate = true carries through so date-only edits work
+    const whenCell = el.querySelector(
+      ".sb-data-cell[data-attribute=when]",
+    ) as HTMLElement;
+    whenCell.click();
+    await env.flush();
+    const whenDate = whenCell.querySelector(
+      ".sb-in-datetime-field input.sb-in-date",
+    ) as HTMLInputElement;
+    expect(whenDate).not.toBeNull();
+    whenDate.value = "2026-12-05";
+    await fire(whenDate, "change");
+    expect(env.updatesLog.length).toBe(2);
+    expect(env.updatesLog[1].patch).toEqual({ when: "2026-12-05" });
+  } finally {
+    el.remove();
+  }
+});
+
+test("datetime columns sort chronologically across timezone offsets", async () => {
+  env.setSchema("event", eventSchema);
+  // 14:30+01:00 = 13:30Z; 10:00-05:00 = 15:00Z (lexicographically 10:00 < 14:30, chronologically 14:30+01:00 < 10:00-05:00)
+  const el = await render(`widgets.table({
+    { tag = "page", tags = { "event" }, name = "later", ref = "later", starts = "2026-12-02T10:00:00-05:00" },
+    { tag = "page", tags = { "event" }, name = "earlier", ref = "earlier", starts = "2026-12-02T14:30:00+01:00" },
+    { tag = "page", tags = { "event" }, name = "none", ref = "none" },
+  }, { columns = { { attribute = "name" }, { attribute = "starts", sortable = true } } })`);
+  await clickSort(el, "starts");
+  expect(bodyOrder(el)).toEqual(["earlier", "later", "none"]);
+  await clickSort(el, "starts");
+  expect(bodyOrder(el)).toEqual(["later", "earlier", "none"]);
+});
+
+test("datetime range filter matches local YYYY-MM-DD dates", async () => {
+  env.setSchema("event", eventSchema);
+  const el = await render(`widgets.table({
+    { tag = "page", tags = { "event" }, name = "r1", ref = "r1",
+      starts = date.fromParts { year = 2026, month = 12, day = 1, hour = 23, min = 30, sec = 0 },
+      when = "2026-12-01" },
+    { tag = "page", tags = { "event" }, name = "r2", ref = "r2",
+      starts = date.fromParts { year = 2026, month = 12, day = 2, hour = 10, min = 0, sec = 0 },
+      when = date.fromParts { year = 2026, month = 12, day = 2, hour = 18, min = 0, sec = 0 } },
+    { tag = "page", tags = { "event" }, name = "r3", ref = "r3",
+      starts = date.fromParts { year = 2026, month = 12, day = 5, hour = 0, min = 15, sec = 0 },
+      when = "2026-12-05" },
+  }, { columns = {
+    { attribute = "name" },
+    { attribute = "starts", filter = true },
+    { attribute = "when", filter = true },
+  } })`);
+  const popover = await openFilter(el, "starts");
+  const inputs = popover.querySelectorAll("input.sb-in-date");
+  expect(inputs.length).toBe(2);
+  (inputs[0] as HTMLInputElement).value = "2026-12-02";
+  await fire(inputs[0], "change");
+  expect(visibleRows(el)).toEqual(["r2", "r3"]);
+  (inputs[1] as HTMLInputElement).value = "2026-12-02";
+  await fire(inputs[1], "change");
+  expect(visibleRows(el)).toEqual(["r2"]);
+
+  // Also check the allowDate column's range filter
+  const whenPop = await openFilter(el, "when");
+  const whenInputs = whenPop.querySelectorAll("input.sb-in-date");
+  expect(whenInputs.length).toBe(2);
+  (whenInputs[0] as HTMLInputElement).value = "2026-12-01";
+  await fire(whenInputs[0], "change");
+  (whenInputs[1] as HTMLInputElement).value = "2026-12-02";
+  await fire(whenInputs[1], "change");
+  expect(visibleRows(el)).toEqual(["r2"]);
+});

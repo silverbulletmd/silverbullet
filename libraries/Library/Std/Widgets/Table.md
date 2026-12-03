@@ -141,10 +141,10 @@ function widgets.table(items, opts)
   if not columns then return failure(errorText) end
 
   -- The column a row added with onAdd opens its editor in: the first one it
-  -- can type in (an enum or a checkbox has no editor to open)
+  -- can type in (an enum or a checkbox is edited in place, with no editor to open)
   local addAttribute
   for _, column in ipairs(columns) do
-    if not addAttribute and column.kind ~= "enum" and column.kind ~= "boolean"
+    if not addAttribute and not dataKit.kinds.of(column.kind).control
       and dataKit.model.isEditable(column, {}, opts) then
       addAttribute = column.attribute
     end

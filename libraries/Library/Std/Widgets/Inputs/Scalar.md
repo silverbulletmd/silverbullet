@@ -280,11 +280,6 @@ function widgets.booleanInput(opts)
   }
 end
 
-local function isLeapYear(y)
-  return y % 4 == 0 and (y % 100 ~= 0 or y % 400 == 0)
-end
-local monthDays = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 }
-
 -- Why `text` isn't a YYYY-MM-DD calendar date, or nil when it is
 local function isoDateProblem(text)
   text = tostring(text or "")
@@ -292,12 +287,91 @@ local function isoDateProblem(text)
   if not y then return "Use YYYY-MM-DD" end
   y, m, d = tonumber(y), tonumber(m), tonumber(d)
   if m < 1 or m > 12 then return "There is no month " .. m end
-  local days = monthDays[m]
-  if m == 2 and isLeapYear(y) then days = 29 end
-  if d < 1 or d > days then
+  if d < 1 or d > date.daysInMonth(y, m) then
     return "There is no day " .. d .. " in " .. text:sub(1, 7)
   end
   return nil
+end
+
+local function timeProblem(text)
+  text = tostring(text or "")
+  local hStr, mStr = text:match("^(%d%d):(%d%d)$")
+  if not hStr then return "Use HH:MM", nil, nil end
+  local h, m = tonumber(hStr), tonumber(mStr)
+  if h > 23 then return "There is no hour " .. h, nil, nil end
+  if m > 59 then return "There is no minute " .. m, nil, nil end
+  return nil, h, m
+end
+
+-- Shared text input + invisible native picker over a trigger icon (iOS/desktop)
+local function pickerPair(cfg)
+  local text, picker
+  local pickerDirty = false
+  local function normalizePicked(raw)
+    if type(raw) ~= "string" or raw == "" then return "" end
+    if cfg.pickerType == "time" and #raw > 5 then
+      return raw:sub(1, 5)
+    end
+    return raw
+  end
+  text = dom.input {
+    type = "text",
+    class = cfg.textClass,
+    value = cfg.value,
+    ["data-sb-committed"] = cfg.value,
+    placeholder = cfg.placeholder,
+    spellcheck = "false",
+    autocomplete = "off",
+    autocapitalize = "off",
+    autocorrect = "off",
+    onchange = function(e) cfg.onCommit(e.target.value) end,
+    onkeydown = function(e)
+      if e.key == "Enter" then
+        e.preventDefault()
+        cfg.onCommit(text.value)
+      end
+    end,
+  }
+  -- A real, transparent native input over the icon: a tap lands on it, so iOS
+  -- opens its wheel itself; elsewhere a click asks for the picker (a direct
+  -- user gesture, as showPicker needs)
+  picker = dom.input {
+    type = cfg.pickerType,
+    class = cfg.pickerClass,
+    tabindex = "-1",
+    title = cfg.label,
+    ["aria-label"] = cfg.label,
+    value = cfg.pickerValue,
+    onclick = function()
+      if picker.showPicker then pcall(function() picker.showPicker() end) end
+    end,
+    oninput = function(e)
+      local picked = normalizePicked(e.target.value)
+      if picked == "" then return end
+      text.value = picked
+      pickerDirty = true
+    end,
+    onchange = function(e)
+      local picked = normalizePicked(e.target.value)
+      if picked == "" then return end
+      pickerDirty = false
+      text.value = picked
+      cfg.onCommit(picked)
+    end,
+    onblur = function()
+      if not pickerDirty then return end
+      pickerDirty = false
+      if text.value ~= "" then
+        cfg.onCommit(text.value)
+      end
+    end,
+  }
+  local button = dom.span {
+    class = cfg.buttonClass,
+    widget.icon(cfg.icon),
+    picker,
+  }
+  return text, picker, button
 end
 
 -- A text field holding the ISO date, so dates never show in the browser's
@@ -314,7 +388,7 @@ function widgets.dateInput(opts)
   value = type(value) == "string" and value:sub(1, 10) or ""
   if opts.readOnly then return plain(value) end
   local last = value
-  local text, picker
+  local text, picker, button
   local function commit(typed)
     typed = typed:match("^%s*(.-)%s*$")
     local problem = typed ~= "" and isoDateProblem(typed) or nil
@@ -328,44 +402,118 @@ function widgets.dateInput(opts)
     if typed == "" then return opts.onChange(nil) end
     opts.onChange(typed)
   end
-  text = dom.input {
-    type = "text",
-    class = "sb-in-date",
+  text, picker, button = pickerPair {
+    textClass = "sb-in-date",
+    pickerType = "date",
+    pickerClass = "sb-in-date-picker",
+    buttonClass = "sb-in-date-button",
+    icon = "calendar",
+    label = "Pick a date",
     value = value,
-    ["data-sb-committed"] = value,
+    pickerValue = isoDateProblem(value) == nil and value or "",
     placeholder = opts.placeholder,
-    spellcheck = "false",
-    autocomplete = "off",
-    autocapitalize = "off",
-    autocorrect = "off",
-    onchange = function(e) commit(e.target.value) end,
-  }
-  -- A real, transparent date input over the calendar icon: a tap lands on
-  -- it, so iOS opens its date wheel itself; elsewhere a click asks for the
-  -- picker (a direct user gesture, as showPicker needs)
-  picker = dom.input {
-    type = "date",
-    class = "sb-in-date-picker",
-    tabindex = "-1",
-    title = "Pick a date",
-    ["aria-label"] = "Pick a date",
-    value = isoDateProblem(value) == nil and value or "",
-    onclick = function()
-      if picker.showPicker then pcall(function() picker.showPicker() end) end
-    end,
-    onchange = function(e)
-      local picked = e.target.value
-      if picked == "" then return end
-      text.value = picked
-      commit(picked)
-    end,
-  }
-  local button = dom.span {
-    class = "sb-in-date-button",
-    widget.icon("calendar"),
-    picker,
+    onCommit = commit,
   }
   return dom.span { class = "sb-in-date-field", text, button }
+end
+
+--- A date-time field holding local `YYYY-MM-DD` and `HH:MM` with calendar and clock pickers; `onChange` receives an RFC 3339 string with the target date's local offset (or `YYYY-MM-DD` when `allowDate = true` and time is empty), or nil when cleared.
+--- @param opts table { value?: string, onChange: function(value), readOnly?: boolean, allowDate?: boolean, placeholder?: string }
+--- @return table an inline widget
+--- @see API/widgets
+function widgets.dateTimeInput(opts)
+  if opts.readOnly then return plain(date.format(opts.value)) end
+  local allowDate = opts.allowDate == true
+  local parsed = date.parse(opts.value)
+  local initDate, initTime, preservedSec = "", "", 0
+  if parsed then
+    initDate = parsed.date
+    if parsed.kind == "datetime" then
+      initTime = string.format("%02d:%02d", parsed.hour, parsed.min)
+      preservedSec = parsed.sec
+    end
+  elseif type(opts.value) == "string" then
+    initDate = opts.value:match("^%s*(.-)%s*$")
+  end
+
+  local lastDate, lastTime = initDate, initTime
+  local dateText, datePicker, dateButton
+  local timeText, timePicker, timeButton
+
+  local function setInvalid(el, problem)
+    el.classList.toggle("sb-in-invalid", problem ~= nil)
+    el.title = problem or ""
+  end
+
+  local function commit()
+    local dTyped = dateText.value:match("^%s*(.-)%s*$")
+    local tTyped = timeText.value:match("^%s*(.-)%s*$")
+
+    local dProblem = dTyped ~= "" and isoDateProblem(dTyped) or nil
+    local tProblem, hour, min = nil, nil, nil
+    if tTyped ~= "" then
+      tProblem, hour, min = timeProblem(tTyped)
+    end
+
+    if dTyped == "" and tTyped ~= "" then
+      dProblem = "Use YYYY-MM-DD"
+    elseif dTyped ~= "" and tTyped == "" and not allowDate then
+      tProblem = "Use HH:MM"
+    end
+
+    setInvalid(dateText, dProblem)
+    setInvalid(timeText, tProblem)
+    datePicker.value = (not dProblem and dTyped ~= "") and dTyped or ""
+    timePicker.value = (not tProblem and tTyped ~= "") and tTyped or ""
+
+    if dProblem or tProblem then return end
+    if dTyped == lastDate and tTyped == lastTime then return end
+
+    -- Keep original seconds when only the date changes; minute edits reset seconds to 0
+    if tTyped ~= lastTime then preservedSec = 0 end
+    lastDate, lastTime = dTyped, tTyped
+    dateText.setAttribute("data-sb-committed", dTyped)
+    timeText.setAttribute("data-sb-committed", tTyped)
+
+    if dTyped == "" and tTyped == "" then
+      return opts.onChange(nil)
+    elseif tTyped == "" then
+      return opts.onChange(dTyped)
+    end
+    local p = date.parse(dTyped)
+    opts.onChange(date.fromParts { year = p.year, month = p.month, day = p.day, hour = hour, min = min, sec = preservedSec })
+  end
+
+  dateText, datePicker, dateButton = pickerPair {
+    textClass = "sb-in-date",
+    pickerType = "date",
+    pickerClass = "sb-in-date-picker",
+    buttonClass = "sb-in-date-button",
+    icon = "calendar",
+    label = "Pick a date",
+    value = initDate,
+    pickerValue = isoDateProblem(initDate) == nil and initDate or "",
+    placeholder = opts.placeholder,
+    onCommit = function() commit() end,
+  }
+  timeText, timePicker, timeButton = pickerPair {
+    textClass = "sb-in-time",
+    pickerType = "time",
+    pickerClass = "sb-in-time-picker",
+    buttonClass = "sb-in-time-button",
+    icon = "clock",
+    label = "Pick a time",
+    value = initTime,
+    pickerValue = initTime,
+    placeholder = "HH:MM",
+    onCommit = function() commit() end,
+  }
+
+  return dom.span {
+    class = "sb-in-datetime-field",
+    dateText, dateButton,
+    timeText, timeButton,
+  }
 end
 
 -- Keep these rules in step with the Workbench's chip (client/workbench/data/schema/enum_values.ts);

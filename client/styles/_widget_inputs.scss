@@ -14,6 +14,7 @@
 .sb-in-text,
 .sb-in-number,
 .sb-in-date,
+.sb-in-time,
 .sb-in-select {
   min-width: 0;
   box-sizing: border-box;
@@ -35,14 +36,30 @@
   width: 100%;
   max-width: 16em;
 }
+.sb-in-datetime-field {
+  position: relative;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  width: 100%;
+  max-width: 24em;
+}
 .sb-in-date { flex: 1 1 auto; width: 100%; }
+.sb-in-datetime-field .sb-in-date { flex: 1 1 6.5em; min-width: 5.5em; }
+.sb-in-time { flex: 0 1 5em; width: 5em; min-width: 4em; }
 .sb-in-date.sb-in-invalid,
 .sb-in-date.sb-in-invalid:hover,
-.sb-in-date.sb-in-invalid:focus {
+.sb-in-date.sb-in-invalid:focus,
+.sb-in-time.sb-in-invalid,
+.sb-in-time.sb-in-invalid:hover,
+.sb-in-time.sb-in-invalid:focus {
   border-color: var(--danger-color);
   color: var(--danger-color);
 }
-.sb-in-date-button {
+.sb-in-date-button,
+.sb-in-time-button {
   position: relative;
   display: inline-flex;
   padding: 2px 4px;
@@ -58,9 +75,11 @@
     height: 14px;
   }
 }
-.sb-in-date-button:hover { border-color: var(--ui-surface-border-color); color: var(--root-color); }
-/* The real date input, invisible over the calendar icon */
-.sb-in-date-picker {
+.sb-in-date-button:hover,
+.sb-in-time-button:hover { border-color: var(--ui-surface-border-color); color: var(--root-color); }
+/* The real date/time input, invisible over the picker icon */
+.sb-in-date-picker,
+.sb-in-time-picker {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -86,6 +105,7 @@
 .sb-in-text:not(:focus):hover,
 .sb-in-number:hover,
 .sb-in-date:hover,
+.sb-in-time:hover,
 .sb-in-select:hover,
 .sb-in-chips:hover {
   border-color: var(--ui-surface-border-color);
@@ -93,6 +113,7 @@
 .sb-in-text:focus,
 .sb-in-number:focus,
 .sb-in-date:focus,
+.sb-in-time:focus,
 .sb-in-select:focus,
 .sb-in-chips:focus-within {
   border-color: var(--text-field-focus-color);
@@ -191,6 +212,8 @@
 }
 .sb-in-text::placeholder,
 .sb-in-number::placeholder,
+.sb-in-date::placeholder,
+.sb-in-time::placeholder,
 .sb-in-chip-input::placeholder { color: var(--subtle-color); opacity: 0.6; }
 .sb-in-boolean { margin: 0 6px; }
 
@@ -350,8 +373,9 @@ span.sb-in-more { display: inline-block; line-height: normal; user-select: none;
 }
 /* Touch: small buttons get a 44px hit area without changing their size */
 @media (hover: none), (pointer: coarse) {
-  .sb-in-more, .sb-in-x, .sb-in-date-button { position: relative; }
-  .sb-in-date-picker {
+  .sb-in-more, .sb-in-x, .sb-in-date-button, .sb-in-time-button { position: relative; }
+  .sb-in-date-picker,
+  .sb-in-time-picker {
     inset: auto;
     left: 50%;
     top: 50%;
@@ -814,6 +838,7 @@ span.sb-in-more { display: inline-block; line-height: normal; user-select: none;
   .sb-in-text,
   .sb-in-number,
   .sb-in-date,
+  .sb-in-time,
   .sb-in-select,
   .sb-in-select-trigger {
     font-family: var(--ui-font);
@@ -830,7 +855,7 @@ span.sb-in-more { display: inline-block; line-height: normal; user-select: none;
     }
   }
 
-  :is(.sb-in-text, .sb-in-select, .sb-in-select-styled, .sb-in-number, .sb-in-linkfield, .sb-in-date-field, .sb-in-chips) {
+  :is(.sb-in-text, .sb-in-select, .sb-in-select-styled, .sb-in-number, .sb-in-linkfield, .sb-in-date-field, .sb-in-datetime-field, .sb-in-chips) {
     width: auto;
     min-width: 9em;
     max-width: 100%;
@@ -841,7 +866,7 @@ span.sb-in-more { display: inline-block; line-height: normal; user-select: none;
     display: inline-block;
   }
 
-  :is(.sb-in-date-field, .sb-in-select-styled, .sb-in-chips) {
+  :is(.sb-in-date-field, .sb-in-datetime-field, .sb-in-select-styled, .sb-in-chips) {
     display: inline-flex;
   }
 
@@ -849,7 +874,8 @@ span.sb-in-more { display: inline-block; line-height: normal; user-select: none;
     vertical-align: middle;
   }
 
-  .sb-in-date.sb-in-invalid {
+  .sb-in-date.sb-in-invalid,
+  .sb-in-time.sb-in-invalid {
     border-color: var(--danger-color);
   }
 }

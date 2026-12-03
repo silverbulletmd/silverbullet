@@ -4,6 +4,7 @@ import {
   declaredAttributesFromSchema,
   effectiveType,
   inferAttributes,
+  isDateTime,
   valueType,
 } from "./query_attributes.ts";
 
@@ -63,10 +64,30 @@ const books = [
 const byName = (attributes: AttributeInfo[], name: string) =>
   attributes.find((f) => f.name === name)!;
 
+describe("isDateTime", () => {
+  test("is a T-separated date-time with optional seconds and time zone", () => {
+    expect(isDateTime("2026-12-02T14:30:00Z")).toBe(true);
+    expect(isDateTime("2026-12-02T14:30:00+02:00")).toBe(true);
+    expect(isDateTime("2026-12-02T14:30:00.123-05:30")).toBe(true);
+    expect(isDateTime("2024-02-29T14:30:00Z")).toBe(true);
+    expect(isDateTime("2026-12-02T14:30Z")).toBe(true);
+    expect(isDateTime("2026-12-02T14:30")).toBe(true);
+    // SilverBullet's own created/lastModified: local time, no zone
+    expect(isDateTime("2026-10-16T08:12:00.000")).toBe(true);
+    expect(isDateTime("2026-12-02")).toBe(false);
+    expect(isDateTime("2026-12-02 14:30:00Z")).toBe(false); // space separator
+    expect(isDateTime("2026-02-30T14:30:00Z")).toBe(false); // no such date
+    expect(isDateTime("2026-02-29T14:30:00Z")).toBe(false);
+    expect(isDateTime("2026-12-02T24:00:00Z")).toBe(false);
+    expect(isDateTime("2026-12-02T14:30:00+24:00")).toBe(false);
+  });
+});
+
 describe("valueType", () => {
   test("recognizes basic types and text formats", () => {
     expect(valueType("2026-10-21")).toBe("date");
-    expect(valueType("2026-10-16T08:12:00")).toBe("datetime");
+    expect(valueType("2026-10-16T08:12:00Z")).toBe("datetime");
+    expect(valueType(new Date("2026-10-16T08:12:00Z"))).toBe("datetime");
     expect(valueType("[[People/Sam Ortiz]]")).toBe("pagelink");
     expect(valueType("https://example.com")).toBe("url");
     expect(valueType("plain")).toBe("text");

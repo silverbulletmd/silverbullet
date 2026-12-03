@@ -124,6 +124,42 @@ export function enumValues(
  * The `schema.*` helpers of `Library/Std/APIs/Schema`, in the order they are
  * preferred when writing a schema back.
  */
+const DATE_TIME: JsonSchema = { type: "string", format: "date-time" };
+const DATE: JsonSchema = { type: "string", format: "date" };
+
+/** `schema.dateTime(opts?)`; `allowDate = true` also allows a plain date */
+function dateTimeHelper(): SchemaHelper {
+  return {
+    name: "dateTime",
+    build: ([opts, ...rest]) => {
+      if (rest.length > 0) return undefined;
+      if (opts !== undefined && !isPlainObject(opts)) return undefined;
+      const { allowDate, ...extra } = (opts ?? {}) as Record<string, unknown>;
+      if (allowDate !== undefined && typeof allowDate !== "boolean") {
+        return undefined;
+      }
+      return allowDate
+        ? { anyOf: [{ ...DATE_TIME }, { ...DATE }], ...extra }
+        : { ...DATE_TIME, ...extra };
+    },
+    argsFor: (s) => {
+      if ("allowDate" in s) return undefined;
+      const { type, format, anyOf, ...extra } = s;
+      if (type === "string" && format === "date-time" && anyOf === undefined) {
+        return Object.keys(extra).length ? [extra] : [];
+      }
+      if (
+        type === undefined &&
+        format === undefined &&
+        deepEqual(anyOf, [DATE_TIME, DATE])
+      ) {
+        return [{ allowDate: true, ...extra }];
+      }
+      return undefined;
+    },
+  };
+}
+
 const HELPERS: SchemaHelper[] = [
   constant("string", () => ({ type: "string" })),
   constant("number", () => ({ type: "number" })),
@@ -131,6 +167,7 @@ const HELPERS: SchemaHelper[] = [
   constant("null", () => ({ type: "null" })),
   constant("object", () => ({ type: "object" })),
   constant("date", () => ({ type: "string", format: "date" })),
+  dateTimeHelper(),
   {
     name: "ref",
     build: (args) => {

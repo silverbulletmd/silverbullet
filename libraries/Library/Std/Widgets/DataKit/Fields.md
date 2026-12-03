@@ -16,28 +16,6 @@ local function text(v)
   return dom.span { dom.text(tostring(v)) }
 end
 
-local function parseRef(v)
-  local s = tostring(v)
-  local inner = s:match("^%[%[(.*)%]%]$") or s
-  local target, alias = inner:match("^(.-)|(.*)$")
-  target = target or inner
-  return target, (alias and alias ~= "") and alias or target
-end
-
-local function refLink(v)
-  local target, label = parseRef(v)
-  return dom.a { class = "wiki-link", ["data-ref"] = target, dom.text(label) }
-end
-
-local function joined(nodes)
-  local out = {}
-  for i, n in ipairs(nodes) do
-    if i > 1 then out[#out + 1] = dom.text(" ") end
-    out[#out + 1] = n
-  end
-  return dom.span { class = "sb-data-list", out }
-end
-
 local function invalidText(message)
   return dom.span { ["aria-invalid"] = "true", dom.text(tostring(message)) }
 end
@@ -73,37 +51,15 @@ local function display(field, obj)
   else
     value = obj[field.attribute]
   end
-  if field.kind ~= "boolean" and dataKit.model.isEmpty(value) then return dom.span {} end
+  if not dataKit.kinds.of(field.kind).neverEmpty and dataKit.model.isEmpty(value) then return dom.span {} end
   if value ~= nil and field.schema and not field.inferred and jsonschema.validateObject(field.schema, value) then
     return dom.span { ["aria-invalid"] = "true", dom.text(cellValueText(value)) }
   end
-  if field.kind == "boolean" then
-    return dom.input {
-      type = "checkbox",
-      disabled = "disabled",
-      checked = value == true and "checked" or nil,
-    }
-  end
-  local kind = field.kind
   if dataKit.model.isPageName(field, obj) then
     return dom.a { class = "wiki-link", ["data-ref"] = tostring(value), dom.text(tostring(value)) }
-  elseif kind == "enum" then
-    local values = field.schema and field.schema.values
-    return widgets.enumChip(value, values and values[value]).html
-  elseif kind == "identities" then
-    local nodes = {}
-    local names = type(value) == "table" and value or identity.list(value)
-    for _, id in ipairs(names or {}) do
-      nodes[#nodes + 1] = dom.span { class = "sb-data-identity", dom.text(tostring(id)) }
-    end
-    return joined(nodes)
-  elseif kind == "ref" then
-    return refLink(value)
-  elseif kind == "refs" then
-    local nodes = {}
-    for _, v in ipairs(dataKit.model.asList(value)) do nodes[#nodes + 1] = refLink(v) end
-    return joined(nodes)
   end
+  local show = dataKit.kinds.of(field.kind).display
+  if show then return show(value, field) end
   return text(cellValueText(value))
 end
 
@@ -371,22 +327,11 @@ local function newCell(state, opts, field, item, look)
     clickable = false
     cell.removeAttribute("tabindex")
     cell.classList.remove("sb-data-cell-editing")
-    if canEdit and not invalid and field.kind == "enum" then
-      local propSchema = widgets.inputSchema.unwrap(field.schema)
-      return cell.replaceChildren(node(widgets.selectInput {
-        options = propSchema.enum,
-        values = propSchema.values,
-        value = value,
-        onChange = commitPick,
-      }))
-    elseif canEdit and not invalid and field.kind == "boolean" then
-      return cell.replaceChildren(node(widgets.booleanInput {
-        value = value,
-        onChange = commitPick,
-      }))
+    local control = dataKit.kinds.of(field.kind).control
+    if control and canEdit and not invalid then
+      return cell.replaceChildren(node(control(value, field.schema, commitPick)))
     end
-    if emptyPlaceholder and canEdit
-      and field.kind ~= "enum" and field.kind ~= "boolean"
+    if emptyPlaceholder and canEdit and not control
       and not field.render and dataKit.model.isEmpty(value) then
       cell.replaceChildren(dom.span { class = "sb-data-placeholder", dom.text(emptyPlaceholder) })
     else

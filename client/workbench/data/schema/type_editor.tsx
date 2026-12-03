@@ -175,23 +175,47 @@ function TypeEditor({
     <span className="sb-wbd-type">
       {typeSelect}
       {choice.kind === "type" && choice.type === "string" ? (
-        <select
-          className="sb-select"
-          aria-label="Format"
-          value={choice.format ?? ""}
-          disabled={disabled}
-          onChange={(e) => {
-            const format = e.currentTarget.value;
-            const { format: _, ...rest } = choice;
-            set(format ? { ...rest, format } : rest);
-          }}
-        >
-          {[...new Set([...FORMATS, choice.format ?? ""])].map((f) => (
-            <option key={f} value={f}>
-              {f || "any text"}
-            </option>
-          ))}
-        </select>
+        <>
+          <select
+            className="sb-select"
+            aria-label="Format"
+            value={choice.format ?? ""}
+            disabled={disabled}
+            onChange={(e) => {
+              const format = e.currentTarget.value;
+              const { format: _, allowDate: _a, ...rest } = choice;
+              set(format ? { ...rest, format } : rest);
+            }}
+          >
+            {[...new Set([...FORMATS, choice.format ?? ""])].map((f) => (
+              <option key={f} value={f}>
+                {f || "any text"}
+              </option>
+            ))}
+          </select>
+          {choice.format === "date-time" ? (
+            <label
+              className="sb-wbd-nullable"
+              title="Also accept date-only values like 2026-12-01 (schema.dateTime { allowDate = true })"
+            >
+              <input
+                type="checkbox"
+                aria-label="Allow date-only"
+                checked={choice.allowDate === true}
+                disabled={disabled}
+                onChange={(e) => {
+                  const { allowDate: _, ...rest } = choice;
+                  set(
+                    e.currentTarget.checked
+                      ? { ...rest, allowDate: true }
+                      : rest,
+                  );
+                }}
+              />
+              allow date-only
+            </label>
+          ) : null}
+        </>
       ) : null}
       {choice.kind === "ref" ? (
         <TargetTagInput

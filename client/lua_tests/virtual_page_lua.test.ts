@@ -1,10 +1,10 @@
 import { readFile } from "node:fs/promises";
 import { expect, test } from "vitest";
-import { extractSpaceLuaFromPageText } from "./space_lua_blocks_test_util.ts";
-import { evalStatement } from "./space_lua/eval.ts";
-import { parseBlock } from "./space_lua/parse.ts";
-import { LuaEnv, LuaStackFrame } from "./space_lua/runtime.ts";
-import { luaBuildStandardEnv } from "./space_lua/stdlib.ts";
+import { extractSpaceLuaFromPageText } from "../space_lua_blocks_test_util.ts";
+import { evalStatement } from "../space_lua/eval.ts";
+import { parseBlock } from "../space_lua/parse.ts";
+import { LuaEnv, LuaStackFrame } from "../space_lua/runtime.ts";
+import { luaBuildStandardEnv } from "../space_lua/stdlib.ts";
 
 async function run(env: LuaEnv, code: string) {
   const block = parseBlock(code);
@@ -17,7 +17,10 @@ async function run(env: LuaEnv, code: string) {
 
 test("a virtual page's run receives every captured group (#1956)", async () => {
   const source = await readFile(
-    new URL("../libraries/Library/Std/APIs/Virtual Page.md", import.meta.url),
+    new URL(
+      "../../libraries/Library/Std/APIs/Virtual Page.md",
+      import.meta.url,
+    ),
     "utf8",
   );
   const env = new LuaEnv(luaBuildStandardEnv());

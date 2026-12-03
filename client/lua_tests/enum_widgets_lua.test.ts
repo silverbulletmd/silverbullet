@@ -2,21 +2,21 @@
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeAll, expect, test } from "vitest";
-import { wikiLink } from "./lib/wiki_link.ts";
+import { wikiLink } from "../lib/wiki_link.ts";
 import {
   CHIP_CASES,
   chipCaseCssSupports,
-} from "./workbench/data/schema/enum_chip_cases.ts";
-import { evalStatement } from "./space_lua/eval.ts";
-import { parseBlock } from "./space_lua/parse.ts";
+} from "../workbench/data/schema/enum_chip_cases.ts";
+import { evalStatement } from "../space_lua/eval.ts";
+import { parseBlock } from "../space_lua/parse.ts";
 import {
   jsToLuaValue,
   LuaEnv,
   LuaStackFrame,
   luaValueToJS,
-} from "./space_lua/runtime.ts";
-import { luaBuildStandardEnv } from "./space_lua/stdlib.ts";
-import { extractSpaceLuaFromPageText } from "./space_lua_blocks_test_util.ts";
+} from "../space_lua/runtime.ts";
+import { luaBuildStandardEnv } from "../space_lua/stdlib.ts";
+import { extractSpaceLuaFromPageText } from "../space_lua_blocks_test_util.ts";
 
 const env = new LuaEnv(luaBuildStandardEnv());
 const iconSvgCalls: string[] = [];
@@ -126,6 +126,9 @@ beforeAll(async () => {
   await lua(await libraryCode("Std/APIs/DOM"));
   await lua(await libraryCode("Std/APIs/Widget"));
   await lua(await libraryCode("Std/APIs/Schema"));
+  // Date.md also defines slash commands, which these tests don't need
+  await lua("slashCommand = slashCommand or { define = function() end }");
+  await lua(await libraryCode("Std/APIs/Date"));
   await lua(`
     store = { tags = {} }
     config = {
