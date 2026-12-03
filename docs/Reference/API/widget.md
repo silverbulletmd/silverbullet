@@ -178,7 +178,7 @@ ${widget.new {
 
 * `row`: List/tree row display: `primary`, `label`, `description`, `decorations`, `cssClass`, and `icon`.
 * `limit`: Maximum displayed rows. Defaults to 200. Inline and page-docked trees are uncapped.
-* `hierarchy`: Tree path field and separator. Defaults to `{ field = "name", separator = "/" }`. Duplicate paths merge into one node.
+* `hierarchy`: Tree path field and separator. Defaults to `{ field = "name", separator = "/" }`. Duplicate paths merge into one node. With another `field`, objects nest by that attribute (objects without it fall back to `name`) and keep their own `name`, so a tree can build a hierarchy that isn't the folder structure. Folders that no object fills reach callbacks with the path as their `name`, so `view.moveByRename` only fits trees that nest by `name`.
 * `foldersFirst`: Group tree folders first. Defaults to `true`.
 * `expandAll`: Start all tree folders open and remember those closed.
 * `expansionScope`: Registered tree expansion scope: `"view"` (default, persisted) or `"page"` (transient while on the page). Inline trees use `stateKey`.
@@ -193,7 +193,7 @@ A string `row.description` appears inline and supports Markdown in document list
 For a Markdown excerpt, `row.summary` can supply a table with `text`, optional `sourcePage`, optional `maxChars`, and optional plain-text `suffix`. It uses the same formatting as `widget.markdownSummary`. In a tree the excerpt replaces the displayed row label. In a list it replaces the displayed description. The existing label and description still supply text for filtering.
 
 ### Table columns
-`presentation = { mode = "table" }` derives columns from the union of attributes in the loaded objects. It keeps the first object’s attribute order and appends new attributes in the order they first appear in later objects. Filtering and `presentation.limit` do not change those columns in client search mode. Source order is also the row order. Table headers do not sort rows, so sort the source before returning it if needed.
+`presentation = { mode = "table" }` derives columns from the union of attributes in the loaded objects. It keeps the first object’s attribute order and appends new attributes in the order they first appear in later objects. Filtering and `presentation.limit` do not change those columns in client search mode. Source order is also the row order. Table headers do not sort rows, so sort the source before returning it if needed. For sortable, filterable, editable tables of query results, use `widgets.table` ([[API/widgets]]).
 
 This inline table needs no column definitions:
 Inline, it looks like a plain query table with left-aligned headers.
@@ -293,7 +293,7 @@ An action’s `label` is its tooltip and accessible name. `run(obj)` performs it
 
 In client search mode, `segments[i].where(obj)` filters before fuzzy ranking. In source search mode, use `ctx.segment` instead. The active segment is remembered per view. A segment’s empty `helpText` hides the panel help for that segment. `Ctrl-Left` and `Ctrl-Right` switch segments from a table panel’s filter input.
 
-`dropdown.options` is a list of `{ label, value }` entries or a function called on each source load or refresh. `dropdown.key(obj)` supplies a row’s value. `where(obj, value)` is an alternative predicate, and `key` wins if both are present. `placeholder` labels the selector. `allLabel` labels its always-available unfiltered choice. `default` is an initial value or a function evaluated with the options. Saved selection takes precedence. An unavailable choice falls back to the default and then to All.
+`dropdown.options` is a list of `{ label, value }` entries or a function called with the loaded rows on each source load or refresh. `dropdown.key(obj)` supplies a row’s value. `where(obj, value)` is an alternative predicate, and `key` wins if both are present. `placeholder` labels the selector. `allLabel` labels its always-available unfiltered choice. `default` is an initial value or a function evaluated with the options. Saved selection takes precedence. An unavailable choice falls back to the default and then to All.
 
 `onMove` receives the target folder plus the dragged row’s last path segment as `newName`. Hovering a collapsed tree folder opens it. Duplicate destinations abort with an error. `presentation.uploadFiles` and `onMove` apply to panel trees, not inline views.
 
@@ -368,6 +368,9 @@ Creates a composable inline widget for a short Markdown excerpt. It keeps emphas
 Shortcut for `widget.new { html = htmlOrDOM }`
 
 Usually used in conjunction with [[API/dom]].
+
+## widget.icon(name)
+An inline widget showing the [Lucide](https://lucide.dev/icons) icon `name` (see [[API/icon#icon.svg]]), or nil when there is no such icon, so `widget.icon("lock") or dom.text("🔒")` gives a fallback.
 
 ## widget.htmlBlock(htmlOrDOM)
 Shortcut for `widget.new { html = htmlOrDOM, display = "block" }`

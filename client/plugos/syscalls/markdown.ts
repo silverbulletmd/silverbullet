@@ -288,7 +288,7 @@ export function markdownSyscalls(client: Client): SysCallMapping {
       callback: (_ctx, target: unknown, alias?: string) =>
         wikiLink(target, alias),
       description:
-        "Markdown for a wiki link: to a page, to an object by its ref, or to a page or ref given as a string. A link to a position in a page (`Page@123`) shows the page name unless you give an alias. Nothing when there's nothing to link to, so a missing attribute leaves an empty table cell.",
+        "Markdown for a wiki link: to a page, to an object by its ref, or to a page or ref given as a string. When `alias` is omitted, uses `target.displayName` if present, or the page name for a position ref (`Page@123`). Nothing when there's nothing to link to, so a missing attribute leaves an empty table cell.",
       parameters: [
         {
           name: "target",

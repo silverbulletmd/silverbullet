@@ -569,6 +569,69 @@ test("the root shell comes from the network while online, the precache only offl
   }
 });
 
+test("a cold worker, not yet configured, still opens the precached shell offline", async () => {
+  // Relaunching an installed app in airplane mode: the page that would send
+  // the worker its configuration has not loaded yet
+  const router = new ProxyRouter("", "http://localhost/", {
+    "/": "http://localhost/?v=cache-1",
+  });
+  try {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockRejectedValue(new TypeError("Load failed")),
+    );
+    expect(await (await navigateToRoot(router)).text()).toBe("precached shell");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test("a cold worker that can't reach the server answers file reads once the page configures it", async () => {
+  // The page posts its configuration while its first /.fs reads are in flight
+  const router = new ProxyRouter("", "http://localhost/", {});
+  vi.stubGlobal(
+    "fetch",
+    vi.fn().mockRejectedValue(new TypeError("Load failed")),
+  );
+  vi.stubGlobal("caches", { match: async () => undefined });
+  try {
+    let responsePromise: Promise<Response> | undefined;
+    router.onFetch({
+      request: new Request("http://localhost/.fs/note.md", {
+        headers: { "X-Sync-Mode": "1" },
+      }),
+      respondWith: (p: Promise<Response>) => {
+        responsePromise = p;
+      },
+    });
+    const data = new TextEncoder().encode("hello");
+    // Lands after the network attempt has already failed
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    router.configure({
+      local: {
+        readFile: async () => ({
+          meta: {
+            name: "note.md",
+            contentType: "text/markdown",
+            size: data.byteLength,
+            created: 0,
+            lastModified: 0,
+            perm: "rw",
+          },
+          data,
+        }),
+      },
+      snapshot: { files: new Map([["note.md", {}]]) },
+      on: () => {},
+    } as any);
+    const response = await responsePromise!;
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("hello");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 test("a chunk from the previous build is served from the previous generation's cache", async () => {
   const router = new ProxyRouter("", "http://localhost/", {
     "/.client/client.js": "http://localhost/.client/client.js?v=cache-2",

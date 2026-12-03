@@ -50,7 +50,13 @@ tag.define {
     type = "object",
     properties = {
       status = described(
-        schema.enum { "proposed", "accepted", "superseded", "deprecated", "rejected" },
+        schema.enum {
+          { value = "proposed", icon = "circle-dot-dashed", color = "#e0a800" },
+          { value = "accepted", icon = "circle-check", color = "#2f9e44" },
+          { value = "superseded", icon = "circle-arrow-right", color = "#8a8a8a" },
+          { value = "deprecated", icon = "archive", color = "#e8590c" },
+          { value = "rejected", icon = "circle-x", color = "#e03131" },
+        },
         "Lifecycle state of the decision."),
       date = described(schema.date(), "Date the decision was made."),
       deciders = described(schema.ref("contributor"),

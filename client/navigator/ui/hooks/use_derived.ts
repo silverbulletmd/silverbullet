@@ -2,6 +2,7 @@ import { useMemo, useRef } from "preact/hooks";
 import {
   buildDisplayTree,
   expandTreeDisplay,
+  rowPath,
   type TreeDisplay,
   type TreeNode,
   type VisibleRow,
@@ -254,7 +255,7 @@ export function useDerived({
   // capped) instead of calling `rankRows` a second time.
   const treeScores = useMemo(() => {
     if (!treeFiltering) return undefined;
-    return new Map(visible.map((r) => [String(r.row.obj.name), r.score]));
+    return new Map(visible.map((r) => [rowPath(r.row), r.score]));
   }, [treeFiltering, visible]);
 
   const expandAll = view?.meta.expandAll === true;

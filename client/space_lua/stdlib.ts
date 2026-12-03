@@ -18,6 +18,7 @@ import {
   type LuaStackFrame,
   LuaTable,
   luaToString,
+  luaTruthy,
   luaTypeOf,
   type LuaValue,
   singleResult,
@@ -25,6 +26,8 @@ import {
 import { stringApi } from "./stdlib/string.ts";
 import { tableApi } from "./stdlib/table.ts";
 import { osApi } from "./stdlib/os.ts";
+import { dateApi } from "./stdlib/date.ts";
+import { domApi } from "./stdlib/dom.ts";
 import { jsApi } from "./stdlib/js.ts";
 import { spaceluaApi } from "./stdlib/space_lua.ts";
 import { mathApi } from "./stdlib/math.ts";
@@ -59,22 +62,37 @@ const printFunction = new LuaBuiltinFunction({
 });
 
 const assertFunction = new LuaBuiltinFunction({
-  callback: async (sf, value: any, message?: string) => {
-    if (!(await value)) {
-      throw new LuaRuntimeError(`Assertion failed: ${message}`, sf);
+  // As in Lua 5.4: only nil and false fail, the message is raised as given,
+  // and on success all arguments are returned (`local f = assert(open())`)
+  callback: async (sf, ...args: LuaValue[]) => {
+    const [value, message] = args;
+    if (!luaTruthy(await value)) {
+      throw new LuaRuntimeError(
+        message === undefined || message === null
+          ? "assertion failed!"
+          : await luaToString(message),
+        sf,
+      );
     }
+    return new LuaMultiRes(args);
   },
   description:
-    "Raises an error when a value is falsy. Otherwise completes successfully.",
+    "Raises an error when a value is nil or false. Otherwise returns all its arguments.",
+  signatures: ["assert(value, message?, ...)"],
   parameters: [
     { name: "value", description: "Condition to test." },
     {
       name: "message",
-      type: "string",
-      description: "Error detail.",
+      description: 'Error message, raised as is (default "assertion failed!").',
+      optional: true,
+    },
+    {
+      name: "...",
+      description: "Further values, returned along with the others.",
       optional: true,
     },
   ],
+  returns: [{ description: "All its arguments, when `value` passes." }],
   examples: [{ code: 'assert(user ~= nil, "user is required")' }],
 });
 
@@ -726,6 +744,8 @@ export function luaBuildStandardEnv() {
   env.set("table", tableApi);
   env.set("os", osApi);
   env.set("js", jsApi);
+  env.set("dom", domApi());
+  env.set("date", dateApi());
   env.set("math", mathApi);
   env.set("each", eachFunction);
   env.set("spacelua", spaceluaApi);

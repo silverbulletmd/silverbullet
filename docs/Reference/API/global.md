@@ -7,19 +7,25 @@ references:
 Functions available directly in Space Lua, including standard Lua functions and the `each` and `some` helpers.
 
 ## assert
-`assert(value, message?)`
+`assert(value, message?, ...)`
 
-Raises an error when a value is falsy. Otherwise completes successfully.
+Raises an error when a value is nil or false. Otherwise returns all its arguments.
 
 **Parameters:**
 
 - `value` — Condition to test.
-- `message?` (`string`) — Error detail.
+- `message?` — Error message, raised as is (default "assertion failed!").
+- `...?` — Further values, returned along with the others.
+
+**Returns:**
+
+- All its arguments, when `value` passes.
 
 **Example:**
 
 ```space-lua
 assert(user ~= nil, "user is required")
+local count = assert(tonumber(text), "not a number")
 ```
 
 **See:** [[API/global]]

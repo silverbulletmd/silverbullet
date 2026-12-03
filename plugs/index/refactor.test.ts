@@ -1,10 +1,21 @@
-import type { PageMeta } from "@silverbulletmd/silverbullet/type/index";
+import type {
+  FileMeta,
+  PageMeta,
+} from "@silverbulletmd/silverbullet/type/index";
 import YAML from "js-yaml";
 import { describe, expect, test } from "vitest";
 import { parseMarkdown } from "../../client/markdown_parser/parser.ts";
+import type {
+  SpaceListing,
+  SpacePrimitives,
+} from "../../client/spaces/space_primitives.ts";
 import { createMockSystem } from "../../plug-api/system_mock.ts";
 import { indexPage } from "./indexer.ts";
-import { batchRenameFiles, renameFolderCommand } from "./refactor.ts";
+import {
+  batchRenameFiles,
+  renameFolderCommand,
+  renamePageCommand,
+} from "./refactor.ts";
 import { applySplices, type Splice, yamlRegions } from "./refactor_yaml.ts";
 import { requalifyAfterSave } from "./requalify.ts";
 
@@ -585,4 +596,133 @@ test("moving a folder takes its empty folders along", async () => {
     "Archive/Proj/Empty",
     "Archive/Proj/Empty/Deeper",
   ]);
+});
+
+test("renamePageCommand reports a rename batchRenameFiles refused", async () => {
+  const { space, system } = createMockSystem();
+  const flashes: string[] = [];
+  system.registerSyscalls([], {
+    "editor.save": () => {},
+    "editor.getCurrentPage": () => "Unrelated/Page",
+    "editor.getCurrentPath": () => "Unrelated/Page",
+    "editor.flashNotification": (_ctx: unknown, msg: string) => {
+      flashes.push(msg);
+    },
+    "editor.navigate": () => {},
+  });
+  await space.writePage("a", "A");
+  await space.writePage("Taken", "T");
+  expect(await renamePageCommand({ oldPage: "a", page: "Taken" })).toBe(false);
+  expect(flashes).toEqual([
+    "Taken.md already exists, cannot rename to existing file.",
+  ]);
+  expect(await renamePageCommand({ oldPage: "a", page: "Free" })).toBe(true);
+});
+
+/**
+ * Space files as the server keeps them on a case-insensitive file system
+ * (macOS, Windows): one file per name whatever the casing. A write re-cases
+ * the file, the listing shows its one true casing, and a delete addressed to
+ * another casing does nothing (it would destroy the re-cased file). Reads and
+ * metadata still answer for any casing, as the file system does.
+ */
+class CaseInsensitivePrimitives implements SpacePrimitives {
+  constructor(private inner: SpacePrimitives) {}
+  private async actual(path: string): Promise<string | undefined> {
+    const lower = path.toLowerCase();
+    return (await this.inner.fetchFileList()).find(
+      (f) => f.name.toLowerCase() === lower,
+    )?.name;
+  }
+  fetchFileList(): Promise<FileMeta[]> {
+    return this.inner.fetchFileList();
+  }
+  fetchListing(): Promise<SpaceListing> {
+    return this.inner.fetchListing();
+  }
+  async getFileMeta(path: string): Promise<FileMeta> {
+    const meta = await this.inner.getFileMeta(
+      (await this.actual(path)) ?? path,
+    );
+    return { ...meta, name: path };
+  }
+  async readFile(path: string) {
+    const { data, meta } = await this.inner.readFile(
+      (await this.actual(path)) ?? path,
+    );
+    return { data, meta: { ...meta, name: path } };
+  }
+  async writeFile(path: string, data: Uint8Array, meta?: FileMeta) {
+    const actual = await this.actual(path);
+    if (actual !== undefined && actual !== path) {
+      await this.inner.deleteFile(actual);
+    }
+    // A later modification time, as a real write gets
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    return this.inner.writeFile(path, data, meta);
+  }
+  async deleteFile(path: string) {
+    const actual = await this.actual(path);
+    if (actual !== undefined && actual !== path) return;
+    return this.inner.deleteFile(path);
+  }
+  createFolder(path: string) {
+    return this.inner.createFolder(path);
+  }
+  deleteFolder(path: string, opts?: { recursive?: boolean }) {
+    return this.inner.deleteFolder(path, opts);
+  }
+}
+
+test("a case-only rename on a case-insensitive space leaves no page under the old casing", async () => {
+  const mock = createMockSystem();
+  const { space, system, eventHook, spacePrimitives, mq, objectIndex } = mock;
+  const evented = spacePrimitives as any;
+  evented.wrapped = new CaseInsensitivePrimitives(evented.wrapped);
+  await spacePrimitives.enable();
+  system.registerSyscalls([], {
+    "editor.save": () => {},
+    "editor.getCurrentPage": () => "Unrelated/Page",
+    "editor.getCurrentPath": () => "Unrelated/Page",
+    "editor.flashNotification": () => {},
+    "editor.navigate": () => {},
+  });
+  // As in the client: changed files are queued and indexed in the background
+  const queued: string[] = [];
+  eventHook.addLocalListener("file:changedBatch", (changed: any[]) => {
+    queued.push(...changed.map(({ name }) => name));
+    return mq.batchSend(
+      "indexQueue",
+      changed.map(({ name }) => ({ path: name })),
+    );
+  });
+  const worker = startIndexWorker(mock);
+  try {
+    await space.writePage("gamma", "Gamma.\n");
+    await space.fetchPageList();
+    await mq.awaitEmptyQueue("indexQueue");
+    expect(
+      await objectIndex.getObjectByRef("gamma", "page", "gamma"),
+    ).toBeTruthy();
+    queued.length = 0;
+
+    expect(await renamePageCommand({ oldPage: "gamma", page: "Gamma" })).toBe(
+      true,
+    );
+    await mq.awaitEmptyQueue("indexQueue");
+    // The old casing still reads (the file system aliases it), so anything
+    // that touches it after the move, a probe before deleting it say,
+    // registers it as a new file, and indexing that brings the page back. In
+    // the client that entry then outlives every later listing.
+    expect(queued).toEqual(["Gamma.md"]);
+    expect(
+      await objectIndex.getObjectByRef("gamma", "page", "gamma"),
+    ).toBeFalsy();
+    expect(
+      await objectIndex.getObjectByRef("Gamma", "page", "Gamma"),
+    ).toBeTruthy();
+    expect((await space.fetchPageList()).map((p) => p.name)).toEqual(["Gamma"]);
+  } finally {
+    worker.stop();
+  }
 });

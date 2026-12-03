@@ -4,6 +4,7 @@
  * right away; a draft stays only while a save is running or when it can't
  * be saved (invalid edits, an invalid block, a failed write).
  */
+import { libraryProperties, replacedProperties } from "./library_properties.ts";
 import { deepEqual } from "@silverbulletmd/silverbullet/lib/json";
 import { CONFIG_UNSET } from "../../../config.ts";
 import {
@@ -191,6 +192,21 @@ export class SchemaDrafts extends ReloadingStore<SchemaDraftSource> {
   /** The scripts outside the schemas block that give a tag its schema */
   definitions(tag: string): TagSource[] {
     return this.baseline?.sources[tag] ?? [];
+  }
+
+  /**
+   * The properties of `tag` a library defines that this block replaces whole,
+   * so later library changes to them don't apply, with the defining script
+   */
+  libraryOverrides(tag: string): Map<string, TagSource> {
+    const b = this.baseline;
+    const overrides = new Map<string, TagSource>();
+    if (!b) return overrides;
+    const replaced = replacedProperties(b.configText, tag);
+    for (const [name, source] of libraryProperties(b.scripts, tag)) {
+      if (replaced.has(name)) overrides.set(name, source);
+    }
+    return overrides;
   }
 
   /** Other scripts that also give a tag this block owns a schema */

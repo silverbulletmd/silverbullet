@@ -1,7 +1,21 @@
 An attempt at documenting the changes/new features introduced in each release.
 
 ## Edge
-* Nothing new since 3.0.1
+* Schema support:
+  * Enum values can now be styled: give each value an `icon`, `color`, `label` or `cssClass`.
+  * `schema.identities { mention = true }` (or a function of the object) puts objects whose attribute names someone, such as an issue's `assignee`, in that person's [[^Library/Std/Editor/Mention Inbox|Mention Inbox]]. New `identity.list` and `identity.includes` read identity attributes in queries ([[API/identity]]).
+* New widgets:
+  * `widgets.table` ([[API/widgets]]): a table of query results whose columns come from the tag's schema, with per-column inline editing, sorting and filtering (remembered per device), and optional drag-to-reorder.
+  * `widgets.board` ([[API/widgets]]): a Kanban-style card board of query results grouped by a tag schema enum or single-value attribute, with drag-and-drop across columns, optional rank reordering, inline card editing, collapsible lanes.
+  * `widgets.calendar` ([[API/widgets]]): an interactive, schema-aware calendar of query results with configurable Month, Week, and Day views.
+* First-class date-time support (triggered by the development of the calendar widget):
+  * new `schema.dateTime()` (with optional `allowDate = true`) and `widgets.dateTimeInput` ([[API/widgets]]) store RFC 3339 timestamps with the local UTC offset and display and edit them in the viewer's local timezone across frontmatter/data forms.
+  * New [[API/date]] functions for queries and scripts: `date.now`, `date.parse`, `date.format`, `date.add` (years to minutes), `date.diffDays`, `date.startOf`/`date.endOf` (week, month, year), `date.week` (ISO), `date.relative` ("3 days ago"), `date.isDate`/`date.isDateTime` and `date.fromParts`.
+  * Fix: `date.tomorrow()` and `date.yesterday()` gave the wrong day late in the evening around a daylight saving change.
+* Convenience APIs: [[API/dom]] helpers: `dom.trackPointer` follows a pointer drag (frame-coalesced moves, drag cursor, cancel on Escape), and `dom.onConnected` runs code once an element is on screen.
+* Wiki links built with `markdown.link` now show the target's `displayName` when no alias is given.
+* Fix: `assert` now behaves as in standard Lua: it returns all its arguments (so `local n = assert(tonumber(s))` works), only `nil` and `false` fail it (no longer `0` or `""`), and it raises its message as given, or `assertion failed!`.
+* [[Integrations/CLI]]: `sb` reads the token from the `SB_TOKEN` environment variable when `--token` is not given, so secret managers can supply it without exposing it on the command line.
 
 ## 3.0.1
 * Fix: plugs (`.plug.js` files) now **only** load from `Library/`, following [[Reference/Internals/ADR/012 Space Lua and Style Lives in Library]], move them under `Library/`. This should have been the case before, but wasn't implemented.

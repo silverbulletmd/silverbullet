@@ -10,6 +10,11 @@ export type TreeNode = {
 
 export type VisibleRow = { node: TreeNode; depth: number };
 
+/** The path a row nests at in a tree. */
+export function rowPath(row: Row): string {
+  return String(row.path ?? row.obj.name ?? row.primary);
+}
+
 /** Builds the hierarchy from rows, sorting every level with `sortLevel`: with
  * `foldersFirst` folders precede leaves, otherwise (and within each group)
  * children keep the order of `rows`. */
@@ -42,7 +47,7 @@ export function buildTree(
     return node;
   };
   for (const row of rows) {
-    const path = String(row.obj.name ?? row.primary);
+    const path = rowPath(row);
     const node = ensure(path);
     node.row = row;
     // A folder with nothing in it has no children to make it one

@@ -124,6 +124,33 @@ test("the dropdown hook evaluates options fresh and masks rows per option, faili
   });
 });
 
+test("the dropdown hook passes the loaded rows to an options function", async () => {
+  const spec = luaSpec(`{
+    name = "v",
+    ${SOURCE},
+    ${ON_SELECT},
+    dropdown = {
+      options = function(rows)
+        local out = {}
+        for _, row in ipairs(rows) do
+          table.insert(out, { label = row.target, value = row.target })
+        end
+        return out
+      end,
+      key = function(obj) return obj.target end,
+    },
+  }`);
+
+  const state = await luaHandle(spec, "dropdown", {
+    objs: [{ target: "a" }, { target: "b" }],
+  });
+
+  expect(state.options).toEqual([
+    { label: "a", value: "a" },
+    { label: "b", value: "b" },
+  ]);
+});
+
 test("the dropdown hook takes a static options list and skips malformed entries", async () => {
   const spec = luaSpec(`{
     name = "v",
@@ -373,6 +400,22 @@ test("the rows hook runs the spec's own closures", async () => {
   expect(rows).toEqual([
     { obj: { name: "a!", weight: 2 }, primary: "a!", description: "w=2" },
   ]);
+});
+
+test("a tree's hierarchy.field becomes each row's path", async () => {
+  const spec = luaSpec(`{
+    name = "v",
+    source = function() return {
+      { name = "Intro", treePath = "Book/Intro" },
+      { name = "Loose" },
+    } end,
+    presentation = { mode = "tree", hierarchy = { field = "treePath", separator = "/" } },
+    ${ON_SELECT},
+  }`);
+
+  const rows = await luaHandle(spec, "rows", {});
+
+  expect(rows.map((r: any) => r.path)).toEqual(["Book/Intro", undefined]);
 });
 
 // A source returning nil must surface an error, not an apparently empty view.

@@ -1,3 +1,5 @@
+import type { WorkerMessage } from "./protocol.ts";
+
 /**
  * Deep-clone a value, replacing any functions with null.
  * Needed because values containing functions can't be serialized
@@ -16,6 +18,26 @@ export function stripFunctions(value: any): any {
     result[key] = stripFunctions(value[key]);
   }
   return result;
+}
+
+/**
+ * Posts a syscall's result to a plug worker. A result that can't be cloned (a
+ * config value can hold Lua functions, such as a tag schema's callbacks) is
+ * posted again with its functions replaced by null; only a failed post pays
+ * for the copy.
+ */
+export function postSyscallResult(
+  post: (message: WorkerMessage) => void,
+  id: number,
+  result: unknown,
+): void {
+  try {
+    post({ type: "sysr", id, result });
+    return;
+  } catch (e: any) {
+    if (e?.name !== "DataCloneError") throw e;
+  }
+  post({ type: "sysr", id, result: stripFunctions(result) });
 }
 
 /**

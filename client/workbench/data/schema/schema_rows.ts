@@ -2,7 +2,10 @@
  * The Schema view's rows: a tag's declared attributes merged with those
  * inferred from a sample of its objects.
  */
-import type { JsonSchema } from "../../../config_management/schema_lua.ts";
+import {
+  helperSchema,
+  type JsonSchema,
+} from "../../../config_management/schema_lua.ts";
 import { validateObject } from "../../../plugos/syscalls/jsonschema.ts";
 import type { AttributeInfo } from "../../query/query_attributes.ts";
 
@@ -51,8 +54,17 @@ export function inferredSchema(info: AttributeInfo): JsonSchema {
     return { type: "string", enum: [...(info.enumValues ?? [])] };
   }
   if (info.type === "mixed") {
+    const keys = Object.keys(info.mixed ?? {});
+    // Dates and date-times mixed: a date-time that also allows a date
+    if (
+      keys.length === 2 &&
+      keys.includes("date") &&
+      keys.includes("datetime")
+    ) {
+      return helperSchema("dateTime", { allowDate: true });
+    }
     return {
-      anyOf: Object.keys(info.mixed ?? {}).map((t) => ({
+      anyOf: keys.map((t) => ({
         ...(SCALARS[t] ?? { type: "string" }),
       })),
     };

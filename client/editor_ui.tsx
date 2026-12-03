@@ -94,6 +94,10 @@ export class MainUI {
 
     // Make keyboard shortcuts work even when the editor is in read only mode or not focused
     globalThis.addEventListener("keydown", (ev) => {
+      // Handled already, say by a widget's dropdown picking with Enter. Its
+      // target may have left the DOM since (the pick re-rendered it), so the
+      // checks below can't tell it came from inside the editor
+      if (ev.defaultPrevented) return;
       if (!client.editorView.hasFocus) {
         const target = ev.target as HTMLElement;
         if (target.className === "cm-textfield" && ev.key === "Escape") {

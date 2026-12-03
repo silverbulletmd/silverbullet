@@ -63,6 +63,17 @@ test("update and delete a page", async () => {
   await expect(read("Contacts/Pete")).rejects.toThrow();
 });
 
+test("two updates to the same page at once both land", async () => {
+  const page = { page: "Probe", ref: "Probe", tag: "page" };
+  await write("Probe", "---\ntitle: old\nflag: true\n---\n");
+  // Like a field's save on blur and a checkbox clicked right after it
+  await Promise.all([
+    updateObject(page, { title: "new" }),
+    updateObject(page, { flag: false }),
+  ]);
+  expect(await read("Probe")).toBe("---\ntitle: new\nflag: false\n---\n");
+});
+
 test("update reorders page and data block keys", async () => {
   const page = { page: "Contacts/Pete", ref: "Contacts/Pete", tag: "page" };
   await write(
@@ -151,6 +162,44 @@ test("schema validation blocks invalid writes", async () => {
     "object.update:",
   );
   expect(await read("Trip")).toBe("```#expense\nwhat: Tram\namount: 2\n```\n");
+});
+
+const expenseSchema = {
+  expense: {
+    schema: {
+      type: "object",
+      properties: {
+        amount: { type: "number" },
+        name: { type: "string" },
+        category: { type: "string" },
+      },
+      required: ["amount", "name", "category"],
+    },
+  },
+};
+
+async function expensesOf(page: string) {
+  return (await objectsOf(await read(page), page)).filter(
+    (o) => o.tag === "expense",
+  );
+}
+
+test("a data block object that already fails its schema can be filled in step by step", async () => {
+  mock.config.set("tags", expenseSchema);
+  await write("Trip", "```#expense\namount: 7\n```\n");
+  await updateObject((await expensesOf("Trip"))[0] as any, { name: "Tram" });
+  expect(await read("Trip")).toBe("```#expense\namount: 7\nname: Tram\n```\n");
+});
+
+test("a valid data block object still refuses an edit that breaks its schema", async () => {
+  mock.config.set("tags", expenseSchema);
+  const text = "```#expense\namount: 7\nname: Tram\ncategory: transport\n```\n";
+  await write("Trip", text);
+  const [tram] = await expensesOf("Trip");
+  await expect(
+    updateObject(tram as any, {}, { remove: ["name"] }),
+  ).rejects.toThrow("object.update:");
+  expect(await read("Trip")).toBe(text);
 });
 
 const personSchema = {

@@ -50,6 +50,19 @@ test("a row marked as a folder is one without children", () => {
   });
 });
 
+test("a row's path nests it, falling back to its name", () => {
+  const root = buildTree(
+    [
+      { obj: { name: "Intro" }, primary: "Intro", path: "Book/Intro" },
+      row("Loose"),
+    ],
+    "/",
+    false,
+  );
+  expect(root.children.map((c) => c.path)).toEqual(["Book", "Loose"]);
+  expect(root.children[0].children[0].row!.obj.name).toBe("Intro");
+});
+
 test("foldersFirst=false preserves source order", () => {
   const root = buildTree([row("Zebra"), row("Projects/Alpha")], "/", false);
   expect(root.children.map((c) => c.path)).toEqual(["Zebra", "Projects"]);

@@ -14,7 +14,7 @@ The following functions are available globally (no module prefix needed):
 * `type(v)`: Returns the type of a value as a string
 * `tostring(v)`: Converts a value to its string representation
 * `tonumber(s)`: Converts a string to a number
-* `assert(expr, msg?)`: Raises an error if `expr` is falsy
+* `assert(v, msg?, ...)`: Raises `msg` (default "assertion failed!") if `v` is nil or false, otherwise returns all its arguments
 * `error(msg)`: Throws an error
 * `pcall(fn, ...)`: Calls a function in protected mode, catching errors
 * `xpcall(fn, handler)`: Like `pcall` but with a custom error handler
@@ -85,6 +85,19 @@ Date and time functions:
 * `os.date(format?, timestamp?)`: Formats a timestamp as a string
 
 Full reference: [[API/os]]
+
+# date
+Dates (`YYYY-MM-DD`) and date-times (`YYYY-MM-DDTHH:MM`, with optional seconds and zone) as strings that compare and sort as text in queries:
+
+* `date.today()`, `date.now()`: Today's date, and the current local date-time
+* `date.parse(value)`: Splits a date or date-time into its local parts
+* `date.format(value, format?)`: Formats in local time, optionally with `strftime` codes
+* `date.add(value, { years?, months?, weeks?, days?, hours?, minutes? })`: Date arithmetic
+* `date.diffDays(a, b)`: Calendar days between two dates
+* `date.startOf(value, unit)`, `date.endOf(value, unit)`: First and last day of the week, month or year
+* `date.relative(value)`: "3 days ago", "in 2 hours"
+
+Full reference: [[API/date]]
 
 # encoding
 Functions for encoding and decoding data:

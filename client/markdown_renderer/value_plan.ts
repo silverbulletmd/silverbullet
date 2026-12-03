@@ -6,6 +6,7 @@ import {
   containsWidget,
   fragmentParts,
   isFragmentValue,
+  isPlainFragment,
   isWidgetValue,
   textPart,
 } from "../space_lua/fragment.ts";
@@ -102,17 +103,24 @@ function isTableValue(v: unknown): boolean {
 }
 
 // Widgets and tables (e.g. a query result in a template) become slot
-// markers, text and numbers stay text. Slot values are kept as they are:
-// each is planned (and converted) on its own.
+// markers, text and numbers stay text. Plain fragments inline their parts
+// so adjacent list items (`* <widget> text`) parse as one tight list rather
+// than separate `<ul>` blocks separated by `<br/>`.
 function flattenItems(
   items: unknown[],
   slots: SlotTable,
   separator: string,
 ): string {
   return items
-    .map((p) =>
-      isWidgetValue(p) || isTableValue(p) ? addSlot(slots, p) : itemText(p),
-    )
+    .map((p) => {
+      if (isPlainFragment(p)) {
+        const text = flattenItems(fragmentParts(p), slots, "");
+        return separator === "\n" ? text.trimEnd() : text;
+      }
+      return isWidgetValue(p) || isTableValue(p)
+        ? addSlot(slots, p)
+        : itemText(p);
+    })
     .join(separator);
 }
 

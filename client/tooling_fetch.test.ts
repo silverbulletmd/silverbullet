@@ -127,6 +127,7 @@ test("a shared-computer session neither writes nor reads the cache", async () =>
     const cache = bootToolingCache(
       { enableClientEncryption: false, ephemeralStorage: true },
       "https://s/",
+      false,
     );
     await resolveBootTooling(fetched(fixture), cache);
     await new Promise((r) => setTimeout(r, 0));
@@ -143,6 +144,7 @@ test("with client encryption, boot neither writes nor reads the cache", async ()
     const cache = bootToolingCache(
       { enableClientEncryption: true },
       "https://s/",
+      true,
     );
 
     expect((await resolveBootTooling(fetched(fixture), cache))?.files).toEqual(
@@ -152,9 +154,11 @@ test("with client encryption, boot neither writes nor reads the cache", async ()
     await new Promise((r) => setTimeout(r, 0));
     expect(opened).toEqual([]);
 
+    // A server merely offering encryption, which this device didn't turn on,
+    // still keeps the copy an offline boot needs
     await resolveBootTooling(
       fetched(fixture),
-      bootToolingCache({ enableClientEncryption: false }, "https://s/"),
+      bootToolingCache({ enableClientEncryption: true }, "https://s/", false),
     );
     await new Promise((r) => setTimeout(r, 0));
     expect(opened).toEqual(["silverbullet.https://s/.tooling"]);

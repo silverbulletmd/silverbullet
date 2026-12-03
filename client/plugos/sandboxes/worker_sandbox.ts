@@ -6,6 +6,7 @@ import type { Sandbox, SandboxFactory } from "./sandbox.ts";
 import { race, timeout } from "@silverbulletmd/silverbullet/lib/async";
 import { fsEndpoint } from "../../spaces/constants.ts";
 import { emitRuntimeLog } from "../../lib/runtime_log.ts";
+import { postSyscallResult } from "../util.ts";
 
 /**
  * Effectively this wraps a web worker, the reason to have this split from Plugs is to allow plugs to manage multiple sandboxes, e.g. for performance in the future
@@ -88,13 +89,10 @@ export class WorkerSandbox<HookT> implements Sandbox<HookT> {
       case "sys":
         try {
           const result = await this.plug.syscall(data.name!, data.args!);
-
-          this.worker &&
-            this.worker!.postMessage({
-              type: "sysr",
-              id: data.id,
-              result: result,
-            } as WorkerMessage);
+          const worker = this.worker;
+          if (worker) {
+            postSyscallResult((m) => worker.postMessage(m), data.id!, result);
+          }
         } catch (e: any) {
           this.worker &&
             this.worker!.postMessage({

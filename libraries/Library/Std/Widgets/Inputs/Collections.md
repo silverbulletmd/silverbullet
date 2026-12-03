@@ -290,6 +290,7 @@ function widgets.chipsInput(opts)
         class = "sb-in-x",
         tabindex = "-1",
         title = "Remove",
+        ["aria-label"] = "Remove " .. sigil .. tostring(display(value)),
         onmousedown = preventDefault,
         onclick = function(e)
           e.preventDefault()

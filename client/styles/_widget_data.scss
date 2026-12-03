@@ -1,0 +1,68 @@
+// Shared by the data widgets (Library/Std/Widgets/DataKit): Board and Calendar
+.sb-data-error {
+  padding: 4px 2px;
+  color: var(--danger-color);
+}
+
+.sb-data-empty {
+  padding: 4px 2px;
+  color: var(--subtle-color);
+  font-style: italic;
+}
+
+// Tone tokens (dataKit.look) for indicators, colored cards and drop shadows
+.sb-data-tone-success {
+  --sb-data-tone-color: var(--tone-success);
+  --sb-data-tone-bg: var(--tone-success-soft);
+}
+.sb-data-tone-warning {
+  --sb-data-tone-color: var(--tone-warning);
+  --sb-data-tone-bg: var(--tone-warning-soft);
+}
+.sb-data-tone-danger {
+  --sb-data-tone-color: var(--tone-danger);
+  --sb-data-tone-bg: var(--tone-danger-soft);
+}
+.sb-data-tone-info {
+  --sb-data-tone-color: var(--tone-info);
+  --sb-data-tone-bg: var(--tone-info-soft);
+}
+.sb-data-tone-neutral {
+  --sb-data-tone-color: var(--tone-neutral);
+  --sb-data-tone-bg: var(--tone-neutral-soft);
+}
+.sb-data-tone-accent {
+  --sb-data-tone-color: var(--tone-accent);
+  --sb-data-tone-bg: var(--tone-accent-soft);
+}
+
+// A card's ⋯ menu, doubling as its drag grip
+.sb-data-card-menu {
+  flex: none;
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+
+  .sb-in-menu {
+    left: auto;
+    right: 0;
+  }
+
+  .sb-in-more {
+    display: inline-flex;
+    align-items: center;
+    margin-top: 0;
+    padding: 2px;
+    border-radius: var(--ui-radius-sm);
+
+    svg {
+      display: block;
+      width: 14px;
+      height: 14px;
+    }
+
+    &:hover {
+      background-color: color-mix(in srgb, var(--root-color) 10%, transparent);
+    }
+  }
+}

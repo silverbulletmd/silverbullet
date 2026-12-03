@@ -116,7 +116,12 @@ const editorParent = {
 // genuine -- just no DOM rendering.
 function makeEditorViewStub(initialDoc: string) {
   let state = EditorState.create({ doc: initialDoc });
-  const scrollDOM = { scrollTop: 0, scrollLeft: 0, clientHeight: 100 };
+  const scrollDOM = Object.assign(new EventTarget(), {
+    scrollTop: 0,
+    scrollLeft: 0,
+    clientHeight: 100,
+    style: { visibility: "" },
+  });
   const dispatched: TransactionSpec[] = [];
   return {
     get state() {
@@ -1672,5 +1677,84 @@ describe("ContentManager CRLF pages", () => {
     diskModified = "2026-01-01T00:00:09.000";
     await cm.reloadPageContent();
     expect(client.editorView.state.sliceDoc()).toBe("ONE\ntwo\nthree!");
+  });
+});
+
+describe("ContentManager scroll restoration", () => {
+  test("re-applies on late widget height growth and yields to user scroll gestures", async () => {
+    vi.useFakeTimers();
+    const prevMutationObserver = globalThis.MutationObserver;
+    const prevRaf = globalThis.requestAnimationFrame;
+
+    const observerState: { cb: MutationCallback | null } = { cb: null };
+    class FakeMutationObserver {
+      constructor(cb: MutationCallback) {
+        observerState.cb = cb;
+      }
+      observe() {}
+      disconnect() {
+        observerState.cb = null;
+      }
+      takeRecords() {
+        return [];
+      }
+    }
+    globalThis.MutationObserver =
+      FakeMutationObserver as unknown as typeof MutationObserver;
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      cb(0);
+      return 0;
+    }) as typeof requestAnimationFrame;
+
+    try {
+      const client = makeClientStub({
+        initialDoc: "Initial\n",
+        readPage: async () => ({
+          text: "Home\n",
+          meta: pageMeta("2026-01-01T00:00:00.000"),
+        }),
+      });
+      // Clamp scrollTop to the current layout's max scroll, like a browser.
+      const scrollDOM = client.editorView.scrollDOM;
+      let rawScrollTop = 0;
+      let maxScroll = 200;
+      Object.defineProperty(scrollDOM, "scrollTop", {
+        get: () => rawScrollTop,
+        set: (v: number) => {
+          rawScrollTop = Math.max(0, Math.min(maxScroll, v));
+        },
+      });
+
+      const cm = new ContentManager(client as unknown as Client);
+      await cm.loadPage({ path: "index.md", scrollTop: 700 }, true);
+
+      // Initially clamped because widgets haven't expanded height yet
+      expect(client.editorView.scrollDOM.scrollTop).toBe(200);
+
+      // First late widget mounts at 150ms, well after the first frame
+      await vi.advanceTimersByTimeAsync(150);
+      maxScroll = 500;
+      observerState.cb?.([], {} as MutationObserver);
+      expect(client.editorView.scrollDOM.scrollTop).toBe(500);
+
+      // Second late widget mounts at 350ms -> reaches target 700
+      await vi.advanceTimersByTimeAsync(200);
+      maxScroll = 1200;
+      observerState.cb?.([], {} as MutationObserver);
+      expect(client.editorView.scrollDOM.scrollTop).toBe(700);
+
+      // A user scroll gesture must cancel restoration so late DOM shifts don't
+      // yank the view back
+      scrollDOM.dispatchEvent(new Event("wheel"));
+      rawScrollTop = 320;
+      await vi.advanceTimersByTimeAsync(100);
+      maxScroll = 1600;
+      observerState.cb?.([], {} as MutationObserver);
+      expect(client.editorView.scrollDOM.scrollTop).toBe(320);
+    } finally {
+      globalThis.MutationObserver = prevMutationObserver;
+      globalThis.requestAnimationFrame = prevRaf;
+      vi.useRealTimers();
+    }
   });
 });

@@ -127,7 +127,11 @@ safeRun(async () => {
     bootConfig = JSON.parse(configText);
     tooling = await resolveBootTooling(
       await toolingFetch,
-      bootToolingCache(bootConfig!, document.baseURI),
+      bootToolingCache(
+        bootConfig!,
+        document.baseURI,
+        !!localStorage.getItem("enableEncryption"),
+      ),
     );
     if (!navigator.serviceWorker) bootConfig!.disableServiceWorker = true;
     if (!globalThis.isSecureContext) bootConfig!.enableClientEncryption = false;

@@ -4,7 +4,7 @@ import { LuaBuiltinFunction, LuaTable } from "../runtime.ts";
 const ONE_DAY = 1000 * 60 * 60 * 24;
 const ONE_WEEK = ONE_DAY * 7;
 
-function weekNumber(
+export function weekNumber(
   d: Date,
   utc: boolean,
   weekStartDay: number,
@@ -68,7 +68,7 @@ function dayOfYear(d: Date, utc: boolean): number {
   return Math.floor((current.getTime() - start.getTime()) / ONE_DAY);
 }
 
-function isoWeekYear(d: Date, utc: boolean): number {
+export function isoWeekYear(d: Date, utc: boolean): number {
   const year = utc ? d.getUTCFullYear() : d.getFullYear();
   const month = utc ? d.getUTCMonth() : d.getMonth();
   const day = utc ? d.getUTCDate() : d.getDate();
@@ -242,7 +242,7 @@ function buildSpecMap(d: Date, utc: boolean): Record<string, () => string> {
   };
 }
 
-function luaFormatTime(fmt: string, d: Date, utc: boolean): string {
+export function luaFormatTime(fmt: string, d: Date, utc: boolean): string {
   const specs = buildSpecMap(d, utc);
 
   let out = "";

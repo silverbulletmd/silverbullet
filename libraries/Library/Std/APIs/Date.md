@@ -1,6 +1,6 @@
 #meta/api
 
-Useful date and time APIs as well as slash commands by default in `YYYY-MM-dd` format with times in `HH:mm:ss` (24h) format. 
+Today's date and the current time, by default in `YYYY-MM-dd` format with times in `HH:mm:ss` (24h) format, as well as slash commands. Set `date.date_format` or `date.time_format` (`os.date` formats) to change them. The rest of the `date` API (parsing, arithmetic, formatting) is built in (`date.parse`, `date.add`, `date.format` and more; see the `date` API reference in the SilverBullet documentation).
 
 Included slash commands:
 
@@ -15,12 +15,18 @@ Today: ${date.today()} and ${date.time()}
 ```space-lua
 -- priority: 10
 
-local DAY_SECONDS = 60 * 60 * 24
+-- Parsing, arithmetic and formatting are native (client/space_lua/stdlib/date.ts); this adds
+-- the configurable today/tomorrow/yesterday/time
+date = date or {}
+date.date_format = "%Y-%m-%d"
+date.time_format = "%H:%M:%S"
 
-date = {
-  date_format = "%Y-%m-%d",
-  time_format = "%H:%M:%S",
-}
+-- Today's date shifted by `days`, as calendar days (so not 24 hours, which
+-- lands on the wrong day around a daylight saving change)
+local function dayFromToday(days)
+  local t = os.date("*t")
+  return os.date(date.date_format, os.time({ year = t.year, month = t.month, day = t.day + days, hour = 12 }))
+end
 
 --- Returns today's date, formatted with `date.date_format` (`YYYY-MM-DD` by default).
 --- @return string the date
@@ -31,13 +37,13 @@ end
 --- Returns tomorrow's date, formatted with `date.date_format` (`YYYY-MM-DD` by default).
 --- @return string the date
 function date.tomorrow()
-  return os.date(date.date_format, os.time() + DAY_SECONDS)
+  return dayFromToday(1)
 end
 
 --- Returns yesterday's date, formatted with `date.date_format` (`YYYY-MM-DD` by default).
 --- @return string the date
 function date.yesterday()
-  return os.date(date.date_format, os.time() - DAY_SECONDS)
+  return dayFromToday(-1)
 end
 
 --- Returns the current time, formatted with `date.time_format` (`HH:MM:SS`, 24h, by default).

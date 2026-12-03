@@ -1,11 +1,12 @@
 import { Checkbox, Input, Select } from "@silverbulletmd/silverbullet/ui";
 import type { JSX } from "preact";
-import { useEffect, useRef } from "preact/hooks";
+import { useEffect } from "preact/hooks";
 import type { Client } from "../../client.ts";
 import { toLua } from "../../config_management/managed_lua.ts";
 import { resolvedColor } from "../../space_theme.ts";
 import { type Action, copyText } from "../shared/action.ts";
 import { ActionMenu } from "../shared/action_menu.tsx";
+import { ColorPicker } from "../shared/color_picker.tsx";
 import { BlockNote } from "../shared/block_ui.tsx";
 import { ChangedMark } from "./changed_mark.tsx";
 import type { ConfigurationModel } from "./configuration_model.ts";
@@ -325,40 +326,6 @@ function Control(
         onConfirm: () => void model.save(),
         onExit: () => model.revertField(path),
       }}
-    />
-  );
-}
-
-/**
- * A color input that shows colors while they are picked and hands over the
- * last one when the picker closes. The native `change` event is listened to
- * directly: preact/compat turns an `onChange` prop on an input into `input`.
- */
-function ColorPicker(props: {
-  label: string;
-  disabled: boolean;
-  value: string;
-  onInput: (value: string) => void;
-  onDone: (value: string) => void;
-}) {
-  const ref = useRef<HTMLInputElement>(null);
-  const done = useRef(props.onDone);
-  done.current = props.onDone;
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const changed = () => done.current(el.value);
-    el.addEventListener("change", changed);
-    return () => el.removeEventListener("change", changed);
-  }, []);
-  return (
-    <input
-      ref={ref}
-      type="color"
-      aria-label={props.label}
-      disabled={props.disabled}
-      value={props.value}
-      onInput={(e) => props.onInput(e.currentTarget.value)}
     />
   );
 }

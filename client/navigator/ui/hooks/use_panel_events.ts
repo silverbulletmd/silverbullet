@@ -4,6 +4,7 @@ import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import { revealInClosest } from "../../../../plug-api/ui/scroll.ts";
 import {
   ancestorPaths,
+  rowPath,
   withExpanded,
 } from "../../../../plug-api/ui/tree_model.ts";
 import type { Client } from "../../../client.ts";
@@ -116,9 +117,8 @@ export function usePanelEvents({
     function applyReveal(name: string, active?: ActiveView) {
       const current = active ?? viewRef.current;
       if (!current) return;
-      const path = String(
-        current.rows.find((row) => row.obj.ref === name)?.obj.name ?? name,
-      );
+      const match = current.rows.find((row) => row.obj.ref === name);
+      const path = match ? rowPath(match) : name;
       // Use the view name so activate can compare it with its own identifier.
       revealedFor.current = current.name;
       revealedPage.current = name;

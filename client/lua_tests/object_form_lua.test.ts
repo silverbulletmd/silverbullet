@@ -1,21 +1,24 @@
+// @vitest-environment happy-dom
 import { readdir, readFile } from "node:fs/promises";
+import path from "node:path";
 import { beforeAll, expect, test } from "vitest";
-import { extractSpaceLuaFromPageText } from "./space_lua_blocks_test_util.ts";
-import { wikiLink } from "./lib/wiki_link.ts";
-import { evalStatement } from "./space_lua/eval.ts";
-import { parseBlock } from "./space_lua/parse.ts";
+import { wikiLink } from "../lib/wiki_link.ts";
+import { evalStatement } from "../space_lua/eval.ts";
+import { parseBlock } from "../space_lua/parse.ts";
 import {
   jsToLuaValue,
   LuaEnv,
   LuaStackFrame,
   luaValueToJS,
-} from "./space_lua/runtime.ts";
-import { luaBuildStandardEnv } from "./space_lua/stdlib.ts";
+} from "../space_lua/runtime.ts";
+import { luaBuildStandardEnv } from "../space_lua/stdlib.ts";
+import { extractSpaceLuaFromPageText } from "../space_lua_blocks_test_util.ts";
 
 const env = new LuaEnv(luaBuildStandardEnv());
+
 async function inputLibrary() {
   const names = await readdir(
-    new URL("../libraries/Library/Std/Widgets/Inputs/", import.meta.url),
+    path.resolve("libraries/Library/Std/Widgets/Inputs"),
   );
   const scripts = await Promise.all(
     names
@@ -33,9 +36,9 @@ async function inputLibrary() {
     .map(({ code }) => code);
 }
 
-async function libraryCode(path: string) {
+async function libraryCode(libPath: string) {
   const source = await readFile(
-    new URL(`../libraries/Library/${path}.md`, import.meta.url),
+    path.resolve(`libraries/Library/${libPath}.md`),
     "utf8",
   );
   return extractSpaceLuaFromPageText(source);
@@ -44,11 +47,17 @@ async function libraryCode(path: string) {
 async function lua(code: string) {
   const block = parseBlock(code);
   const frame = LuaStackFrame.createWithGlobalEnv(env, block.ctx);
-  await evalStatement(block, new LuaEnv(env), frame);
+  try {
+    await evalStatement(block, new LuaEnv(env), frame);
+  } catch (e: any) {
+    throw new Error(String(e?.message ?? e));
+  }
   return luaValueToJS(env.get("out"), frame);
 }
 
 beforeAll(async () => {
+  // No icons in this harness: widget.icon gives nil, as for an unknown name
+  env.set("icon", jsToLuaValue({ svg: () => null }));
   env.set(
     "jsonschema",
     jsToLuaValue({
@@ -73,11 +82,13 @@ beforeAll(async () => {
         wikiLink(luaValueToJS(target, LuaStackFrame.lostFrame), alias),
     }),
   );
+  await lua(await libraryCode("Std/APIs/DOM"));
+  await lua(await libraryCode("Std/APIs/Widget"));
   await lua(await libraryCode("Std/APIs/Schema"));
+  // Date.md also defines slash commands, which these tests don't need
+  await lua("slashCommand = slashCommand or { define = function() end }");
+  await lua(await libraryCode("Std/APIs/Date"));
   await lua(`
-    function schema.ref(t) return { type = "string", format = "ref", tag = t } end
-    function schema.enum(v) return { type = "string", enum = v } end
-    function schema.date() return { type = "string", format = "date" } end
     store = { tags = {} }
     config = {
       get = function(path, default)
@@ -147,6 +158,8 @@ test("infer derives a field kind from the YAML value and its type", async () => 
         k("2026-12-01", "date"),
         k("2026-12-01", "string"),
         k("2026-12-01T10:00:00.000Z", "date"),
+        k("2026-12-02T14:30:00+01:00", "string"),
+        k("2026-12-02T14:30", "string"),
         k("2026-13-01", "string"),
         k("1 Dec 2026", "string"),
         k("[[A]]", "string"),
@@ -160,7 +173,9 @@ test("infer derives a field kind from the YAML value and its type", async () => 
     "number",
     "date",
     "date",
-    "string",
+    "datetime",
+    "datetime",
+    "datetime",
     "string",
     "string",
     "ref",
@@ -256,6 +271,52 @@ test("convert changes a value's type or explains why it can't", async () => {
   expect(await lua(`out = objectForm.convert("2026-12-01", "string")`)).toBe(
     "2026-12-01",
   );
+  expect(
+    await lua(`
+      local d = "2026-12-02"
+      local dt = objectForm.convert(d, "datetime")
+      local expected = date.fromParts { year = 2026, month = 12, day = 2, hour = 9, min = 0, sec = 0 }
+      local localDt = date.fromParts { year = 2026, month = 12, day = 2, hour = 14, min = 30, sec = 0 }
+      local utcTs = "2026-12-02T23:30:00Z"
+      local utcParsed = date.parse(utcTs)
+      out = {
+        dateToDatetime = dt,
+        expectedDateToDatetime = expected,
+        datetimeToDate = objectForm.convert(localDt, "date"),
+        utcToDate = objectForm.convert(utcTs, "date"),
+        expectedUtcToDate = utcParsed.date,
+        stringToDatetime = objectForm.convert("2026-12-02T14:30", "datetime"),
+        expectedStringToDatetime = localDt,
+        rfcToDatetime = objectForm.convert("2026-12-02T14:30:00+01:00", "datetime"),
+        badToDatetime = select(2, objectForm.convert("not a date", "datetime")),
+      }
+    `),
+  ).toEqual({
+    dateToDatetime: expect.stringMatching(
+      /^2026-12-02T09:00:00[+-]\d{2}:\d{2}$/,
+    ),
+    expectedDateToDatetime: expect.any(String),
+    datetimeToDate: "2026-12-02",
+    utcToDate: expect.any(String),
+    expectedUtcToDate: expect.any(String),
+    stringToDatetime: expect.stringMatching(
+      /^2026-12-02T14:30:00[+-]\d{2}:\d{2}$/,
+    ),
+    expectedStringToDatetime: expect.any(String),
+    rfcToDatetime: "2026-12-02T14:30:00+01:00",
+    badToDatetime: "not a date or date-time",
+  });
+  const dtChecks = await lua(`
+    local expected9 = date.fromParts { year = 2026, month = 12, day = 2, hour = 9, min = 0, sec = 0 }
+    local expected1430 = date.fromParts { year = 2026, month = 12, day = 2, hour = 14, min = 30, sec = 0 }
+    local utcTs = "2026-12-02T23:30:00Z"
+    out = {
+      d2dt = objectForm.convert("2026-12-02", "datetime") == expected9,
+      s2dt = objectForm.convert("2026-12-02T14:30", "datetime") == expected1430,
+      u2d = objectForm.convert(utcTs, "date") == date.parse(utcTs).date,
+    }
+  `);
+  expect(dtChecks).toEqual({ d2dt: true, s2dt: true, u2d: true });
 });
 
 const apollo = `
@@ -490,6 +551,7 @@ test("typeOptions keeps failed conversions in place with the reason", async () =
     ["number", "can't convert: not a number"],
     ["boolean", "can't convert: not true or false"],
     ["date", "can't convert: not a YYYY-MM-DD date"],
+    ["datetime", "can't convert: not a date or date-time"],
     ["ref", ""],
     ["string[]", ""],
     ["ref[]", ""],
@@ -668,9 +730,21 @@ test("a date row's type menu refuses string with a reason", async () => {
   );
   const byName = Object.fromEntries(options.map((o: any) => [o.name, o]));
   expect(byName.date.current).toBe(true);
+  expect(byName.datetime.reason).toBeUndefined();
   expect(byName.string.reason).toBe(
     "ISO dates are detected automatically — declare schema.string() to keep it as text",
   );
+  expect(byName["string[]"].reason).toBeUndefined();
+});
+
+test("a datetime row's type menu includes datetime and refuses string with a reason", async () => {
+  const options = await lua(
+    `out = objectForm.typeOptions("2026-12-02T14:30:00+01:00", "datetime")`,
+  );
+  const byName = Object.fromEntries(options.map((o: any) => [o.name, o]));
+  expect(byName.datetime.current).toBe(true);
+  expect(byName.date.reason).toBeUndefined();
+  expect(byName.string.reason).toBeTruthy();
   expect(byName["string[]"].reason).toBeUndefined();
 });
 
@@ -897,6 +971,8 @@ test("every public input function has a doc block, private helpers have none", a
       "booleanInput",
       "chipsInput",
       "dateInput",
+      "dateTimeInput",
+      "enumChip",
       "identitiesInput",
       "listInput",
       "menu",

@@ -1,6 +1,6 @@
 import { expect, test, vi } from "vitest";
 import type { Client } from "../../client.ts";
-import { spaceReadSyscalls } from "./space.ts";
+import { nextNumberedPageName, spaceReadSyscalls } from "./space.ts";
 
 async function activityUrl(...args: (number | undefined)[]): Promise<string> {
   const authenticatedFetch = vi.fn(
@@ -102,5 +102,71 @@ test("space.mergeText requires a server connection", async () => {
   const syscall = spaceReadSyscalls(client)["space.mergeText"] as any;
   await expect(syscall.callback({}, "A\n", "B\n", "C\n")).rejects.toThrow(
     "This requires a connection to the server",
+  );
+});
+
+test("nextNumberedPageName increments past max, respects pad and start, and ignores non-numeric suffixes", () => {
+  expect(nextNumberedPageName([], "ADR/ADR-")).toBe("ADR/ADR-1");
+  expect(nextNumberedPageName([], "ADR/ADR-", { pad: 4 })).toBe("ADR/ADR-0001");
+  expect(nextNumberedPageName([], "ADR/", { pad: 3, start: 0 })).toBe(
+    "ADR/000",
+  );
+  // Uses max + 1 rather than filling deleted gaps, and ignores non-numeric suffixes
+  expect(
+    nextNumberedPageName(
+      [
+        "ADR/ADR-1",
+        "ADR/ADR-2",
+        "ADR/ADR-5",
+        "ADR/ADR-10-draft",
+        "ADR/ADR-notes",
+        "Other/ADR-99",
+      ],
+      "ADR/ADR-",
+    ),
+  ).toBe("ADR/ADR-6");
+  // Handles zero-padded numbers and expands past the pad width
+  expect(
+    nextNumberedPageName(["ADR/ADR-0001", "ADR/ADR-0009"], "ADR/ADR-", {
+      pad: 4,
+    }),
+  ).toBe("ADR/ADR-0010");
+  expect(nextNumberedPageName(["ADR/ADR-9999"], "ADR/ADR-", { pad: 4 })).toBe(
+    "ADR/ADR-10000",
+  );
+});
+
+test("nextNumberedPageName rejects invalid prefix and options", () => {
+  expect(() => nextNumberedPageName([], 123 as any)).toThrow(
+    "Prefix must be a string",
+  );
+  expect(() => nextNumberedPageName([], "ADR/", { pad: -1 })).toThrow(
+    "Option pad must be an integer >= 0",
+  );
+  expect(() => nextNumberedPageName([], "ADR/", { start: 1.5 })).toThrow(
+    "Option start must be an integer >= 0",
+  );
+  expect(() => nextNumberedPageName([], "ADR/", { pad: "3" as any })).toThrow(
+    "Option pad",
+  );
+});
+
+test("space.nextNumberedPageName syscall reads space.fetchPageList", async () => {
+  const client = {
+    space: {
+      fetchPageList: vi.fn(async () => [
+        { name: "ADR/ADR-0001" },
+        { name: "ADR/ADR-0004" },
+      ]),
+    },
+  } as unknown as Client;
+  const syscall = spaceReadSyscalls(client)[
+    "space.nextNumberedPageName"
+  ] as any;
+  expect(await syscall.callback({}, "ADR/ADR-", { pad: 4 })).toBe(
+    "ADR/ADR-0005",
+  );
+  await expect(syscall.callback({}, 123)).rejects.toThrow(
+    "Prefix must be a string",
   );
 });

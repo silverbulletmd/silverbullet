@@ -41,6 +41,55 @@ type MergeTextResult = {
   text: string;
 };
 
+export type NextNumberedPageNameOptions = {
+  pad?: number;
+  start?: number;
+};
+
+function optionInt(
+  options: NextNumberedPageNameOptions,
+  key: keyof NextNumberedPageNameOptions,
+  min: number,
+  fallback: number,
+): number {
+  const v = options[key];
+  if (v === undefined || v === null) return fallback;
+  if (typeof v !== "number" || !Number.isInteger(v) || v < min) {
+    throw new Error(`Option ${key} must be an integer >= ${min}`);
+  }
+  return v;
+}
+
+/**
+ * Computes `prefix` + (highest existing numeric suffix + 1, or `start`). Not
+ * atomic with page creation: callers creating the page must handle a
+ * collision.
+ */
+export function nextNumberedPageName(
+  existingNames: Iterable<string>,
+  prefix: string,
+  options: NextNumberedPageNameOptions = {},
+): string {
+  if (typeof prefix !== "string") {
+    throw new Error("Prefix must be a string");
+  }
+  const start = optionInt(options, "start", 0, 1);
+  const pad = optionInt(options, "pad", 0, 0);
+  let maxNum = start - 1;
+  for (const name of existingNames) {
+    if (name.length > prefix.length && name.startsWith(prefix)) {
+      const rest = name.slice(prefix.length);
+      if (/^\d+$/.test(rest)) {
+        const n = Number.parseInt(rest, 10);
+        if (Number.isSafeInteger(n) && n > maxNum) {
+          maxNum = n;
+        }
+      }
+    }
+  }
+  return `${prefix}${String(maxNum + 1).padStart(pad, "0")}`;
+}
+
 async function fetchRevisionsJson(
   client: Client,
   suffix: string,
@@ -217,6 +266,46 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
         resolvePath(`${name}.md`, "", client.clientSystem.allKnownFiles).exists,
       description: "Checks whether a page exists in the space.",
       signatures: ["space.pageExists(name)"],
+    },
+    "space.nextNumberedPageName": {
+      dependsOn: () => ["index"],
+      callback: async (
+        _ctx,
+        prefix: string,
+        options?: NextNumberedPageNameOptions,
+      ): Promise<string> => {
+        const pages = await client.space.fetchPageList();
+        return nextNumberedPageName(
+          pages.map((p) => p.name),
+          prefix,
+          options ?? {},
+        );
+      },
+      description:
+        "Suggests the next numbered page name with the given prefix (highest existing numeric suffix + 1, or `start`, default 1). Pass `{ pad = N }` to zero-pad the number to at least N digits. The name is computed from the current page list and is not reserved: if you create a page with it, handle a collision (e.g. re-check `space.pageExists` before writing).",
+      parameters: [
+        {
+          name: "prefix",
+          type: "string",
+          description: 'Page-name prefix, e.g. `"ADR/ADR-"`.',
+        },
+        {
+          name: "options",
+          type: "table",
+          description:
+            "Optional `{ pad?: number, start?: number }`: non-negative integers (defaults: no padding, start at 1). Other values raise an error.",
+          optional: true,
+        },
+      ],
+      returns: [
+        {
+          type: "string",
+          description: "Suggested page name; not reserved.",
+        },
+      ],
+      examples: [
+        { code: 'space.nextNumberedPageName("ADR/ADR-", { pad = 4 })' },
+      ],
     },
     "space.getPageMeta": {
       dependsOn: (name: string) => [fileChangedEvent(`${name}.md`)],

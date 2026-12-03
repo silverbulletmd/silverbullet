@@ -1,15 +1,16 @@
 import {
-  dataRootSource,
   listedSource,
   type QuerySource,
   tagSource,
 } from "../query/query_from.ts";
 import type { TagListEntry } from "./tag_list.ts";
 
-/** The query source a tag-list entry stands for */
+/**
+ * The query source a tag-list entry stands for. A user tag reads all its
+ * objects, even one data blocks define: narrowing it `on data` limits it to those.
+ */
 export function sourceForEntry(entry: TagListEntry): QuerySource {
   if (entry.builtIn) return listedSource(entry.name);
-  if (entry.data) return dataRootSource(entry.name);
   return tagSource(entry.name);
 }
 
