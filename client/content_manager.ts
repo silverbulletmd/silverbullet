@@ -1072,11 +1072,12 @@ export class ContentManager {
     }
 
     const scrollDOM = this.client.editorView.scrollDOM;
+    const contentDOM = this.client.editorView.contentDOM;
     let settled = false;
 
     const applyScroll = () => {
       if (settled) return;
-      // Skip no-op writes so the observer below doesn't fight CodeMirror's
+      // Skip no-op writes so the observers below don't fight CodeMirror's
       // own scroll-anchoring on widget-unrelated mutations.
       if (scrollDOM.scrollTop !== scrollTop) {
         scrollDOM.scrollTop = scrollTop;
@@ -1104,14 +1105,25 @@ export class ContentManager {
       attributeFilter: ["style", "class"],
     });
 
-    const onUserScroll = () => {
+    let resizeObserver: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(() => {
+        applyScroll();
+      });
+      resizeObserver.observe(contentDOM);
+    }
+
+    // Stop restoring as soon as the user takes over. We listen for input
+    // gestures rather than "scroll", because our own scrollTop writes also
+    // fire (asynchronous) scroll events that can't be told apart from the
+    // user's. pointerdown covers scrollbar drags, keydown keyboard scrolling.
+    const userGestures = ["wheel", "touchmove", "keydown", "pointerdown"];
+    const onUserGesture = () => {
       cleanup();
     };
-    // Delay attaching the scroll listener so our own scroll assignments don't
-    // trigger it
-    const scrollListenerTimer = setTimeout(() => {
-      scrollDOM.addEventListener("scroll", onUserScroll, { once: true });
-    }, 100);
+    for (const type of userGestures) {
+      scrollDOM.addEventListener(type, onUserGesture, { passive: true });
+    }
 
     const timeout = setTimeout(() => {
       cleanup();
@@ -1122,9 +1134,11 @@ export class ContentManager {
       settled = true;
       scrollDOM.style.visibility = "";
       observer.disconnect();
+      resizeObserver?.disconnect();
       clearTimeout(timeout);
-      clearTimeout(scrollListenerTimer);
-      scrollDOM.removeEventListener("scroll", onUserScroll);
+      for (const type of userGestures) {
+        scrollDOM.removeEventListener(type, onUserGesture);
+      }
       if (this.scrollRestoreCleanup === cleanup) {
         this.scrollRestoreCleanup = undefined;
       }
