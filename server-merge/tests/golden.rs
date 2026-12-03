@@ -447,3 +447,106 @@ fn randomized_refinement_probe() {
         }
     }
 }
+
+#[test]
+fn both_sides_appending_lines_at_the_end_keeps_both() {
+    let base = "# Notes\n\n- first\n";
+    let a = "# Notes\n\n- first\n- alice item\n";
+    let b = "# Notes\n\n- first\n- bob item\n- bob again\n";
+
+    assert_eq!(
+        merge(base, a, b),
+        MergeOutcome::Clean(
+            "# Notes\n\n- first\n- alice item\n- bob item\n- bob again\n".to_string()
+        )
+    );
+    assert_full_symmetry(base, a, b);
+}
+
+#[test]
+fn both_sides_inserting_lines_at_the_same_spot_mid_page_keeps_both() {
+    let base = "one\ntwo\nthree\n";
+    let a = "one\ntwo\nfrom a\nthree\n";
+    let b = "one\ntwo\nfrom b\nthree\n";
+
+    assert_eq!(
+        merge(base, a, b),
+        MergeOutcome::Clean("one\ntwo\nfrom a\nfrom b\nthree\n".to_string())
+    );
+    assert_full_symmetry(base, a, b);
+}
+
+#[test]
+fn appends_without_a_final_newline_still_get_one_between_them() {
+    let base = "- first\n";
+    let a = "- first\n- alice";
+    let b = "- first\n- bob";
+
+    assert_eq!(
+        merge(base, a, b),
+        MergeOutcome::Clean("- first\n- alice\n- bob".to_string())
+    );
+    assert_full_symmetry(base, a, b);
+}
+
+#[test]
+fn appending_after_a_last_line_with_no_newline_keeps_both() {
+    let base = "- first";
+    let a = "- first\n- alice";
+    let b = "- first\n- bob\n";
+
+    assert_eq!(
+        merge(base, a, b),
+        MergeOutcome::Clean("- first\n- alice\n- bob\n".to_string())
+    );
+    assert_full_symmetry(base, a, b);
+}
+
+#[test]
+fn an_insertion_next_to_a_line_the_other_side_rewrote_keeps_both() {
+    let base = "one\ntwo\n";
+    let a = "one\ntwo\nadded\n";
+    let b = "one\nTWO\n";
+
+    assert_eq!(
+        merge(base, a, b),
+        MergeOutcome::Clean("one\nTWO\nadded\n".to_string())
+    );
+    assert_full_symmetry(base, a, b);
+}
+
+#[test]
+fn refinement_merges_an_insertion_before_the_last_word_with_an_append_after_it() {
+    let base = "Line two.\n";
+    let a = "Line aaaa two.\n";
+    let b = "Line two. bbbb\n";
+
+    assert_eq!(
+        merge(base, a, b),
+        MergeOutcome::Clean("Line aaaa two. bbbb\n".to_string())
+    );
+    assert_full_symmetry(base, a, b);
+}
+
+#[test]
+fn refinement_merges_edits_to_neighbouring_words() {
+    let base = "- [ ] buy milk today\n";
+    let a = "- [x] buy milk today\n";
+    let b = "- [ ] buy oat milk today\n";
+
+    assert_eq!(
+        merge(base, a, b),
+        MergeOutcome::Clean("- [x] buy oat milk today\n".to_string())
+    );
+    assert_full_symmetry(base, a, b);
+}
+
+#[test]
+fn refinement_leaves_two_appends_to_the_end_of_one_line_conflicted() {
+    let base = "Shopping:\n";
+    let a = "Shopping: milk\n";
+    let b = "Shopping: bread\n";
+
+    assert!(matches!(merge(base, a, b), MergeOutcome::Conflicted { .. }));
+    assert_full_symmetry(base, a, b);
+}

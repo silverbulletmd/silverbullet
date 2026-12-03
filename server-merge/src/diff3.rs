@@ -15,6 +15,9 @@ pub fn merge(base: &str, a: &str, b: &str) -> MergeOutcome {
     let b_lines = split_lines(b);
 
     let base_hash = sha256_hex(base);
+    // Two different files created from nothing are not two additions to one
+    // page: keep those a conflict rather than splicing them together.
+    let base_is_empty = base.is_empty();
     let a_hash = sha256_hex(a);
     let b_hash = sha256_hex(b);
 
@@ -33,6 +36,7 @@ pub fn merge(base: &str, a: &str, b: &str) -> MergeOutcome {
                 b_chunk,
                 &b_hash,
                 &base_hash,
+                base_is_empty,
                 &mut result,
                 &mut hunk_count,
             );
@@ -141,6 +145,7 @@ fn resolve_chunk(
     b_chunk: &[&str],
     b_hash: &str,
     base_hash: &str,
+    base_is_empty: bool,
     result: &mut String,
     hunk_count: &mut usize,
 ) {
@@ -156,6 +161,12 @@ fn resolve_chunk(
             }
         }
         None => {
+            if !base_is_empty {
+                if let Some(both) = keep_both_insertions(base_chunk, a_chunk, b_chunk) {
+                    result.push_str(&both);
+                    return;
+                }
+            }
             let base_text: String = base_chunk.concat();
             let a_text: String = a_chunk.concat();
             let b_text: String = b_chunk.concat();
@@ -169,4 +180,49 @@ fn resolve_chunk(
             }
         }
     }
+}
+
+/// Both sides added different lines at the same spot and changed nothing
+/// else there -- typically two people appending to the end of a list. Keeps
+/// both, in an order that doesn't depend on which side is which (the merge
+/// must come out the same either way round). A last line with no newline
+/// that both sides end with one before adding theirs counts as untouched.
+fn keep_both_insertions(base_chunk: &[&str], a_chunk: &[&str], b_chunk: &[&str]) -> Option<String> {
+    match base_chunk {
+        [] => {}
+        [last] if !last.ends_with('\n') => {
+            let extended = |chunk: &[&str]| {
+                chunk
+                    .first()
+                    .and_then(|line| line.strip_suffix('\n'))
+                    .is_some_and(|line| line == *last)
+            };
+            if !extended(a_chunk) || !extended(b_chunk) {
+                return None;
+            }
+            let mut text = a_chunk[0].to_string();
+            text.push_str(&join_insertions(&a_chunk[1..], &b_chunk[1..]));
+            return Some(text);
+        }
+        _ => return None,
+    }
+    if a_chunk.is_empty() || b_chunk.is_empty() {
+        return None;
+    }
+    Some(join_insertions(a_chunk, b_chunk))
+}
+
+fn join_insertions(a_chunk: &[&str], b_chunk: &[&str]) -> String {
+    let (a_text, b_text) = (a_chunk.concat(), b_chunk.concat());
+    let (first, second) = if a_text <= b_text {
+        (a_text, b_text)
+    } else {
+        (b_text, a_text)
+    };
+    let mut text = first;
+    if !text.is_empty() && !second.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&second);
+    text
 }
