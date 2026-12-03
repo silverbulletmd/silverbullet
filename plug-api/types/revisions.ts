@@ -2,6 +2,8 @@ export type RevisionEntry = {
   rev: string;
   timestamp: number;
   author: string;
+  /** Everyone else who edited in this commit, from `Co-authored-by:` trailers. */
+  coAuthors?: string[];
   message: string;
   added?: number;
   removed?: number;
