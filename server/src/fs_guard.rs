@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use silverbullet_server_common::revision::sha256_hex;
+use silverbullet_server_common::space::DiskSpacePrimitives;
 use silverbullet_server_common::{FileMeta, SpaceError, SpacePrimitives};
 
 use crate::auth::Actor;
@@ -60,11 +61,28 @@ pub struct FsGuard {
     /// Set once a watcher started over this guard. Kept here because every
     /// write site already reports its writes to `record_expected_write`.
     forwarding: OnceLock<ForwardTracker>,
+    /// The running watcher's visibility rules. Unset while nothing watches.
+    watched: OnceLock<Arc<DiskSpacePrimitives>>,
     #[cfg(test)]
     hash_for_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl FsGuard {
+    pub(crate) fn set_watched_space(&self, space: Arc<DiskSpacePrimitives>) {
+        let _ = self.watched.set(space);
+    }
+
+    /// Whether the watcher would report a change to the file at `path`.
+    /// Decided from the name alone, so it holds when the event is lost.
+    pub(crate) fn is_watched(&self, path: &str) -> bool {
+        let file = std::path::Path::new(path);
+        self.watched.get().is_some_and(|space| {
+            file.extension().is_some()
+                && !path.split('/').any(|part| part.starts_with('.'))
+                && !space.gitignore_matcher().is_ignored(path, false)
+        })
+    }
+
     /// Cached hash for the path, validated against (mtime, size); on miss,
     /// reads the file through `space` and hashes it.
     pub fn hash_for(&self, space: &dyn SpacePrimitives, path: &str) -> Result<String, SpaceError> {
@@ -312,6 +330,19 @@ mod tests {
             size: 1,
             perm: "rw".into(),
         }
+    }
+
+    #[test]
+    fn is_watched_follows_the_watchers_visibility_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = FsGuard::default();
+        assert!(!guard.is_watched("page.md"), "nothing watches yet");
+        guard.set_watched_space(Arc::new(
+            DiskSpacePrimitives::new(dir.path(), "secret/").unwrap(),
+        ));
+        assert!(guard.is_watched("page.md"));
+        assert!(!guard.is_watched("secret/page.md"), "space-ignored");
+        assert!(!guard.is_watched(".hidden/page.md"), "hidden");
     }
 
     #[test]

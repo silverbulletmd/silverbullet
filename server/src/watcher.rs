@@ -140,7 +140,7 @@ fn enrich_event(
     event
 }
 
-fn origin_for(hit: Option<ExpectedWrite>) -> EventOrigin {
+pub(crate) fn origin_for(hit: Option<ExpectedWrite>) -> EventOrigin {
     match hit {
         Some(expected) => EventOrigin {
             kind: EventOriginKind::User,
@@ -336,6 +336,7 @@ fn start(
     )
     .map_err(|error| tracing::warn!("Not starting fs watcher: {error}"))
     .ok()?;
+    fs_guard.set_watched_space(validator.clone());
     let thread_guard = fs_guard.clone();
     std::thread::Builder::new()
         .name("sb-fs-watcher".into())

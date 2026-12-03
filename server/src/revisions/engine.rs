@@ -1,5 +1,6 @@
 use super::store::RevisionStore;
 use super::sync::{self, SyncError, TickOutcome};
+use crate::fs_guard::ExpectedWrite;
 use crate::watcher::{EventOrigin, EventOriginKind, FsAction, FsEvent};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -1029,6 +1030,13 @@ impl RevisionEngine {
 
     pub fn mark(&self, space_path: &str, attribution: Attribution) {
         self.inner.mark(space_path, attribution);
+    }
+
+    /// Marks a write the server made itself, so that its commit does not
+    /// depend on the watcher reporting it.
+    pub(crate) fn mark_server_write(&self, space_path: &str, expected: Option<ExpectedWrite>) {
+        let origin = crate::watcher::origin_for(expected);
+        self.inner.mark(space_path, attribution_for(Some(&origin)));
     }
 
     #[cfg(test)]

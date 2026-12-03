@@ -16,6 +16,7 @@ use silverbullet_server_common::{FileMeta, SpaceError};
 use silverbullet_server_merge::{contains_conflict_markers, merge, MergeOutcome};
 
 use crate::auth::Actor;
+use crate::fs_guard::ExpectedWrite;
 use crate::handlers::byte_range::{parse_range_header, RequestedRange};
 use crate::handlers::{http_date, space_error_response};
 use crate::router::run_blocking;
@@ -664,6 +665,19 @@ fn precondition_failed_response(current: CurrentRevision) -> Response {
         .unwrap()
 }
 
+/// Tells the revision engine about a change this server just made. A path the
+/// watcher would not report is left out of the commit, as before.
+fn report_to_history(state: &ServerState, path: &str, expected: Option<ExpectedWrite>) {
+    let Some(engine) = &state.revisions else {
+        return;
+    };
+    if state.fs_guard.is_watched(path) {
+        engine.mark_server_write(path, expected);
+    } else {
+        engine.notify_file_saved();
+    }
+}
+
 /// The folder a `/.fs/{path}/` request addresses, if the path has the
 /// trailing slash that marks it as one.
 fn folder_path(path: &str) -> Option<&str> {
@@ -756,9 +770,10 @@ fn delete_folder_recursively(
                 file.last_modified,
             );
         }
-    }
-    if let Some(engine) = state.revisions.as_ref().filter(|_| !doomed.is_empty()) {
-        engine.notify_file_saved();
+        let expected = hash
+            .as_ref()
+            .and_then(|hash| state.fs_guard.lookup_expected_write(&file.name, hash));
+        report_to_history(state, &file.name, expected);
     }
     Ok(())
 }
@@ -823,9 +838,10 @@ pub async fn handle_fs_put(
                 result_meta.size,
                 result_meta.last_modified,
             );
-            if let Some(engine) = &state_inner.revisions {
-                engine.notify_file_saved();
-            }
+            let expected = state_inner
+                .fs_guard
+                .lookup_expected_write(&path_inner, &body_hash);
+            report_to_history(&state_inner, &path_inner, expected);
             Ok(Ok((result_meta, body_hash)))
         })
         .await;
@@ -895,6 +911,7 @@ pub async fn handle_fs_delete(
         let deleted_meta = state_inner.space.get_file_meta(&path_inner).ok();
         state_inner.space.delete_file(&path_inner)?;
         state_inner.fs_guard.forget(&path_inner);
+        let mut expected = None;
         if let Some(hash) = deleted_hash {
             match deleted_meta {
                 Some(meta) => state_inner.fs_guard.record_expected_write_with_meta(
@@ -914,10 +931,11 @@ pub async fn handle_fs_delete(
                     source,
                 ),
             }
+            expected = state_inner
+                .fs_guard
+                .lookup_expected_write(&path_inner, &hash);
         }
-        if let Some(engine) = &state_inner.revisions {
-            engine.notify_file_saved();
-        }
+        report_to_history(&state_inner, &path_inner, expected);
         Ok(Ok(()))
     })
     .await;
@@ -1071,6 +1089,8 @@ fn write_and_record(
         meta.size,
         meta.last_modified,
     );
+    let expected = state.fs_guard.lookup_expected_write(path, &hash);
+    report_to_history(state, path, expected);
     let revision = revision_of(&meta, hash);
     Ok((meta, revision))
 }
@@ -3579,5 +3599,51 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         let (data, _) = state.space.read_file("a.md").unwrap();
         assert_eq!(&data, invalid_utf8);
+    }
+
+    #[tokio::test]
+    async fn a_server_write_is_committed_without_a_watcher_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::revisions::RevisionStore::open(
+            dir.path(),
+            silverbullet_server_common::RevisionsMode::Managed,
+        )
+        .unwrap();
+        let mut state = test_state();
+        state.space = Arc::new(
+            silverbullet_server_common::space::DiskSpacePrimitives::new(dir.path(), "").unwrap(),
+        );
+        state.fs_guard.set_watched_space(Arc::new(
+            silverbullet_server_common::space::DiskSpacePrimitives::new(dir.path(), "").unwrap(),
+        ));
+        // A feed that never delivers anything: the watcher missed the write.
+        let (events, _) = tokio::sync::broadcast::channel(16);
+        let engine = crate::revisions::RevisionEngine::start_with_fs_guard(
+            store,
+            Some(events.subscribe()),
+            crate::revisions::Timing::default(),
+            None,
+            state.fs_guard.clone(),
+        );
+        state.revisions = Some(engine.clone());
+        let response = crate::build_router(Arc::new(state))
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/.fs/pruebas/new.md")
+                    .body(Body::from("hello"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        engine.commit_now();
+        let log = std::process::Command::new("git")
+            .args(["log", "--all", "--name-only", "--format=%an"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&log.stdout);
+        assert!(log.contains("pruebas/new.md"), "not committed: {log:?}");
     }
 }
