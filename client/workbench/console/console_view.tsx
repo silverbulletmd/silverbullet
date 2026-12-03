@@ -18,7 +18,7 @@ import { copyText, openRef } from "../shared/action.ts";
 import type { TabProps } from "../tab.ts";
 import { consoleLog, type LogEntry } from "./console_log.ts";
 import type { ConsoleContext } from "./console_session.ts";
-import { frameThrottle } from "./frame_throttle.ts";
+import { frameThrottle } from "../../lib/frame_throttle.ts";
 import { filterEntries, type SourceFilter } from "./log_filter.ts";
 import { LogView, type RowContext } from "./log_view.tsx";
 import { ReplInput } from "./repl_input.tsx";
