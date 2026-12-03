@@ -26,6 +26,7 @@ import {
 import { stringApi } from "./stdlib/string.ts";
 import { tableApi } from "./stdlib/table.ts";
 import { osApi } from "./stdlib/os.ts";
+import { dateApi } from "./stdlib/date.ts";
 import { domApi } from "./stdlib/dom.ts";
 import { jsApi } from "./stdlib/js.ts";
 import { spaceluaApi } from "./stdlib/space_lua.ts";
@@ -744,6 +745,7 @@ export function luaBuildStandardEnv() {
   env.set("os", osApi);
   env.set("js", jsApi);
   env.set("dom", domApi());
+  env.set("date", dateApi());
   env.set("math", mathApi);
   env.set("each", eachFunction);
   env.set("spacelua", spaceluaApi);

@@ -86,6 +86,19 @@ Date and time functions:
 
 Full reference: [[API/os]]
 
+# date
+Dates (`YYYY-MM-DD`) and date-times (`YYYY-MM-DDTHH:MM`, with optional seconds and zone) as strings that compare and sort as text in queries:
+
+* `date.today()`, `date.now()`: Today's date, and the current local date-time
+* `date.parse(value)`: Splits a date or date-time into its local parts
+* `date.format(value, format?)`: Formats in local time, optionally with `strftime` codes
+* `date.add(value, { years?, months?, weeks?, days?, hours?, minutes? })`: Date arithmetic
+* `date.diffDays(a, b)`: Calendar days between two dates
+* `date.startOf(value, unit)`, `date.endOf(value, unit)`: First and last day of the week, month or year
+* `date.relative(value)`: "3 days ago", "in 2 hours"
+
+Full reference: [[API/date]]
+
 # encoding
 Functions for encoding and decoding data:
 
