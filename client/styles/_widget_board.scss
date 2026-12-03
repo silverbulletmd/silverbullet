@@ -7,17 +7,6 @@
   min-width: min-content;
 }
 
-.sb-board-error {
-  padding: 4px 2px;
-  color: var(--danger-color);
-}
-
-.sb-board-empty {
-  padding: 4px 2px;
-  color: var(--subtle-color);
-  font-style: italic;
-}
-
 .sb-board-lane {
   flex: 1 0 240px;
   min-width: 240px;
@@ -53,7 +42,7 @@
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background-color: var(--subtle-color);
+  background-color: var(--sb-data-tone-color, var(--subtle-color));
 }
 
 .sb-board-lane-icon {
@@ -61,7 +50,7 @@
   align-items: center;
   justify-content: center;
   flex: none;
-  color: var(--subtle-color);
+  color: var(--sb-data-tone-color, var(--subtle-color));
 
   svg {
     display: block;
@@ -69,19 +58,6 @@
     height: 14px;
   }
 }
-
-.sb-board-lane-icon.sb-board-tone-success { color: var(--tone-success); }
-.sb-board-lane-dot.sb-board-tone-success { background-color: var(--tone-success); }
-.sb-board-lane-icon.sb-board-tone-warning { color: var(--tone-warning); }
-.sb-board-lane-dot.sb-board-tone-warning { background-color: var(--tone-warning); }
-.sb-board-lane-icon.sb-board-tone-danger { color: var(--tone-danger); }
-.sb-board-lane-dot.sb-board-tone-danger { background-color: var(--tone-danger); }
-.sb-board-lane-icon.sb-board-tone-info { color: var(--tone-info); }
-.sb-board-lane-dot.sb-board-tone-info { background-color: var(--tone-info); }
-.sb-board-lane-icon.sb-board-tone-neutral { color: var(--tone-neutral); }
-.sb-board-lane-dot.sb-board-tone-neutral { background-color: var(--tone-neutral); }
-.sb-board-lane-icon.sb-board-tone-accent { color: var(--tone-accent); }
-.sb-board-lane-dot.sb-board-tone-accent { background-color: var(--tone-accent); }
 
 .sb-board-lane-title {
   min-width: 0;
@@ -273,7 +249,7 @@
       cursor: auto;
     }
 
-    .sb-board-card-menu .sb-in-more {
+    .sb-data-card-menu .sb-in-more {
       cursor: grab;
 
       &:active {
@@ -319,35 +295,6 @@
   font-size: 0.82em;
   color: var(--subtle-color);
   overflow-wrap: anywhere;
-}
-
-.sb-board-card-menu {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-
-  .sb-in-menu {
-    left: auto;
-    right: 0;
-  }
-
-  .sb-in-more {
-    display: inline-flex;
-    align-items: center;
-    margin-top: 0;
-    padding: 2px;
-    border-radius: var(--ui-radius-sm);
-
-    svg {
-      display: block;
-      width: 14px;
-      height: 14px;
-    }
-
-    &:hover {
-      background-color: color-mix(in srgb, var(--root-color) 10%, transparent);
-    }
-  }
 }
 
 .sb-board-card-title {

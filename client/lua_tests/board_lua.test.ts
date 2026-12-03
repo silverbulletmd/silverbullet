@@ -1235,13 +1235,13 @@ test("widgets.board renders clear error messages for invalid tag, reorder, group
   const badTag = await renderBoard(
     `widgets.board(${sample}, { tag = "nope" })`,
   );
-  expect(badTag.classList.contains("sb-board-error")).toBe(true);
+  expect(badTag.classList.contains("sb-data-error")).toBe(true);
   expect(badTag.textContent).toBe("widgets.board: the tag nope has no schema");
 
   const badReorder = await renderBoard(
     `widgets.board(${sample}, { reorder = { foo = "rank" } })`,
   );
-  expect(badReorder.classList.contains("sb-board-error")).toBe(true);
+  expect(badReorder.classList.contains("sb-data-error")).toBe(true);
   expect(badReorder.textContent).toBe(
     'widgets.board: reorder takes true or { attribute = "…" }',
   );
@@ -1249,7 +1249,7 @@ test("widgets.board renders clear error messages for invalid tag, reorder, group
   const multiVal = await renderBoard(
     `widgets.board(${sample}, { groupBy = "assignee" })`,
   );
-  expect(multiVal.classList.contains("sb-board-error")).toBe(true);
+  expect(multiVal.classList.contains("sb-data-error")).toBe(true);
   expect(multiVal.textContent).toBe(
     'widgets.board: groupBy attribute "assignee" must be single-valued',
   );
@@ -1257,7 +1257,7 @@ test("widgets.board renders clear error messages for invalid tag, reorder, group
   const noEnum = await renderBoard(
     `widgets.board({ { tag = "page", tags = { "plain" }, name = "a", ref = "a", title = "Hi" } })`,
   );
-  expect(noEnum.classList.contains("sb-board-error")).toBe(true);
+  expect(noEnum.classList.contains("sb-data-error")).toBe(true);
   expect(noEnum.textContent).toBe(
     "widgets.board: specify groupBy (tag plain has no enum property)",
   );
@@ -1265,7 +1265,7 @@ test("widgets.board renders clear error messages for invalid tag, reorder, group
   const badField = await renderBoard(
     `widgets.board(${sample}, { fields = { { attribute = "nope" } } })`,
   );
-  expect(badField.classList.contains("sb-board-error")).toBe(true);
+  expect(badField.classList.contains("sb-data-error")).toBe(true);
   expect(badField.textContent).toBe(
     "widgets.board: the issue schema has no property nope",
   );
@@ -1273,13 +1273,13 @@ test("widgets.board renders clear error messages for invalid tag, reorder, group
   const badOnAdd = await renderBoard(
     `widgets.board(${sample}, { onAdd = "not-fn" })`,
   );
-  expect(badOnAdd.classList.contains("sb-board-error")).toBe(true);
+  expect(badOnAdd.classList.contains("sb-data-error")).toBe(true);
   expect(badOnAdd.textContent).toBe("widgets.board: onAdd must be a function");
 
   const badActions = await renderBoard(
     `widgets.board(${sample}, { actions = "nope" })`,
   );
-  expect(badActions.classList.contains("sb-board-error")).toBe(true);
+  expect(badActions.classList.contains("sb-data-error")).toBe(true);
   expect(badActions.textContent).toBe("widgets.board: actions must be a list");
 });
 
@@ -1292,7 +1292,7 @@ test("empty items with tag + onAdd renders empty lanes and invokes onAdd; empty 
     onAdd = function(status) table.insert(addedStatuses, status) end,
   })`);
   expect(withAdd.classList.contains("sb-board")).toBe(true);
-  expect(withAdd.classList.contains("sb-board-error")).toBe(false);
+  expect(withAdd.classList.contains("sb-data-error")).toBe(false);
   const lanes = Array.from(withAdd.querySelectorAll(".sb-board-lane"));
   expect(lanes).toHaveLength(5);
   for (const lane of lanes) {
@@ -1334,12 +1334,12 @@ test("empty items with tag + onAdd renders empty lanes and invokes onAdd; empty 
   const emptyMsg = await renderBoard(
     `widgets.board({}, { empty = "No open issues" })`,
   );
-  expect(emptyMsg.classList.contains("sb-board-empty")).toBe(true);
+  expect(emptyMsg.classList.contains("sb-data-empty")).toBe(true);
   expect(emptyMsg.textContent).toBe("No open issues");
 
   const emptyPlain = await renderBoard(`widgets.board({})`);
   expect(emptyPlain.classList.contains("sb-board")).toBe(true);
-  expect(emptyPlain.classList.contains("sb-board-error")).toBe(false);
+  expect(emptyPlain.classList.contains("sb-data-error")).toBe(false);
 
   // Empty items with onAdd in readOnly mode falls back to opts.empty and hides add buttons
   const emptyRo = await renderBoard(`widgets.board({}, {
@@ -1348,7 +1348,7 @@ test("empty items with tag + onAdd renders empty lanes and invokes onAdd; empty 
     empty = "Read-only empty",
     onAdd = function() end,
   })`);
-  expect(emptyRo.classList.contains("sb-board-empty")).toBe(true);
+  expect(emptyRo.classList.contains("sb-data-empty")).toBe(true);
   expect(emptyRo.textContent).toBe("Read-only empty");
 });
 
@@ -2216,7 +2216,7 @@ test("explicit columns subsetting excludes unmentioned items and No <label> hide
       ?.textContent,
   ).toBe("Active");
   expect(
-    laneNamed(el, "string:open").querySelector(".sb-board-tone-info"),
+    laneNamed(el, "string:open").querySelector(".sb-data-tone-info"),
   ).not.toBeNull();
   expect(
     laneNamed(el, "string:open").querySelector(".sb-board-add-btn"),
@@ -2510,7 +2510,7 @@ test("destructive actions come last in a card's menu, after the moves", async ()
   try {
     (
       cardByRef(el, "a").querySelector(
-        ".sb-board-card-menu .sb-in-more",
+        ".sb-data-card-menu .sb-in-more",
       ) as HTMLElement
     ).click();
     await env.flush();

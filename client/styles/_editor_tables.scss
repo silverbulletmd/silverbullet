@@ -38,8 +38,10 @@
   // side panels count); beyond that it scrolls. A flex frame centres it:
   // a transform would leave its untransformed box in the editor's scroll
   // width. Top-level only: a nested table would spill out of its parent.
+  // Widgets opt in with `sb-breakout` (sized to content) or `sb-breakout-full`
+  // (always the editor's width, e.g. a calendar that keeps its width across months)
   .cm-content > .sb-table-frame,
-  .cm-line > .sb-lua-wrapper:has(> .sb-lua-directive-block > div > .content > table:only-child, > .sb-lua-directive-block > div > .content > .wrapper:only-child > table:only-child, > .sb-lua-directive-block > div > .content > .sb-board:only-child) {
+  .cm-line > .sb-lua-wrapper:has(> .sb-lua-directive-block > div > .content > table:only-child, > .sb-lua-directive-block > div > .content > .wrapper:only-child > table:only-child, > .sb-lua-directive-block > div > .content > :is(.sb-breakout, .sb-breakout-full):only-child) {
     display: inline-flex;
     justify-content: center;
     vertical-align: top;
@@ -50,6 +52,10 @@
       width: max-content;
       min-width: 100%;
       max-width: calc(100cqw - 56px);
+
+      &:has(> div > .content > .sb-breakout-full:only-child) {
+        width: calc(100cqw - 56px);
+      }
     }
 
     > .sb-table-widget {

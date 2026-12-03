@@ -49,14 +49,7 @@ local function resolveGroupBy(tag, items, opts)
       return nil, "widgets.board: groupBy must be an attribute name"
     end
   else
-    if props then
-      for name, prop in pairs(props) do
-        if widgets.inputSchema.kindOf(schema.unwrap(prop)) == "enum" then
-          attr = name
-          break
-        end
-      end
-    end
+    attr = dataKit.model.firstEnum(tagSchema)
     if not attr then
       if tag ~= nil then
         return nil, "widgets.board: specify groupBy (tag " .. tostring(tag) .. " has no enum property)"

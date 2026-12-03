@@ -11,14 +11,7 @@ boardKit = boardKit or {}
 -- Card cells have no table role; an empty editable one shows a quiet dash
 local CELL_LOOK = { placeholder = "—" }
 
-local function pickText(obj, ...)
-  for i = 1, select("#", ...) do
-    local v = obj[select(i, ...)]
-    if type(v) == "string" and v ~= "" then return v end
-    if type(v) == "number" then return tostring(v) end
-  end
-  return nil
-end
+local pickText = dataKit.look.pickText
 
 local function defaultTitleSpec(pageRows)
   return {
@@ -42,38 +35,14 @@ local function defaultTitleSpec(pageRows)
   }
 end
 
-local function resolveSingleSpec(tag, items, opt, optionName, allowFalse, defaultFn)
-  local pageRows = dataKit.model.isPageRows(tag, items)
-  if opt == nil then
-    return defaultFn and defaultFn(pageRows) or nil
-  end
-  if allowFalse and opt == false then
-    return nil
-  end
-  local invalidMsg = "widgets.board: " .. optionName .. " must be an attribute name, field spec, or function"
-  local t = type(opt)
-  local tagSchema = tag and index.tagSchema(tag) or {}
-  if t == "string" then
-    if opt == "" then return nil, invalidMsg end
-    return dataKit.model.buildField(tagSchema, { attribute = opt }, items, pageRows, 1)
-  elseif t == "function" then
-    return dataKit.model.buildField(tagSchema, { render = opt }, items, pageRows, 1)
-  elseif t == "table" then
-    local list, err = dataKit.model.fields("widgets.board", tag, items, { opt }, {
-      allowSortFilter = false,
-    })
-    if not list then return nil, err end
-    return list[1]
-  end
-  return nil, invalidMsg
-end
-
 local function resolveTitle(tag, items, titleOpt)
-  return resolveSingleSpec(tag, items, titleOpt, "title", false, defaultTitleSpec)
+  if titleOpt == nil then return defaultTitleSpec(dataKit.model.isPageRows(tag, items)) end
+  return dataKit.model.singleField("widgets.board", "title", tag, items, titleOpt)
 end
 
 local function resolveSubtitle(tag, items, subtitleOpt)
-  return resolveSingleSpec(tag, items, subtitleOpt, "subtitle", true, nil)
+  if subtitleOpt == nil or subtitleOpt == false then return nil end
+  return dataKit.model.singleField("widgets.board", "subtitle", tag, items, subtitleOpt)
 end
 
 local function resolveFields(tag, items, opts, groupAttr, rankAttr)
@@ -94,7 +63,7 @@ local function resolveFields(tag, items, opts, groupAttr, rankAttr)
 end
 
 local function isFieldEmpty(field, shown)
-  if field.kind == "boolean" then return false end
+  if dataKit.kinds.of(field.kind).neverEmpty then return false end
   if field.render and not field.attribute and not field.value then
     local ok, rendered = pcall(field.render, shown)
     return ok and (rendered == nil or rendered == false or rendered == "")
@@ -212,7 +181,7 @@ local function card(ctx, item)
     if anyMenu and not menuEl then
       menuEl, self.handle = dataKit.actions.menu(menuItems, "Card actions")
       dataKit.actions.showDraggable(self.handle, isDraggable)
-      menuWrapEl = dom.div { class = "sb-board-card-menu", menuEl }
+      menuWrapEl = dom.div { class = "sb-data-card-menu", menuEl }
     elseif not anyMenu and menuEl then
       menuEl, menuWrapEl, self.handle = nil, nil, nil
     end

@@ -7,7 +7,7 @@ description: 2D drag-and-drop controller for cards, lane bodies, and collapsed l
 -- priority: 25
 boardKit = boardKit or {}
 
-local INTERACTIVE = "a[href], a[data-ref], button, input, textarea, select, [contenteditable], .sb-data-editor, .sb-in-select, .sb-in-select-styled, .sb-in-dropdown, .sb-in-menu"
+local dragKit = dataKit.drag
 
 local function controller(ctx)
   local cards = {}
@@ -15,36 +15,10 @@ local function controller(ctx)
   local lanesByKey = {}
   local dragged = nil
   local draggedEl = nil
-  -- `{ el, class }` for each drop indicator shown, and the only way one is
-  -- added or removed: dragover fires many times a second, so clearing must
-  -- not walk every card
-  local marked = {}
-
-  -- Removes the indicators on `el` (all of them when nil). Numeric loops:
-  -- ipairs yields, and the rest of a drag handler would then run after the
-  -- event finished dispatching
-  local function unmark(el)
-    local kept = {}
-    for i = 1, #marked do
-      if el == nil or marked[i][1] == el then
-        marked[i][1].classList.remove(marked[i][2])
-      else
-        kept[#kept + 1] = marked[i]
-      end
-    end
-    marked = kept
-  end
-
-  local function clearDropIndicators() unmark(nil) end
-
-  -- Shows only `el`'s `class` indicator. Leaves the DOM alone when that is
-  -- already all that shows: a class change restyles the whole board
-  local function show(el, class)
-    if #marked == 1 and marked[1][1] == el and marked[1][2] == class then return end
-    clearDropIndicators()
-    marked[1] = { el, class }
-    el.classList.add(class)
-  end
+  -- dragover fires many times a second: the marker keeps clearing an
+  -- indicator from walking every card
+  local marker = dragKit.newMarker()
+  local unmark, show, clearDropIndicators = marker.unmark, marker.show, marker.clear
 
   local function clearAll()
     clearDropIndicators()
@@ -99,55 +73,18 @@ local function controller(ctx)
       onDraggable = onDraggable,
     })
 
-    local blocked = false
-    local fromHandle = false
-    local draggedHere = false
-
-    local function isInsideHandle(target)
-      return handleEl ~= nil and target ~= nil and handleEl.contains(target)
-    end
-
-    local function notePointerDown(e)
-      local target = e.target
-      if isInsideHandle(target) then
-        fromHandle = true
-        blocked = false
-        draggedHere = false
-      else
-        fromHandle = false
-        local hit = target and target.closest and target.closest(INTERACTIVE)
-        -- Guard against outer [contenteditable] editor ancestors
-        blocked = hit ~= nil and cardEl.contains(hit)
-      end
-    end
-
-    local function clearPress()
-      blocked = false
-      fromHandle = false
-    end
-
-    cardEl.addEventListener("pointerdown", notePointerDown, { capture = true })
-    cardEl.addEventListener("mousedown", notePointerDown, { capture = true })
-    cardEl.addEventListener("pointerup", clearPress, { capture = true })
-    cardEl.addEventListener("mouseup", clearPress, { capture = true })
-
-    cardEl.addEventListener("click", function(e)
-      if not draggedHere or e.detail == 0 or not isInsideHandle(e.target) then return end
-      draggedHere = false
-      e.preventDefault()
-      e.stopPropagation()
-    end, { capture = true })
+    local guard = dragKit.pressGuard(handleEl, function(target)
+      return dragKit.isInteractive(target, cardEl)
+    end)
+    cardEl.addEventListener("pointerdown", guard.press, { capture = true })
+    cardEl.addEventListener("mousedown", guard.press, { capture = true })
+    cardEl.addEventListener("pointerup", guard.release, { capture = true })
+    cardEl.addEventListener("mouseup", guard.release, { capture = true })
+    cardEl.addEventListener("click", guard.click, { capture = true })
 
     cardEl.addEventListener("dragstart", function(e)
-      local target = e.target
-      local targetInHandle = isInsideHandle(target)
-      local targetHit = target and target.closest and target.closest(INTERACTIVE)
-      local targetBlocked = targetHit ~= nil and cardEl.contains(targetHit) and not targetInHandle
-      local pressBlocked = blocked and not fromHandle
-      local startedInHandle = fromHandle or targetInHandle
-      clearPress()
-
-      if not ctx.enabled() or not ctx.canMoveCard(item) or pressBlocked or targetBlocked then
+      local allowed = guard.allows(e)
+      if not ctx.enabled() or not ctx.canMoveCard(item) or not allowed then
         e.preventDefault()
         return
       end
@@ -155,13 +92,9 @@ local function controller(ctx)
       e.stopPropagation()
       dragged = item
       draggedEl = cardEl
-      if startedInHandle then draggedHere = true end
+      guard.started()
       cardEl.classList.add("sb-board-dragging")
-      if e.dataTransfer then
-        e.dataTransfer.effectAllowed = "move"
-        if e.dataTransfer.setData then e.dataTransfer.setData("text/plain", "") end
-        if e.dataTransfer.setDragImage then e.dataTransfer.setDragImage(cardEl, 0, 0) end
-      end
+      dragKit.setMoveTransfer(e, cardEl)
     end)
 
     cardEl.addEventListener("dragover", function(e)

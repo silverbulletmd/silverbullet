@@ -70,27 +70,7 @@ widgets = widgets or {}
 local DEFAULT_LANE_LIMIT = 50
 
 local function makeIndicator(col)
-  local toneClass = type(col.tone) == "string" and col.tone:match("^[A-Za-z0-9_%-]+$")
-    and ("sb-board-tone-" .. col.tone) or nil
-  local hasIcon = type(col.icon) == "string" and col.icon ~= ""
-  local hasColor = type(col.color) == "string" and col.color ~= ""
-  local iconWidget = hasIcon and widget.icon(col.icon) or nil
-  if iconWidget then
-    return dom.span {
-      class = { "sb-board-lane-icon", toneClass },
-      style = hasColor and { color = col.color } or nil,
-      ["aria-hidden"] = "true",
-      iconWidget,
-    }
-  end
-  if hasColor or toneClass or hasIcon then
-    return dom.span {
-      class = { "sb-board-lane-dot", toneClass },
-      style = hasColor and { ["background-color"] = col.color } or nil,
-      ["aria-hidden"] = "true",
-    }
-  end
-  return nil
+  return dataKit.look.indicator(dataKit.look.of(col), "sb-board-lane-icon", "sb-board-lane-dot")
 end
 
 --- Renders a schema-aware Kanban board of objects grouped by an attribute.
@@ -103,7 +83,7 @@ function widgets.board(items, opts)
   items = items or {}
 
   local function failure(message)
-    return widget.htmlBlock(dom.div { class = "sb-board-error", dom.text(message) })
+    return widget.htmlBlock(dom.div { class = "sb-data-error", dom.text(message) })
   end
 
   local checked, optionsError = dataKit.model.options("widgets.board", opts)
@@ -136,11 +116,11 @@ function widgets.board(items, opts)
     if not resolved then
       if type(opts.empty) == "string" and opts.empty ~= "" then
         return widget.htmlBlock(dom.div {
-          class = "sb-board-empty",
+          class = "sb-data-empty",
           dom.text(opts.empty),
         })
       end
-      return widget.htmlBlock(dom.div { class = "sb-board" })
+      return widget.htmlBlock(dom.div { class = "sb-board sb-breakout" })
     end
   end
 
@@ -171,7 +151,7 @@ function widgets.board(items, opts)
   local function markScrolling() dataKit.screen.markScrolling(root) end
   local boardLabel = (tag and (tostring(tag) .. " board")) or (tostring(groupSpec.label) .. " board")
   root = dom.div {
-    class = "sb-board sb-data-widget",
+    class = "sb-board sb-data-widget sb-breakout",
     role = "region",
     ["aria-label"] = boardLabel,
     onpointerdown = markScrolling,
