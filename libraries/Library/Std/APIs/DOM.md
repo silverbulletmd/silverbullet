@@ -97,12 +97,9 @@ local function setAttr(node, key, val)
   end
 end
 
-dom = setmetatable({
-  -- Literal text: shown as is, never as markdown or HTML
-  text = function(s)
-    return js.window.document.createTextNode(tostring(s))
-  end,
-}, {
+-- `dom` starts out holding its native helpers (dom.trackPointer,
+-- dom.onConnected); any other key builds an element of that tag
+dom = setmetatable(dom or {}, {
   __index = function(self, tag)
     return function(spec)
       local node = js.window.document.createElement(tag)
@@ -123,4 +120,9 @@ dom = setmetatable({
     end
   end
 })
+
+-- Literal text: shown as is, never as markdown or HTML
+function dom.text(s)
+  return js.window.document.createTextNode(tostring(s))
+end
 ```

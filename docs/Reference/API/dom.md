@@ -2,9 +2,10 @@
 tags: api/space-lua
 references:
 - libraries/Library/Std/APIs/DOM.md
+- client/space_lua/stdlib/dom.ts
 - client/space_lua/render_widget.ts
 ---
-Build DOM elements from Lua tables.
+Build DOM elements from Lua tables, follow pointer drags, and run code once an element is on screen.
 
 # Usage
 ```space-lua
@@ -83,3 +84,50 @@ Would be roughly equivalent to the following HTML:
 ```
 
 This API is implemented using Lua metatables, its implementation lives here: [[^Library/Std/APIs/DOM]]
+
+## dom.trackPointer
+`dom.trackPointer(startEvent, handlers): function`
+
+Follows a pointer drag from its `pointerdown` event: move updates at most once per frame, a cursor kept while dragging, and cancelling on Escape, `pointercancel` or when a node is removed. Returns a function that cancels.
+
+**Parameters:**
+
+- `startEvent` (`userdata`) — The `pointerdown` event that starts the drag.
+- `handlers` (`table`) — `onMove(info)`, `onEnd(info)` and `onCancel()`, all optional; `cursor` (a CSS cursor while dragging); `whileConnected` (a node: the drag cancels once it's removed). `info` has `dx`, `dy`, `clientX`, `clientY`, `startX`, `startY` and `target`.
+
+**Returns:**
+
+- `function` — Cancels the drag, calling `onCancel`.
+
+**Example:**
+
+```lua
+handle.addEventListener("pointerdown", function(e)
+  dom.trackPointer(e, {
+    cursor = "ew-resize",
+    onMove = function(info) panel.style.width = (startWidth + info.dx) .. "px" end,
+  })
+end)
+```
+
+## dom.onConnected
+`dom.onConnected(node, fn): function`
+
+Calls `fn` once `node` is in the document: right after the current code when it already is, otherwise once it's attached (within about a second; a node attached later is taken as thrown away). Use it for work that needs layout, such as focusing an input or measuring an element. Returns a function that cancels.
+
+**Parameters:**
+
+- `node` (`userdata`) — The DOM node.
+- `fn` (`function`) — Called with no arguments.
+
+**Returns:**
+
+- `function` — Cancels the call if it hasn't happened yet.
+
+**Example:**
+
+```lua
+local input = dom.input { type = "text" }
+dom.onConnected(input, function() input.focus() end)
+```
+

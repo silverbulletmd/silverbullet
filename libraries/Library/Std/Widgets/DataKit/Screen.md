@@ -35,14 +35,9 @@ local function placeEditor(box, cell)
   if wide then box.classList.add("sb-data-editor-end") end
 end
 
+-- Runs `fn` once `node` is in the document
 local function whenShown(node, fn)
-  local tries = 40
-  local function attempt()
-    if node.isConnected then return fn() end
-    tries = tries - 1
-    if tries > 0 then js.window.setTimeout(attempt, 25) end
-  end
-  if node.isConnected then attempt() else js.window.setTimeout(attempt, 0) end
+  return dom.onConnected(node, fn)
 end
 
 local function currentPage()
