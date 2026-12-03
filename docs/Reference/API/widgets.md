@@ -4,6 +4,7 @@ references:
 - libraries/Library/Std/Widgets/Widgets.md
 - libraries/Library/Std/Widgets/Table.md
 - libraries/Library/Std/Widgets/Board.md
+- libraries/Library/Std/Widgets/Calendar.md
 ---
 Ready-made buttons and sub-page lists. They are built with the [[API/dom|DOM builder]] and implemented in [[^Library/Std/Widgets/Widgets]].
 
@@ -31,5 +32,8 @@ A table of query results for viewing, editing, and reordering purposes. Options 
 ## widgets.board(items, opts)
 A Kanban-style board of query results grouped into columns by a single-value attribute. Options and examples are in [[^Library/Std/Widgets/Board]].
 
+## widgets.calendar(items, opts?)
+An interactive, schema-aware calendar of query results with configurable Month and Week (hourly time-grid and all-day strip) views, multi-tag and multi-date schema auto-discovery, drag-to-reschedule, duration resizing, board-style cards with context actions, and direct object navigation. Options and examples are in [[^Library/Std/Widgets/Calendar]].
+
 ## Input widgets
-`widgets.textInput`, `numberInput`, `booleanInput`, `dateInput`, `selectInput`, `listInput`, `chipsInput`, `tagsInput`, `identitiesInput`, `refInput`, `refListInput`, `schemaInput`, `menu` and `openMenu` (opens a `menu` node from the keyboard) are form controls for your own widgets and forms. `widgets.inputFormats` registers inputs for custom formats. They are documented in [[^Library/Std/Widgets/Inputs]].
+`widgets.textInput`, `numberInput`, `booleanInput`, `dateInput`, `dateTimeInput`, `selectInput`, `listInput`, `chipsInput`, `tagsInput`, `identitiesInput`, `refInput`, `refListInput`, `schemaInput`, `menu` and `openMenu` (opens a `menu` node from the keyboard) are form controls for your own widgets and forms. `widgets.inputFormats` registers inputs for custom formats. They are documented in [[^Library/Std/Widgets/Inputs]].
