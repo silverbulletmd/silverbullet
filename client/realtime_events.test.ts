@@ -9,7 +9,8 @@ import {
 function makeHooks() {
   return {
     noteOrigin: vi.fn(
-      (_name: string, _origin: RealtimeFsEventOrigin) => undefined,
+      (_name: string, _origin: RealtimeFsEventOrigin, _lastModified: number) =>
+        undefined,
     ),
     probeFile: vi.fn((_name: string) => Promise.resolve()),
     syncFile: vi.fn((_name: string, _lastModified: number) =>
@@ -131,7 +132,7 @@ describe("RealtimeEvents routing", () => {
     await vi.runAllTimersAsync();
     expect(hooks.syncSpace).toHaveBeenCalledTimes(1);
     expect(hooks.noteOrigin).toHaveBeenCalledTimes(6);
-    expect(hooks.noteOrigin).toHaveBeenCalledWith("f3.md", origin);
+    expect(hooks.noteOrigin).toHaveBeenCalledWith("f3.md", origin, 1);
   });
 
   it("treats a resync event as a full refresh", async () => {
@@ -458,12 +459,16 @@ describe("RealtimeEvents connection lifecycle", () => {
       }),
     });
     await vi.runAllTimersAsync();
-    expect(hooks.noteOrigin).toHaveBeenCalledWith("a.md", {
-      kind: "user",
-      displayName: "zef",
-      clientId: "client-1",
-      source: "editor",
-    });
+    expect(hooks.noteOrigin).toHaveBeenCalledWith(
+      "a.md",
+      {
+        kind: "user",
+        displayName: "zef",
+        clientId: "client-1",
+        source: "editor",
+      },
+      1,
+    );
     expect(hooks.probeFile).toHaveBeenCalledWith("a.md");
     // The origin must be recorded BEFORE the probe: the file:changed dispatch
     // it labels can be triggered by any concurrent metadata fetch, including
