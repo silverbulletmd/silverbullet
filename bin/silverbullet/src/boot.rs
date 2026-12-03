@@ -201,8 +201,11 @@ pub fn detect(folder: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Boo
     }
     let non_empty = std::fs::read_dir(folder)
         .map(|rd| {
-            rd.flatten()
-                .any(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            rd.flatten().any(|e| {
+                let name = e.file_name();
+                !name.to_string_lossy().starts_with('.')
+                    && !silverbullet_server::multi::migrate::is_volume_folder(&name)
+            })
         })
         .unwrap_or(false);
     if non_empty {
@@ -368,6 +371,18 @@ mod tests {
             detect(dir.path(), &env(&[])).unwrap(),
             BootMode::Setup
         ));
+    }
+
+    #[test]
+    fn volume_folders_do_not_make_a_folder_non_empty() {
+        for name in ["lost+found", "$RECYCLE.BIN", "System Volume Information"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            assert!(
+                matches!(detect(dir.path(), &env(&[])).unwrap(), BootMode::Setup),
+                "{name}"
+            );
+        }
     }
 
     #[test]

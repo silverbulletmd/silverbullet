@@ -16,6 +16,7 @@ An attempt at documenting the changes/new features introduced in each release.
 * Wiki links built with `markdown.link` now show the target's `displayName` when no alias is given.
 * Fix: `assert` now behaves as in standard Lua: it returns all its arguments (so `local n = assert(tonumber(s))` works), only `nil` and `false` fail it (no longer `0` or `""`), and it raises its message as given, or `assertion failed!`.
 * [[Integrations/CLI]]: `sb` reads the token from the `SB_TOKEN` environment variable when `--token` is not given, so secret managers can supply it without exposing it on the command line.
+* Fix: a data folder holding only `lost+found` (as on a freshly formatted volume) or Windows’ `$RECYCLE.BIN` and `System Volume Information` now counts as empty, so the server starts the setup wizard instead of the migration wizard, and a migration leaves these folders in place.
 
 ## 3.0.1
 * Fix: plugs (`.plug.js` files) now **only** load from `Library/`, following [[Reference/Internals/ADR/012 Space Lua and Style Lives in Library]], move them under `Library/`. This should have been the case before, but wasn't implemented.
