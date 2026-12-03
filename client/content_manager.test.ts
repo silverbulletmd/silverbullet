@@ -18,6 +18,7 @@ import type { Client } from "./client.ts";
 import type { EditorMode } from "./codemirror/editor_state.ts";
 import { loadLanguageFor } from "./languages.ts";
 import type { MediaCapabilities } from "./media.ts";
+import type { PageReconcileResult } from "./space.ts";
 import { MediaDocumentViewer } from "./media_document_viewer.ts";
 import { MediaTestElement, mediaTestDocument } from "./test_media_dom.ts";
 
@@ -158,6 +159,11 @@ function makeClientStub(opts: {
   getDocumentMeta?: (path: string) => Promise<DocumentMeta>;
   writeDocument?: (path: string, data: Uint8Array) => Promise<DocumentMeta>;
   writePage?: (name: string, text: string) => Promise<PageMeta>;
+  reconcilePage?: (
+    name: string,
+    baseText: string,
+    text: string,
+  ) => Promise<PageReconcileResult | null>;
   hasFullIndexCompleted?: () => Promise<boolean>;
   getObjectByRef?: () => Promise<PageMeta | undefined>;
   flashNotification?: (message: string, type?: string) => void;
@@ -241,6 +247,7 @@ function makeClientStub(opts: {
         opts.writeDocument ?? (async (path: string) => documentMeta(path)),
       writePage:
         opts.writePage ?? (async () => pageMeta("2026-01-01T00:00:00.000")),
+      reconcilePage: opts.reconcilePage ?? (async () => null),
       unwatchFile: (path: string) => unwatchedFiles.push(path),
       watchFile: (path: string) => watchedFiles.push(path),
     },
@@ -270,6 +277,7 @@ function makeClientStub(opts: {
       },
     },
     canDeferExternalUpdate: () => true,
+    recentOriginLabel: () => "Bob",
     isReadOnlyMode: () => false,
     currentPageMeta: () => viewState.current?.meta,
     dispatchAppEvent: async () => [],
@@ -1636,6 +1644,117 @@ describe("ContentManager.saveOverDiskChanges (system.reboot after an external ed
     await flush();
 
     expect(written).toEqual(["new page"]);
+  });
+});
+
+describe("ContentManager save without a service worker (regression: concurrent saves overwrote each other)", () => {
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const BASE = "Line1\nLine2\nLine3\n";
+  const LOCAL = "Line1\nLine2\nLine3 alice\n";
+  // What the server's merge makes of LOCAL after Bob saved "Line1 bob"
+  const MERGED = "Line1 bob\nLine2\nLine3 alice\n";
+
+  async function setUp(
+    reconcilePage: (
+      name: string,
+      baseText: string,
+      text: string,
+    ) => Promise<PageReconcileResult | null>,
+  ) {
+    const written: string[] = [];
+    const client = makeClientStub({
+      initialDoc: "",
+      readPage: async () => ({
+        text: BASE,
+        meta: pageMeta("2026-01-01T00:00:00.000"),
+      }),
+      writePage: async (_name, text) => {
+        written.push(text);
+        return pageMeta("2026-01-01T00:00:10.000");
+      },
+      reconcilePage,
+    });
+    client.canDeferExternalUpdate = () => false;
+    client.currentPathValue = "index.md";
+    const cm = new ContentManager(client as unknown as Client);
+    await cm.loadPage({ path: "index.md" }, false);
+    const typeAtEnd = (insert: string, line = 3) => {
+      const at = client.editorView.state.doc.line(line).to;
+      client.editorView.dispatch({ changes: { from: at, insert } });
+      client.viewState.unsavedChanges = true;
+    };
+    return { client, cm, written, typeAtEnd };
+  }
+
+  const merged = (text: string, modified: string): PageReconcileResult => ({
+    status: "merged",
+    text,
+    meta: pageMeta(modified),
+  });
+
+  test("merges against the loaded text and brings the other edit into the buffer", async () => {
+    const calls: { baseText: string; text: string }[] = [];
+    const { client, cm, written, typeAtEnd } = await setUp(
+      async (_name, baseText, text) => {
+        calls.push({ baseText, text });
+        return merged(MERGED, "2026-01-01T00:00:10.000");
+      },
+    );
+    typeAtEnd(" alice");
+
+    await cm.save(true);
+    await flush();
+
+    expect(calls).toEqual([{ baseText: BASE, text: LOCAL }]);
+    expect(written).toEqual([]);
+    expect(client.editorView.state.sliceDoc()).toBe(MERGED);
+  });
+
+  test("typing during the merge survives, and the next save builds on the merged buffer", async () => {
+    const calls: { baseText: string; text: string }[] = [];
+    let release!: () => void;
+    const firstHeld = new Promise<void>((r) => (release = r));
+    const { client, cm, typeAtEnd } = await setUp(
+      async (_name, baseText, text) => {
+        calls.push({ baseText, text });
+        if (calls.length === 1) {
+          await firstHeld;
+          return merged(MERGED, "2026-01-01T00:00:10.000");
+        }
+        return {
+          status: "applied",
+          text,
+          meta: pageMeta("2026-01-01T00:00:20.000"),
+        };
+      },
+    );
+    typeAtEnd(" alice");
+    const first = cm.save(true);
+    await flush();
+    typeAtEnd(" again");
+    const second = cm.save(true);
+    await flush();
+    release();
+    await first;
+    await second;
+    await flush();
+
+    const expected = "Line1 bob\nLine2\nLine3 alice again\n";
+    expect(client.editorView.state.sliceDoc()).toBe(expected);
+    // Bob's line is in the base and in what the second save proposes: it
+    // must not read as something this editor deleted.
+    expect(calls[1]).toEqual({ baseText: MERGED, text: expected });
+  });
+
+  test("falls back to a plain write when the storage can't merge", async () => {
+    const { client, cm, written, typeAtEnd } = await setUp(async () => null);
+    typeAtEnd(" alice");
+
+    await cm.save(true);
+    await flush();
+
+    expect(written).toEqual([LOCAL]);
+    expect(client.editorView.state.sliceDoc()).toBe(LOCAL);
   });
 });
 

@@ -1,5 +1,9 @@
 import { isValidPath } from "@silverbulletmd/silverbullet/lib/ref";
 import type { FileMeta } from "@silverbulletmd/silverbullet/type/index";
+import type {
+  ReconcileRequest,
+  ReconcileResponse,
+} from "./http_space_primitives.ts";
 import type { SpaceListing, SpacePrimitives } from "./space_primitives.ts";
 
 /**
@@ -69,6 +73,19 @@ export class CheckedSpacePrimitives implements SpacePrimitives {
       throw new Error("Couldn't write file, path is not writable");
     }
     return this.wrapped.writeFile(path, data, meta);
+  }
+
+  async reconcile(
+    path: string,
+    req: ReconcileRequest,
+  ): Promise<ReconcileResponse | null> {
+    if (!this.wrapped.reconcile) {
+      return null;
+    }
+    if (!(await this.isWritable(path))) {
+      throw new Error("Couldn't write file, path is not writable");
+    }
+    return this.wrapped.reconcile(path, req);
   }
 
   async deleteFile(path: string): Promise<void> {

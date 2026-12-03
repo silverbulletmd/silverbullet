@@ -1,4 +1,5 @@
 import { jitter, safeRun } from "@silverbulletmd/silverbullet/lib/async";
+import { hashSHA256 } from "@silverbulletmd/silverbullet/lib/crypto";
 import { localDateString } from "@silverbulletmd/silverbullet/lib/dates";
 import {
   getOffsetFromLineColumn,
@@ -21,7 +22,21 @@ import type {
 import type { ResolveAnchorResult } from "../plugs/index/types.ts";
 import { parseMarkdown } from "./markdown_parser/parser.ts";
 import type { EventHook } from "./plugos/hooks/event.ts";
+import { ReconcileIneligibleError } from "./spaces/http_space_primitives.ts";
 import type { SpacePrimitives } from "./spaces/space_primitives.ts";
+
+/**
+ * What a merging page write did: `applied` wrote the text as is, `merged` and
+ * `conflicted` wrote `text` (the latter with conflict markers), and `retry`
+ * wrote nothing because the page kept changing underneath the merge.
+ */
+export type PageReconcileResult =
+  | {
+      status: "applied" | "merged" | "conflicted";
+      text: string;
+      meta: PageMeta;
+    }
+  | { status: "retry" };
 
 export type AnchorResolver = (
   name: string,
@@ -192,6 +207,55 @@ export class Space {
         ),
       );
       return pageMeta;
+    } finally {
+      this.saving = false;
+    }
+  }
+
+  /**
+   * Writes `text` merged with whatever the page holds now, taking `baseText`
+   * as the revision `text` was edited from, so an edit someone else saved in
+   * the meantime survives instead of being overwritten. Resolves to null when
+   * the storage can't merge (no server behind it, or a page it won't merge,
+   * such as one already holding conflict markers): write plainly instead.
+   */
+  async reconcilePage(
+    name: string,
+    baseText: string,
+    text: string,
+  ): Promise<PageReconcileResult | null> {
+    if (!this.spacePrimitives.reconcile) {
+      return null;
+    }
+    const encoder = new TextEncoder();
+    try {
+      this.saving = true;
+      const response = await this.spacePrimitives.reconcile(`${name}.md`, {
+        baseHash: await hashSHA256(encoder.encode(baseText)),
+        baseText,
+        proposedHash: await hashSHA256(encoder.encode(text)),
+        proposedText: text,
+      });
+      if (!response || response.status === "retry") {
+        return response;
+      }
+      return {
+        status: response.status,
+        text: response.text,
+        meta: fileMetaToPageMeta({
+          name: `${name}.md`,
+          created: response.revision.lastModified,
+          lastModified: response.revision.lastModified,
+          contentType: "text/markdown",
+          size: response.revision.size,
+          perm: "rw",
+        }),
+      };
+    } catch (e) {
+      if (e instanceof ReconcileIneligibleError) {
+        return null;
+      }
+      throw e;
     } finally {
       this.saving = false;
     }

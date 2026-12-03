@@ -1734,6 +1734,20 @@ export class Client {
     registration.active.postMessage(message);
   }
 
+  /**
+   * Who most recently changed `path` according to the realtime stream, as a
+   * presence label, for changes that reach the editor some other way than
+   * the file:changed listener (e.g. merged in by our own save).
+   */
+  public recentOriginLabel(path: string): string {
+    const entry = this.realtimeOrigins.get(path);
+    return originLabel(
+      entry && Date.now() - entry.time < REALTIME_ORIGIN_TTL_MS
+        ? entry.origin
+        : undefined,
+    );
+  }
+
   public canDeferExternalUpdate(): boolean {
     return !!globalThis.navigator?.serviceWorker?.controller;
   }

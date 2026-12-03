@@ -2,7 +2,12 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { evalStatement } from "../eval.ts";
 import { parseBlock } from "../parse.ts";
-import { LuaEnv, LuaStackFrame, type LuaTable, luaValueToJS } from "../runtime.ts";
+import {
+  LuaEnv,
+  LuaStackFrame,
+  type LuaTable,
+  luaValueToJS,
+} from "../runtime.ts";
 import { luaBuildStandardEnv } from "../stdlib.ts";
 
 async function createLuaDomEnv() {
