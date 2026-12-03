@@ -45,8 +45,14 @@ export type RealtimeHooks = {
    * Records a change event's attribution before any sync/probe work starts.
    * Called eagerly because the file:changed dispatch this origin will label
    * can be triggered by ANY concurrent metadata fetch, not just probeFile's.
+   * `lastModified` names the revision the origin made, so it can't be pinned
+   * on a later change to the same file.
    */
-  noteOrigin: (name: string, origin: RealtimeFsEventOrigin) => void;
+  noteOrigin: (
+    name: string,
+    origin: RealtimeFsEventOrigin,
+    lastModified: number,
+  ) => void;
   /** getFileMeta through EventedSpacePrimitives (fires file:changed) */
   probeFile: (name: string) => Promise<unknown>;
   /** sync.performFileSync syscall */
@@ -261,7 +267,7 @@ export class RealtimeEvents {
     const changes = batch.filter((e) => e.action === "change");
     for (const ev of changes) {
       if (ev.origin) {
-        this.hooks.noteOrigin(ev.name, ev.origin);
+        this.hooks.noteOrigin(ev.name, ev.origin, ev.lastModified);
       }
     }
     try {

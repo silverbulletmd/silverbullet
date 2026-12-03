@@ -2,6 +2,10 @@ import { sleep } from "@silverbulletmd/silverbullet/lib/async";
 import type { FileMeta } from "@silverbulletmd/silverbullet/type/index";
 import type { DataStore } from "../data/datastore.ts";
 import type { EventHook } from "../plugos/hooks/event.ts";
+import type {
+  ReconcileRequest,
+  ReconcileResponse,
+} from "./http_space_primitives.ts";
 import type { SpaceListing, SpacePrimitives } from "./space_primitives.ts";
 
 export type ChangedFile = {
@@ -258,6 +262,52 @@ export class EventedSpacePrimitives implements SpacePrimitives {
       }
 
       return newMeta;
+    } finally {
+      this.operationCount--;
+      this.checkDeferredFetchFileList();
+    }
+  }
+
+  /**
+   * A writeFile whose content the backend merges with what it holds (see
+   * SpacePrimitives.reconcile), firing the same events as one. The revision
+   * it reports is the merged one, so that is what lands in the snapshot.
+   */
+  async reconcile(
+    path: string,
+    req: ReconcileRequest,
+  ): Promise<ReconcileResponse | null> {
+    if (!this.wrapped.reconcile) {
+      return null;
+    }
+    if (!this.enabled) {
+      return this.wrapped.reconcile(path, req);
+    }
+
+    this.operationCount++;
+    const created = this.spaceSnapshot[path] === undefined;
+    try {
+      const response = await this.wrapped.reconcile(path, req);
+      if (!response || response.status === "retry") {
+        return response;
+      }
+      const { lastModified, size } = response.revision;
+      if (this.operationCount === 1) {
+        await this.triggerEventsAndCache(path, lastModified, true);
+      }
+      if (path.endsWith(".md")) {
+        const newMeta: FileMeta = {
+          name: path,
+          created: lastModified,
+          lastModified,
+          contentType: "text/markdown",
+          size,
+          perm: "rw",
+        };
+        const pageName = path.substring(0, path.length - 3);
+        await this.dispatchEvent("page:saved", pageName, newMeta, created);
+      }
+      return response;
     } finally {
       this.operationCount--;
       this.checkDeferredFetchFileList();

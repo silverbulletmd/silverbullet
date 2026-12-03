@@ -71,8 +71,10 @@ export function computeExternalChanges(
  * adjoining run when either neighbor was rewritten.
  *
  * Errs toward deferring: the server's word-level refinement rescues some
- * same-chunk cases this treats as collisions, which costs a round trip but
- * never diverges.
+ * same-chunk cases this treats as collisions, as does its rule keeping both
+ * sides' lines when both only inserted at the same spot. That costs a round
+ * trip but never diverges, and leaves the order of the two insertions to the
+ * server.
  */
 function collidesInSameChunk(
   external: ChangeSet,

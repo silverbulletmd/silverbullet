@@ -1,4 +1,8 @@
 import type { FileMeta } from "../../plug-api/types/index.ts";
+import type {
+  ReconcileRequest,
+  ReconcileResponse,
+} from "./http_space_primitives.ts";
 
 /**
  * Everything in a space in one go. `folders` lists every folder, including
@@ -56,4 +60,16 @@ export type SpacePrimitives = {
    * unless `recursive`, which deletes everything in it too.
    */
   deleteFolder(path: string, opts?: { recursive?: boolean }): Promise<void>;
+
+  /**
+   * Writes `req.proposedText` three-way merged against whatever the backend
+   * holds now, with `req.baseText` as the common ancestor (see the server's
+   * reconcile endpoint). Only backends that talk to a server implement it;
+   * `null` means the backend can't reconcile, so the caller should write
+   * plainly instead.
+   */
+  reconcile?(
+    path: string,
+    req: ReconcileRequest,
+  ): Promise<ReconcileResponse | null>;
 };

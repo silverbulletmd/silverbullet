@@ -23,6 +23,8 @@ pub struct StagedChange {
     pub renamed_from: Option<String>,
 }
 
+pub(crate) const CO_AUTHOR_TRAILER: &str = "Co-authored-by";
+
 pub struct RevisionStore {
     root: PathBuf,
     repo: Mutex<Option<PathBuf>>,
@@ -340,10 +342,13 @@ impl RevisionStore {
     /// actually landed in the index instead of taking one from the caller.
     /// A classification failure must never cost a commit, so it falls back
     /// to the generic multi-path summary rather than erroring out.
+    /// `co_authors` (`name`, `email`) are credited with `Co-authored-by:`
+    /// trailers, git's convention for a commit more than one person made.
     pub fn commit_batch_auto(
         &self,
         author_name: &str,
         author_email: &str,
+        co_authors: &[(String, String)],
         paths: &[String],
     ) -> Result<Option<String>, String> {
         if paths.is_empty() {
@@ -351,11 +356,17 @@ impl RevisionStore {
         }
         let repo = self.prepare_commit()?;
         self.stage_paths(&repo, paths)?;
-        let message = self
+        let mut message = self
             .classify_staged(&repo, paths)
             .ok()
             .and_then(|c| derive_message(&c))
             .unwrap_or_else(|| fallback_message(paths));
+        if !co_authors.is_empty() {
+            message.push('\n');
+            for (name, email) in co_authors {
+                message.push_str(&format!("\n{CO_AUTHOR_TRAILER}: {name} <{email}>"));
+            }
+        }
         self.commit_staged(&repo, author_name, author_email, &message)
     }
 
@@ -664,7 +675,7 @@ mod tests {
         std::fs::remove_file(dir.path().join("gone.md")).unwrap();
 
         let id = store
-            .commit_batch_auto("A", "a@x", &["gone.md".into()])
+            .commit_batch_auto("A", "a@x", &[], &["gone.md".into()])
             .unwrap();
 
         assert!(id.is_none());
@@ -680,7 +691,7 @@ mod tests {
         std::fs::write(dir.path().join("live.md"), b"kept").unwrap();
 
         let id = store
-            .commit_batch_auto("A", "a@x", &["gone.md".into(), "live.md".into()])
+            .commit_batch_auto("A", "a@x", &[], &["gone.md".into(), "live.md".into()])
             .unwrap();
 
         assert!(id.is_some());
@@ -715,7 +726,7 @@ mod tests {
                 std::fs::write(dir.path().join(path), b"y").unwrap();
             }
         }
-        let id = store.commit_batch_auto("A", "a@x", &paths).unwrap();
+        let id = store.commit_batch_auto("A", "a@x", &[], &paths).unwrap();
 
         assert!(id.is_some());
         assert_eq!(
@@ -925,7 +936,7 @@ mod tests {
         let store = RevisionStore::open(dir.path(), RevisionsMode::Managed).unwrap();
         std::fs::write(dir.path().join("Alpha.md"), b"hi").unwrap();
         store
-            .commit_batch_auto("alice", "alice@x", &["Alpha.md".into()])
+            .commit_batch_auto("alice", "alice@x", &[], &["Alpha.md".into()])
             .unwrap();
         assert_eq!(message_of(&dir), "Create Alpha.md");
     }
@@ -941,19 +952,20 @@ mod tests {
             .commit_batch_auto(
                 "alice",
                 "alice@x",
+                &[],
                 &["Alpha.md".into(), "Beta.md".into(), "Gamma.md".into()],
             )
             .unwrap();
 
         std::fs::write(dir.path().join("Alpha.md"), b"changed").unwrap();
         store
-            .commit_batch_auto("alice", "alice@x", &["Alpha.md".into()])
+            .commit_batch_auto("alice", "alice@x", &[], &["Alpha.md".into()])
             .unwrap();
         assert_eq!(message_of(&dir), "Update Alpha.md");
 
         std::fs::remove_file(dir.path().join("Beta.md")).unwrap();
         store
-            .commit_batch_auto("alice", "alice@x", &["Beta.md".into()])
+            .commit_batch_auto("alice", "alice@x", &[], &["Beta.md".into()])
             .unwrap();
         assert_eq!(message_of(&dir), "Delete Beta.md");
 
@@ -961,7 +973,12 @@ mod tests {
         // rename detector fires at 100% similarity and this can't go flaky.
         std::fs::rename(dir.path().join("Gamma.md"), dir.path().join("Delta.md")).unwrap();
         store
-            .commit_batch_auto("alice", "alice@x", &["Gamma.md".into(), "Delta.md".into()])
+            .commit_batch_auto(
+                "alice",
+                "alice@x",
+                &[],
+                &["Gamma.md".into(), "Delta.md".into()],
+            )
             .unwrap();
         assert_eq!(message_of(&dir), "Rename Gamma.md \u{2192} Delta.md");
     }
@@ -977,6 +994,7 @@ mod tests {
             .commit_batch_auto(
                 "alice",
                 "alice@x",
+                &[],
                 &["a.md".into(), "b.md".into(), "c.md".into()],
             )
             .unwrap();
@@ -989,6 +1007,7 @@ mod tests {
             .commit_batch_auto(
                 "alice",
                 "alice@x",
+                &[],
                 &["a.md".into(), "c.md".into(), "d.md".into()],
             )
             .unwrap();
@@ -1002,7 +1021,12 @@ mod tests {
         std::fs::write(dir.path().join("logo.png"), b"\x89PNG").unwrap();
         std::fs::write(dir.path().join("icon.png"), b"\x89PNG").unwrap();
         store
-            .commit_batch_auto("alice", "alice@x", &["logo.png".into(), "icon.png".into()])
+            .commit_batch_auto(
+                "alice",
+                "alice@x",
+                &[],
+                &["logo.png".into(), "icon.png".into()],
+            )
             .unwrap();
         assert_eq!(message_of(&dir), "Create 2 files");
     }

@@ -185,6 +185,9 @@ declare global {
 // round-trip it describes completes; matches the performFileSync timeout so
 // an origin can't outlive the sync it belongs to.
 const REALTIME_ORIGIN_TTL_MS = 30_000;
+// How long a change that reached us before its realtime event (e.g. noticed
+// by polling) waits for that event to say who made it
+const REALTIME_ORIGIN_WAIT_MS = 1500;
 
 const SYNC_FLASH_DEDUP_MS = 5_000;
 
@@ -213,9 +216,21 @@ export class Client {
   private lastFileListPoll = 0;
   private syncNotificationId?: number;
   private lastSyncState?: SyncState;
+  // Who made which revision of a file, per the realtime stream: a change is
+  // labeled with an origin only when it lands on that exact revision, so a
+  // name noted for one save (our own, say) can't be pinned on a later one.
   private realtimeOrigins = new Map<
     string,
-    { origin: RealtimeFsEventOrigin; time: number }
+    { origin: RealtimeFsEventOrigin; time: number; lastModified: number }
+  >();
+  private clientId?: string;
+  // Changes waiting for the realtime event that names their origin
+  private originWaiters = new Map<
+    string,
+    {
+      lastModified: number;
+      resolve: (origin: RealtimeFsEventOrigin | undefined) => void;
+    }
   >();
   private recentSyncFlashes = new Map<string, number>();
 
@@ -522,6 +537,7 @@ export class Client {
 
   async initSpace() {
     const clientId = await getOrCreateClientId(this.ds.kv);
+    this.clientId = clientId;
     this.httpSpacePrimitives = new HttpSpacePrimitives(
       document.baseURI.replace(/\/*$/, "") + fsEndpoint,
       this.bootConfig.spaceFolderPath,
@@ -610,7 +626,7 @@ export class Client {
 
     this.eventHook.addLocalListener(
       "file:changed",
-      (path: string, oldHash: number, _newHash: number, ownWrite: boolean) => {
+      (path: string, oldHash: number, newHash: number, ownWrite: boolean) => {
         if (
           !this.space.watchInterval ||
           this.currentPath() !== path ||
@@ -619,16 +635,12 @@ export class Client {
         ) {
           return;
         }
-        const entry = this.realtimeOrigins.get(path);
-        this.realtimeOrigins.delete(path);
-        const origin =
-          entry && Date.now() - entry.time < REALTIME_ORIGIN_TTL_MS
-            ? entry.origin
-            : undefined;
         if (isMarkdownPath(path)) {
-          this.contentManager
-            .reloadPageContent(originLabel(origin))
-            .catch(console.error);
+          void this.originOf(path, newHash).then((origin) =>
+            this.contentManager
+              .reloadPageContent(originLabel(origin))
+              .catch(console.error),
+          );
         } else {
           this.ui.flashNotification("Document changed elsewhere, reloading");
           void this.reloadEditor();
@@ -682,14 +694,20 @@ export class Client {
     this.space.watch();
 
     this.realtimeEvents = new RealtimeEvents({
-      noteOrigin: (name, origin) => {
+      noteOrigin: (name, origin, lastModified) => {
         const now = Date.now();
         for (const [k, v] of this.realtimeOrigins) {
           if (now - v.time >= REALTIME_ORIGIN_TTL_MS) {
             this.realtimeOrigins.delete(k);
           }
         }
-        this.realtimeOrigins.set(name, { origin, time: now });
+        this.realtimeOrigins.set(name, { origin, time: now, lastModified });
+        const waiter = this.originWaiters.get(name);
+        if (waiter?.lastModified === lastModified) {
+          this.originWaiters.delete(name);
+          this.realtimeOrigins.delete(name);
+          waiter.resolve(origin);
+        }
       },
       probeFile: (name) =>
         this.eventedSpacePrimitives.getFileMeta(name, false, "cheap"),
@@ -1732,6 +1750,60 @@ export class Client {
       return;
     }
     registration.active.postMessage(message);
+  }
+
+  /**
+   * Who made revision `lastModified` of `path`, per the realtime stream. A
+   * change can be noticed (by polling, or another fetch) before its event
+   * arrives; while the stream is up, wait briefly for it rather than show
+   * the change unattributed.
+   */
+  private originOf(
+    path: string,
+    lastModified: number,
+  ): Promise<RealtimeFsEventOrigin | undefined> {
+    const entry = this.realtimeOrigins.get(path);
+    if (entry?.lastModified === lastModified) {
+      this.realtimeOrigins.delete(path);
+      return Promise.resolve(
+        Date.now() - entry.time < REALTIME_ORIGIN_TTL_MS
+          ? entry.origin
+          : undefined,
+      );
+    }
+    if (Date.now() >= this.realtimeHealthyUntil) {
+      return Promise.resolve(undefined);
+    }
+    this.originWaiters.get(path)?.resolve(undefined);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.originWaiters.get(path)?.resolve === settle) {
+          this.originWaiters.delete(path);
+        }
+        resolve(undefined);
+      }, REALTIME_ORIGIN_WAIT_MS);
+      const settle = (origin: RealtimeFsEventOrigin | undefined) => {
+        clearTimeout(timer);
+        resolve(origin);
+      };
+      this.originWaiters.set(path, { lastModified, resolve: settle });
+    });
+  }
+
+  /**
+   * Who most recently changed `path` according to the realtime stream, as a
+   * presence label, for changes that reach the editor some other way than
+   * the file:changed listener (e.g. merged in by our own save).
+   */
+  public recentOriginLabel(path: string): string {
+    const entry = this.realtimeOrigins.get(path);
+    return originLabel(
+      entry &&
+        entry.origin.clientId !== this.clientId &&
+        Date.now() - entry.time < REALTIME_ORIGIN_TTL_MS
+        ? entry.origin
+        : undefined,
+    );
   }
 
   public canDeferExternalUpdate(): boolean {

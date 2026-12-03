@@ -9,6 +9,9 @@ pub struct RevisionEntry {
     pub rev: String,
     pub timestamp: i64,
     pub author: String,
+    /// Everyone else who edited in this commit (`Co-authored-by:` trailers).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub co_authors: Vec<String>,
     pub message: String,
     pub added: u64,
     pub removed: u64,
@@ -37,6 +40,8 @@ pub struct LogCommit {
     pub rev: String,
     pub timestamp: i64,
     pub author: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub co_authors: Vec<String>,
     pub message: String,
     pub files: Vec<LogFile>,
     pub added: u64,
@@ -49,6 +54,7 @@ impl From<RevisionEntry> for LogCommit {
             rev: entry.rev,
             timestamp: entry.timestamp,
             author: entry.author,
+            co_authors: entry.co_authors,
             message: entry.message,
             files: Vec::new(),
             added: entry.added,
@@ -68,7 +74,18 @@ pub struct SpaceLog {
     pub uncommitted: Vec<LogFile>,
 }
 
-const FORMAT: &str = "%H%x1f%ct%x1f%an%x1f%s%x1e";
+const FORMAT: &str =
+    "%H%x1f%ct%x1f%an%x1f%(trailers:key=Co-authored-by,valueonly,separator=%x1d)%x1f%s%x1e";
+
+/// The names in a `%(trailers:key=Co-authored-by,valueonly,separator=%x1d)`
+/// field: each value is `Name <email>`, and only the name is shown.
+fn co_author_names(field: &str) -> impl Iterator<Item = String> + '_ {
+    field
+        .split('\u{1d}')
+        .map(|value| value.split(" <").next().unwrap_or_default().trim())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
 
 fn is_hex40(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -82,11 +99,13 @@ fn parse_entry(record: &str) -> Option<RevisionEntry> {
     }
     let timestamp = fields.next()?.trim().parse::<i64>().ok()? * 1000;
     let author = fields.next()?.to_string();
+    let co_authors = co_author_names(fields.next().unwrap_or_default()).collect();
     let message = fields.next().unwrap_or_default().to_string();
     Some(RevisionEntry {
         rev,
         timestamp,
         author,
+        co_authors,
         message,
         added: 0,
         removed: 0,
@@ -670,7 +689,10 @@ pub fn range_summary(
     let authors = if matches!(to, RangeEnd::Working) {
         Vec::new()
     } else {
-        let mut args: Vec<&str> = vec!["log", "--format=%an"];
+        let mut args: Vec<&str> = vec![
+            "log",
+            "--format=%an%x1d%(trailers:key=Co-authored-by,valueonly,separator=%x1d)",
+        ];
         args.extend(range.iter().map(String::as_str));
         args.push("--");
         if let Some(p) = &pathspec {
@@ -679,9 +701,8 @@ pub fn range_summary(
         let out = git::run(&repo, &args, &[])?;
         let mut seen = std::collections::HashSet::new();
         out.lines()
-            .filter(|a| !a.is_empty())
+            .flat_map(co_author_names)
             .filter(|a| seen.insert(a.to_string()))
-            .map(str::to_string)
             .collect()
     };
 
@@ -948,7 +969,7 @@ pub fn activity(
         "log",
         "--no-merges",
         &since_arg,
-        "--format=%x1e%ct%x1f%an",
+        "--format=%x1e%ct%x1f%an%x1f%(trailers:key=Co-authored-by,valueonly,separator=%x1d)",
         "--name-only",
         "-z",
         "HEAD",
@@ -972,7 +993,10 @@ pub fn activity(
         let Some(header) = chunks.next() else {
             continue;
         };
-        let (time, author) = header.split_once('\x1f').unwrap_or((header, ""));
+        let mut header_fields = header.split('\x1f');
+        let time = header_fields.next().unwrap_or_default();
+        let author = header_fields.next().unwrap_or_default();
+        let co_authors = header_fields.next().unwrap_or_default();
         let Ok(time) = time.trim().parse::<i64>() else {
             continue;
         };
@@ -983,6 +1007,11 @@ pub fn activity(
         let author = author.trim();
         let author = if author.is_empty() { "Unknown" } else { author };
         *author_counts.entry(author.to_string()).or_default() += 1;
+        for name in co_author_names(co_authors.trim()) {
+            if name != author {
+                *author_counts.entry(name).or_default() += 1;
+            }
+        }
         for name in chunks {
             let name = name.trim_start_matches('\n');
             let relative = match prefix.as_deref() {
@@ -1114,6 +1143,45 @@ mod tests {
         assert_eq!(a.top_files[0].path, "a.md");
         assert_eq!(a.top_files[0].count, 2);
         assert_eq!(a.top_files[1].path, "b.md");
+    }
+
+    #[test]
+    fn co_authors_are_credited_in_history_summaries_and_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RevisionStore::open(dir.path(), RevisionsMode::Managed).unwrap();
+        std::fs::write(dir.path().join("a.md"), b"one").unwrap();
+        let first = store
+            .commit_batch_auto("Alice", "alice@x", &[], &["a.md".into()])
+            .unwrap()
+            .unwrap();
+        std::fs::write(dir.path().join("a.md"), b"two").unwrap();
+        let co_authors = [
+            ("Bob".to_string(), "bob@x".to_string()),
+            ("Carol".to_string(), "carol@x".to_string()),
+        ];
+        store
+            .commit_batch_auto("Alice", "alice@x", &co_authors, &["a.md".into()])
+            .unwrap();
+
+        let history = file_history(&store, "a.md", None, 10).unwrap();
+        assert_eq!(history.revisions[0].author, "Alice");
+        assert_eq!(history.revisions[0].co_authors, vec!["Bob", "Carol"]);
+        assert_eq!(history.revisions[0].message, "Update a.md");
+        assert!(history.revisions[1].co_authors.is_empty());
+
+        let summary = range_summary(&store, &first, &RangeEnd::Head).unwrap();
+        assert_eq!(summary.authors, vec!["Alice", "Bob", "Carol"]);
+
+        let counts: Vec<(String, u32)> = activity(&store, 0, 0, 5)
+            .unwrap()
+            .authors
+            .into_iter()
+            .map(|a| (a.name, a.count))
+            .collect();
+        assert_eq!(
+            counts,
+            vec![("Alice".into(), 2), ("Bob".into(), 1), ("Carol".into(), 1)]
+        );
     }
 
     #[test]

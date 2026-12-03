@@ -824,6 +824,7 @@ pub async fn handle_fs_put(
                 result_meta.last_modified,
             );
             if let Some(engine) = &state_inner.revisions {
+                engine.record_save(&path_inner, &actor);
                 engine.notify_file_saved();
             }
             Ok(Ok((result_meta, body_hash)))
@@ -1071,6 +1072,9 @@ fn write_and_record(
         meta.size,
         meta.last_modified,
     );
+    if let Some(engine) = &state.revisions {
+        engine.record_save(path, &attribution.actor);
+    }
     let revision = revision_of(&meta, hash);
     Ok((meta, revision))
 }

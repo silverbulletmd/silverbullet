@@ -90,11 +90,28 @@ export const REVISIONS_CHANGED_EVENT = "revisions:snapshot";
 const DOCK = "rhs";
 const HISTORY_DOCKS = ["rhs", "lhs", "bhs", "modal"];
 
+type Credited = { author: string; coAuthors?: string[] };
+
+/** The commit's author followed by its co-authors, in full. */
+function creditLine(entry: Credited): string {
+  return [entry.author, ...(entry.coAuthors ?? [])].join(", ");
+}
+
+/** The author, with a count for any co-authors: short enough that a row
+ * keeps room for its diff stats. */
+function creditLabel(entry: Credited): string {
+  const others = entry.coAuthors?.length ?? 0;
+  return others > 0 ? `${entry.author} +${others}` : entry.author;
+}
+
 type RevisionRow = {
   name: string;
   page: string;
   rev?: string;
+  /** Everyone credited, in full (see creditLine); `authorLabel` is the
+   * short form a row shows. */
   author?: string;
+  authorLabel?: string;
   message?: string;
   timestamp?: number;
   added?: number;
@@ -169,7 +186,8 @@ async function fetchPageHistoryPage(
       name: r.rev,
       page: path,
       rev: r.rev,
-      author: r.author,
+      author: creditLine(r),
+      authorLabel: creditLabel(r),
       message: r.message,
       timestamp: r.timestamp,
       added: r.added,
@@ -339,13 +357,13 @@ export const pageHistoryView: BuiltinView<RevisionRow> = {
       obj.name === MORE
         ? "Load more…"
         : obj.rev
-          ? obj.author || obj.rev.slice(0, 8)
+          ? obj.authorLabel || obj.rev.slice(0, 8)
           : "Uncommitted changes",
     label: (obj) =>
       obj.name === MORE
         ? "Load more…"
         : obj.rev
-          ? obj.author || obj.rev.slice(0, 8)
+          ? obj.authorLabel || obj.rev.slice(0, 8)
           : "Uncommitted changes",
     decorations: (obj) => (obj.rev ? commitDecorations(obj) : undefined),
     icon: (obj) =>
@@ -374,6 +392,7 @@ type LogRow = {
   file?: string;
   status?: FileStatus;
   author?: string;
+  authorLabel?: string;
   message?: string;
   timestamp?: number;
   added?: number;
@@ -466,7 +485,8 @@ async function fetchSpaceLogPage(
     rows.push({
       name: c.rev,
       rev: c.rev,
-      author: c.author,
+      author: creditLine(c),
+      authorLabel: creditLabel(c),
       message: c.message,
       timestamp: c.timestamp,
       added: c.added,
@@ -478,7 +498,8 @@ async function fetchSpaceLogPage(
         rev: c.rev,
         file: f.path,
         status: f.status,
-        author: c.author,
+        author: creditLine(c),
+        authorLabel: creditLabel(c),
         message: c.message,
         timestamp: c.timestamp,
       });
@@ -533,7 +554,7 @@ function logRowLabel(obj: LogRow): string {
   if (obj.name === MORE) return "Load more…";
   if (obj.file) return obj.file;
   if (obj.rev === UNCOMMITTED) return "Uncommitted changes";
-  return obj.message || obj.author || obj.rev.slice(0, 8);
+  return obj.message || obj.authorLabel || obj.rev.slice(0, 8);
 }
 
 /**
@@ -571,8 +592,8 @@ export const spaceLogView: BuiltinView<LogRow> = {
     decorations: (obj) => {
       if (obj.file) return undefined;
       const chips: Decoration[] = [];
-      if (obj.message && obj.author) {
-        chips.push({ text: obj.author, position: "right" });
+      if (obj.message && obj.authorLabel) {
+        chips.push({ text: obj.authorLabel, position: "right" });
       }
       chips.push(...(commitDecorations(obj) ?? []));
       return chips.length > 0 ? chips : undefined;

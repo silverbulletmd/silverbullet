@@ -80,6 +80,9 @@ function selectionHunk(state: {
 }
 
 const autoSaveInterval = 1000;
+// Merging saves the server answered with "retry" (the page kept changing
+// under its own merge attempts) before the save is reported as failed
+const maxReconcileAttempts = 3;
 
 /**
  * Manages content lifecycle: loading, saving, reloading, and editor mode switching
@@ -281,19 +284,28 @@ export class ContentManager {
 
             console.log("Saving page", path);
             void this.client.dispatchAppEvent("editor:pageSaving", pageName);
-            const text = this.client.editorView.state.sliceDoc(0);
-            const writePromise = this.client.space.writePage(
-              pageName,
-              applyLineEnding(text, this.lineEnding),
-            );
+            const write = this.writePageText(path, pageName);
+            const writePromise = write.then(({ meta }) => meta);
             // Separate from the promise save() returns: waiters need the base
             // updated, not the events and meta fetch that follow it.
-            const baseUpdated = writePromise.then(
-              (meta) =>
-                this.adoptOwnWriteAsBase(
-                  text,
-                  parsePageMetaLastModified(meta.lastModified),
-                ),
+            const baseUpdated = write.then(
+              ({ meta, text, mergedText }) => {
+                const modified = parsePageMetaLastModified(meta.lastModified);
+                this.adoptOwnWriteAsBase(text, modified);
+                if (
+                  mergedText !== undefined &&
+                  this.client.currentPath() === path
+                ) {
+                  // Edits saved by others since our base came back merged
+                  // into what we wrote: fold them into the buffer exactly
+                  // like any other external change to the text we wrote.
+                  this.applyExternalPatches(
+                    mergedText,
+                    modified,
+                    this.client.recentOriginLabel(path),
+                  );
+                }
+              },
               () => {}, // errors are reported by the .catch() below
             );
             this.pendingWrite = baseUpdated;
@@ -353,6 +365,63 @@ export class ContentManager {
         immediate ? 0 : autoSaveInterval,
       );
     });
+  }
+
+  /**
+   * Writes the buffer's text for `pageName`. With a service worker, its sync
+   * engine reconciles the write with the server, so a plain write to the
+   * local replica is all it takes. Without one the write goes straight to the
+   * server, where a plain write would silently overwrite whatever someone
+   * else saved since we last saw the page; so it is merged there instead,
+   * against the text the buffer descends from. `mergedText` is set when that
+   * merge brought in changes the buffer doesn't have yet.
+   */
+  private async writePageText(
+    path: Path,
+    pageName: string,
+  ): Promise<{ meta: PageMeta; text: string; mergedText?: string }> {
+    let text = this.client.editorView.state.sliceDoc(0);
+    // The buffer and base hold LF text; what goes to disk keeps the file's
+    // own line ending.
+    const lineEnding = this.lineEnding;
+    const onDisk = (t: string) => applyLineEnding(t, lineEnding);
+    if (this.client.canDeferExternalUpdate() || !isMarkdownPath(path)) {
+      return {
+        meta: await this.client.space.writePage(pageName, onDisk(text)),
+        text,
+      };
+    }
+    // A save still in flight moves the base this one must be merged against,
+    // and may fold others' edits into the buffer: the text is read after it,
+    // or the merge would take those edits for deletions.
+    if (this.pendingWrite) {
+      await this.pendingWrite;
+      if (this.client.currentPath() === path) {
+        text = this.client.editorView.state.sliceDoc(0);
+      }
+    }
+    for (let attempt = 0; attempt < maxReconcileAttempts; attempt++) {
+      const result = await this.client.space.reconcilePage(
+        pageName,
+        onDisk(this.lastKnownDiskText),
+        onDisk(text),
+      );
+      if (result === null) {
+        return {
+          meta: await this.client.space.writePage(pageName, onDisk(text)),
+          text,
+        };
+      }
+      if (result.status !== "retry") {
+        const mergedText = normalizeLineEndings(result.text);
+        return {
+          meta: result.meta,
+          text,
+          mergedText: mergedText === text ? undefined : mergedText,
+        };
+      }
+    }
+    throw new Error(`${pageName} kept changing while saving`);
   }
 
   /**

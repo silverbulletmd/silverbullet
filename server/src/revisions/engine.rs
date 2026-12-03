@@ -33,8 +33,42 @@ pub enum Attribution {
     System,
 }
 
+/// Everyone who changed a path since its last commit, in the order they
+/// first did. The commit can only hold the file's newest state, so instead of
+/// one commit per author it credits all of them: the first person to edit it
+/// as the author, everyone else as a co-author.
+struct PendingChange {
+    contributors: Vec<Attribution>,
+}
+
+impl PendingChange {
+    fn new(attribution: Attribution) -> Self {
+        PendingChange {
+            contributors: vec![attribution],
+        }
+    }
+
+    /// The commit's author followed by its co-authors: the accounts that
+    /// edited it, first one first. Without any, whoever changed it last --
+    /// an external change or a rescan never earns a co-author credit, since a
+    /// rescan marks every file whether or not it changed.
+    fn credit(mut self) -> Vec<Attribution> {
+        let accounts: Vec<Attribution> = self
+            .contributors
+            .iter()
+            .filter(|a| matches!(a, Attribution::Account { .. }))
+            .cloned()
+            .collect();
+        if accounts.is_empty() {
+            self.contributors.pop().into_iter().collect()
+        } else {
+            accounts
+        }
+    }
+}
+
 struct EngineState {
-    dirty: HashMap<String, Attribution>,
+    dirty: HashMap<String, PendingChange>,
     first_mark: Option<Instant>,
     last_mark: Option<Instant>,
     /// When the reconciling sweep last ran, successfully or not.
@@ -229,8 +263,8 @@ impl EngineInner {
         telemetry.pending = None;
     }
 
-    /// `overwrite: false` keeps an already-pending per-user attribution, so a
-    /// blanket rescan can't relabel a user's own edit as external.
+    /// `overwrite: false` only marks a path nobody has changed yet, so a
+    /// blanket rescan can't credit a user's own edit to an external change.
     fn record(&self, space_path: &str, attribution: Attribution, overwrite: bool) {
         if !self.store.auto_commit_allowed() {
             return;
@@ -247,13 +281,17 @@ impl EngineInner {
         let was_idle = guard.first_mark.is_none();
         guard.first_mark.get_or_insert(now);
         guard.last_mark = Some(now);
-        if overwrite {
-            guard.dirty.insert(space_path.to_string(), attribution);
-        } else {
-            guard
-                .dirty
-                .entry(space_path.to_string())
-                .or_insert(attribution);
+        match guard.dirty.get_mut(space_path) {
+            None => {
+                guard
+                    .dirty
+                    .insert(space_path.to_string(), PendingChange::new(attribution));
+            }
+            Some(pending) => {
+                if overwrite && !pending.contributors.contains(&attribution) {
+                    pending.contributors.push(attribution);
+                }
+            }
         }
         drop(guard);
         if was_idle {
@@ -289,23 +327,28 @@ impl EngineInner {
         if batch.is_empty() {
             return committed;
         }
-        let mut by_attribution: HashMap<Attribution, Vec<String>> = HashMap::new();
-        for (path, attribution) in batch {
-            by_attribution.entry(attribution).or_default().push(path);
+        let mut by_credit: HashMap<Vec<Attribution>, Vec<String>> = HashMap::new();
+        for (path, pending) in batch {
+            by_credit.entry(pending.credit()).or_default().push(path);
         }
-        for (attribution, mut paths) in by_attribution {
+        for (credit, mut paths) in by_credit {
             paths.sort();
-            let (name, email) = self.identity_for(&attribution);
+            let (name, email) = self.identity_for(&credit[0]);
+            let co_authors: Vec<(String, String)> =
+                credit[1..].iter().map(|a| self.identity_for(a)).collect();
             // Changes SilverBullet did not make honor `.gitignore`: otherwise
             // a resync, or an `npm install` in the folder, commits whatever
             // the user told git to leave alone. Edits made in SilverBullet
             // are always kept.
-            let staged = if attribution == Attribution::External {
+            let staged = if credit == [Attribution::External] {
                 self.store.without_ignored(paths.clone())
             } else {
                 Ok(paths.clone())
             };
-            match staged.and_then(|staged| self.store.commit_batch_auto(&name, &email, &staged)) {
+            match staged.and_then(|staged| {
+                self.store
+                    .commit_batch_auto(&name, &email, &co_authors, &staged)
+            }) {
                 Ok(id) => {
                     committed |= id.is_some();
                     self.warned.store(false, Ordering::Relaxed);
@@ -320,7 +363,14 @@ impl EngineInner {
                     guard.first_mark.get_or_insert(now);
                     guard.last_mark = Some(now);
                     for p in paths {
-                        guard.dirty.entry(p).or_insert_with(|| attribution.clone());
+                        let pending = guard.dirty.entry(p).or_insert_with(|| PendingChange {
+                            contributors: Vec::new(),
+                        });
+                        // Ahead of anyone who changed it since: they came later
+                        let mut contributors = credit.clone();
+                        contributors.retain(|a| !pending.contributors.contains(a));
+                        contributors.append(&mut pending.contributors);
+                        pending.contributors = contributors;
                     }
                     // The batch was taken, so this is an idle -> dirty
                     // transition: the waiting thread needs a new deadline to
@@ -1050,6 +1100,22 @@ impl RevisionEngine {
         self.inner.notify_file_saved();
     }
 
+    /// Credits a save to `path` made through the Server, at the moment it
+    /// was written. The watcher reports writes late and coalesces close
+    /// ones, so it would miss everyone but the last of two people saving the
+    /// same page in quick succession.
+    pub fn record_save(&self, path: &str, actor: &crate::auth::Actor) {
+        let origin = EventOrigin {
+            kind: EventOriginKind::User,
+            display_name: actor.full_name.clone().or_else(|| actor.username.clone()),
+            email: actor.email.clone(),
+            client_id: None,
+            source: None,
+        };
+        self.inner
+            .record(path, attribution_for(Some(&origin)), true);
+    }
+
     pub fn request_sync(&self) {
         if self.inner.sync.is_some()
             && !self.inner.sync_paused.load(Ordering::Acquire)
@@ -1420,6 +1486,111 @@ mod tests {
             .collect();
         authors.sort();
         assert_eq!(authors, vec!["External", "SilverBullet", "alice"]);
+    }
+
+    fn saved_by(dir: &tempfile::TempDir, name: &str, text: &str, author: &str) -> FsEvent {
+        std::fs::write(dir.path().join(name), text).unwrap();
+        FsEvent {
+            name: name.to_string(),
+            action: FsAction::Change,
+            last_modified: 1,
+            revision: None,
+            origin: Some(user_origin(Some(author), None)),
+        }
+    }
+
+    #[test]
+    fn two_authors_saving_one_page_in_a_window_share_one_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), "one\n").unwrap();
+        let handle = RevisionEngine::start(managed(&dir), None, Timing::default(), None);
+        handle.commit_now();
+
+        handle
+            .inner
+            .on_event(saved_by(&dir, "a.md", "one\nalice\n", "alice"));
+        handle
+            .inner
+            .on_event(saved_by(&dir, "a.md", "one\nalice\nbob\n", "bob"));
+        handle
+            .inner
+            .on_event(saved_by(&dir, "a.md", "one\nalice 2\nbob\n", "alice"));
+        handle.commit_now();
+
+        assert_eq!(
+            git_out(dir.path(), &["log", "--format=%an", "--", "a.md"]),
+            "alice\nSilverBullet"
+        );
+        assert_eq!(
+            git_out(
+                dir.path(),
+                &[
+                    "log",
+                    "-1",
+                    "--format=%(trailers:key=Co-authored-by,valueonly)"
+                ]
+            ),
+            "bob <bob@silverbullet.local>"
+        );
+    }
+
+    #[test]
+    fn a_save_whose_watcher_event_was_coalesced_away_is_still_credited() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), "one\n").unwrap();
+        let handle = RevisionEngine::start(managed(&dir), None, Timing::default(), None);
+        handle.commit_now();
+        let actor = |name: &str| crate::auth::Actor {
+            username: Some(name.to_lowercase()),
+            full_name: Some(name.to_string()),
+            ..Default::default()
+        };
+
+        std::fs::write(dir.path().join("a.md"), "one\nalice\n").unwrap();
+        handle.record_save("a.md", &actor("Alice"));
+        // Bob saves right after; the watcher reports only the final state
+        let bob = saved_by(&dir, "a.md", "one\nalice\nbob\n", "Bob");
+        handle.record_save("a.md", &actor("Bob"));
+        handle.inner.on_event(bob);
+        handle.commit_now();
+
+        assert_eq!(
+            git_out(
+                dir.path(),
+                &[
+                    "log",
+                    "-1",
+                    "--format=%an|%(trailers:key=Co-authored-by,valueonly)"
+                ]
+            ),
+            "Alice|Bob <bob@silverbullet.local>"
+        );
+    }
+
+    #[test]
+    fn a_rescan_never_earns_an_external_co_author_credit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), "one\n").unwrap();
+        let handle = RevisionEngine::start(managed(&dir), None, Timing::default(), None);
+        handle.commit_now();
+
+        handle.inner.rescan_as_external();
+        handle
+            .inner
+            .on_event(saved_by(&dir, "a.md", "one\nalice\n", "alice"));
+        handle.commit_now();
+
+        assert_eq!(
+            git_out(
+                dir.path(),
+                &[
+                    "log",
+                    "-1",
+                    "--format=%an|%(trailers:key=Co-authored-by,valueonly)"
+                ]
+            ),
+            "alice|"
+        );
     }
 
     #[test]
