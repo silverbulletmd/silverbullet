@@ -150,5 +150,7 @@ export type ViewMeta = {
   openOnStart?: boolean;
   defaultOpen?: boolean;
   frame?: "full" | "minimal";
+  /** Order within a page dock: higher draws first (default 0). */
+  priority?: number;
   builtin?: boolean;
 };
