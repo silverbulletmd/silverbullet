@@ -48,7 +48,7 @@ describe("dayLabel", () => {
 
 describe("peopleLabel", () => {
   it("shows the current account as you", () => {
-    expect(peopleLabel(["Bob", "Zef"], "Zef")).toBe("Bob, you");
+    expect(peopleLabel(["Bob", "Sam"], "Sam")).toBe("Bob, you");
   });
   it("names External", () => {
     expect(peopleLabel(["External"])).toBe("outside SilverBullet");
@@ -176,13 +176,13 @@ describe("toRows", () => {
   });
   it("credits the signed-in account as you, findable both ways", () => {
     const [, row] = toRows(
-      [entry({ people: ["Bob", "Zef"] })],
+      [entry({ people: ["Bob", "Sam"] })],
       false,
       now,
-      "Zef",
+      "Sam",
     );
     expect(row.peopleText).toBe("Bob, you");
-    expect(row.people).toEqual(["Bob", "Zef", "Bob, you"]);
+    expect(row.people).toEqual(["Bob", "Sam", "Bob, you"]);
   });
   it("handles an empty page", () => {
     expect(toRows([], false, now)).toEqual([]);

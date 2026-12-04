@@ -2,7 +2,7 @@ import type {
   FeedEntry,
   RecentChanges,
 } from "@silverbulletmd/silverbullet/type/revisions";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const editor = {
   navigate: vi.fn<(ref: unknown) => Promise<void>>(async () => {}),
@@ -22,7 +22,7 @@ const space = {
     >(),
 };
 const system = {
-  getProfile: vi.fn(async () => ({ username: "zef", fullName: "Zef Hemel" })),
+  getProfile: vi.fn(async () => ({ username: "sam", fullName: "Sam Rivera" })),
 };
 
 vi.mock("@silverbulletmd/silverbullet/syscalls", () => ({
@@ -42,6 +42,12 @@ const { recentChangesView } = await import("./recent_changes.ts");
 const { NoticeError, EXPAND_ROW } = await import("./types.ts");
 const { indexViewRows, rankViewRows } = await import("../row_filter.ts");
 
+// A fixed noon, so "now" and "Today" don't depend on when or how fast the
+// suite runs. Only Date is faked: the mocks' promises still resolve.
+vi.useFakeTimers({ toFake: ["Date"], now: new Date(2026, 5, 15, 12) });
+afterAll(() => {
+  vi.useRealTimers();
+});
 const now = Math.floor(Date.now() / 1000);
 
 function entry(over: Partial<FeedEntry>): FeedEntry {
@@ -53,7 +59,7 @@ function entry(over: Partial<FeedEntry>): FeedEntry {
     timestamp: now,
     firstTimestamp: now - 600,
     saves: 3,
-    people: ["Zef Hemel"],
+    people: ["Sam Rivera"],
     added: 4,
     removed: 1,
     isNew: false,
@@ -169,7 +175,7 @@ describe("recentChangesView", () => {
     const hits = (phrase: string) =>
       rankViewRows(indexed, phrase, fields).map((r) => r.row.obj.name);
     expect(hits("you")).toContain("Today/bbb:edit:Roadmap.md");
-    expect(hits("Zef")).toContain("Today/bbb:edit:Roadmap.md");
+    expect(hits("Sam")).toContain("Today/bbb:edit:Roadmap.md");
     expect(hits("Roadmap")).toContain("Today/bbb:edit:Roadmap.md");
     expect(hits("Quarterly")).toEqual([]);
   });
