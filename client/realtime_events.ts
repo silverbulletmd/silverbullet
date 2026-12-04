@@ -11,6 +11,10 @@
  * the server sends only on a `SyncState` transition.
  */
 
+import {
+  isMarkdownPath,
+  type Path,
+} from "@silverbulletmd/silverbullet/lib/ref";
 import type { SyncState } from "@silverbulletmd/silverbullet/type/revisions";
 
 export type RealtimeFsEventRevision = {
@@ -29,7 +33,7 @@ export type RealtimeFsEventOrigin = {
 
 export type RealtimeFsEvent = {
   name: string;
-  action: "change" | "delete" | "resync";
+  action: "change" | "delete" | "resync" | "rename";
   lastModified: number;
   /**
    * The revision the server now holds. Passed on to the sync engine, which
@@ -38,6 +42,10 @@ export type RealtimeFsEvent = {
    */
   revision?: RealtimeFsEventRevision;
   origin?: RealtimeFsEventOrigin;
+  /** Rename only: the new path (`name` is the old one). */
+  to?: string;
+  /** Rename only: sha256 of the text the rename copied. */
+  sourceHash?: string;
 };
 
 export type RealtimeHooks = {
@@ -53,16 +61,30 @@ export type RealtimeHooks = {
     origin: RealtimeFsEventOrigin,
     lastModified: number,
   ) => void;
+  /**
+   * Another client renamed `from` to `to`. Delivered at once rather than
+   * batched: an editor with `from` open is holding its saves until it hears.
+   */
+  fileRenamed: (
+    from: string,
+    to: string,
+    sourceHash: string | undefined,
+    origin: RealtimeFsEventOrigin | undefined,
+  ) => void;
+  /** Records who deleted `name`, ahead of the listing that notices it. */
+  noteDeletion: (name: string, origin: RealtimeFsEventOrigin) => void;
   /** getFileMeta through EventedSpacePrimitives (fires file:changed) */
   probeFile: (name: string) => Promise<unknown>;
   /** sync.performFileSync syscall */
   syncFile: (
     name: string,
-    lastModified: number,
+    lastModified?: number,
     revisionHash?: string,
   ) => Promise<unknown>;
   /** sync.performSpaceSync syscall */
   syncSpace: () => Promise<unknown>;
+  /** Retries the editor's save if it failed while the connection was down */
+  retryFailedSave: () => Promise<unknown>;
   /** fetchFileListWhenIdle (dispatches deletion/list events) */
   refreshFileList: () => Promise<unknown>;
   serviceWorkerActive: () => boolean;
@@ -145,6 +167,45 @@ export class RealtimeEvents {
     this.reportDown();
   }
 
+  /**
+   * Tells the server about pages this client renamed, so editors elsewhere
+   * with the old page open move along instead of taking the deletion for the
+   * end of it. Only once both halves have reached the server, which refuses
+   * to relay anything else. Best effort: without it they see a deletion.
+   */
+  async announceRenames(
+    renames: { from: string; to: string; sourceHash?: string }[],
+    clientId?: string,
+  ): Promise<void> {
+    if (!this.url) return;
+    for (const { from, to, sourceHash } of renames) {
+      if (!isMarkdownPath(from as Path) || !isMarkdownPath(to as Path)) {
+        continue;
+      }
+      try {
+        if (this.hooks.serviceWorkerActive()) {
+          for (const path of [to, from]) {
+            await this.hooks.syncFile(path);
+          }
+        }
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+        };
+        if (clientId) headers["X-Client-Id"] = clientId;
+        const resp = await fetch(`${this.url}/rename`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ from, to, sourceHash }),
+        });
+        if (!resp.ok && resp.status !== 404) {
+          console.warn("Rename announcement refused", from, to, resp.status);
+        }
+      } catch (e) {
+        console.warn("Could not announce rename", from, to, e);
+      }
+    }
+  }
+
   /** Reports health, at most once per throttle window. */
   private onReceipt = () => {
     const now = Date.now();
@@ -170,14 +231,35 @@ export class RealtimeEvents {
   };
 
   private onOnline = () => {
-    // Only act when a reconnect is pending: a healthy connection needs no
-    // help, and this must never spawn a second EventSource next to one.
-    if (this.stopped || !this.url || !this.retryTimer) return;
+    if (this.stopped || !this.url) return;
+    if (!this.retryTimer) {
+      // The stream survived the outage (or never noticed it), so no reopen
+      // will catch up for us. Must never spawn a second EventSource here.
+      this.catchUp();
+      return;
+    }
     clearTimeout(this.retryTimer);
     this.retryTimer = undefined;
     this.retryDelay = 1000;
     this.connect(this.url);
   };
+
+  /**
+   * After a gap, saves what the editor couldn't, pushes what the service
+   * worker queued while offline and pulls what changed meanwhile. Left to the worker's own schedule, offline
+   * edits wait up to a minute to reach anyone else.
+   */
+  private catchUp() {
+    void (async () => {
+      // First, so a save that failed offline is in the replica the sync
+      // pushes (or, without a service worker, on the server) right away
+      await this.hooks.retryFailedSave();
+      if (this.hooks.serviceWorkerActive()) {
+        await this.hooks.syncSpace();
+      }
+      await this.hooks.refreshFileList();
+    })().catch(console.error);
+  }
 
   private scheduleReconnect(delay: number) {
     if (this.retryTimer) clearTimeout(this.retryTimer);
@@ -195,7 +277,7 @@ export class RealtimeEvents {
       this.retryDelay = 1000;
       if (this.everConnected) {
         // Reconnected after a gap: catch up on anything we missed
-        void this.hooks.refreshFileList().catch(console.error);
+        this.catchUp();
       }
       this.everConnected = true;
       this.onReceipt();
@@ -241,6 +323,12 @@ export class RealtimeEvents {
 
   /** Exposed for tests; queues an event into the coalescing window. */
   handleEvent(ev: RealtimeFsEvent) {
+    if (ev.action === "rename") {
+      if (ev.to) {
+        this.hooks.fileRenamed(ev.name, ev.to, ev.sourceHash, ev.origin);
+      }
+      return;
+    }
     this.pending.set(ev.name, ev);
     // this.flushTimer stays truthy for the whole lifetime of a flush (see
     // runFlush), not just while the timer is pending, so events arriving
@@ -299,7 +387,23 @@ export class RealtimeEvents {
           console.warn("[realtime] Error processing event", ev.name, e);
         }
       }
+      for (const ev of deletes) {
+        if (ev.origin) {
+          this.hooks.noteDeletion(ev.name, ev.origin);
+        }
+      }
       if (deletes.length > 0) {
+        if (this.hooks.serviceWorkerActive()) {
+          // Without this the local replica keeps the file, and the listing
+          // below with it, until the worker's next full sync.
+          for (const ev of deletes) {
+            await this.hooks
+              .syncFile(ev.name, ev.lastModified, undefined)
+              .catch((e) =>
+                console.warn("[realtime] Error syncing deletion", ev.name, e),
+              );
+          }
+        }
         await this.hooks.refreshFileList();
       }
     } catch (e) {

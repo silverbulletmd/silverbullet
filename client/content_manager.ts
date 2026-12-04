@@ -1,7 +1,8 @@
 import { isolateHistory } from "@codemirror/commands";
-import { type ChangeSet, StateEffect, type Text } from "@codemirror/state";
+import { type ChangeSet, StateEffect, Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { notFoundError } from "@silverbulletmd/silverbullet/constants";
+import { hashSHA256 } from "@silverbulletmd/silverbullet/lib/crypto";
 import { throttle } from "@silverbulletmd/silverbullet/lib/async";
 import {
   encodePageURI,
@@ -48,6 +49,7 @@ import {
 } from "./document_editor_resolver.ts";
 import { computeExternalChanges } from "./external_merge.ts";
 import { parsePageMetaLastModified } from "./lib/page_meta.ts";
+import { RemoteMoves, type RemoteRename } from "./remote_moves.ts";
 import { recordMark } from "./lib/perf.ts";
 import { parseMarkdown } from "./markdown_parser/parser.ts";
 import { browserMediaCapabilities, type MediaCapabilities } from "./media.ts";
@@ -74,9 +76,22 @@ function selectionHunk(state: {
 }
 
 const autoSaveInterval = 1000;
+// The longest a change waits to be saved while typing keeps postponing the
+// save: past this, others see nothing of a steady stream of typing until it
+// stops, and the window for both sides to edit the same text keeps growing.
+const maxAutoSaveDelay = 3000;
 // Merging saves the server answered with "retry" (the page kept changing
 // under its own merge attempts) before the save is reported as failed
 const maxReconcileAttempts = 3;
+
+/** Recent on-disk versions kept to find a rename's merge base among. */
+const maxRecentDiskTexts = 20;
+
+/**
+ * How long an editor whose open page was deleted elsewhere waits for the
+ * rename announcement that may follow the deletion.
+ */
+const renameGraceMs = 3000;
 
 /**
  * Manages content lifecycle: loading, saving, reloading, and editor mode switching
@@ -88,9 +103,34 @@ export class ContentManager {
   hostEditorMode: EditorMode | null = { kind: "page", pageName: "" };
   private inactiveDocumentReadOnly = false;
   saveTimeout?: ReturnType<typeof setTimeout>;
+  // When the oldest change still waiting for the scheduled save was made
+  private saveDeferredSince?: number;
+  /** The last save failed and waits on its retry timer. */
+  private saveFailed = false;
   private scrollRestoreCleanup?: () => void;
   // Last content known to be on disk (base for 3-way external merges)
-  private lastKnownDiskText = "";
+  private diskText = "";
+  private get lastKnownDiskText(): string {
+    return this.diskText;
+  }
+  private set lastKnownDiskText(text: string) {
+    this.diskText = text;
+    if (this.recentDiskTexts.at(-1) !== text) {
+      this.recentDiskTexts.push(text);
+      if (this.recentDiskTexts.length > maxRecentDiskTexts) {
+        this.recentDiskTexts.shift();
+      }
+    }
+  }
+  // The open page's recent on-disk versions, newest last: when someone else
+  // renames it, the one their copy was made from is the merge base.
+  private recentDiskTexts: string[] = [];
+  // A page removed elsewhere while open: its buffer is no longer saved, so
+  // the next edit can't silently bring it back.
+  private heldPath?: string;
+  /** Renames and deletions other clients announced, for the open page. */
+  private readonly remoteMoves = new RemoteMoves();
+  private goneNoticeId?: number;
   // lastModified backing lastKnownDiskText, used to reject an apply whose
   // fetched content is older than what's already applied (out-of-order
   // resolution of overlapping reloads for the same page)
@@ -201,158 +241,181 @@ export class ContentManager {
       if (this.saveTimeout) {
         clearTimeout(this.saveTimeout);
       }
-      this.saveTimeout = setTimeout(
-        async () => {
-          if (
-            (!this.client.ui.viewState.unsavedChanges &&
-              !(
-                this.documentEditor instanceof TextDocumentEditor &&
-                this.documentEditor.hasUnsavedChanges
-              )) ||
-            this.client.isReadOnlyMode()
-          ) {
-            return resolve();
-          }
+      const now = Date.now();
+      this.saveDeferredSince ??= now;
+      const delay = immediate
+        ? 0
+        : Math.max(
+            0,
+            Math.min(
+              autoSaveInterval,
+              this.saveDeferredSince + maxAutoSaveDelay - now,
+            ),
+          );
+      this.saveTimeout = setTimeout(async () => {
+        this.saveDeferredSince = undefined;
+        if (
+          (!this.client.ui.viewState.unsavedChanges &&
+            !(
+              this.documentEditor instanceof TextDocumentEditor &&
+              this.documentEditor.hasUnsavedChanges
+            )) ||
+          this.client.isReadOnlyMode()
+        ) {
+          return resolve();
+        }
 
-          if (this.isDocumentEditor()) {
-            console.log(
-              "Requesting save for document",
-              this.client.currentPath(),
-            );
-            void this.client.dispatchAppEvent(
-              "editor:documentSaving",
-              this.client.currentPath(),
-            );
+        if (this.isDocumentEditor()) {
+          console.log(
+            "Requesting save for document",
+            this.client.currentPath(),
+          );
+          void this.client.dispatchAppEvent(
+            "editor:documentSaving",
+            this.client.currentPath(),
+          );
 
-            try {
-              const editor = this.documentEditor;
-              for (;;) {
-                await editor.requestSave();
-                if (
-                  this.documentEditor !== editor ||
-                  !(editor instanceof TextDocumentEditor) ||
-                  !editor.hasUnsavedChanges ||
-                  this.client.editorView.state.readOnly ||
-                  this.client.isReadOnlyMode()
-                ) {
-                  return resolve();
-                }
-              }
-            } catch (error) {
-              return reject(error);
-            }
-          } else {
-            if (this.client.editorView.composing) {
-              this.saveTimeout = setTimeout(
-                this.save.bind(this),
-                autoSaveInterval,
-              );
-              return resolve();
-            }
-
-            // Captured before the await below: clearTimeout can't cancel a
-            // callback that already suspended, so without pinning these a
-            // save resuming after a navigation would write this buffer under
-            // the *next* page's name.
-            const path = this.client.currentPath();
-            const pageName = getNameFromPath(path);
-
-            const divergentBase = this.settlePendingExternal();
-            if (divergentBase !== undefined) {
-              await this.client
-                .declareDivergentBase(path, divergentBase)
-                .catch((e) =>
-                  console.error("Could not declare divergent base", e),
-                );
-              if (this.client.currentPath() !== path) {
-                console.log("Page changed while saving, dropping write", path);
+          try {
+            const editor = this.documentEditor;
+            for (;;) {
+              await editor.requestSave();
+              if (
+                this.documentEditor !== editor ||
+                !(editor instanceof TextDocumentEditor) ||
+                !editor.hasUnsavedChanges ||
+                this.client.editorView.state.readOnly ||
+                this.client.isReadOnlyMode()
+              ) {
                 return resolve();
               }
             }
-
-            console.log("Saving page", path);
-            void this.client.dispatchAppEvent("editor:pageSaving", pageName);
-            const write = this.writePageText(path, pageName);
-            const writePromise = write.then(({ meta }) => meta);
-            // Separate from the promise save() returns: waiters need the base
-            // updated, not the events and meta fetch that follow it.
-            const baseUpdated = write.then(
-              ({ meta, text, mergedText }) => {
-                const modified = parsePageMetaLastModified(meta.lastModified);
-                this.adoptOwnWriteAsBase(text, modified);
-                if (
-                  mergedText !== undefined &&
-                  this.client.currentPath() === path
-                ) {
-                  // Edits saved by others since our base came back merged
-                  // into what we wrote: fold them into the buffer exactly
-                  // like any other external change to the text we wrote.
-                  this.applyExternalPatches(
-                    mergedText,
-                    modified,
-                    this.client.recentOriginLabel(path),
-                  );
-                }
-              },
-              () => {}, // errors are reported by the .catch() below
+          } catch (error) {
+            return reject(error);
+          }
+        } else {
+          if (this.client.editorView.composing) {
+            this.saveTimeout = setTimeout(
+              this.save.bind(this),
+              autoSaveInterval,
             );
-            this.pendingWrite = baseUpdated;
-            void baseUpdated.then(() => {
-              if (this.pendingWrite === baseUpdated) {
-                this.pendingWrite = undefined;
-              }
-            });
-            writePromise
-              .then(async (meta) => {
-                this.client.ui.viewDispatch({ type: "page-saved" });
-                await this.client.dispatchAppEvent(
-                  "editor:pageSaved",
-                  this.client.currentName(),
-                  meta,
+            return resolve();
+          }
+
+          // Captured before the await below: clearTimeout can't cancel a
+          // callback that already suspended, so without pinning these a
+          // save resuming after a navigation would write this buffer under
+          // the *next* page's name.
+          const path = this.client.currentPath();
+          if (path === this.heldPath) {
+            // Removed elsewhere: writing would quietly bring it back.
+            return resolve();
+          }
+          const pageName = getNameFromPath(path);
+
+          const divergentBase = this.settlePendingExternal();
+          if (divergentBase !== undefined) {
+            await this.client
+              .declareDivergentBase(path, divergentBase)
+              .catch((e) =>
+                console.error("Could not declare divergent base", e),
+              );
+            if (this.client.currentPath() !== path) {
+              console.log("Page changed while saving, dropping write", path);
+              return resolve();
+            }
+          }
+
+          console.log("Saving page", path);
+          void this.client.dispatchAppEvent("editor:pageSaving", pageName);
+          const write = this.writePageText(path, pageName);
+          const writePromise = write.then(({ meta }) => meta);
+          // Separate from the promise save() returns: waiters need the base
+          // updated, not the events and meta fetch that follow it.
+          const baseUpdated = write.then(
+            ({ meta, text, mergedText }) => {
+              const modified = parsePageMetaLastModified(meta.lastModified);
+              this.adoptOwnWriteAsBase(text, modified);
+              if (
+                mergedText !== undefined &&
+                this.client.currentPath() === path
+              ) {
+                // Edits saved by others since our base came back merged
+                // into what we wrote: fold them into the buffer exactly
+                // like any other external change to the text we wrote.
+                this.applyExternalPatches(
+                  mergedText,
+                  modified,
+                  this.client.recentOriginLabel(path),
                 );
+              }
+            },
+            () => {}, // errors are reported by the .catch() below
+          );
+          this.pendingWrite = baseUpdated;
+          void baseUpdated.then(() => {
+            if (this.pendingWrite === baseUpdated) {
+              this.pendingWrite = undefined;
+            }
+          });
+          writePromise
+            .then(async (meta) => {
+              this.saveFailed = false;
+              this.client.ui.viewDispatch({ type: "page-saved" });
+              await this.client.dispatchAppEvent(
+                "editor:pageSaved",
+                this.client.currentName(),
+                meta,
+              );
 
-                resolve();
+              resolve();
 
-                const enrichedMeta =
-                  await this.client.objectIndex.getObjectByRef(
-                    this.client.currentName(),
-                    "page",
-                    this.client.currentName(),
-                  );
-                if (enrichedMeta) {
-                  this.client.ui.viewDispatch({
-                    type: "update-current-page-meta",
-                    meta: enrichedMeta,
-                  });
+              const enrichedMeta = await this.client.objectIndex.getObjectByRef(
+                this.client.currentName(),
+                "page",
+                this.client.currentName(),
+              );
+              if (enrichedMeta) {
+                this.client.ui.viewDispatch({
+                  type: "update-current-page-meta",
+                  meta: enrichedMeta,
+                });
 
-                  if (!this.client.editorView.composing) {
-                    // Trigger editor re-render to update Lua widgets
-                    // with the new metadata
-                    this.client.editorView.dispatch({});
-                  }
+                if (!this.client.editorView.composing) {
+                  // Trigger editor re-render to update Lua widgets
+                  // with the new metadata
+                  this.client.editorView.dispatch({});
                 }
-              })
-              .catch((e) => {
-                if (e instanceof PermissionDeniedError) {
-                  this.client.ui.flashNotification(
-                    "You have read-only access to this space",
-                    "error",
-                  );
-                  reject(e);
-                  return;
-                }
+              }
+            })
+            .catch((e) => {
+              if (e instanceof PermissionDeniedError) {
                 this.client.ui.flashNotification(
-                  "Could not save page, retrying again in 10 seconds",
+                  "You have read-only access to this space",
                   "error",
                 );
-                this.saveTimeout = setTimeout(this.save.bind(this), 10000);
                 reject(e);
-              });
-          }
-        },
-        immediate ? 0 : autoSaveInterval,
-      );
+                return;
+              }
+              this.client.ui.flashNotification(
+                "Could not save page, retrying again in 10 seconds",
+                "error",
+              );
+              this.saveFailed = true;
+              this.saveTimeout = setTimeout(this.save.bind(this), 10000);
+              reject(e);
+            });
+        }
+      }, delay);
     });
+  }
+
+  /**
+   * Retries a failed save now rather than when its retry timer fires: the
+   * connection is back, so edits made offline need not wait for it.
+   */
+  retryFailedSave(): Promise<void> {
+    if (!this.saveFailed) return Promise.resolve();
+    return this.save(true).catch(() => {});
   }
 
   /**
@@ -443,6 +506,198 @@ export class ContentManager {
     }
     this.lastKnownDiskText = text;
     this.lastKnownDiskModified = modified;
+  }
+
+  /**
+   * The open page was deleted by another client. Stops saving it at once,
+   * then gives the rename announcement that may follow a moment to arrive:
+   * a rename is followed, a deletion leaves the text in place with an offer
+   * to restore the page.
+   */
+  async onOpenPageRemoved(path: Path): Promise<void> {
+    if (
+      this.isDocumentEditor() ||
+      !isMarkdownPath(path) ||
+      this.client.currentPath() !== path ||
+      this.heldPath === path
+    ) {
+      return;
+    }
+    this.holdPage(path);
+    const rename = await this.remoteMoves.waitForRename(path, renameGraceMs);
+    if (this.client.currentPath() !== path || this.heldPath !== path) {
+      return;
+    }
+    if (rename) {
+      await this.followRename(path, rename);
+    } else {
+      this.offerRestore(path);
+    }
+  }
+
+  /**
+   * Another client announced it renamed `from`. Hands it to the removal
+   * already waiting for it, follows it at once when `from` is the open page,
+   * and otherwise keeps it for the removal that may still come.
+   */
+  remoteRenamed(from: Path, rename: RemoteRename): void {
+    if (this.remoteMoves.noteRename(from, rename)) return;
+    if (from !== this.client.currentPath()) return;
+    this.remoteMoves.take(from);
+    this.followRename(from, rename).catch(console.error);
+  }
+
+  /** Another client deleted `path`: remembers who, for the notice. */
+  remoteDeleted(path: string, label: string): void {
+    this.remoteMoves.noteDeletion(path, label);
+  }
+
+  /**
+   * Another client renamed the open page: moves there, carrying over what
+   * this buffer has that the copy they made lacks.
+   */
+  private async followRename(from: Path, rename: RemoteRename): Promise<void> {
+    if (this.isDocumentEditor() || this.client.currentPath() !== from) {
+      return;
+    }
+    this.holdPage(from);
+    const toName = getNameFromPath(rename.to as Path);
+    if (this.client.canDeferExternalUpdate()) {
+      // Pull the new page into the local replica first: writing it there
+      // before the worker knows it would make the two sides look like
+      // independently created files.
+      await this.client.clientSystem
+        .localSyscall("sync.performFileSync", [rename.to])
+        .catch((e) => console.warn("Could not sync renamed page", e));
+    }
+    let renamedText: string;
+    try {
+      renamedText = (await this.client.space.readPage(toName)).text;
+    } catch (e: any) {
+      console.warn("Could not read renamed page", rename.to, e.message);
+      if (this.client.currentPath() === from) this.offerRestore(from);
+      return;
+    }
+    if (this.client.currentPath() !== from) return;
+    const view = this.client.editorView;
+    const buffer = view.state.sliceDoc(0);
+    const { anchor, head } = view.state.selection.main;
+    const hadFocus = view.hasFocus;
+    const merged = await this.carryOver(buffer, renamedText, rename);
+
+    await this.client.navigate({ path: rename.to as Path }, true);
+    if (this.client.currentPath() !== rename.to) return;
+    if (merged.text !== renamedText) {
+      // An ordinary edit, so it is saved (and merged by the sync engine or
+      // the server) like any other.
+      this.setEditorText(merged.text);
+    }
+    // Wherever they were typing, they carry on: not at the top of the page.
+    const length = this.client.editorView.state.doc.length;
+    this.client.editorView.dispatch({
+      selection: {
+        anchor: Math.min(merged.mapPos(anchor), length),
+        head: Math.min(merged.mapPos(head), length),
+      },
+      scrollIntoView: true,
+    });
+    if (hadFocus) this.client.editorView.focus();
+    this.client.ui.flashNotification(
+      `${rename.label} renamed this page to ${toName}`,
+    );
+  }
+
+  /**
+   * `buffer` moved onto `renamedText`. With the version the renamer copied
+   * from known, a three-way merge keeps both their changes to the text
+   * (rewritten links) and ours. Without it nothing safe can be inferred
+   * about what they changed, so ours is kept whole.
+   */
+  private async carryOver(
+    buffer: string,
+    renamedText: string,
+    rename: RemoteRename,
+  ): Promise<{ text: string; mapPos: (pos: number) => number }> {
+    const unchanged = { text: buffer, mapPos: (pos: number) => pos };
+    if (buffer === renamedText) return unchanged;
+    let base: string | undefined;
+    if (rename.sourceHash) {
+      for (const text of [...this.recentDiskTexts].reverse()) {
+        if ((await hashSHA256(text)) === rename.sourceHash) {
+          base = text;
+          break;
+        }
+      }
+    }
+    if (base === undefined) return unchanged;
+    const { changes } = computeExternalChanges(base, renamedText, buffer, {
+      canDefer: false,
+    });
+    return {
+      text: changes.apply(Text.of(buffer.split("\n"))).toString(),
+      mapPos: (pos) => changes.mapPos(pos, 1),
+    };
+  }
+
+  private offerRestore(path: Path) {
+    const label = this.remoteMoves.deleterLabel(path) ?? "Someone else";
+    this.dismissGoneNotice();
+    this.goneNoticeId = this.client.ui.flashNotification(
+      `${label} deleted this page. Your text stays here but is no longer saved.`,
+      "info",
+      {
+        timeout: 0,
+        actions: [
+          {
+            name: "Restore page",
+            run: () => {
+              this.restorePage(path).catch((e) => {
+                console.error("Could not restore page", e);
+                this.client.ui.flashNotification(
+                  `Could not restore page: ${e.message}`,
+                  "error",
+                );
+              });
+            },
+          },
+        ],
+      },
+    );
+  }
+
+  /** Recreates a page deleted elsewhere from what the editor holds. */
+  private async restorePage(path: Path): Promise<void> {
+    if (this.client.currentPath() !== path) return;
+    this.releaseHeldPage();
+    const text = this.client.editorView.state.sliceDoc(0);
+    const meta = await this.client.space.writePage(getNameFromPath(path), text);
+    this.adoptOwnWriteAsBase(
+      text,
+      parsePageMetaLastModified(meta.lastModified),
+    );
+    if (this.client.editorView.state.sliceDoc(0) === text) {
+      this.client.ui.viewDispatch({ type: "page-saved" });
+    } else {
+      void this.save();
+    }
+    this.client.ui.flashNotification("Page restored");
+  }
+
+  private holdPage(path: Path) {
+    this.heldPath = path;
+    clearTimeout(this.saveTimeout);
+  }
+
+  private releaseHeldPage() {
+    this.heldPath = undefined;
+    this.dismissGoneNotice();
+  }
+
+  private dismissGoneNotice() {
+    if (this.goneNoticeId !== undefined) {
+      this.client.ui.dismissNotification(this.goneNoticeId);
+      this.goneNoticeId = undefined;
+    }
   }
 
   async reloadEditor() {
@@ -672,6 +927,10 @@ export class ContentManager {
 
     await this.refreshCurrentPageMeta(pageName, doc.meta);
 
+    if (loadingDifferentPath) {
+      this.recentDiskTexts = [];
+      this.releaseHeldPage();
+    }
     if (loadingDifferentPath || doc.meta.perm === "ro") {
       // Fresh state, nothing to diff against yet: doc.text *is* the new base.
       this.pendingExternal = undefined;

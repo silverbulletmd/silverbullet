@@ -174,6 +174,74 @@ pub(crate) async fn handle_events(
     Sse::new(stream).into_response()
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RenameAnnouncement {
+    from: String,
+    to: String,
+    #[serde(default)]
+    source_hash: Option<String>,
+}
+
+/// A space-relative file path a client may name: no hidden or traversing
+/// components, mirroring what `/.fs` serves.
+fn announceable(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && path
+            .split(['/', '\\'])
+            .all(|part| !part.is_empty() && !part.starts_with('.'))
+}
+
+/// POST /.events/rename -- a client announces a rename it just completed, so
+/// that editors with the old path open can follow it rather than mistake its
+/// delete half for the end of the page. Only a finished rename is relayed:
+/// `to` must exist and `from` must be gone, which keeps an announcement from
+/// describing anything the files themselves don't show.
+pub(crate) async fn handle_rename_announcement(
+    State(state): State<Arc<ServerState>>,
+    axum::Extension(actor): axum::Extension<crate::auth::Actor>,
+    headers: axum::http::HeaderMap,
+    axum::Json(body): axum::Json<RenameAnnouncement>,
+) -> Response {
+    let Some(tx) = state.fs_events.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !announceable(&body.from) || !announceable(&body.to) || body.from == body.to {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let space_state = state.clone();
+    let (from, to) = (body.from.clone(), body.to.clone());
+    let done = crate::router::run_blocking(move || {
+        Ok(space_state.space.get_file_meta(&to).is_ok()
+            && space_state.space.get_file_meta(&from).is_err())
+    })
+    .await;
+    match done {
+        Ok(true) => {}
+        Ok(false) => return StatusCode::CONFLICT.into_response(),
+        Err(e) => return crate::handlers::space_error_response(e),
+    }
+    let origin = crate::watcher::EventOrigin {
+        kind: crate::watcher::EventOriginKind::User,
+        display_name: actor.full_name.or(actor.username),
+        email: None,
+        client_id: crate::handlers::fs::client_id_header(&headers),
+        source: None,
+    };
+    // No subscribers is fine: nobody has the page open.
+    // A hash is all it may carry; anything else would be relayed verbatim.
+    let source_hash = body
+        .source_hash
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    let details = crate::watcher::RenameDetails {
+        to: body.to,
+        source_hash,
+    };
+    let _ = tx.send(crate::watcher::FsEvent::rename(body.from, details, origin));
+    StatusCode::NO_CONTENT.into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -187,6 +255,95 @@ mod tests {
     use crate::router::build_router;
     use crate::test_support::test_state;
     use crate::watcher::{FsAction, FsEvent};
+
+    fn announce(from: &str, to: &str) -> Request<Body> {
+        Request::post("/.events/rename")
+            .header("content-type", "application/json")
+            .body(Body::from(format!(r#"{{"from":"{from}","to":"{to}"}}"#)))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_finished_rename_is_broadcast() {
+        let mut state = test_state();
+        let (tx, mut rx) = broadcast::channel(16);
+        state.fs_events = Some(tx);
+        state.space.write_file("New.md", b"text", None).unwrap();
+        let app = build_router(Arc::new(state));
+
+        let resp = app.oneshot(announce("Old.md", "New.md")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        let ev = rx.try_recv().expect("rename broadcast");
+        assert_eq!(ev.action, FsAction::Rename);
+        assert_eq!(ev.name, "Old.md");
+        assert_eq!(ev.rename.as_ref().map(|r| r.to.as_str()), Some("New.md"));
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains(r#""action":"rename""#), "{json}");
+        assert!(json.contains(r#""to":"New.md""#), "{json}");
+    }
+
+    #[tokio::test]
+    async fn a_rename_relays_a_well_formed_source_hash_only() {
+        let mut state = test_state();
+        let (tx, mut rx) = broadcast::channel(16);
+        state.fs_events = Some(tx);
+        state.space.write_file("New.md", b"text", None).unwrap();
+        let app = build_router(Arc::new(state));
+        let hash = "a".repeat(64);
+        for (sent, relayed) in [(hash.as_str(), Some(hash.as_str())), ("<script>", None)] {
+            let req = Request::post("/.events/rename")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(
+                    r#"{{"from":"Old.md","to":"New.md","sourceHash":"{sent}"}}"#
+                )))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+            let ev = rx.try_recv().unwrap();
+            assert_eq!(ev.rename.unwrap().source_hash.as_deref(), relayed);
+        }
+    }
+
+    // Nothing the files themselves don't show: the old page still being there
+    // (or the new one missing) means this isn't a rename others should follow.
+    #[tokio::test]
+    async fn an_unfinished_rename_is_refused() {
+        let mut state = test_state();
+        let (tx, mut rx) = broadcast::channel(16);
+        state.fs_events = Some(tx);
+        state.space.write_file("Old.md", b"text", None).unwrap();
+        state.space.write_file("New.md", b"text", None).unwrap();
+        let app = build_router(Arc::new(state));
+
+        let resp = app
+            .clone()
+            .oneshot(announce("Old.md", "New.md"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let resp = app
+            .oneshot(announce("Gone.md", "Missing.md"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_rename_naming_hidden_or_traversing_paths_is_rejected() {
+        let mut state = test_state();
+        let (tx, _rx) = broadcast::channel(16);
+        state.fs_events = Some(tx);
+        let app = build_router(Arc::new(state));
+        for (from, to) in [
+            (".secret/a.md", "b.md"),
+            ("a.md", "../b.md"),
+            ("a.md", "a.md"),
+        ] {
+            let resp = app.clone().oneshot(announce(from, to)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{from} -> {to}");
+        }
+    }
 
     #[tokio::test]
     async fn events_endpoint_404s_without_watcher() {
@@ -211,6 +368,7 @@ mod tests {
             tx.send(FsEvent {
                 name: "test.md".to_string(),
                 action: FsAction::Change,
+                rename: None,
                 last_modified: 42,
                 revision: None,
                 origin: None,
@@ -439,6 +597,7 @@ mod tests {
                 tx.send(FsEvent {
                     name: format!("f{i}.md"),
                     action: FsAction::Change,
+                    rename: None,
                     last_modified: i,
                     revision: None,
                     origin: None,

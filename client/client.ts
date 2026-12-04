@@ -40,6 +40,7 @@ import { ClientSystem } from "./client_system.ts";
 import { withCompletionInfo } from "./codemirror/editing/completion_info.ts";
 import { createEditorState } from "./codemirror/editor_state.ts";
 import { originLabel } from "./codemirror/external_presence.ts";
+import { registerSaveOnHide } from "./save_on_hide.ts";
 import { reloadAllWidgets } from "./codemirror/widgets/code_widget.ts";
 import {
   awaitRenderSettled,
@@ -414,6 +415,12 @@ export class Client {
     await this.applySpaceTheme();
     this.spaceStyles.load();
     this.registerUnsavedChangesWarning();
+    registerSaveOnHide(
+      document,
+      globalThis as unknown as Window,
+      () => this.ui.viewState.unsavedChanges,
+      () => this.contentManager.save(true),
+    );
 
     this.editorView = new EditorView({
       state: createEditorState(this, { kind: "page", pageName: "" }, "", true),
@@ -671,6 +678,22 @@ export class Client {
       known.add(fileName);
       this.refreshDecorations();
     });
+    this.eventHook.addLocalListener(
+      "file:deleted",
+      (fileName: string, how?: string) => {
+        // Someone else's deletion of the open page, noticed by a listing
+        if (how !== "local" && fileName === this.currentPath()) {
+          void this.contentManager
+            .onOpenPageRemoved(fileName as Path)
+            .catch(console.error);
+        }
+      },
+    );
+    this.eventHook.addLocalListener(
+      "file:renamed",
+      (renames: { from: string; to: string; sourceHash?: string }[]) =>
+        void this.realtimeEvents?.announceRenames(renames, this.clientId),
+    );
     this.eventHook.addLocalListener("file:deleted", (fileName: string) => {
       const known = this.clientSystem.allKnownFiles;
       if (!known.has(fileName)) return;
@@ -709,6 +732,18 @@ export class Client {
           waiter.resolve(origin);
         }
       },
+      fileRenamed: (from, to, sourceHash, origin) => {
+        if (origin?.clientId && origin.clientId === this.clientId) return;
+        this.contentManager.remoteRenamed(from as Path, {
+          to,
+          sourceHash,
+          label: originLabel(origin),
+        });
+      },
+      noteDeletion: (name, origin) => {
+        if (origin.clientId && origin.clientId === this.clientId) return;
+        this.contentManager.remoteDeleted(name, originLabel(origin));
+      },
       probeFile: (name) =>
         this.eventedSpacePrimitives.getFileMeta(name, false, "cheap"),
       syncFile: (name, lastModified, revisionHash) =>
@@ -723,6 +758,7 @@ export class Client {
         this.clientSystem
           .localSyscall("sync.performSpaceSync", [])
           .catch((e) => console.warn("[realtime] sync nudge failed", e)),
+      retryFailedSave: () => this.contentManager.retryFailedSave(),
       refreshFileList: () =>
         this.eventedSpacePrimitives.fetchFileListWhenIdle(),
       serviceWorkerActive: () =>

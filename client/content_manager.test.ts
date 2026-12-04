@@ -1,3 +1,4 @@
+import { hashSHA256 } from "@silverbulletmd/silverbullet/lib/crypto";
 import { language } from "@codemirror/language";
 import {
   Compartment,
@@ -13,7 +14,7 @@ import type {
   DocumentMeta,
   PageMeta,
 } from "@silverbulletmd/silverbullet/type/index";
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import type { Client } from "./client.ts";
 import type { EditorMode } from "./codemirror/editor_state.ts";
 import { loadLanguageFor } from "./languages.ts";
@@ -1834,5 +1835,223 @@ describe("ContentManager scroll restoration", () => {
       globalThis.requestAnimationFrame = prevRaf;
       vi.useRealTimers();
     }
+  });
+});
+
+describe("ContentManager: the open page removed elsewhere", () => {
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  function setup(pages: Record<string, string>) {
+    const notices: { message: string; actions?: any[] }[] = [];
+    const writes: { name: string; text: string }[] = [];
+    const client = makeClientStub({
+      initialDoc: "",
+      readPage: (async (name: string) => {
+        if (!(name in pages)) throw new Error("Not found");
+        return { text: pages[name], meta: pageMeta("2026-01-01T00:00:00.000") };
+      }) as any,
+      writePage: async (name: string, text: string) => {
+        writes.push({ name, text });
+        pages[name] = text;
+        return pageMeta("2026-01-01T00:00:09.000");
+      },
+    });
+    const anyClient = client as any;
+    anyClient.ui.flashNotification = (
+      message: string,
+      _type?: string,
+      options?: { actions?: any[] },
+    ) => {
+      notices.push({ message, actions: options?.actions });
+      return notices.length;
+    };
+    anyClient.ui.dismissNotification = () => {};
+    anyClient.canDeferExternalUpdate = () => false;
+    const cm = new ContentManager(client as unknown as Client);
+    client.contentManager = cm;
+    anyClient.navigate = async (ref: { path: string }) => {
+      await cm.loadPage({ path: ref.path as any }, false);
+    };
+    return { client, cm, notices, writes };
+  }
+
+  function typeInto(client: ReturnType<typeof makeClientStub>, text: string) {
+    client.editorView.dispatch({
+      changes: { from: client.editorView.state.doc.length, insert: text },
+    });
+    client.viewState.unsavedChanges = true;
+  }
+
+  test("a deleted page stops saving and offers to restore it", async () => {
+    const pages: Record<string, string> = { Notes: "one\n" };
+    const { client, cm, notices, writes } = setup(pages);
+    client.currentPathValue = "Notes.md";
+    await cm.loadPage({ path: "Notes.md" as any }, false);
+    delete pages.Notes;
+
+    cm.remoteDeleted("Notes.md", "Bob");
+    vi.useFakeTimers();
+    const removed = cm.onOpenPageRemoved("Notes.md" as any);
+    // No rename announcement follows within the grace period
+    await vi.advanceTimersByTimeAsync(3000);
+    await removed;
+    vi.useRealTimers();
+    typeInto(client, "two\n");
+    await cm.save(true);
+    expect(writes).toEqual([]);
+    expect(notices.at(-1)?.message).toContain("Bob deleted this page");
+
+    notices.at(-1)!.actions![0].run();
+    await flush();
+    expect(writes).toEqual([{ name: "Notes", text: "one\ntwo\n" }]);
+  });
+
+  test("a renamed page is followed, merging local edits with the renamer's", async () => {
+    const original = "one\n[[Notes]]\n";
+    const pages: Record<string, string> = { Notes: original };
+    const sourceHash = await hashSHA256(original);
+    const { client, cm, notices } = setup(pages);
+    client.currentPathValue = "Notes.md";
+    await cm.loadPage({ path: "Notes.md" as any }, false);
+    typeInto(client, "mine\n");
+    // The rename copied the original and rewrote its link to the new name
+    delete pages.Notes;
+    pages.Renamed = "one\n[[Renamed]]\n";
+    // Typing right after "mine"
+    client.editorView.dispatch({ selection: { anchor: original.length + 4 } });
+
+    // The deletion arrives first; the announcement follows it
+    const removed = cm.onOpenPageRemoved("Notes.md" as any);
+    cm.remoteRenamed("Notes.md" as any, {
+      to: "Renamed.md",
+      sourceHash,
+      label: "Bob",
+    });
+    await removed;
+    expect(client.currentPath()).toBe("Renamed.md");
+    expect(client.editorView.state.sliceDoc()).toBe("one\n[[Renamed]]\nmine\n");
+    // The cursor stays after "mine", shifted by the rewritten link
+    expect(client.editorView.state.selection.main.head).toBe(
+      "one\n[[Renamed]]\nmine".length,
+    );
+    expect(notices.at(-1)?.message).toBe("Bob renamed this page to Renamed");
+  });
+
+  // Their copy may lack text this editor saw (they renamed before receiving
+  // it), so with no shared version to merge against, nothing is dropped.
+  test("without a known base, the buffer is carried over whole", async () => {
+    const pages: Record<string, string> = { Notes: "one\ntwo\n" };
+    const { client, cm } = setup(pages);
+    client.currentPathValue = "Notes.md";
+    await cm.loadPage({ path: "Notes.md" as any }, false);
+    delete pages.Notes;
+    pages.Renamed = "one\n";
+
+    const removed = cm.onOpenPageRemoved("Notes.md" as any);
+    cm.remoteRenamed("Notes.md" as any, {
+      to: "Renamed.md",
+      sourceHash: "0".repeat(64),
+      label: "Bob",
+    });
+    await removed;
+    expect(client.currentPath()).toBe("Renamed.md");
+    expect(client.editorView.state.sliceDoc()).toBe("one\ntwo\n");
+  });
+
+  test("an announcement ahead of the deletion is followed at once", async () => {
+    const pages: Record<string, string> = { Notes: "one\n" };
+    const { client, cm, notices } = setup(pages);
+    client.currentPathValue = "Notes.md";
+    await cm.loadPage({ path: "Notes.md" as any }, false);
+    delete pages.Notes;
+    pages.Renamed = "one\n";
+
+    cm.remoteRenamed("Notes.md" as any, { to: "Renamed.md", label: "Bob" });
+    await vi.waitFor(() => expect(client.currentPath()).toBe("Renamed.md"));
+    expect(notices.at(-1)?.message).toBe("Bob renamed this page to Renamed");
+    // The deletion noticed afterwards no longer concerns the open page
+    await cm.onOpenPageRemoved("Notes.md" as any);
+    expect(client.currentPath()).toBe("Renamed.md");
+  });
+});
+
+describe("ContentManager autosave during continuous typing", () => {
+  afterEach(() => vi.useRealTimers());
+
+  test("saves within a few seconds even when every keystroke postpones it", async () => {
+    const writes: string[] = [];
+    const client = makeClientStub({
+      initialDoc: "",
+      readPage: async () => ({
+        text: "",
+        meta: pageMeta("2026-01-01T00:00:00.000"),
+      }),
+      writePage: async (_name: string, text: string) => {
+        writes.push(text);
+        return pageMeta("2026-01-01T00:00:01.000");
+      },
+    });
+    client.currentPathValue = "index.md";
+    const cm = new ContentManager(client as unknown as Client);
+    await cm.loadPage({ path: "index.md" as any }, false);
+
+    vi.useFakeTimers();
+    // A keystroke every 400ms, each rescheduling the 1s autosave
+    for (let i = 0; i < 10; i++) {
+      client.editorView.dispatch({
+        changes: { from: client.editorView.state.doc.length, insert: "x" },
+      });
+      client.viewState.unsavedChanges = true;
+      void cm.save();
+      await vi.advanceTimersByTimeAsync(400);
+    }
+    expect(writes.length).toBeGreaterThan(0);
+    expect(writes[0].length).toBeLessThanOrEqual(8);
+  });
+});
+
+describe("ContentManager retrying a failed save", () => {
+  afterEach(() => vi.useRealTimers());
+
+  test("retries at once when asked instead of after the retry delay", async () => {
+    const writes: string[] = [];
+    let offline = true;
+    const client = makeClientStub({
+      initialDoc: "",
+      readPage: async () => ({
+        text: "",
+        meta: pageMeta("2026-01-01T00:00:00.000"),
+      }),
+      writePage: async (_name: string, text: string) => {
+        if (offline) throw new Error("Offline");
+        writes.push(text);
+        return pageMeta("2026-01-01T00:00:01.000");
+      },
+    });
+    client.currentPathValue = "index.md";
+    const cm = new ContentManager(client as unknown as Client);
+    await cm.loadPage({ path: "index.md" as any }, false);
+
+    vi.useFakeTimers();
+    client.editorView.dispatch({
+      changes: { from: 0, insert: "typed offline" },
+    });
+    client.viewState.unsavedChanges = true;
+    const failed = cm.save(true).catch(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    await failed;
+    expect(writes).toEqual([]);
+
+    offline = false;
+    const retried = cm.retryFailedSave();
+    await vi.advanceTimersByTimeAsync(0);
+    await retried;
+    expect(writes).toEqual(["typed offline"]);
+    // Nothing failed since: nothing to retry
+    client.viewState.unsavedChanges = true;
+    const again = cm.retryFailedSave();
+    await vi.advanceTimersByTimeAsync(0);
+    await again;
+    expect(writes).toEqual(["typed offline"]);
   });
 });
