@@ -480,6 +480,11 @@ export class HttpSpacePrimitives implements SpacePrimitives {
       pingTimeout,
     );
 
+    // The multi-space server marks a 404 for an address no space is bound to,
+    // which a reverse proxy's own 404 is not
+    if (resp.status === 404 && resp.headers.has("X-Space-Missing")) {
+      throw notFoundError;
+    }
     if (!resp.ok) {
       throw new Error(`Ping failed: ${resp.status} ${resp.statusText}`);
     }

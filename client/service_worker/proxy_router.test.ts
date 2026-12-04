@@ -2,6 +2,7 @@ import { notFoundError } from "@silverbulletmd/silverbullet/constants";
 import { expect, test, vi } from "vitest";
 import { MemoryKvPrimitives } from "../data/memory_kv_primitives.ts";
 import { DataStoreSpacePrimitives } from "../spaces/datastore_space_primitives.ts";
+import { HttpSpacePrimitives } from "../spaces/http_space_primitives.ts";
 import {
   belongsToAnotherSpace,
   belongsToSiblingSpace,
@@ -755,3 +756,153 @@ test("PUT of a non-synced file without meta headers leaves the snapshot clean", 
     fetchSpy.mockRestore();
   }
 });
+
+/**
+ * A configured, fully synced worker for the space at `base` holding a local
+ * edit not yet synced, whose server answers its ping with `ping()`.
+ */
+async function checkOnlineWith(
+  ping: () => Response | Promise<Response>,
+  base = "",
+  wasOnline = true,
+) {
+  const router = new ProxyRouter(base, `http://localhost${base}`, {
+    "/": `http://localhost${base}/?v=cache-1`,
+  });
+  router.online = wasOnline;
+  const draft = new TextEncoder().encode("unsynced local draft");
+  router.localSpacePrimitives = {
+    readFile: async () => ({
+      meta: {
+        name: "note.md",
+        contentType: "text/markdown",
+        size: draft.byteLength,
+        created: 0,
+        lastModified: 0,
+        perm: "rw",
+      },
+      data: draft,
+    }),
+  } as any;
+  const stop = vi.fn();
+  router.syncEngine = {
+    remote: new HttpSpacePrimitives(
+      `http://localhost${base}/.fs`,
+      "",
+      () => {},
+    ),
+    stop,
+  } as any;
+  (router as any).fullSyncConfirmed = true;
+  const unregister = vi.fn(async () => true);
+  vi.stubGlobal("self", { registration: { unregister } });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo) => {
+      const url = typeof input === "string" ? input : input.url;
+      return url.endsWith("/.ping")
+        ? await ping()
+        : new Response("last server copy");
+    }),
+  );
+  await router.checkOnline();
+  return { router, stop, unregister };
+}
+
+const spaceMissing = () =>
+  new Response("No space at this address", {
+    status: 404,
+    headers: { "X-Space-Missing": "1" },
+  });
+
+function navigate(router: ProxyRouter, url: string): Promise<Response> {
+  vi.stubGlobal("caches", {
+    match: async (key: string) =>
+      key.endsWith("/?v=cache-1") ? new Response("precached shell") : undefined,
+  });
+  let responsePromise: Promise<Response> | undefined;
+  router.onFetch({
+    request: { url, method: "GET", mode: "navigate", headers: new Headers() },
+    respondWith: (p: Promise<Response>) => {
+      responsePromise = p;
+    },
+  });
+  return responsePromise!;
+}
+
+test.each([
+  // A space bound at "/" moved to "/a", and a space created at "/b" since,
+  // which this worker's scope still covers
+  { base: "", page: "http://localhost/b/", wasOnline: true },
+  // The same, after an earlier check had marked the worker offline
+  { base: "", page: "http://localhost/b/", wasOnline: false },
+  // A space bound at "/a" moved elsewhere or removed
+  { base: "/a", page: "http://localhost/a/", wasOnline: true },
+])(
+  "a worker whose space at '$base/' the server no longer serves unregisters instead of going offline (was online: $wasOnline)",
+  async ({ base, page, wasOnline }) => {
+    try {
+      const { router, stop, unregister } = await checkOnlineWith(
+        spaceMissing,
+        base,
+        wasOnline,
+      );
+      expect(unregister).toHaveBeenCalled();
+      expect(stop).toHaveBeenCalled();
+      expect(router.online).toBe(true);
+      // Tabs this worker still controls get pages from the server, not this
+      // space's precached shell
+      const response = await navigate(router, page);
+      expect(await response.text()).toBe("last server copy");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+async function readNote(router: ProxyRouter): Promise<string> {
+  vi.stubGlobal("caches", { match: async () => undefined });
+  let responsePromise: Promise<Response> | undefined;
+  router.onFetch({
+    request: new Request("http://localhost/.fs/note.md", {
+      headers: { "X-Sync-Mode": "1" },
+    }),
+    respondWith: (p: Promise<Response>) => {
+      responsePromise = p;
+    },
+  });
+  return await (await responsePromise!).text();
+}
+
+// These keep the behavior from before: the worker stays, offline until the
+// server answers again, and keeps serving its local edits
+test.each([
+  // A reverse proxy's own 404, e.g. while the server restarts
+  { failure: () => new Response("404 page not found", { status: 404 }) },
+  // A server that can't be reached
+  {
+    failure: (): Response => {
+      throw new TypeError("Failed to fetch");
+    },
+  },
+])(
+  "a failed ping without the server's missing-space mark keeps the worker and its local edits (%#)",
+  async ({ failure }) => {
+    try {
+      let recovered = false;
+      const { router, stop, unregister } = await checkOnlineWith(() =>
+        recovered ? new Response("") : failure(),
+      );
+      expect(unregister).not.toHaveBeenCalled();
+      expect(stop).not.toHaveBeenCalled();
+      expect(router.online).toBe(false);
+
+      recovered = true;
+      await router.checkOnline();
+      expect(router.online).toBe(true);
+      expect(await readNote(router)).toBe("unsynced local draft");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  },
+);

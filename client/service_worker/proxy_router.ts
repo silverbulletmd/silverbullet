@@ -277,7 +277,20 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
             });
           }
         }
-      } catch {
+      } catch (e: any) {
+        if (e.message === notFoundError.message) {
+          // The server says no space is bound at this worker's scope anymore
+          // (it moved or was removed). Going offline would answer navigations
+          // to a space created since, which this worker doesn't know as a
+          // sibling, with this space's precached shell, so step aside
+          // instead. Online even if an earlier check failed: tabs this worker
+          // still controls must reach the server.
+          console.warn("No space is served here anymore, unregistering");
+          this.online = true;
+          this.reset();
+          await (self as any).registration.unregister();
+          return;
+        }
         this.online = false;
       } finally {
         void this.emit("onlineStatusUpdated", this.online);
