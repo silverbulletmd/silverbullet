@@ -313,11 +313,19 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .merge(search::routes(&state))
         .route("/.events", get(crate::handlers::events::handle_events))
         .route(
+            "/.events/rename",
+            post(crate::handlers::events::handle_rename_announcement),
+        )
+        .route(
             "/.revisions/_sync",
             get(revisions::handle_sync_status).post(revisions::handle_sync_now),
         )
         .route("/.revisions/_conflicts", get(revisions::handle_conflicts))
         .route("/.revisions/_activity", get(revisions::handle_activity))
+        .route(
+            "/.revisions/_feed",
+            get(revisions::handle_feed).layer(CompressionLayer::new()),
+        )
         .route(
             "/.revisions/_conflicts/{id}",
             post(revisions::handle_resolve_conflict).layer(DefaultBodyLimit::max(16 * 1024)),

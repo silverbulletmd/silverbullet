@@ -1,3 +1,4 @@
+use crate::revisions::feed::{self, FeedError};
 use crate::revisions::read;
 use crate::state::ServerState;
 use axum::extract::{Path, Query, State};
@@ -19,6 +20,10 @@ pub struct HistoryQuery {
     parent: Option<String>,
     q: Option<String>,
     to: Option<String>,
+    /// With `rev` and `to`: the path the file was renamed from within that
+    /// range, so the diff shows only its content change.
+    #[serde(rename = "renamedFrom")]
+    renamed_from: Option<String>,
 }
 
 fn disabled() -> Response {
@@ -44,16 +49,17 @@ fn flag(v: Option<&String>) -> bool {
 /// Runs a history call on the blocking thread pool, keeping its plain
 /// `String` error intact rather than folding it into an unrelated
 /// `SpaceError` variant just to fit a shared signature.
-async fn run_blocking<F, T>(f: F) -> Result<T, String>
+async fn run_blocking<F, T, E>(f: F) -> Result<T, E>
 where
-    F: FnOnce() -> Result<T, String> + Send + 'static,
+    F: FnOnce() -> Result<T, E> + Send + 'static,
     T: Send + 'static,
+    E: From<String> + Send + 'static,
 {
     match tokio::task::spawn_blocking(f).await {
         Ok(result) => result,
         Err(join_err) => {
             tracing::error!("blocking task failed: {join_err}");
-            Err(format!("blocking task join error: {join_err}"))
+            Err(format!("blocking task join error: {join_err}").into())
         }
     }
 }
@@ -237,6 +243,34 @@ pub async fn handle_activity(
     }
 }
 
+#[derive(Deserialize)]
+pub struct FeedQuery {
+    cursor: Option<String>,
+    limit: Option<usize>,
+}
+
+pub async fn handle_feed(
+    State(state): State<Arc<ServerState>>,
+    Query(q): Query<FeedQuery>,
+) -> Response {
+    let Some(history) = state.revisions.clone() else {
+        return disabled();
+    };
+    let limit = feed::batch_limit(q.limit);
+    let cursor = q.cursor;
+    match run_blocking(move || feed::recent_changes(history.store(), cursor.as_deref(), limit))
+        .await
+    {
+        Ok(feed) => axum::Json(feed).into_response(),
+        Err(e @ FeedError::BadCursor(_)) => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+        Err(FeedError::Git(e)) => revisions_error(e),
+    }
+}
+
 pub async fn handle_snapshot(State(state): State<Arc<ServerState>>) -> Response {
     let Some(history) = state.revisions.clone() else {
         return disabled();
@@ -266,8 +300,16 @@ pub async fn handle_file_revisions(
                 return StatusCode::BAD_REQUEST.into_response();
             };
             let path_inner = path.clone();
+            let renamed_from = q.renamed_from.clone();
             let result = run_blocking(move || {
-                read::range_file_diff(history.store(), &path_inner, &rev, &to)
+                read::range_file_diff(
+                    history.store(),
+                    &path_inner,
+                    renamed_from.as_deref(),
+                    &rev,
+                    &to,
+                    3,
+                )
             })
             .await;
             return match result {
@@ -352,483 +394,4 @@ fn revisions_error(msg: String) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::test_support::test_state;
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode};
-    use silverbullet_server_common::RevisionsMode;
-    use std::sync::Arc;
-    use tower::ServiceExt;
-
-    fn history_state(dir: &tempfile::TempDir) -> crate::ServerState {
-        let mut state = test_state();
-        let store =
-            crate::revisions::RevisionStore::open(dir.path(), RevisionsMode::Managed).unwrap();
-        std::fs::write(dir.path().join("note.md"), b"v1").unwrap();
-        store
-            .commit_batch("alice", "alice@x", "add note", &["note.md".into()])
-            .unwrap();
-        std::fs::write(dir.path().join("note.md"), b"v2").unwrap();
-        store
-            .commit_batch("bob", "bob@x", "edit note", &["note.md".into()])
-            .unwrap();
-        state.revisions = Some(crate::revisions::RevisionEngine::start(
-            store,
-            None,
-            crate::revisions::Timing::default(),
-            None,
-        ));
-        state
-    }
-
-    async fn get_json(router: axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
-        let resp = router
-            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let status = resp.status();
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        (
-            status,
-            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
-        )
-    }
-
-    #[tokio::test]
-    async fn conflict_endpoints_enforce_preconditions_and_download_exact_stage_bytes() {
-        let (_remote, _seed, work) = crate::revisions::sync::tests::conflict_fixture(
-            "Café.bin",
-            Some(b"base\0"),
-            b"local\0",
-            b"remote\0",
-        );
-        let mut state = test_state();
-        let store =
-            crate::revisions::RevisionStore::open(work.path(), RevisionsMode::Managed).unwrap();
-        state.revisions = Some(crate::revisions::RevisionEngine::start(
-            store,
-            None,
-            crate::revisions::Timing::default(),
-            None,
-        ));
-        let router = crate::build_router(Arc::new(state));
-        let (status, listing) = get_json(router.clone(), "/.revisions/_conflicts").await;
-        assert_eq!(status, StatusCode::OK);
-        let conflict = &listing["conflicts"][0];
-        let id = conflict["id"].as_str().unwrap();
-        let generation = listing["generation"].as_str().unwrap();
-        assert_eq!(conflict["path"], "Café.bin");
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!(
-                        "/.revisions/_conflicts/{id}/remote?generation={generation}"
-                    ))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers()["content-disposition"],
-            "attachment; filename=conflict-remote"
-        );
-        assert_eq!(
-            axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap()
-                .as_ref(),
-            b"remote\0"
-        );
-        let request = |body: serde_json::Value| {
-            Request::builder()
-                .method("POST")
-                .uri(format!("/.revisions/_conflicts/{id}"))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap()
-        };
-        let response = router
-            .clone()
-            .oneshot(request(
-                serde_json::json!({"generation":generation,"action":"remote"}),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
-        let response = router.clone().oneshot(request(serde_json::json!({"generation":generation,"action":"remote","contentRevision":"old"}))).await.unwrap();
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(
-            std::fs::read(work.path().join("Café.bin")).unwrap(),
-            b"local\0"
-        );
-        let response = router.oneshot(request(serde_json::json!({"generation":generation,"action":"remote","contentRevision":conflict["contentRevision"]}))).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            std::fs::read(work.path().join("Café.bin")).unwrap(),
-            b"remote\0"
-        );
-    }
-
-    #[tokio::test]
-    async fn file_history_and_old_content_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(history_state(&dir));
-        let (status, json) =
-            get_json(crate::build_router(state.clone()), "/.revisions/note.md").await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(json["mode"], "managed");
-        assert_eq!(json["revisions"].as_array().unwrap().len(), 2);
-        let old_rev = json["revisions"][1]["rev"].as_str().unwrap().to_string();
-
-        let resp = crate::build_router(state)
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/.revisions/note.md?rev={old_rev}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(
-            resp.headers()
-                .get("content-type")
-                .unwrap()
-                .to_str()
-                .unwrap(),
-            "text/markdown"
-        );
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(&bytes[..], b"v1");
-    }
-
-    #[tokio::test]
-    async fn rev_with_format_diff_returns_unified_diff_as_plain_text() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(history_state(&dir));
-        let (status, json) =
-            get_json(crate::build_router(state.clone()), "/.revisions/note.md").await;
-        assert_eq!(status, StatusCode::OK);
-        let latest_rev = json["revisions"][0]["rev"].as_str().unwrap().to_string();
-
-        let resp = crate::build_router(state)
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/.revisions/note.md?rev={latest_rev}&format=diff"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(
-            resp.headers()
-                .get("content-type")
-                .unwrap()
-                .to_str()
-                .unwrap(),
-            "text/plain; charset=utf-8"
-        );
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(body.contains("@@"), "{body}");
-    }
-
-    #[tokio::test]
-    async fn format_diff_without_a_rev_is_the_uncommitted_change() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(history_state(&dir));
-        std::fs::write(dir.path().join("note.md"), b"v3").unwrap();
-
-        let resp = crate::build_router(state.clone())
-            .oneshot(
-                Request::builder()
-                    .uri("/.revisions/note.md?format=diff")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(body.contains("+v3"), "{body}");
-
-        std::fs::write(dir.path().join("note.md"), b"v2").unwrap();
-        let resp = crate::build_router(state)
-            .oneshot(
-                Request::builder()
-                    .uri("/.revisions/note.md?format=diff")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn parent_flag_serves_the_version_before_a_deletion() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(history_state(&dir));
-        std::fs::remove_file(dir.path().join("note.md")).unwrap();
-        let store = state.revisions.clone().unwrap();
-        let deletion = store
-            .store()
-            .commit_batch("carol", "carol@x", "remove note", &["note.md".into()])
-            .unwrap()
-            .unwrap();
-
-        let router = crate::build_router(state.clone());
-        let resp = router
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/.revisions/note.md?rev={deletion}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-
-        let resp = crate::build_router(state)
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/.revisions/note.md?rev={deletion}&parent=1"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(&bytes[..], b"v2");
-    }
-
-    #[tokio::test]
-    async fn space_log_lists_commits_with_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(history_state(&dir));
-        let (status, json) = get_json(crate::build_router(state), "/.revisions/").await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(json["commits"].as_array().unwrap().len(), 2);
-        assert_eq!(json["commits"][0]["files"][0]["path"], "note.md");
-        assert_eq!(json["commits"][0]["files"][0]["status"], "modified");
-    }
-
-    #[tokio::test]
-    async fn space_log_includes_sync_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(history_state(&dir));
-        let (status, json) = get_json(crate::build_router(state), "/.revisions/").await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(
-            json["sync"].is_null() || json["sync"].is_object(),
-            "sync must be null-or-object: {json}"
-        );
-        assert_eq!(json["sync"]["state"], "idle");
-    }
-
-    async fn post_json(router: axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
-        let resp = router
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(uri)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = resp.status();
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        (
-            status,
-            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
-        )
-    }
-
-    #[tokio::test]
-    async fn posting_to_the_log_snapshots_outstanding_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(history_state(&dir));
-        std::fs::write(dir.path().join("note.md"), b"v3").unwrap();
-
-        let (status, json) = post_json(crate::build_router(state.clone()), "/.revisions/").await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(json["committed"], true);
-
-        let (_, log) = get_json(crate::build_router(state.clone()), "/.revisions/").await;
-        assert_eq!(log["commits"].as_array().unwrap().len(), 3);
-
-        let (status, json) = post_json(crate::build_router(state), "/.revisions/").await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(json["committed"], false);
-    }
-
-    #[tokio::test]
-    async fn snapshotting_an_unmanaged_space_is_a_409() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut state = test_state();
-        std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(dir.path())
-            .output()
-            .unwrap();
-        let store =
-            crate::revisions::RevisionStore::open(dir.path(), RevisionsMode::Unmanaged).unwrap();
-        state.revisions = Some(crate::revisions::RevisionEngine::start(
-            store,
-            None,
-            crate::revisions::Timing::default(),
-            None,
-        ));
-
-        let (status, _) = post_json(crate::build_router(Arc::new(state)), "/.revisions/").await;
-
-        assert_eq!(status, StatusCode::CONFLICT);
-    }
-
-    /// An upgrade onto a machine with no `git` leaves an Unmanaged space whose
-    /// reads cannot work. That is "no history here", not a server fault -- a
-    /// 500 would just fill the log on every panel open.
-    #[test]
-    fn a_missing_git_binary_reads_as_unavailable_not_a_server_error() {
-        let resp = super::revisions_error("git is not installed".to_string());
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn snapshotting_a_disabled_space_reports_404() {
-        let state = Arc::new(test_state()); // revisions: None
-        let (status, json) = post_json(crate::build_router(state), "/.revisions/").await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(json["error"], "revisions disabled");
-    }
-
-    #[tokio::test]
-    async fn disabled_space_reports_404() {
-        let state = Arc::new(test_state()); // revisions: None
-        let (status, json) = get_json(crate::build_router(state), "/.revisions/note.md").await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(json["error"], "revisions disabled");
-    }
-
-    #[tokio::test]
-    async fn activity_returns_commits_and_top_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(history_state(&dir));
-        let (status, json) = get_json(
-            crate::build_router(state),
-            "/.revisions/_activity?since=0&filesSince=0",
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(!json["commits"].as_array().unwrap().is_empty());
-        assert!(json["topFiles"].is_array());
-        assert!(json["authors"].is_array());
-    }
-
-    #[tokio::test]
-    async fn activity_on_disabled_space_reports_404() {
-        let state = Arc::new(test_state());
-        let (status, json) = get_json(crate::build_router(state), "/.revisions/_activity").await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(json["error"], "revisions disabled");
-    }
-
-    #[tokio::test]
-    async fn unknown_or_invalid_rev_is_a_404_not_a_500() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(history_state(&dir));
-        let (status, _) = get_json(
-            crate::build_router(state.clone()),
-            &format!("/.revisions/note.md?rev={}", "0".repeat(40)),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        let (status, _) =
-            get_json(crate::build_router(state), "/.revisions/note.md?rev=nothex").await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn traversal_and_empty_segment_paths_are_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(history_state(&dir));
-        for uri in ["/.revisions/docs/../x.md", "/.revisions/a//b.md"] {
-            let (status, _) = get_json(crate::build_router(state.clone()), uri).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
-        }
-        let (status, _) = get_json(
-            crate::build_router(state),
-            &format!("/.revisions/docs/../x.md?rev={}", "a".repeat(40)),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
-    async fn a_bad_range_end_is_a_400_not_a_500() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = Arc::new(history_state(&dir));
-        let rev = "a".repeat(40);
-        let resp = crate::build_router(state)
-            .oneshot(
-                Request::builder()
-                    .uri(format!(
-                        "/.revisions/note.md?rev={rev}&to=HEAD~3&format=diff"
-                    ))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
-    async fn dormant_store_404_body_is_the_plain_read_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut state = test_state();
-        let store =
-            crate::revisions::RevisionStore::open(dir.path(), RevisionsMode::Unmanaged).unwrap();
-        state.revisions = Some(crate::revisions::RevisionEngine::start(
-            store,
-            None,
-            crate::revisions::Timing::default(),
-            None,
-        ));
-        let resp = crate::build_router(Arc::new(state))
-            .oneshot(
-                Request::builder()
-                    .uri("/.revisions/note.md")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(body.contains("no repository"), "{body}");
-        assert!(!body.contains("Could not write file"), "{body}");
-    }
-}
+mod tests;
