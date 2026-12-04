@@ -17,6 +17,7 @@ import { RESERVED_KEYS } from "./view_spec.ts";
 import { anchorPicker } from "./views/anchors.ts";
 import { commandPalette } from "./views/commands.ts";
 import { pagePicker } from "./views/pages.ts";
+import { recentChangesView } from "./views/recent_changes.ts";
 import {
   gitConflictsView,
   gitStatusView,
@@ -43,6 +44,7 @@ const views: Record<string, BuiltinView<any>> = {
   "std.spaceTree": spaceTreeView,
   "std.pageHistory": pageHistoryView,
   "std.spaceLog": spaceLogView,
+  "std.recentChanges": recentChangesView,
   "std.gitConflicts": gitConflictsView,
   "std.gitStatus": gitStatusView,
   [WORKBENCH_VIEW]: workbenchView,
@@ -69,7 +71,11 @@ validateKeymaps(views);
 let revisionsAvailable = false;
 let gitAvailable = false;
 
-const REVISION_VIEWS = new Set(["std.pageHistory", "std.spaceLog"]);
+const REVISION_VIEWS = new Set([
+  "std.pageHistory",
+  "std.spaceLog",
+  "std.recentChanges",
+]);
 
 export function setRevisionsAvailable(
   available: boolean,

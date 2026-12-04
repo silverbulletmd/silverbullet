@@ -283,6 +283,7 @@ test.each([
   ["Navigate: Tree", "std.spaceTree"],
   ["Revision: Page History", "std.pageHistory"],
   ["Revision: Space History", "std.spaceLog"],
+  ["Revision: Recent Changes", "std.recentChanges"],
 ])(
   "%s opens %s and returns false, keeping the panel focused",
   async (command, view) => {
@@ -301,6 +302,7 @@ test("the revision commands are absent when revisions are disabled", async () =>
 
   expect(commands.has("Revision: Page History")).toBe(false);
   expect(commands.has("Revision: Space History")).toBe(false);
+  expect(commands.has("Revision: Recent Changes")).toBe(false);
   expect(commands.has("Revision: Create snapshot")).toBe(false);
   expect(commands.has("Navigate: Tree")).toBe(true);
 });
