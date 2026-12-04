@@ -297,8 +297,40 @@ test("multiline flow values use the full parsed extent", () => {
       [],
     ),
   ).toBe("items:\n  - new\nneighbor: keep");
-  expect(() => patchYaml("{one: old, two: keep}", { one: "new" }, [])).toThrow(
-    "flow mappings must be edited in source",
+});
+
+test("patchYaml edits a flow mapping in place, keeping its commas and quotes", () => {
+  // JSON front matter, as in #2287
+  const json = `{
+  "id": "task-001",
+  "priority": 1,
+  "tags": [
+    "task",
+    "backend"
+  ]
+}`;
+  expect(patchYaml(json, { priority: 2 }, [])).toBe(
+    json.replace('"priority": 1', '"priority": 2'),
+  );
+  expect(patchYaml(json, { tags: ["task", "a, b"] }, [])).toBe(
+    `{\n  "id": "task-001",\n  "priority": 1,\n  "tags": ["task", "a, b"]\n}`,
+  );
+  expect(patchYaml(json, { status: "done" }, ["priority"])).toBe(
+    `{\n  "id": "task-001",\n  "tags": [\n    "task",\n    "backend"\n  ],\n  "status": "done"\n}`,
+  );
+  expect(patchYaml(json, {}, ["id", "priority"])).toBe(
+    `{\n  "tags": [\n    "task",\n    "backend"\n  ]\n}`,
+  );
+  expect(patchYaml(json, { x: 1 }, ["id", "priority", "tags"])).toBe(
+    `{\n  "x": 1\n}`,
+  );
+  // Single-line and plain-key flow mappings
+  expect(patchYaml("{one: old, two: keep}", { one: "new", three: 3 }, [])).toBe(
+    '{one: "new", two: keep, three: 3}',
+  );
+  expect(patchYaml("{}", { a: { b: [1] } }, [])).toBe('{"a": {"b": [1]}}');
+  expect(() => patchYaml("{one: 1, two: 2}", {}, [], ["two", "one"])).toThrow(
+    "flow mappings must be reordered in source",
   );
 });
 
