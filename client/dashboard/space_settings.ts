@@ -11,7 +11,7 @@ export const SPACE_SECTIONS = {
 export type SpaceSection = keyof typeof SPACE_SECTIONS;
 
 const SECTION_FIELDS = {
-  general: ["name", "binding", "folder", "indexPage"],
+  general: ["name", "binding", "folder", "indexPage", "description"],
   access: ["access", "members", "readOnly"],
   revisions: ["revisions", "revisionsCommit"],
   search: ["semanticSearch"],

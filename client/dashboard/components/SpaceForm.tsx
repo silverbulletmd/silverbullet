@@ -154,6 +154,7 @@ export function SpaceForm({
   const [runtimeAvailability, setRuntimeAvailability] =
     useState<RuntimeAvailability | null>(null);
   const [indexPage, setIndexPage] = useState(initial?.indexPage ?? "index");
+  const [description, setDescription] = useState(initial?.description ?? "");
   const [errors, setErrors] = useState<FieldError[]>([]);
   const [saveState, setSaveState] = useState<"idle" | "saving">("idle");
   const [deleteFiles, setDeleteFiles] = useState(false);
@@ -208,6 +209,7 @@ export function SpaceForm({
     revisionsCommit,
     semanticSearch,
     indexPage,
+    description,
   };
   const [savedValues, setSavedValues] = useState<Partial<SpaceInfo>>(() => ({
     ...values,
@@ -383,6 +385,15 @@ export function SpaceForm({
             id="space-index-page"
             value={indexPage}
             onInput={(e) => setIndexPage(e.currentTarget.value)}
+          />
+          <label for="space-description">Description</label>
+          <textarea
+            id="space-description"
+            class="sb-input"
+            value={description}
+            maxLength={500}
+            rows={3}
+            onInput={(e) => setDescription(e.currentTarget.value)}
           />
         </div>
         <div hidden={!visible("access")}>

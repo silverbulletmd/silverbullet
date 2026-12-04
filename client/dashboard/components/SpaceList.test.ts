@@ -15,7 +15,12 @@ vi.mock("../api.ts", () => ({
 import { SpaceList } from "./SpaceList.tsx";
 
 const spaces = [
-  { id: "garden", name: "Garden", binding: { prefix: "/garden" } },
+  {
+    id: "garden",
+    name: "Garden",
+    binding: { prefix: "/garden" },
+    description: "Planting plans and harvest logs",
+  },
   { id: "recipes", name: "Recipes", binding: { prefix: "/recipes" } },
   { id: "bikes", name: "Bikes", binding: { prefix: "/bikes" } },
 ];
@@ -105,4 +110,26 @@ test("members never ask for the overview", async () => {
   await mount(false);
   expect(root.textContent).toContain("Garden");
   expect(api.getSearchOverview).not.toHaveBeenCalled();
+});
+
+test("rows show a space's description, and the filter matches it", async () => {
+  await mount(false);
+  const rows = () =>
+    [...root.querySelectorAll("li")].map((li) => ({
+      name: li.querySelector(".sb-management-row-main")?.textContent,
+      description:
+        li.querySelector(".sb-management-row-description")?.textContent ?? null,
+    }));
+  expect(rows()).toEqual([
+    { name: "Garden", description: "Planting plans and harvest logs" },
+    { name: "Recipes", description: null },
+    { name: "Bikes", description: null },
+  ]);
+
+  const filter = root.querySelector<HTMLInputElement>(".sb-management-filter")!;
+  await act(() => {
+    filter.value = "harvest";
+    filter.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(rows().map((r) => r.name)).toEqual(["Garden"]);
 });

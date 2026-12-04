@@ -290,3 +290,42 @@ async fn runtime_flag_reflects_member_opt_out() {
     assert!(fixture.host.spaces(&caller(&fixture, "writer-one"))[0].runtime);
     assert!(!fixture.host.spaces(&caller(&fixture, "runtime-off"))[0].runtime);
 }
+
+#[tokio::test]
+async fn spaces_carry_their_description_and_none_for_the_legacy_default() {
+    let fixture = Fixture::new();
+    for (name, prefix, description) in [
+        ("Kitchen", "/kitchen", "Recipes and meal plans"),
+        (
+            "Attic",
+            "/attic",
+            "Powerful and programmable note taking app",
+        ),
+    ] {
+        fixture.create_seeded(
+            serde_json::from_value(json!({
+                "name": name, "binding": {"prefix": prefix}, "access": "none",
+                "revisions": "disabled", "description": description,
+                "members": {"writer-one": {"role": "write"}},
+            }))
+            .unwrap(),
+        );
+    }
+    let mut listed: Vec<(String, Option<String>)> = fixture
+        .host
+        .spaces(&caller(&fixture, "writer-one"))
+        .into_iter()
+        .map(|space| (space.name, space.description))
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            ("Attic".to_owned(), None),
+            (
+                "Kitchen".to_owned(),
+                Some("Recipes and meal plans".to_owned())
+            ),
+        ]
+    );
+}

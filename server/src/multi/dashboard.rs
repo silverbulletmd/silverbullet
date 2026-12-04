@@ -659,7 +659,7 @@ mod tests {
             // An allowlist catches newly exposed fields that a denylist would miss.
             let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
             keys.sort();
-            assert_eq!(keys, vec!["access", "binding", "id", "name"]);
+            assert_eq!(keys, vec!["access", "binding", "description", "id", "name"]);
         }
     }
 

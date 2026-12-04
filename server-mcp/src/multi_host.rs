@@ -255,10 +255,13 @@ impl McpHost for MultiHost {
                     && self
                         .policy(&instance)
                         .runtime_allowed(Some(&caller.username));
+                let description =
+                    Some(instance.config.description.clone()).filter(|d| !d.is_empty());
                 SpaceInfo {
                     id: space.id,
                     name: space.name,
                     runtime,
+                    description,
                 }
             })
             .collect()

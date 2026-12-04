@@ -208,9 +208,10 @@ fn default_index_page() -> String {
 fn default_theme_color() -> String {
     "#fcfcfd".into()
 }
-fn default_description() -> String {
-    "Powerful and programmable note taking app".into()
-}
+/// The description older servers wrote into every space by default; it means
+/// "unset". Public pages still use it as their meta description when a space
+/// has none.
+pub const LEGACY_DEFAULT_DESCRIPTION: &str = "Powerful and programmable note taking app";
 
 /// What a visitor with no session may do in this space. `None` is the default
 /// and means the space is invisible without an account.
@@ -309,7 +310,9 @@ pub struct SpaceConfig {
     pub shell: ShellSettings,
     #[serde(default = "default_index_page")]
     pub index_page: String,
-    #[serde(default = "default_description")]
+    /// What the space is for: shown to AI assistants through the MCP, and the
+    /// meta description of public pages. Empty when unset.
+    #[serde(default)]
     pub description: String,
     #[serde(default = "default_theme_color")]
     pub theme_color: String,
@@ -361,6 +364,10 @@ impl SpaceConfig {
 
     pub fn normalize(&mut self) {
         self.binding.normalize();
+        self.description = match self.description.trim() {
+            LEGACY_DEFAULT_DESCRIPTION => String::new(),
+            trimmed => trimmed.to_owned(),
+        };
         if self.access.is_none() {
             self.access = Some(match self.legacy_public {
                 Some(true) => SpaceAccess::Write,
@@ -499,6 +506,30 @@ impl MultiConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_default_description_reads_as_empty() {
+        let mut cfg: SpaceConfig = serde_json::from_value(serde_json::json!({
+            "name": "Work", "binding": {"prefix": "/work"},
+            "description": "Powerful and programmable note taking app"
+        }))
+        .unwrap();
+        cfg.normalize();
+        assert_eq!(cfg.description, "");
+    }
+
+    #[test]
+    fn absent_description_is_empty_and_own_text_is_trimmed() {
+        let mut cfg: SpaceConfig = serde_json::from_value(serde_json::json!({
+            "name": "Work", "binding": {"prefix": "/work"}
+        }))
+        .unwrap();
+        cfg.normalize();
+        assert_eq!(cfg.description, "");
+        cfg.description = "  Recipes and meal plans \n".into();
+        cfg.normalize();
+        assert_eq!(cfg.description, "Recipes and meal plans");
+    }
 
     fn sample_json() -> &'static str {
         r#"{

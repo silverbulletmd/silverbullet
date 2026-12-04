@@ -16,6 +16,7 @@ const space: SpaceInfo = {
   readOnly: false,
   shell: { enabled: false, whitelist: [] },
   indexPage: "index",
+  description: "",
   status: { state: "running" },
 };
 
@@ -60,4 +61,15 @@ test("the search section saves the semantic search choice, the advanced section 
     "search",
     "advanced",
   ]);
+});
+
+test("the general section saves the description, cleared as an empty string", () => {
+  const values = {
+    name: "Kitchen",
+    binding: { prefix: "/kitchen" },
+    folder: "spaces/k",
+    indexPage: "index",
+    description: "",
+  };
+  expect(settingsPayload(values, "general")).toEqual(values);
 });

@@ -35,7 +35,7 @@ export function SpaceList({
     onError: () => {},
   });
   const filtered = spaces.filter((space) =>
-    `${space.name} ${bindingLabel(space.binding)}`
+    `${space.name} ${bindingLabel(space.binding)} ${space.description ?? ""}`
       .toLocaleLowerCase()
       .includes(filter.trim().toLocaleLowerCase()),
   );
@@ -163,6 +163,11 @@ export function SpaceList({
               <span class="sb-management-row-detail">
                 {bindingLabel(space.binding)}
               </span>
+              {space.description && (
+                <span class="sb-management-row-description">
+                  {space.description}
+                </span>
+              )}
             </a>
             {admin && (
               <ButtonLink

@@ -94,6 +94,7 @@ export type SpaceInfo = {
   gitSync?: GitSyncConfig;
   revisionsCommit?: CommitTiming;
   indexPage: string;
+  description: string;
   // Semantic search: the stored choice; null (or absent) follows the
   // server's default, which is on once a search model is chosen.
   semanticSearch?: SemanticChoice;
@@ -145,6 +146,8 @@ export type VisibleSpace = {
   name: string;
   binding: Binding;
   access: SpaceAccess;
+  /** What the space is for; empty when unset. */
+  description?: string;
 };
 
 /** Where the Dashboard is in its session lifecycle. */

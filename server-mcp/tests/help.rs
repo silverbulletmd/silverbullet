@@ -632,6 +632,7 @@ impl McpHost for HelpHost {
             id: "notes".into(),
             name: "Notes".into(),
             runtime: true,
+            description: None,
         }]
     }
 
@@ -723,6 +724,7 @@ async fn help_reads_help_route_through_host() {
         location: None,
         runtime: Some(true),
         selected: true,
+        description: None,
     };
     let expected = render_overview(
         std::slice::from_ref(&row),
@@ -794,6 +796,7 @@ impl McpHost for SpaceCopyHost {
             id: "notes".into(),
             name: "Notes".into(),
             runtime: true,
+            description: None,
         }]
     }
 

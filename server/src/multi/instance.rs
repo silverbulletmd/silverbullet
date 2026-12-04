@@ -572,7 +572,11 @@ fn try_build_parts(
         host_url_prefix: prefix.to_string(),
         additional_head_html: config.head_html.clone(),
         theme_color: config.theme_color.clone(),
-        space_description: config.description.clone(),
+        space_description: if config.description.is_empty() {
+            crate::multi::config::LEGACY_DEFAULT_DESCRIPTION.into()
+        } else {
+            config.description.clone()
+        },
         authorizer,
         anonymous_readable,
         anonymous_writable,

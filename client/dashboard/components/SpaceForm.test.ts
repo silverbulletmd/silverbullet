@@ -185,6 +185,7 @@ test("General renders the derived warning without including it in its saved fiel
     readOnly: false,
     shell: { enabled: false, whitelist: [] },
     indexPage: "index",
+    description: "",
     status: { state: "running" },
   };
   const html = render(
@@ -203,6 +204,7 @@ test("General renders the derived warning without including it in its saved fiel
     folder: "spaces/work",
     binding: { host: "team.test", prefix: "/work" },
     indexPage: "index",
+    description: "",
   });
   expect(settingsPayload(initial, "general")).toEqual(
     settingsPayload({ ...initial, bindingWarning: undefined }, "general"),
@@ -220,6 +222,7 @@ test("the semantic search box waits, disabled, for the space's search info", () 
     readOnly: false,
     shell: { enabled: false, whitelist: [] },
     indexPage: "index",
+    description: "",
     status: { state: "running" },
   };
   const html = render(
@@ -257,6 +260,7 @@ test("Remove space offers to delete files, unchecked by default", () => {
         readOnly: false,
         shell: { enabled: false, whitelist: [] },
         indexPage: "index",
+        description: "",
         status: { state: "running" },
       },
       onSaved: () => {},

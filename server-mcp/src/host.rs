@@ -31,6 +31,8 @@ pub struct SpaceInfo {
     pub id: String,
     pub name: String,
     pub runtime: bool,
+    /// What the space is for; `None` when it has no description.
+    pub description: Option<String>,
 }
 
 #[derive(Debug)]

@@ -47,6 +47,9 @@ pub struct VisibleSpace {
     pub name: String,
     pub binding: Binding,
     pub access: SpaceAccess,
+    /// What the space is for, as its settings say; empty when unset. Members
+    /// can see it already: the MCP and public pages show it.
+    pub description: String,
 }
 
 #[derive(serde::Serialize)]
@@ -766,6 +769,7 @@ impl MultiManager {
                 name: inst.config.name.clone(),
                 binding: inst.config.binding.clone(),
                 access: inst.config.access(),
+                description: inst.config.description.clone(),
             })
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1798,6 +1802,7 @@ mod tests {
         );
         cfg.access = Some(SpaceAccess::None);
         cfg.members.insert("bob".into(), Default::default());
+        cfg.description = "Team notes".into();
         m.create(cfg, PreparedStarter::None).unwrap();
 
         let visible = m.list_accessible("bob", false);
@@ -1806,7 +1811,8 @@ mod tests {
         let obj = json.as_object().unwrap();
         let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
         keys.sort();
-        assert_eq!(keys, vec!["access", "binding", "id", "name"]);
+        assert_eq!(keys, vec!["access", "binding", "description", "id", "name"]);
+        assert_eq!(obj["description"], "Team notes");
         // Named explicitly so a regression names the leaked field.
         for leaked in ["folder", "members", "shell", "runtimeApi", "logPush"] {
             assert!(!obj.contains_key(leaked), "leaked `{leaked}`");
