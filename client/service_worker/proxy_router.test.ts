@@ -755,3 +755,25 @@ test("PUT of a non-synced file without meta headers leaves the snapshot clean", 
     fetchSpy.mockRestore();
   }
 });
+
+test("DELETE of a synced file queues it for an immediate sync", async () => {
+  const router = new ProxyRouter("", "http://localhost/", {});
+  const deleted: string[] = [];
+  router.localSpacePrimitives = {
+    deleteFile: async (path: string) => {
+      deleted.push(path);
+    },
+  } as any;
+  const requestFileSync = vi.fn();
+  router.syncEngine = {
+    isSyncCandidate: () => true,
+    requestFileSync,
+  } as any;
+  const resp = await router.handleDelete(
+    "Note.md",
+    new Request("http://localhost/.fs/Note.md", { method: "DELETE" }),
+  );
+  expect(resp.status).toBe(200);
+  expect(deleted).toEqual(["Note.md"]);
+  expect(requestFileSync).toHaveBeenCalledWith("Note.md", { type: "local" });
+});

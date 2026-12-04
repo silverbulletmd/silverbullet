@@ -676,6 +676,10 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
         return fetch(request);
       }
       await this.localSpacePrimitives.deleteFile(path);
+      // Push it now, like a write: left to the next full sync, a deletion
+      // waits up to a minute, and an edit landing elsewhere in that gap
+      // silently wins over it.
+      this.syncEngine.requestFileSync(path, { type: "local" });
       return new Response("OK", {
         status: 200,
       });

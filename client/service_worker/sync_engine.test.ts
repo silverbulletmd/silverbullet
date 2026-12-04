@@ -55,6 +55,30 @@ describe("SyncEngine dirty queue", () => {
     engine.stop();
   });
 
+  test("requestFileSync pushes a local deletion", async () => {
+    const { engine, local, remote } = setup();
+    await local.writeFile("note.md", encode("hello"));
+    await engine.start();
+    // Start's own full sync may get there first, leaving nothing to do here
+    const pushed = waitForEvent(
+      engine,
+      (p, ops) => p === "note.md" && ops >= 0,
+    );
+    engine.requestFileSync("note.md", { type: "local" });
+    await pushed;
+    await remote.getFileMeta("note.md");
+
+    await local.deleteFile("note.md");
+    const deleted = waitForEvent(
+      engine,
+      (p, ops) => p === "note.md" && ops > 0,
+    );
+    engine.requestFileSync("note.md", { type: "local" });
+    await deleted;
+    await expect(remote.getFileMeta("note.md")).rejects.toThrow();
+    engine.stop();
+  });
+
   test("local echo is suppressed but still resolves waiters", async () => {
     const { engine, local } = setup();
     await engine.start();
