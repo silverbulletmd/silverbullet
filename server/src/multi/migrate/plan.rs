@@ -3,6 +3,7 @@
 //! only reads apart from the writability probe in `find_blockers`.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -306,10 +307,22 @@ fn folder_name_error(folder: &str) -> Option<&'static str> {
 /// data root too, so they stay there.
 pub(super) const CHROME_DATA_DIR: &str = ".chrome-data";
 
+/// Whether `name` is a folder a filesystem or the operating system keeps at
+/// the root of a volume: `lost+found` (ext2/3/4), and the recycle bin and
+/// `System Volume Information` (Windows). These aren't content, so they don't
+/// make a data folder non-empty, and a migration leaves them where they are.
+pub fn is_volume_folder(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        name == "lost+found"
+            || name.eq_ignore_ascii_case("$RECYCLE.BIN")
+            || name.eq_ignore_ascii_case("System Volume Information")
+    })
+}
+
 /// Top-level entries of `root`, sorted, minus the single-space auth file
-/// (the migration handles that one itself), the browser profiles and the
-/// probes and journal temporaries a crash left behind (`find_blockers`,
-/// `create_journal`).
+/// (the migration handles that one itself), the browser profiles, the
+/// volume's own folders and the probes and journal temporaries a crash left
+/// behind (`find_blockers`, `create_journal`).
 pub(super) fn top_level_entries(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(root)? {
@@ -319,7 +332,11 @@ pub(super) fn top_level_entries(root: &Path) -> std::io::Result<Vec<PathBuf>> {
             name.starts_with(PROBE_PREFIX)
                 || (name.starts_with(JOURNAL_TMP_PREFIX) && name.ends_with(".tmp"))
         });
-        if name != crate::auth::AUTH_FILE_NAME && name != CHROME_DATA_DIR && !probe {
+        if name != crate::auth::AUTH_FILE_NAME
+            && name != CHROME_DATA_DIR
+            && !is_volume_folder(&name)
+            && !probe
+        {
             entries.push(entry.path());
         }
     }
@@ -643,6 +660,18 @@ pub(super) mod tests {
         let (_dir, root) = data_root();
         std::fs::write(root.join(".migration-probe-1234"), "").unwrap();
         std::fs::write(root.join(".migration-journal.json.1234.tmp"), "").unwrap();
+        let env = legacy_env("/data", &[("SB_USER", "pat:secret")]);
+        let plan = compute_plan(&root, &env, &default_edits(&env)).unwrap();
+        let moved: Vec<&Path> = plan.moves.iter().map(|m| m.from.as_path()).collect();
+        assert_eq!(moved, vec![root.join("index.md")]);
+    }
+
+    #[test]
+    fn volume_folders_stay_in_the_data_root() {
+        let (_dir, root) = data_root();
+        for name in ["lost+found", "$RECYCLE.BIN", "System Volume Information"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
         let env = legacy_env("/data", &[("SB_USER", "pat:secret")]);
         let plan = compute_plan(&root, &env, &default_edits(&env)).unwrap();
         let moved: Vec<&Path> = plan.moves.iter().map(|m| m.from.as_path()).collect();
