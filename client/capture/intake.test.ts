@@ -132,3 +132,34 @@ test("offline eligibility refresh keeps the last known eligible state", async ()
     eligible: true,
   });
 });
+
+test.each([
+  [true, true],
+  [false, false],
+])(
+  "offered client encryption keeps the page's answer (%s)",
+  async (before, after) => {
+    const store = await openCaptureStore(
+      `${origin}/${crypto.randomUUID()}/service_worker.js`,
+    );
+    await store.configure("owner-a", before);
+    await refreshShareEligibility(
+      store,
+      `${origin}/.config`,
+      async () =>
+        new Response(
+          JSON.stringify({
+            shareOwnerId: "owner-a",
+            readOnly: false,
+            enableClientEncryption: true,
+            disableServiceWorker: false,
+          }),
+          { status: 200 },
+        ),
+    );
+    expect(await store.getConfiguration()).toEqual({
+      ownerId: "owner-a",
+      eligible: after,
+    });
+  },
+);

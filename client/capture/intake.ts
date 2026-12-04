@@ -23,11 +23,16 @@ export async function refreshShareEligibility(
     const config = await response.json();
     const ownerId =
       typeof config.shareOwnerId === "string" ? config.shareOwnerId : "";
+    // The server only knows whether client encryption is offered. Whether it
+    // is in use comes from the page's "config" message, so keep that answer.
+    const encryptionAllowsShares =
+      !config.enableClientEncryption ||
+      (!!previous?.eligible && previous.ownerId === ownerId);
     await store.configure(
       ownerId,
       !!ownerId &&
         !config.readOnly &&
-        !config.enableClientEncryption &&
+        encryptionAllowsShares &&
         !config.disableServiceWorker,
     );
   } catch {

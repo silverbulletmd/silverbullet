@@ -123,15 +123,18 @@ struct Manifest {
 
 /// Render the PWA manifest from space configuration, prefixing icon, start,
 /// and scope URLs so installations work under a sub-path mount.
-pub async fn handle_manifest(
+pub(crate) async fn handle_manifest(
     State(state): State<Arc<ServerState>>,
     axum::Extension(actor): axum::Extension<crate::auth::Actor>,
+    shared_session: Option<axum::Extension<crate::router::SharedSession>>,
 ) -> impl IntoResponse {
     let prefix = &state.host_url_prefix;
     let eligible = actor.level >= crate::auth::AccessLevel::Write
         && !state.boot_config.read_only
-        && !state.boot_config.enable_client_encryption
-        && !state.boot_config.disable_service_worker;
+        && !state.boot_config.disable_service_worker
+        // A shared computer gets no worker (see handle_config), so nothing
+        // would receive the share.
+        && !shared_session.is_some_and(|shared| shared.0 .0);
     let manifest = Manifest {
         short_name: state.boot_config.space_name.clone(),
         name: state.boot_config.space_name.clone(),
@@ -340,6 +343,9 @@ mod tests {
     async fn writable_space_manifest_advertises_multipart_share_target() {
         let mut state = test_state();
         state.boot_config.disable_service_worker = false;
+        // A private account-managed space offers client encryption; that alone
+        // must not hide the share target.
+        state.boot_config.enable_client_encryption = true;
         let app = crate::build_router(Arc::new(state));
         let response = app
             .oneshot(
@@ -373,15 +379,14 @@ mod tests {
 
     #[tokio::test]
     async fn ineligible_spaces_do_not_advertise_a_share_target() {
-        for (read_only, encrypted, level) in [
-            (true, false, crate::auth::AccessLevel::Write),
-            (false, true, crate::auth::AccessLevel::Write),
-            (false, false, crate::auth::AccessLevel::Read),
+        for (read_only, level, shared) in [
+            (true, crate::auth::AccessLevel::Write, false),
+            (false, crate::auth::AccessLevel::Read, false),
+            (false, crate::auth::AccessLevel::Write, true),
         ] {
             let mut state = test_state();
             state.boot_config.disable_service_worker = false;
             state.boot_config.read_only = read_only;
-            state.boot_config.enable_client_encryption = encrypted;
             let actor = crate::auth::Actor {
                 level,
                 ..Default::default()
@@ -389,6 +394,7 @@ mod tests {
             let response = super::handle_manifest(
                 axum::extract::State(Arc::new(state)),
                 axum::Extension(actor),
+                Some(axum::Extension(crate::router::SharedSession(shared))),
             )
             .await
             .into_response();
