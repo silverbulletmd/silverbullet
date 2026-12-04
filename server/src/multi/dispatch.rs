@@ -276,16 +276,23 @@ fn server_wide_path(path: &str) -> bool {
 
 /// The 404 for an address no space claims, in the Dashboard's look: its
 /// stylesheet and logo come from the Dashboard's asset route.
+///
+/// `X-Space-Missing` tells a service worker whose space moved away that no
+/// space is bound here anymore, unlike a 404 from a reverse proxy in front.
 fn no_space_page(path: &str) -> Response {
     use crate::handlers::notice_page::{NoticeMessage, NoticePage};
     let dashboard = format!("{}/", crate::multi::dashboard::DASHBOARD_PREFIX);
-    NoticePage {
+    let mut response = NoticePage {
         assets: &format!("{dashboard}assets/"),
         title: "No space at this address",
         message: NoticeMessage::MissingSpace { path },
         action: Some(("Open the Dashboard", &dashboard)),
     }
-    .into_response(StatusCode::NOT_FOUND)
+    .into_response(StatusCode::NOT_FOUND);
+    response
+        .headers_mut()
+        .insert("X-Space-Missing", "1".parse().unwrap());
+    response
 }
 
 async fn forward_to_space(inst: &SpaceInstance, prefix: &str, req: Request) -> Response {
@@ -464,6 +471,20 @@ mod tests {
         let body = String::from_utf8_lossy(&bytes);
         assert!(!body.contains(dir.path().to_str().unwrap()), "{body}");
         assert!(body.contains("Space unavailable"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn only_an_unclaimed_address_is_marked_as_missing_a_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let router = setup(&dir);
+        // A worker still registered at "/" after its space moved to "/work"
+        let response = get(&router, "localhost", "/.ping").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers().get("X-Space-Missing").unwrap(), "1");
+        // A 404 from a bound space is that space's answer, not a missing space
+        let response = get(&router, "localhost", "/work/.fs/Missing.md").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(response.headers().get("X-Space-Missing").is_none());
     }
 
     #[tokio::test]
