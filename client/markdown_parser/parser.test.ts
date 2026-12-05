@@ -170,6 +170,21 @@ test("Test hashtag anchor still accepts legit hyphenated tags", () => {
   expect(anchoredMatch("#38-word")).toEqual("#38-word");
 });
 
+test("A hashtag-like link text does not swallow the link's closing bracket", () => {
+  for (const [text, url, tags] of [
+    ["[#123](https://example.com/123)", "https://example.com/123", []],
+    ["[#abc](https://example.com/abc)", "https://example.com/abc", ["#abc"]],
+  ] as const) {
+    const tree = parseMarkdown(text);
+    const links = collectNodesOfType(tree, "Link");
+    expect(links.length).toEqual(1);
+    expect(renderToText(findNodeOfType(links[0], "URL")!)).toEqual(url);
+    expect(collectNodesOfType(tree, "Hashtag").map(renderToText)).toEqual(tags);
+  }
+  expect(anchoredMatch("#abc]")).toEqual("#abc");
+  expect(anchoredMatch("#123]")).toBeUndefined();
+});
+
 test("Test hashtag helper functions", () => {
   expect(extractHashtag("#name")).toEqual("name");
   expect(extractHashtag("#123-content")).toEqual("123-content");
