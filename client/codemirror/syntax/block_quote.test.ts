@@ -65,6 +65,28 @@ test("a quote nested in a list reserves only its own markers", () => {
   expect(lineColumnsFor("* a\n  > q\n\nafter\n")).toEqual([[2, 2]]);
 });
 
+test("a lazy continuation of a quote nested in a list keeps the quote's bar", () => {
+  // `bar` continues the quoted paragraph without a `>`; its bar belongs
+  // under the `>` above, not at the line start the list indent precedes.
+  expect(lineColumnsFor("- foo\n  > quoted\n  bar\n- baz\n")).toEqual([
+    [2, 2],
+    [2, 2],
+  ]);
+  expect(lineColumnsFor("- a\n  - b\n    > quoted\n    bar\n")).toEqual([
+    [2, 4],
+    [2, 4],
+  ]);
+});
+
+test("a lazy continuation without the list indent keeps its bar at the line start", () => {
+  // Written at column 0, the line is not indented under the item; a bar under
+  // the `>` above would run through its first letters.
+  expect(lineColumnsFor("- foo\n  > quoted\nbar\n")).toEqual([
+    [2, 2],
+    [2, 0],
+  ]);
+});
+
 test("a quote opened after a list marker gets no lazy-continuation spacer", () => {
   // `* > quoted` writes its `>` after the bullet, not at the line start; it is
   // not a continuation missing its marker.
