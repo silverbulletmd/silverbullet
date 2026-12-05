@@ -2,9 +2,10 @@ use crate::auth::handoff::{Handoff, Handoffs};
 use crate::auth::oidc::attempts::{
     now, random_secret, Attempt, Attempts, ProviderAttempt, Resume, TestAttempt,
 };
+use crate::auth::oidc::identity::VerifiedIdentity;
 use crate::auth::oidc::{config::ProviderConfig, store::ProviderStore};
 use crate::auth::{Authenticator, LoginManager};
-use crate::multi::users::UserStore;
+use crate::multi::users::{SsoAdmissionError, UserStore};
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
@@ -19,6 +20,25 @@ use std::sync::Arc;
 
 type DestinationPolicy = Arc<dyn Fn(&reqwest::Url) -> Option<String> + Send + Sync>;
 
+/// Accounts made at first sign-in, for providers whose own groups decide who
+/// may use the server, so admins don't add each user by hand.
+pub struct Enrollment {
+    /// Groups whose members get an account at their first sign-in. Empty
+    /// enrolls nobody.
+    pub groups: Vec<String>,
+    /// Groups whose members are admins, set again at each sign-in. Empty
+    /// leaves the admin flag to the Dashboard.
+    pub admin_groups: Vec<String>,
+    /// Runs after an account is made, such as to give it a space.
+    pub enrolled: Arc<dyn Fn(&str) + Send + Sync>,
+}
+
+impl Enrollment {
+    fn in_any(identity: &VerifiedIdentity, groups: &[String]) -> bool {
+        identity.groups.iter().any(|group| groups.contains(group))
+    }
+}
+
 pub struct CentralAuth {
     pub providers: Arc<ProviderStore>,
     pub authenticator: Arc<Authenticator>,
@@ -31,6 +51,7 @@ pub struct CentralAuth {
     destination_policy: DestinationPolicy,
     primary_url: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     server_name: Arc<dyn Fn() -> String + Send + Sync>,
+    enrollment: Option<Enrollment>,
 }
 
 impl CentralAuth {
@@ -61,6 +82,7 @@ impl CentralAuth {
             destination_policy,
             primary_url: Arc::new(|| None),
             server_name: Arc::new(crate::multi::server_config::default_server_name),
+            enrollment: None,
             attempts: Attempts::default(),
             handoffs: Handoffs::default(),
             http: builder.build().map_err(|e| e.to_string())?,
@@ -73,6 +95,49 @@ impl CentralAuth {
     ) -> Self {
         self.primary_url = primary_url;
         self
+    }
+
+    pub fn with_enrollment(mut self, enrollment: Enrollment) -> Self {
+        self.enrollment = Some(enrollment);
+        self
+    }
+
+    /// The account an identity signs in as: its provisioned one, or a new one
+    /// when enrollment admits it. Admin groups then set its admin flag.
+    fn admit(&self, provider_id: &str, identity: &VerifiedIdentity) -> Result<String, String> {
+        const REFUSED: &str =
+            "Your account hasn't been added to this server or is disabled. Contact your administrator.";
+        let enrollment = self.enrollment.as_ref();
+        let username = match self.users.resolve_or_bind_sso(provider_id, identity) {
+            Ok(username) => username,
+            Err(SsoAdmissionError::NotProvisioned)
+                if enrollment.is_some_and(|e| Enrollment::in_any(identity, &e.groups)) =>
+            {
+                let enrollment = enrollment.expect("checked above");
+                let admin = Enrollment::in_any(identity, &enrollment.admin_groups);
+                let username = self
+                    .users
+                    .enroll_sso_user(provider_id, identity, admin)
+                    .map_err(|e| {
+                        tracing::warn!(subject = %identity.subject, error = %e, "SSO enrollment failed");
+                        "Could not create your account. Contact your administrator.".to_string()
+                    })?;
+                tracing::info!(%username, admin, "enrolled SSO account at first sign-in");
+                (enrollment.enrolled)(&username);
+                username
+            }
+            Err(_) => return Err(REFUSED.into()),
+        };
+        if let Some(enrollment) = enrollment.filter(|e| !e.admin_groups.is_empty()) {
+            let admin = Enrollment::in_any(identity, &enrollment.admin_groups);
+            if self.users.is_admin(&username) != admin {
+                match self.users.set_admin(&username, admin) {
+                    Ok(()) => tracing::info!(%username, admin, "set admin flag from groups"),
+                    Err(e) => tracing::warn!(%username, error = %e, "could not set admin flag"),
+                }
+            }
+        }
+        Ok(username)
     }
 
     pub fn with_server_name(mut self, server_name: Arc<dyn Fn() -> String + Send + Sync>) -> Self {
@@ -943,10 +1008,13 @@ async fn provider_callback(
         Ok(i) => i,
         Err(e) => return browser_error(StatusCode::UNAUTHORIZED, &e),
     };
-    let issued=state.providers.with_active_config(&provider.config,|| {
-        let username=state.users.resolve_or_bind_sso(&provider.config.provider_id,&identity).map_err(|_| "Your account hasn't been added to this server or is disabled. Contact your administrator.".to_string())?;
-        let jwt=state.login.issue_provider_session(&username,shared,&provider.config.provider_id).map_err(|_| "Could not start a session".to_string())?;
-        Ok((username,jwt))
+    let issued = state.providers.with_active_config(&provider.config, || {
+        let username = state.admit(&provider.config.provider_id, &identity)?;
+        let jwt = state
+            .login
+            .issue_provider_session(&username, shared, &provider.config.provider_id)
+            .map_err(|_| "Could not start a session".to_string())?;
+        Ok((username, jwt))
     });
     let (username, jwt) = match issued {
         Ok(value) => value,

@@ -104,6 +104,36 @@ impl ProviderStore {
         })
     }
 
+    /// Makes `config` the active, enabled provider, for servers configured
+    /// from their environment rather than the Dashboard. It keeps the provider
+    /// ID of an earlier provider with the same issuer, which accounts bind to.
+    pub fn pin(&self, mut config: ProviderConfig) -> Result<(), String> {
+        config.validate()?;
+        self.mutate(|state| {
+            config.provider_id = state
+                .active
+                .iter()
+                .chain(state.draft.iter())
+                .find(|p| p.issuer == config.issuer)
+                .map(|p| p.provider_id.clone())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            if state.enabled
+                && state.active.as_ref().is_some_and(|active| {
+                    active.public_json() == config.public_json()
+                        && active.client_secret == config.client_secret
+                })
+            {
+                return Ok(());
+            }
+            state.revision += 1;
+            state.tested_revision = None;
+            state.draft = None;
+            state.active = Some(config);
+            state.enabled = true;
+            Ok(())
+        })
+    }
+
     pub fn mark_tested(&self, revision: u64) -> Result<(), String> {
         self.mutate(|state| {
             if state.revision != revision || state.draft.is_none() {

@@ -29,6 +29,8 @@ pub struct Authorization {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct OrganizationClaims {
     hd: Option<String>,
+    #[serde(default)]
+    groups: Vec<String>,
 }
 impl AdditionalClaims for OrganizationClaims {}
 
@@ -106,6 +108,17 @@ async fn discover(
         "Could not discover the identity provider"
     })?;
     validated_url(metadata.authorization_endpoint().as_str())?;
+    let redirect =
+        RedirectUrl::new(config.callback_url()).map_err(|_| "Invalid provider callback URL")?;
+    if config.client_secret.is_empty() {
+        // A public client: the client ID goes in the token request's body.
+        return Ok(CoreClient::from_provider_metadata(
+            metadata,
+            ClientId::new(config.client_id.clone()),
+            None,
+        )
+        .set_redirect_uri(redirect));
+    }
     let methods = metadata.token_endpoint_auth_methods_supported();
     let auth_type = if methods
         .is_none_or(|methods| methods.contains(&CoreClientAuthMethod::ClientSecretBasic))
@@ -124,9 +137,7 @@ async fn discover(
         Some(ClientSecret::new(config.client_secret.clone())),
     )
     .set_auth_type(auth_type)
-    .set_redirect_uri(
-        RedirectUrl::new(config.callback_url()).map_err(|_| "Invalid provider callback URL")?,
-    ))
+    .set_redirect_uri(redirect))
 }
 
 pub async fn begin(
@@ -223,6 +234,10 @@ pub async fn finish(
             .and_then(|name| name.get(None))
             .map(|value| value.as_str().to_string()),
         hosted_domain: claims.additional_claims().hd.clone(),
+        preferred_username: claims
+            .preferred_username()
+            .map(|value| value.as_str().to_string()),
+        groups: claims.additional_claims().groups.clone(),
     };
     if identity.email.is_none() {
         let info: CoreUserInfoClaims = client
