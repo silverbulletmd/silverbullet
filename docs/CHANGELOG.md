@@ -1,6 +1,7 @@
 An attempt at documenting the changes/new features introduced in each release.
 
 ## Edge
+* New command **Revision: Recent Changes** (`Ctrl-Alt-u`, `Ctrl-Alt-h` on Mac) lists recently changed pages with the headings touched and what was added, folding edits made within an hour into one entry ([[Features/Revisions#Recent changes]]).
 * Schema support:
   * Enum values can now be styled: give each value an `icon`, `color`, `label` or `cssClass`.
   * `schema.identities { mention = true }` (or a function of the object) puts objects whose attribute names someone, such as an issue's `assignee`, in that person's [[^Library/Std/Editor/Mention Inbox|Mention Inbox]]. New `identity.list` and `identity.includes` read identity attributes in queries ([[API/identity]]).
@@ -13,6 +14,7 @@ An attempt at documenting the changes/new features introduced in each release.
   * New [[API/date]] functions for queries and scripts: `date.now`, `date.parse`, `date.format`, `date.add` (years to minutes), `date.diffDays`, `date.startOf`/`date.endOf` (week, month, year), `date.week` (ISO), `date.relative` ("3 days ago"), `date.isDate`/`date.isDateTime` and `date.fromParts`.
   * Fix: `date.tomorrow()` and `date.yesterday()` gave the wrong day late in the evening around a daylight saving change.
 * Convenience APIs: [[API/dom]] helpers: `dom.trackPointer` follows a pointer drag (frame-coalesced moves, drag cursor, cancel on Escape), and `dom.onConnected` runs code once an element is on screen.
+* `view.define` takes a `priority` to order views that share a page dock: higher draws first, so a library can put its own page-bottom view above Linked Mentions ([[API/view]]).
 * Wiki links built with `markdown.link` now show the target's `displayName` when no alias is given.
 * Fix: `assert` now behaves as in standard Lua: it returns all its arguments (so `local n = assert(tonumber(s))` works), only `nil` and `false` fail it (no longer `0` or `""`), and it raises its message as given, or `assertion failed!`.
 * [[Integrations/CLI]]: `sb` reads the token from the `SB_TOKEN` environment variable when `--token` is not given, so secret managers can supply it without exposing it on the command line.

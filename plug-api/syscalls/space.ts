@@ -6,6 +6,7 @@ import type {
 } from "../../plug-api/types/index.ts";
 import type {
   FileRevisions,
+  RecentChanges,
   SpaceActivity,
   SpaceLog,
 } from "../../plug-api/types/revisions.ts";
@@ -321,6 +322,31 @@ export function getRevisionDiff(path: string, rev?: string): Promise<string> {
  */
 export function getSpaceLog(before?: string, q?: string): Promise<SpaceLog> {
   return syscall("space.getSpaceLog", before, q);
+}
+
+/**
+ * Lists recent page changes, newest first; bursts of edits fold into one entry.
+ * @param cursor the `cursor` of the previous result, to load older changes
+ */
+export function getRecentChanges(cursor?: string): Promise<RecentChanges> {
+  return syscall("space.getRecentChanges", cursor);
+}
+
+/**
+ * Reads a unified diff of a file between two revisions.
+ * @param path the path of the file to diff
+ * @param from the older revision id
+ * @param to the newer revision id
+ * @param renamedFrom the file's path before a rename within that range, so
+ *   the diff shows only its content change rather than the whole file added
+ */
+export function getRangeDiff(
+  path: string,
+  from: string,
+  to: string,
+  renamedFrom?: string,
+): Promise<string> {
+  return syscall("space.getRangeDiff", path, from, to, renamedFrom);
 }
 
 /**

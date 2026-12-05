@@ -28,7 +28,7 @@ const VALID_WRITE_SOURCES: [&str; 3] = ["editor", "sync", "external"];
 /// Opaque client identifier from `X-Client-Id`, or `None` if absent or over
 /// the 64-character limit. Never trusted for identity (constraint 4) --
 /// purely a correlation token the client chose for itself.
-fn client_id_header(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn client_id_header(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get("X-Client-Id")?.to_str().ok()?;
     if raw.is_empty() || raw.chars().count() > 64 {
         return None;

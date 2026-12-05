@@ -349,6 +349,8 @@ impl ListingCache {
                 }
             }
             FsAction::Resync => self.invalidate(),
+            // The watcher reports the listing's side of a rename itself.
+            FsAction::Rename => {}
         }
     }
 }
@@ -425,6 +427,7 @@ mod tests {
         FsEvent {
             name: name.to_string(),
             action,
+            rename: None,
             last_modified: 0,
             revision: None,
             origin: None,

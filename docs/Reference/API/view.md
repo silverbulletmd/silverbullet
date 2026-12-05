@@ -44,6 +44,7 @@ The same function can render an inline `${projectView()}` expression. With `widg
 * `dock`: Initial location: `"modal"` (default), `"lhs"`, `"rhs"`, `"bhs"`, `"page-top"`, or `"page-bottom"`.
 * `supportedDocks`: Allowed locations. Defaults to `{ dock }` and must include the initial dock.
 * `defaultOpen`: Initial open state for a page dock. Defaults to `false` (`true` with `frame = "minimal"`).
+* `priority`: Order among the views in the same page dock: higher draws first, so a higher `page-bottom` view sits closer to the page text. Defaults to `0`. Views with equal priority keep the order they were defined in.
 * `frame`: `"full"` (default) or `"minimal"`. A minimal page-docked view has no title bar, fold or close. Its ⋯ menu and dock-menu buttons appear on hover. Applies to `page-top` and `page-bottom` only.
 * `widget`: A `widget.new` value to show (usually with `source` or `content`). Can’t be combined with flat content fields.
 * `openOnStart`: Open on every boot regardless of saved state. Only for `lhs`, `rhs`, or `bhs`.

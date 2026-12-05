@@ -80,6 +80,11 @@ const rejections: [string, string, string][] = [
     `name = "v", ${SOURCE}, ${ON_SELECT}, dock = "left"`,
     "view.define: dock must be one of lhs, rhs, bhs, modal, page-top, page-bottom",
   ],
+  [
+    "non-number priority",
+    `name = "v", ${CONTENT}, priority = "high"`,
+    "view.define: priority must be a number",
+  ],
 ];
 
 test.each(rejections)(
@@ -294,6 +299,13 @@ test("a content view needs no onSelect, and projects hasContent + noFilter", () 
     luaSpec(`{ name = "v", ${CONTENT}, filter = { fields = { name = 1.0 } } }`),
   );
   expect(withFilter.noFilter).toBe(true);
+});
+
+test("priority projects as a number, 0 when absent", () => {
+  expect(
+    wireMeta(luaSpec(`{ name = "v", ${CONTENT}, priority = 10 }`)).priority,
+  ).toBe(10);
+  expect(wireMeta(luaSpec(`{ name = "v", ${CONTENT} }`)).priority).toBe(0);
 });
 
 test("a row view leaves hasContent off", () => {

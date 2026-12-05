@@ -498,6 +498,64 @@ pub fn check(repo: &Path, args: &[&str], false_code: i32) -> Result<bool, String
     }
 }
 
+/// The file at `<rev>:<rel>`, or none when that revision has no such file.
+pub(crate) fn show_blob(repo: &Path, rev: &str, rel: &str) -> Result<Option<Vec<u8>>, String> {
+    let spec = format!("{rev}:{rel}");
+    match run_bytes(repo, &["show", &spec], &[]) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e)
+            if e.contains("does not exist")
+                || e.contains("exists on disk, but not in")
+                || e.contains("bad revision")
+                || e.contains("invalid object name") =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Reads `<rev>:<path>` blobs in one `git cat-file --batch`. A missing
+/// one is `None`, as is one whose path holds a newline, which the batch
+/// protocol can't carry.
+pub(crate) fn read_blobs(repo: &Path, specs: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> {
+    let sent: Vec<usize> = (0..specs.len())
+        .filter(|&i| !specs[i].contains('\n'))
+        .collect();
+    let mut input = Vec::new();
+    for &i in &sent {
+        input.extend_from_slice(specs[i].as_bytes());
+        input.push(b'\n');
+    }
+    let mut blobs = vec![None; specs.len()];
+    if sent.is_empty() {
+        return Ok(blobs);
+    }
+    let out = run_bytes_with_stdin_tolerating(repo, &["cat-file", "--batch"], input, 0)?;
+    let mut rest = out.as_slice();
+    for i in sent {
+        let eol = rest
+            .iter()
+            .position(|b| *b == b'\n')
+            .ok_or("cat-file: truncated output")?;
+        let header = String::from_utf8_lossy(&rest[..eol]).into_owned();
+        rest = &rest[eol + 1..];
+        // `<oid> <type> <size>`, or `<spec> missing` (or `ambiguous`).
+        let mut fields = header.rsplitn(3, ' ');
+        let size = fields.next().and_then(|n| n.parse::<usize>().ok());
+        let kind = fields.next();
+        if let (Some(kind), Some(size)) = (kind, size) {
+            if rest.len() > size {
+                if kind == "blob" {
+                    blobs[i] = Some(rest[..size].to_vec());
+                }
+                rest = &rest[size + 1..];
+            }
+        }
+    }
+    Ok(blobs)
+}
+
 #[cfg(all(test, unix))]
 mod transport_tests {
     use super::*;

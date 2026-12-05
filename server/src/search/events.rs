@@ -90,6 +90,7 @@ impl WriteEvents {
             last_modified,
             revision: None,
             origin: None,
+            rename: None,
         });
     }
 }

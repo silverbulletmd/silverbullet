@@ -20,6 +20,7 @@ import type {
   GitConflictAction,
   GitConflicts,
   GitSyncSnapshot,
+  RecentChanges,
   SpaceActivity,
   SpaceLog,
 } from "@silverbulletmd/silverbullet/type/revisions";
@@ -88,6 +89,24 @@ export function nextNumberedPageName(
     }
   }
   return `${prefix}${String(maxNum + 1).padStart(pad, "0")}`;
+}
+
+/** A diff from the revisions API, as text. */
+async function fetchRevisionsDiff(
+  client: Client,
+  suffix: string,
+  what: string,
+): Promise<string> {
+  const resp = await client.httpSpacePrimitives.authenticatedFetch(
+    revisionsUrl(client, suffix),
+    { method: "GET" },
+  );
+  if (!resp.ok) {
+    throw Object.assign(new Error(`Could not load ${what}: ${resp.status}`), {
+      status: resp.status,
+    });
+  }
+  return resp.text();
 }
 
 async function fetchRevisionsJson(
@@ -509,22 +528,12 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
       signatures: ["space.getRevision(path, rev, parent?)"],
     },
     "space.getRevisionDiff": {
-      callback: async (_ctx, path: string, rev?: string): Promise<string> => {
-        const resp = await client.httpSpacePrimitives.authenticatedFetch(
-          revisionsUrl(
-            client,
-            `${encodePageURI(path)}?${rev ? `rev=${rev}&` : ""}format=diff`,
-          ),
-          { method: "GET" },
-        );
-        if (!resp.ok) {
-          throw Object.assign(
-            new Error(`Could not load revision diff: ${resp.status}`),
-            { status: resp.status },
-          );
-        }
-        return resp.text();
-      },
+      callback: (_ctx, path: string, rev?: string): Promise<string> =>
+        fetchRevisionsDiff(
+          client,
+          `${encodePageURI(path)}?${rev ? `rev=${rev}&` : ""}format=diff`,
+          "revision diff",
+        ),
       description:
         "Reads a unified diff of a revision's own change (vs its parent), or of the uncommitted change when no revision is given.",
       signatures: ["space.getRevisionDiff(path, rev?)"],
@@ -542,6 +551,37 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
       description:
         "Lists the space-wide commit log. Each commit's `files` — and the `uncommitted` list — are tables of `{path, status}`, where `status` is `added`, `modified`, `deleted` or `renamed`.",
       signatures: ["space.getSpaceLog(before?, q?)"],
+    },
+    "space.getRecentChanges": {
+      callback: (_ctx, cursor?: string): Promise<RecentChanges> =>
+        fetchRevisionsJson(
+          client,
+          `_feed${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`,
+        ),
+      description:
+        "Lists recent page changes, newest first, with bursts of edits to one page folded into one entry. Pass the previous result's `cursor` to load older ones.",
+      signatures: ["space.getRecentChanges(cursor?)"],
+    },
+    "space.getRangeDiff": {
+      callback: (
+        _ctx,
+        path: string,
+        from: string,
+        to: string,
+        renamedFrom?: string,
+      ): Promise<string> => {
+        const query = `rev=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}${
+          renamedFrom ? `&renamedFrom=${encodeURIComponent(renamedFrom)}` : ""
+        }`;
+        return fetchRevisionsDiff(
+          client,
+          `${encodePageURI(path)}?${query}`,
+          "range diff",
+        );
+      },
+      description:
+        "Reads a unified diff of a file between two revisions (from is the older one). Pass `renamedFrom`, the file's path before a rename within that range, to see only its content change.",
+      signatures: ["space.getRangeDiff(path, from, to, renamedFrom?)"],
     },
     "space.getActivity": {
       callback: (

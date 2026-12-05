@@ -105,6 +105,9 @@ export type ViewMeta = {
   mode: "list" | "tree" | "table";
   columns?: TableColumn[];
   hasContent?: boolean;
+  /** Rows run several lines (a description under the title), so as a modal
+   * the list gets more room than the picker-sized cap of seven rows. */
+  tallRows?: boolean;
   hasSelect?: boolean;
   dock: (typeof ALL_DOCKS)[number];
   supportedDocks?: string[];
@@ -147,5 +150,7 @@ export type ViewMeta = {
   openOnStart?: boolean;
   defaultOpen?: boolean;
   frame?: "full" | "minimal";
+  /** Order within a page dock: higher draws first (default 0). */
+  priority?: number;
   builtin?: boolean;
 };

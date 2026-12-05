@@ -30,6 +30,8 @@ pub struct RevisionStore {
     repo: Mutex<Option<PathBuf>>,
     mode: RevisionsMode,
     auto_commit: bool,
+    /// Recent Changes digests already worked out for this repository.
+    feed_digests: super::feed::DigestCache,
 }
 
 /// The work-tree root of the repository containing `path`, if any.
@@ -145,7 +147,12 @@ impl RevisionStore {
             repo: Mutex::new(repo),
             mode,
             auto_commit,
+            feed_digests: Default::default(),
         })
+    }
+
+    pub(crate) fn feed_digests(&self) -> &super::feed::DigestCache {
+        &self.feed_digests
     }
 
     pub fn mode(&self) -> RevisionsMode {
@@ -170,6 +177,12 @@ impl RevisionStore {
     }
 
     /// Repo-root-relative path for a space-relative path.
+    /// The space folder's path inside the repository, with its trailing
+    /// slash; none when the space is the repository root.
+    pub(crate) fn space_prefix(&self) -> Option<String> {
+        Some(self.rel("")).filter(|p| !p.is_empty())
+    }
+
     pub fn rel(&self, space_path: &str) -> String {
         let prefix = self
             .repo_root()

@@ -21,7 +21,7 @@ const CONFLICT_RETRY: Duration = Duration::from_secs(60);
 const SWEEP_MESSAGE: &str = "Periodic sweep";
 const DEFAULT_DOMAIN: &str = "silverbullet.local";
 const EXTERNAL_AUTHOR: &str = "External";
-const SYSTEM_AUTHOR: &str = "SilverBullet";
+pub(crate) const SYSTEM_AUTHOR: &str = "SilverBullet";
 
 /// Who a pending change gets committed as. The commit grouping key: two
 /// attributions in one debounce window produce two commits.
@@ -241,6 +241,9 @@ impl EngineInner {
                 self.mark(&ev.name, attribution_for(ev.origin.as_ref()));
             }
             FsAction::Resync => self.rescan_as_external(),
+            // Both halves already arrived from the watcher as a change and a
+            // delete; the announcement adds nothing to history.
+            FsAction::Rename => {}
         }
     }
 
@@ -1493,6 +1496,7 @@ mod tests {
         FsEvent {
             name: name.to_string(),
             action: FsAction::Change,
+            rename: None,
             last_modified: 1,
             revision: None,
             origin: Some(user_origin(Some(author), None)),
@@ -2194,6 +2198,7 @@ mod tests {
         FsEvent {
             name: name.to_string(),
             action: FsAction::Change,
+            rename: None,
             last_modified: 1,
             revision: None,
             origin: Some(user_origin(display_name, None)),

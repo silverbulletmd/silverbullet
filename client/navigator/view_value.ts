@@ -18,6 +18,7 @@ const REGISTRATION_FIELDS = new Set([
   "supportedDocks",
   "defaultOpen",
   "frame",
+  "priority",
   "openOnStart",
   "refreshOnOpen",
   "rememberPhrase",

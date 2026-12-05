@@ -19,7 +19,7 @@ export type ChangedFile = {
  * - file:changed (string, oldHash, newHash, ownWrite): dispatched from inside
  *   writeFile, before it returns, so ownWrite is a listener's only way to tell
  *   our own write from someone else's.
- * - file:deleted (string)
+ * - file:deleted (string, "local" when this client deleted it)
  * - file:listed (FileMeta[])
  * - file:initial: triggered in case of an initially empty snapshot, after the first set of events has gone out
  * - page:saved (string, FileMeta, created: boolean)
@@ -397,7 +397,9 @@ export class EventedSpacePrimitives implements SpacePrimitives {
       }
       await this.wrapped.deleteFile(path);
       this.deleteFromSnapshot(path);
-      await this.dispatchEvent("file:deleted", path);
+      // "local": this client deleted it, as opposed to a listing noticing
+      // someone else did (which an editor with the file open must act on).
+      await this.dispatchEvent("file:deleted", path, "local");
     } finally {
       await this.saveSnapshot();
       this.operationCount--;

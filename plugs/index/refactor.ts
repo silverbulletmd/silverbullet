@@ -1,5 +1,6 @@
 import { notFoundError } from "@silverbulletmd/silverbullet/constants";
 import { race, sleep } from "@silverbulletmd/silverbullet/lib/async";
+import { hashSHA256 } from "@silverbulletmd/silverbullet/lib/crypto";
 import {
   linkWriteFormat,
   writtenLinkText,
@@ -441,7 +442,12 @@ async function plannedWikiNames(
 }
 
 type RenameResult = {
-  renamed: { from: string; to: string }[];
+  /**
+   * `sourceHash` is the sha256 of the page text the rename copied, which lets
+   * another editor with the old page open find the version it shares with
+   * the new one.
+   */
+  renamed: { from: string; to: string; sourceHash?: string }[];
   failures: { path: string; error: string }[];
   linksUpdated: number;
   pagesUpdated: number;
@@ -477,11 +483,20 @@ async function executeRenamePlan(plan: RenamePlan): Promise<RenameResult> {
   }
   try {
     for (const [oldPath, newPath] of renames) {
+      let sourceHash: string | undefined;
       try {
         if (isPagePath(oldPath) && isPagePath(newPath)) {
           const oldName = pageNameOf(oldPath);
           const newName = pageNameOf(newPath);
-          const text = await rewrittenText(plan, oldName, newName, result);
+          const original = await space.readPage(oldName);
+          sourceHash = await hashSHA256(original);
+          const text = await rewrittenText(
+            plan,
+            oldName,
+            newName,
+            result,
+            original,
+          );
           await space.writePage(newName, text);
         } else {
           await space.writeDocument(newPath, await space.readDocument(oldPath));
@@ -493,7 +508,7 @@ async function executeRenamePlan(plan: RenamePlan): Promise<RenameResult> {
       }
       try {
         await deleteRenamedFrom(oldPath, newPath);
-        result.renamed.push({ from: oldPath, to: newPath });
+        result.renamed.push({ from: oldPath, to: newPath, sourceHash });
       } catch (e: any) {
         result.failures.push({
           path: oldPath,

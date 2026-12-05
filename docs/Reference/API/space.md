@@ -91,6 +91,16 @@ Reads a unified diff of a revision’s own change (vs its parent), or of the unc
 
 Lists the space-wide commit log. Each commit’s `files` — and the `uncommitted` list — are tables of `{path, status}`, where `status` is `added`, `modified`, `deleted` or `renamed`.
 
+## space.getRecentChanges
+`space.getRecentChanges(cursor?)`
+
+Lists recent page changes across the space, newest first. Edits to one page less than an hour apart fold into a single entry. Returns `{entries, cursor?, more}`; when `more` is true, pass the `cursor` to load older changes. Each entry has a `kind` (`edit`, `delete` or `rename`), the page `path` (and `from` for a rename), `fromRev` and `toRev`, `timestamp` and `firstTimestamp` (unix seconds), the number of `saves`, the `people` involved (most recent first, leaving out edits made without an account), `added` and `removed` line counts, `isNew`, the touched `headings` (with `moreHeadings` counting the rest) and an `excerpt` of the first added lines. An edit whose first commit renamed the page also has `renamedFrom`, its old path. A rename or delete has no line counts, headings or excerpt. Only pages are listed, not other files or anything under `Library/`. Fails if revisions are not enabled for the space.
+
+## space.getRangeDiff
+`space.getRangeDiff(path, from, to, renamedFrom?)`
+
+Reads a unified diff of a file between two revisions, `from` (older) and `to` (newer). If the file was renamed in between, pass its old path as `renamedFrom` to see only what changed in its content, rather than the whole file as added.
+
 ## space.getActivity
 `space.getActivity(since?, filesSince?, top?)`
 

@@ -75,3 +75,35 @@ export type GitConflict = {
 
 export type GitConflicts = { generation: string; conflicts: GitConflict[] };
 export type GitConflictAction = "local" | "remote" | "edited" | "delete";
+
+/** One row of the Recent Changes feed: a burst of edits to one page, or a
+ * delete/rename. Mirrors the server's `FeedEntry` (`/.revisions/_feed`). */
+export type FeedEntry = {
+  kind: "edit" | "delete" | "rename";
+  path: string;
+  /** Previous path; present only on renames. */
+  from?: string;
+  /** On an edit whose burst began by renaming the page: its old path. Pass
+   * it to `space.getRangeDiff` so the diff shows only the content change. */
+  renamedFrom?: string;
+  fromRev: string;
+  toRev: string;
+  timestamp: number;
+  firstTimestamp: number;
+  saves: number;
+  /** Who edited, most recent first; edits made without an account (the
+   * `SilverBullet` author) are left out. */
+  people: string[];
+  added: number;
+  removed: number;
+  isNew: boolean;
+  headings: string[];
+  moreHeadings: number;
+  excerpt: string[];
+};
+
+export type RecentChanges = {
+  entries: FeedEntry[];
+  cursor?: string;
+  more: boolean;
+};
