@@ -1387,6 +1387,35 @@ export function luaSet(
   }
 }
 
+// Maps method-binding proxies back to their underlying JS function so
+// chained property lookups (e.g. `js.window.Object.keys`) see the original
+// function's own properties and static `this` receiver.
+const boundFunctionTargets = new WeakMap<object, object>();
+
+const functionDefaultProps = new Set([
+  "length",
+  "name",
+  "prototype",
+  "arguments",
+  "caller",
+]);
+const functionHasStaticMembers = new WeakMap<object, boolean>();
+
+// Whether a function carries members of its own (a constructor with static
+// properties or methods, such as `Object` or `Temporal.PlainDate`). A plain
+// `bind` would drop them, so only these get the lookup proxy below; all other
+// functions keep the cheap `bind`.
+function hasStaticMembers(fn: object): boolean {
+  let result = functionHasStaticMembers.get(fn);
+  if (result === undefined) {
+    result = Object.getOwnPropertyNames(fn).some(
+      (name) => !functionDefaultProps.has(name),
+    );
+    functionHasStaticMembers.set(fn, result);
+  }
+  return result;
+}
+
 export function luaGet(
   obj: any,
   key: any,
@@ -1419,9 +1448,19 @@ export function luaGet(
     return (obj as any[])[key.value - 1] ?? null;
   }
   const k = toNumKey(key);
-  const val = (obj as Record<string | number, any>)[k];
+  const targetObj = boundFunctionTargets.get(obj) ?? obj;
+  const val = (targetObj as Record<string | number, any>)[k];
   if (typeof val === "function") {
-    return val.bind(obj);
+    if (!hasStaticMembers(val)) {
+      return val.bind(targetObj);
+    }
+    const proxy = new Proxy(val, {
+      apply(target, _thisArg, argArray) {
+        return Reflect.apply(target, targetObj, argArray);
+      },
+    });
+    boundFunctionTargets.set(proxy, val);
+    return proxy;
   }
   if (val === undefined) {
     return null;
