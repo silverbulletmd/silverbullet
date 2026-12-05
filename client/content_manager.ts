@@ -51,6 +51,12 @@ import { computeExternalChanges } from "./external_merge.ts";
 import { parsePageMetaLastModified } from "./lib/page_meta.ts";
 import { RemoteMoves, type RemoteRename } from "./remote_moves.ts";
 import { recordMark } from "./lib/perf.ts";
+import {
+  applyLineEnding,
+  detectLineEnding,
+  type LineEnding,
+  normalizeLineEndings,
+} from "./lib/util.ts";
 import { parseMarkdown } from "./markdown_parser/parser.ts";
 import { browserMediaCapabilities, type MediaCapabilities } from "./media.ts";
 import { MediaDocumentViewer } from "./media_document_viewer.ts";
@@ -135,6 +141,9 @@ export class ContentManager {
   // fetched content is older than what's already applied (out-of-order
   // resolution of overlapping reloads for the same page)
   private lastKnownDiskModified?: number;
+  // Line ending of the current page on disk. The editor and the base above
+  // hold LF text; writes convert back so a CRLF file stays CRLF.
+  private lineEnding: LineEnding = "\n";
   // An external update computeExternalChanges withheld because it collided
   // with unsaved local edits. The base above deliberately stays put while
   // this is set: the buffer still descends from it, not from the withheld
@@ -315,7 +324,10 @@ export class ContentManager {
           const divergentBase = this.settlePendingExternal();
           if (divergentBase !== undefined) {
             await this.client
-              .declareDivergentBase(path, divergentBase)
+              .declareDivergentBase(
+                path,
+                applyLineEnding(divergentBase, this.lineEnding),
+              )
               .catch((e) =>
                 console.error("Could not declare divergent base", e),
               );
@@ -432,8 +444,15 @@ export class ContentManager {
     pageName: string,
   ): Promise<{ meta: PageMeta; text: string; mergedText?: string }> {
     let text = this.client.editorView.state.sliceDoc(0);
+    // The buffer and base hold LF text; what goes to disk keeps the file's
+    // own line ending.
+    const lineEnding = this.lineEnding;
+    const onDisk = (t: string) => applyLineEnding(t, lineEnding);
     if (this.client.canDeferExternalUpdate() || !isMarkdownPath(path)) {
-      return { meta: await this.client.space.writePage(pageName, text), text };
+      return {
+        meta: await this.client.space.writePage(pageName, onDisk(text)),
+        text,
+      };
     }
     // A save still in flight moves the base this one must be merged against,
     // and may fold others' edits into the buffer: the text is read after it,
@@ -447,20 +466,21 @@ export class ContentManager {
     for (let attempt = 0; attempt < maxReconcileAttempts; attempt++) {
       const result = await this.client.space.reconcilePage(
         pageName,
-        this.lastKnownDiskText,
-        text,
+        onDisk(this.lastKnownDiskText),
+        onDisk(text),
       );
       if (result === null) {
         return {
-          meta: await this.client.space.writePage(pageName, text),
+          meta: await this.client.space.writePage(pageName, onDisk(text)),
           text,
         };
       }
       if (result.status !== "retry") {
+        const mergedText = normalizeLineEndings(result.text);
         return {
           meta: result.meta,
           text,
-          mergedText: result.text === text ? undefined : result.text,
+          mergedText: mergedText === text ? undefined : mergedText,
         };
       }
     }
@@ -670,7 +690,10 @@ export class ContentManager {
     if (this.client.currentPath() !== path) return;
     this.releaseHeldPage();
     const text = this.client.editorView.state.sliceDoc(0);
-    const meta = await this.client.space.writePage(getNameFromPath(path), text);
+    const meta = await this.client.space.writePage(
+      getNameFromPath(path),
+      applyLineEnding(text, this.lineEnding),
+    );
     this.adoptOwnWriteAsBase(
       text,
       parsePageMetaLastModified(meta.lastModified),
@@ -906,6 +929,8 @@ export class ContentManager {
         );
       }
     }
+
+    doc.text = this.adoptDiskLineEnding(doc.text);
 
     this.switchToPageEditor();
     this.hostEditorMode = { kind: "page", pageName };
@@ -1217,6 +1242,12 @@ export class ContentManager {
     return undefined;
   }
 
+  /** Records the line ending of text read from disk and returns it as LF. */
+  private adoptDiskLineEnding(text: string): string {
+    this.lineEnding = detectLineEnding(text);
+    return normalizeLineEndings(text);
+  }
+
   async reloadPageContent(source = "external"): Promise<void> {
     const path = this.client.currentPath();
     if (!isMarkdownPath(path)) {
@@ -1234,7 +1265,7 @@ export class ContentManager {
     }
     const pageName = getNameFromPath(path);
     const applied = this.applyExternalPatches(
-      doc.text,
+      this.adoptDiskLineEnding(doc.text),
       parsePageMetaLastModified(doc.meta.lastModified),
       source,
     );

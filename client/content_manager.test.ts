@@ -1648,6 +1648,82 @@ describe("ContentManager.saveOverDiskChanges (system.reboot after an external ed
   });
 });
 
+describe("ContentManager CRLF pages", () => {
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  test("an edit is saved with the file's CRLF line endings kept", async () => {
+    const written: string[] = [];
+    let diskText = "one\r\ntwo\r\n";
+    let diskModified = "2026-01-01T00:00:00.000";
+    const client = makeClientStub({
+      initialDoc: "",
+      readPage: async () => ({ text: diskText, meta: pageMeta(diskModified) }),
+      writePage: async (_name, text) => {
+        written.push(text);
+        return pageMeta("2026-01-01T00:00:05.000");
+      },
+    });
+    client.currentPathValue = "index.md";
+    const cm = new ContentManager(client as unknown as Client);
+
+    await cm.loadPage({ path: "index.md" }, false);
+    expect(client.editorView.state.sliceDoc()).toBe("one\ntwo\n");
+
+    client.editorView.dispatch({
+      changes: { from: client.editorView.state.doc.length, insert: "three" },
+    });
+    client.viewState.unsavedChanges = true;
+    void cm.save(true);
+    await flush();
+    expect(written).toEqual(["one\r\ntwo\r\nthree"]);
+
+    // An external change to another line merges against the saved base
+    // without the line endings counting as a difference.
+    client.editorView.dispatch({
+      changes: { from: client.editorView.state.doc.length, insert: "!" },
+    });
+    diskText = "ONE\r\ntwo\r\nthree";
+    diskModified = "2026-01-01T00:00:09.000";
+    await cm.reloadPageContent();
+    expect(client.editorView.state.sliceDoc()).toBe("ONE\ntwo\nthree!");
+  });
+
+  test("a save merged on the server keeps CRLF on the wire and LF in the buffer", async () => {
+    const calls: { baseText: string; text: string }[] = [];
+    const client = makeClientStub({
+      initialDoc: "",
+      readPage: async () => ({
+        text: "one\r\ntwo\r\n",
+        meta: pageMeta("2026-01-01T00:00:00.000"),
+      }),
+      reconcilePage: async (_name, baseText, text) => {
+        calls.push({ baseText, text });
+        return {
+          status: "merged",
+          text: "ONE\r\ntwo\r\nthree",
+          meta: pageMeta("2026-01-01T00:00:10.000"),
+        };
+      },
+    });
+    client.canDeferExternalUpdate = () => false;
+    client.currentPathValue = "index.md";
+    const cm = new ContentManager(client as unknown as Client);
+    await cm.loadPage({ path: "index.md" }, false);
+
+    client.editorView.dispatch({
+      changes: { from: client.editorView.state.doc.length, insert: "three" },
+    });
+    client.viewState.unsavedChanges = true;
+    await cm.save(true);
+    await flush();
+
+    expect(calls).toEqual([
+      { baseText: "one\r\ntwo\r\n", text: "one\r\ntwo\r\nthree" },
+    ]);
+    expect(client.editorView.state.sliceDoc()).toBe("ONE\ntwo\nthree");
+  });
+});
+
 describe("ContentManager save without a service worker (regression: concurrent saves overwrote each other)", () => {
   const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
   const BASE = "Line1\nLine2\nLine3\n";
