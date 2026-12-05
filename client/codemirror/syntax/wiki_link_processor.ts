@@ -1,8 +1,8 @@
 import type { EditorState } from "@codemirror/state";
 import { Decoration } from "@codemirror/view";
 import {
-  encodePageURI,
   encodeRef,
+  encodeRefTarget,
   getNameFromPath,
   parseToRef,
 } from "@silverbulletmd/silverbullet/lib/ref";
@@ -158,7 +158,7 @@ export function processWikiLink(options: WikiLinkProcessorOptions): any[] {
         text: linkText,
         icon,
         title: helpText,
-        href: ref ? encodePageURI(encodeRef(ref)) : undefined,
+        href: ref ? encodeRefTarget(ref) : undefined,
         cssClass: `sb-wiki-link ${css}`,
         from: matchFrom,
         callback: (e, at) => callback(e, ref, at - matchFrom),

@@ -263,6 +263,13 @@ export function encodeLinkText(ref: Ref): string {
   return (ref.meta ? "^" : "") + encodeRef(ref);
 }
 
+export function encodeRefTarget(ref: Ref): string {
+  if (ref.path === "" && ref.details?.type === "header") {
+    return `#${encodeURIComponent(ref.details.header)}`;
+  }
+  return encodePageURI(encodeRef(ref));
+}
+
 export function encodeRef(ref: Ref): string {
   let stringRef: string = ref.path;
 
