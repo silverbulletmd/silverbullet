@@ -766,11 +766,14 @@ async fn local_login(
         .issue_session(&body.username, body.shared_computer)
     {
         Ok(v) => v,
-        Err(_) => {
+        Err(failure) => {
+            if let Some(message) = failure.user_message() {
+                return error(StatusCode::SERVICE_UNAVAILABLE, message);
+            }
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Could not start a session",
-            )
+            );
         }
     };
     match state.complete(&body.attempt, &body.username, &jwt) {
@@ -945,7 +948,9 @@ async fn provider_callback(
     };
     let issued=state.providers.with_active_config(&provider.config,|| {
         let username=state.users.resolve_or_bind_sso(&provider.config.provider_id,&identity).map_err(|_| "Your account hasn't been added to this server or is disabled. Contact your administrator.".to_string())?;
-        let jwt=state.login.issue_provider_session(&username,shared,&provider.config.provider_id).map_err(|_| "Could not start a session".to_string())?;
+        let jwt=state.login.issue_provider_session(&username,shared,&provider.config.provider_id).map_err(|error| {
+            error.user_message().unwrap_or("Could not start a session").to_string()
+        })?;
         Ok((username,jwt))
     });
     let (username, jwt) = match issued {

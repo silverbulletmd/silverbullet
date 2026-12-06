@@ -114,6 +114,9 @@ async fn handle_login(
     {
         Ok(value) => value,
         Err(error) => {
+            if let Some(message) = error.user_message() {
+                return Json(json!({ "status": "error", "error": message })).into_response();
+            }
             tracing::error!("failed to mint dashboard session JWT: {error}");
             return (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response();
         }
