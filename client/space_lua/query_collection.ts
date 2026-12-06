@@ -20,6 +20,7 @@ import type {
 } from "./ast.ts";
 import { evalExpression, luaOp } from "./eval.ts";
 import { isWidgetValue } from "./fragment.ts";
+import { isTaggedFloat, untagNumber } from "./numeric.ts";
 import {
   jsToLuaValue,
   LuaEnv,
@@ -642,7 +643,12 @@ async function sortKeyCompare(
       );
       if (cmp !== 0) return cmp;
     } else {
-      const order = compareCollated(aVal, bVal, collation, collator);
+      const order = compareCollated(
+        untagNumber(aVal),
+        untagNumber(bVal),
+        collation,
+        collator,
+      );
       if (order !== 0) {
         return desc ? -order : order;
       }
@@ -1002,6 +1008,9 @@ const widgetKeys = new WeakMap<object, string>();
 let nextWidgetKey = 0;
 
 function generateKey(value: any) {
+  if (isTaggedFloat(value)) {
+    return value.value;
+  }
   if (isSqlNull(value)) {
     return "__SQL_NULL__";
   }
@@ -1034,7 +1043,7 @@ function luaTableToJSWithNulls(
           ? "__SQL_NULL__"
           : v instanceof LuaTable
             ? luaTableToJSWithNulls(v, sf)
-            : v,
+            : untagNumber(v),
       );
     }
     return arr;
@@ -1046,7 +1055,7 @@ function luaTableToJSWithNulls(
       ? "__SQL_NULL__"
       : v instanceof LuaTable
         ? luaTableToJSWithNulls(v, sf)
-        : v;
+        : untagNumber(v);
   }
   return obj;
 }
