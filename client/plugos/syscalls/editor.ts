@@ -54,8 +54,10 @@ import {
 } from "@codemirror/commands";
 import { insertNewlineContinueMarkup } from "@codemirror/lang-markdown";
 import {
+  ensureSyntaxTree,
   foldAll,
   foldCode,
+  syntaxTree,
   toggleFold,
   unfoldAll,
   unfoldCode,
@@ -92,6 +94,7 @@ import type {
 import { updateBakedSections } from "../../baked_sections/bake.ts";
 import type { Client } from "../../client.ts";
 import { copyToClipboard } from "../../clipboard.ts";
+import { parsedFurther } from "../../codemirror/decoration_regions.ts";
 import { refreshLintEffect } from "../../codemirror/lint.ts";
 import {
   awaitRenderSettled,
@@ -107,6 +110,19 @@ import { getVimModule } from "../../vim_loader.ts";
 import type { SysCallMapping } from "../system.ts";
 
 let darkModeWarned = false;
+
+const foldParseTimeoutMs = 1000;
+
+// Fold ranges come from the syntax tree, which may still end mid-block right
+// after a page loads, cutting the fold short
+function finishParse(view: EditorView) {
+  const { state } = view;
+  const length = state.doc.length;
+  if (syntaxTree(state).length >= length) return;
+  ensureSyntaxTree(state, length, foldParseTimeoutMs);
+  // The new tree only reaches the state with a transaction
+  view.dispatch({ annotations: parsedFurther.of(true) });
+}
 
 /** UI options under their old names: `keyboardBar` is now `markupBar`. */
 function uiOptionKey(key: string): string {
@@ -1599,6 +1615,7 @@ export function editorSyscalls(client: Client): SysCallMapping {
     },
     "editor.fold": {
       callback: () => {
+        finishParse(client.editorView);
         foldCode(client.editorView);
       },
       description: "Folds the code or markup region at the cursor.",
@@ -1611,12 +1628,14 @@ export function editorSyscalls(client: Client): SysCallMapping {
     },
     "editor.toggleFold": {
       callback: () => {
+        finishParse(client.editorView);
         toggleFold(client.editorView);
       },
       description: "Toggles folding for the region at the cursor.",
     },
     "editor.foldAll": {
       callback: () => {
+        finishParse(client.editorView);
         foldAll(client.editorView);
       },
       description: "Folds all foldable regions in the editor.",
