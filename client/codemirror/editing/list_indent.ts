@@ -189,6 +189,10 @@ function pendingMarkerSlots(
  * start their text in the same place. Source indents nested content to the
  * item's own number width, so everything inside an item is widened by the
  * difference (`pad`), accumulated over enclosing items.
+ *
+ * A lazy continuation line (one with no indentation at all after an item)
+ * stays at the left edge like the line before it started there: it gets no
+ * hanging indent, so its wrapped part isn't pushed inwards.
  */
 export function listIndentPlugin() {
   return decoratorStateField((state: EditorState, _tr, range) => {
@@ -209,6 +213,9 @@ export function listIndentPlugin() {
     // Rows after a paragraph's first, where an item can start but not yet be
     // one (see `pendingMarkerSlots`).
     const paragraphRows: number[] = [];
+    // Rows after an item's first that may be unindented continuations; decided
+    // after the walk, when every row's quote markup is known.
+    const lazyCandidates: { from: number; to: number }[] = [];
     syntaxTree(state).iterate({
       from: range?.from,
       to: range?.to,
@@ -272,6 +279,7 @@ export function listIndentPlugin() {
             Decoration.line({ attributes: { style } }).range(row.from),
           );
           if (n === startLine.number) continue;
+          lazyCandidates.push({ from: row.from, to: row.to });
           // Continuation rows (second paragraphs, fenced code) open with
           // the item's indent as plain spaces; only the part the item owns
           // is pinned, so code keeps its own indentation.
@@ -333,14 +341,30 @@ export function listIndentPlugin() {
     const slots = new Map(
       [...rows].map(([row, build]) => [row, build()] as const),
     );
+    const lazyRows = new Set<number>();
+    for (const { from, to } of lazyCandidates) {
+      const content = slice(quotes.get(from)?.to ?? from, to);
+      if (/^[^ \t]/.test(slice(from, to)) && /^[^ \t]/.test(content)) {
+        lazyRows.add(from);
+      }
+    }
     for (const row of paragraphRows) {
       const pending = pendingMarkerSlots(
         doc.lineAt(row),
         quotes.get(row)?.to,
         slots.get(row) ?? [],
       );
-      if (pending) slots.set(row, pending);
+      if (pending) {
+        slots.set(row, pending);
+        lazyRows.delete(row);
+      }
     }
-    return Decoration.set([...lines, ...[...slots.values()].flat()], true);
+    return Decoration.set(
+      [
+        ...lines.filter((line) => !lazyRows.has(line.from)),
+        ...[...slots.values()].flat(),
+      ],
+      true,
+    );
   }, {});
 }

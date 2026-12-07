@@ -311,3 +311,42 @@ test("a numbered line that can't start a list under a paragraph stays text", () 
   // Only `1.` may interrupt a paragraph; `2. ` stays text when typed on.
   expect(rowLayout("Grab bag:\n2. ", 2)).toEqual([]);
 });
+
+// `--sb-list-indent` declarations on each line, by line number (1-based).
+function indentsByLine(doc: string): Record<number, string[]> {
+  const field = listIndentPlugin();
+  const state = EditorState.create({
+    doc,
+    extensions: [buildExtendedMarkdownLanguage(), field],
+  });
+  const byLine: Record<number, string[]> = {};
+  state.field(field).between(0, doc.length, (from, _to, deco) => {
+    const style = (deco.spec as any).attributes?.style;
+    if (!style?.startsWith("--sb-list-indent")) return;
+    const n = state.doc.lineAt(from).number;
+    (byLine[n] ??= []).push(style);
+  });
+  return byLine;
+}
+
+test("an unindented line after an item gets no hanging indent", () => {
+  expect(indentsByLine("* a\n  * b\nlazy")).toEqual({
+    1: [indent(2)],
+    2: [indent(2), indent(4)],
+  });
+  expect(indentsByLine("> * a\n> lazy")[2]).toBeUndefined();
+  expect(indentsByLine("> * a\nlazy")[2]).toBeUndefined();
+});
+
+test("indented continuation lines keep their list indent", () => {
+  expect(indentsByLine("* a\n  * b\n    cont")[3]).toEqual([
+    indent(2),
+    indent(4),
+  ]);
+  // Only a line with no indentation at all is left alone.
+  expect(indentsByLine("* a\n  * b\n  x")[3]).toEqual([indent(2), indent(4)]);
+});
+
+test("an item that is still empty under a paragraph keeps its layout", () => {
+  expect(indentsByLine("* a\n* ")).toEqual(indentsByLine("* a\n* H"));
+});
