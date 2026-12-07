@@ -159,6 +159,40 @@ pub fn is_unsafe_url(url: &str) -> bool {
         })
 }
 
+/// Why the configured remote is refused, if it is. The returned text is fixed,
+/// so it is safe to log. `has_rewrite_rule` only runs once the earlier checks
+/// have passed.
+fn unsafe_transport_reason(
+    urls: &str,
+    push: &str,
+    raw: &str,
+    mode: GitSyncMode,
+    has_rewrite_rule: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    let url = urls.trim();
+    if urls.lines().count() != 1 {
+        Some("the remote must have exactly one fetch URL")
+    } else if push.lines().count() != 1 {
+        Some("the remote must have exactly one push URL")
+    } else if raw.lines().count() != 1 {
+        Some("the remote must have exactly one configured url")
+    } else if push.trim() != url {
+        Some("the push URL differs from the fetch URL")
+    } else if raw.trim() != url {
+        Some("the configured URL differs from the URL git resolves it to")
+    } else if has_rewrite_rule() {
+        Some(
+            "a url.*.insteadOf or url.*.pushInsteadOf rule is set in git config (repository, global or system)",
+        )
+    } else if is_unsafe_url(url) {
+        Some("the URL is empty, starts with '-', contains a line break or uses a transport helper (x::)")
+    } else if mode == GitSyncMode::Key && !is_ssh_url(url) {
+        Some("key mode requires an SSH URL")
+    } else {
+        None
+    }
+}
+
 pub fn checked_destination(
     repo: &Path,
     mode: GitSyncMode,
@@ -184,12 +218,8 @@ pub fn checked_destination(
     )
     .map_err(|_| SyncError::NoRemote)?;
     let url = urls.trim();
-    if urls.lines().count() != 1
-        || push.lines().count() != 1
-        || raw.lines().count() != 1
-        || push.trim() != url
-        || raw.trim() != url
-        || git::run(
+    let has_rewrite_rule = || {
+        git::run(
             repo,
             &[
                 "config",
@@ -199,9 +229,9 @@ pub fn checked_destination(
             &[],
         )
         .is_ok()
-        || is_unsafe_url(url)
-        || (mode == GitSyncMode::Key && !is_ssh_url(url))
-    {
+    };
+    if let Some(reason) = unsafe_transport_reason(&urls, &push, &raw, mode, has_rewrite_rule) {
+        tracing::debug!("Git sync transport rejected for {repo:?}: {reason}");
         return Err(SyncError::UnsafeTransport);
     }
     Ok(url.to_string())
@@ -266,6 +296,9 @@ pub fn checked_envs_for_mode(
         std::fs::read_to_string(root.join("git-connections").join(format!("{id}.identity")))
     {
         if accepted != identity(repo, &destination, &key_bytes)? {
+            tracing::debug!(
+                "Git sync transport rejected for {repo:?}: the saved connection identity does not match the current remote, branch or key"
+            );
             return Err(SyncError::UnsafeTransport);
         }
     }
@@ -388,6 +421,69 @@ mod tests {
         assert!(
             checked_envs_for_mode(GitSyncMode::Key, root.path(), "sample", repo.path()).is_err()
         );
+    }
+
+    #[test]
+    fn unsafe_transport_reason_names_the_first_failing_check() {
+        let url = "git@example.test:notes.git\n";
+        let two = "git@example.test:a.git\ngit@example.test:b.git\n";
+        let other = "git@other.test:notes.git\n";
+        // These fail before the rewrite lookup, which must then not run.
+        for (urls, push, raw, expected) in [
+            (two, url, url, "exactly one fetch URL"),
+            (url, two, url, "exactly one push URL"),
+            (url, url, two, "exactly one configured url"),
+            (url, other, url, "push URL differs"),
+            (url, url, other, "configured URL differs"),
+        ] {
+            let reason = unsafe_transport_reason(urls, push, raw, GitSyncMode::Manual, || {
+                panic!("rewrite lookup ran for: {expected}")
+            })
+            .unwrap();
+            assert!(reason.contains(expected), "{reason}");
+        }
+
+        let reason = |url: &str, mode, rewrite| {
+            unsafe_transport_reason(url, url, url, mode, move || rewrite)
+        };
+        assert!(reason(url, GitSyncMode::Manual, true)
+            .unwrap()
+            .contains("url.*.insteadOf"));
+        assert!(reason("ext::sh", GitSyncMode::Manual, false)
+            .unwrap()
+            .contains("transport helper"));
+        let https = "https://example.test/notes.git";
+        assert!(reason(https, GitSyncMode::Key, false)
+            .unwrap()
+            .contains("requires an SSH URL"));
+        assert_eq!(reason(https, GitSyncMode::Manual, false), None);
+        assert_eq!(reason(url, GitSyncMode::Key, false), None);
+    }
+
+    #[test]
+    fn an_unrelated_rewrite_rule_still_rejects_the_transport() {
+        let repo = tempfile::TempDir::new().unwrap();
+        git::run(repo.path(), &["init", "-q"], &[]).unwrap();
+        git::run(
+            repo.path(),
+            &["remote", "add", "origin", "git@example.test:notes.git"],
+            &[],
+        )
+        .unwrap();
+        git::run(
+            repo.path(),
+            &[
+                "config",
+                "url.git@unrelated.example:.insteadOf",
+                "unrelated:",
+            ],
+            &[],
+        )
+        .unwrap();
+        assert!(matches!(
+            checked_destination(repo.path(), GitSyncMode::Manual),
+            Err(crate::revisions::sync::SyncError::UnsafeTransport)
+        ));
     }
 
     #[test]

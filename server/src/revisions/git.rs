@@ -147,6 +147,20 @@ fn strip_progress(stderr: &str) -> String {
         .join("\n")
 }
 
+/// Debug-log text for a git command that failed. `envs` are left out on purpose
+/// (they carry key paths), and URL credentials are redacted.
+fn failure_message(repo: &Path, args: &[&str], code: Option<i32>, stderr: &str) -> String {
+    let code = code.map_or_else(|| "none".to_string(), |c| c.to_string());
+    crate::revisions::redact_credentials(&format!(
+        "git {args:?} failed in {repo:?} (exit code {code}): {}",
+        stderr.trim()
+    ))
+}
+
+fn log_spawn_error(repo: &Path, args: &[&str], error: &str) {
+    tracing::debug!("{}", failure_message(repo, args, None, error));
+}
+
 fn output(command: Command, limit: impl Into<Limit>) -> Result<Output, String> {
     output_with_stdin(command, limit, None)
 }
@@ -424,11 +438,16 @@ pub fn run_bytes_with_stdin_tolerating(
         command(repo, args, &[]),
         Duration::from_secs(60),
         Some(stdin),
-    )?;
+    )
+    .inspect_err(|e| log_spawn_error(repo, args, e))?;
     match out.status.code() {
         Some(0) => Ok(out.stdout),
         Some(c) if c == also_ok => Ok(out.stdout),
-        _ => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        code => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            tracing::debug!("{}", failure_message(repo, args, code, &stderr));
+            Err(stderr.trim().to_string())
+        }
     }
 }
 
@@ -461,14 +480,20 @@ fn run_bytes_with_stdin(
                 .collect()
         })
         .unwrap_or_else(|| envs.to_vec());
-    let out = output_with_stdin(command(repo, args, &selected), limit, stdin)?;
+    let out = output_with_stdin(command(repo, args, &selected), limit, stdin)
+        .inspect_err(|e| log_spawn_error(repo, args, e))?;
     if out.status.success() {
         if let Some(transport) = &transport {
             transport.finish()?;
         }
         Ok(out.stdout)
     } else {
-        Err(strip_progress(&String::from_utf8_lossy(&out.stderr)))
+        let stderr = strip_progress(&String::from_utf8_lossy(&out.stderr));
+        tracing::debug!(
+            "{}",
+            failure_message(repo, args, out.status.code(), &stderr)
+        );
+        Err(stderr)
     }
 }
 
@@ -479,10 +504,15 @@ pub fn run_diff(repo: &Path, args: &[&str]) -> Result<String, String> {
     if !available() {
         return Err("git is not installed".to_string());
     }
-    let out = output(command(repo, args, &[]), Duration::from_secs(60))?;
+    let out = output(command(repo, args, &[]), Duration::from_secs(60))
+        .inspect_err(|e| log_spawn_error(repo, args, e))?;
     match out.status.code() {
         Some(0) | Some(1) => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
-        _ => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        code => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            tracing::debug!("{}", failure_message(repo, args, code, &stderr));
+            Err(stderr.trim().to_string())
+        }
     }
 }
 
@@ -490,11 +520,16 @@ pub fn check(repo: &Path, args: &[&str], false_code: i32) -> Result<bool, String
     if !available() {
         return Err("git is not installed".to_string());
     }
-    let out = output(command(repo, args, &[]), Duration::from_secs(60))?;
+    let out = output(command(repo, args, &[]), Duration::from_secs(60))
+        .inspect_err(|e| log_spawn_error(repo, args, e))?;
     match out.status.code() {
         Some(0) => Ok(true),
         Some(c) if c == false_code => Ok(false),
-        _ => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        code => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            tracing::debug!("{}", failure_message(repo, args, code, &stderr));
+            Err(stderr.trim().to_string())
+        }
     }
 }
 
@@ -560,6 +595,19 @@ pub(crate) fn read_blobs(repo: &Path, specs: &[String]) -> Result<Vec<Option<Vec
 mod transport_tests {
     use super::*;
     use crate::{multi::config::GitSyncMode, revisions::keys};
+    #[test]
+    fn failure_message_keeps_command_and_code_but_redacts_credentials() {
+        let message = failure_message(
+            Path::new("/tmp/space"),
+            &["ls-remote", "https://user:token@host/x.git"],
+            Some(128),
+            "fatal: unable to access 'https://user:token@host/x.git'\n",
+        );
+        assert!(!message.contains("token"), "{message}");
+        assert_eq!(message.matches("[redacted]").count(), 2, "{message}");
+        assert!(message.contains("ls-remote"), "{message}");
+        assert!(message.contains("exit code 128"), "{message}");
+    }
     #[test]
     fn git_command_respects_operation_timeout() {
         let repo = tempfile::TempDir::new().unwrap();
