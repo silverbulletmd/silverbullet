@@ -74,6 +74,18 @@ Additionally tags written using angle brackets, such as...
   font-weight: bolder;
 }
 ```
+# Line backgrounds and the selection
+The editor draws the selection highlight in a layer underneath the lines of text. An opaque background on a line, for example one set on `.cm-line.sb-line-h2`, therefore hides the selection on that line, even though the text is still selected. Use a see-through color instead, for example by mixing it with `transparent`; SilverBullet’s default code block and frontmatter backgrounds are see-through for this reason:
+
+```css
+.cm-line.sb-line-h2 {
+  /* "background: grey" would hide the selection */
+  background-color: color-mix(in srgb, grey 25%, transparent);
+}
+```
+
+The same applies when you change the `--editor-code-background-color`, `--editor-frontmatter-background-color` or `--editor-directive-background-color` variables.
+
 # More examples
 ```space-style
 html {
