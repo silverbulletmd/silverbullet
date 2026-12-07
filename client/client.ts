@@ -36,6 +36,7 @@ import type { SyncState } from "@silverbulletmd/silverbullet/type/revisions";
 import { keyboardHint } from "../plug-api/lib/shortcut.ts";
 import type { ResolveAnchorResult } from "../plugs/index/types.ts";
 import { version as publicVersion } from "../version.json";
+import { createAuthErrorHandler } from "./auth_redirect.ts";
 import { ClientSystem } from "./client_system.ts";
 import { withCompletionInfo } from "./codemirror/editing/completion_info.ts";
 import { createEditorState } from "./codemirror/editor_state.ts";
@@ -212,6 +213,29 @@ export class Client {
   clientSystem!: ClientSystem;
   eventedSpacePrimitives!: EventedSpacePrimitives;
   httpSpacePrimitives!: HttpSpacePrimitives;
+
+  // One per tab: fetches and the service worker both report a lost session
+  private readonly handleAuthError = createAuthErrorHandler({
+    logoutInProgress,
+    isVisible: () => document.visibilityState === "visible",
+    onVisibilityChange: (listener) => {
+      document.addEventListener("visibilitychange", listener);
+      return () => document.removeEventListener("visibilitychange", listener);
+    },
+    alert: (message) => alert(message),
+    reload: () => location.reload(),
+    navigate: (url) => {
+      location.href = url;
+    },
+    storage: {
+      getItem: (key) => sessionStorage.getItem(key),
+      setItem: (key, value) => sessionStorage.setItem(key, value),
+    },
+    now: () => Date.now(),
+    setTimeout: (callback, ms) => {
+      setTimeout(callback, ms);
+    },
+  });
   realtimeEvents?: RealtimeEvents;
   private realtimeHealthyUntil = 0;
   private lastFileListPoll = 0;
@@ -548,15 +572,7 @@ export class Client {
     this.httpSpacePrimitives = new HttpSpacePrimitives(
       document.baseURI.replace(/\/*$/, "") + fsEndpoint,
       this.bootConfig.spaceFolderPath,
-      (message, actionOrRedirectHeader) => {
-        if (logoutInProgress()) return;
-        alert(message);
-        if (!actionOrRedirectHeader || actionOrRedirectHeader === "reload") {
-          location.reload();
-        } else {
-          location.href = actionOrRedirectHeader;
-        }
-      },
+      this.handleAuthError,
       // Bearer token injected by an embedder (e.g. the Tauri App) as
       // `globalThis.silverbullet.bearerToken` before the bundle loads.
       // Undefined in a normal browser deployment, which leaves
@@ -1646,16 +1662,7 @@ export class Client {
         break;
       }
       case "auth-error": {
-        if (logoutInProgress()) break;
-        alert(message.message);
-        if (
-          !message.actionOrRedirectHeader ||
-          message.actionOrRedirectHeader === "reload"
-        ) {
-          location.reload();
-        } else {
-          location.href = message.actionOrRedirectHeader;
-        }
+        this.handleAuthError(message.message, message.actionOrRedirectHeader);
         break;
       }
       case "server-version": {
