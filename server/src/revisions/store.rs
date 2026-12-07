@@ -199,6 +199,14 @@ impl RevisionStore {
         }
     }
 
+    /// The commit HEAD points at, if there is one.
+    pub fn head_id(&self) -> Option<String> {
+        let repo = self.repo_root()?;
+        git::run(&repo, &["rev-parse", "--verify", "--quiet", "HEAD"], &[])
+            .ok()
+            .map(|id| id.trim().to_string())
+    }
+
     pub fn head_exists(&self) -> bool {
         self.repo_root()
             .map(|repo| {

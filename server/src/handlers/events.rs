@@ -105,6 +105,13 @@ fn sync_event(state: &crate::revisions::SyncState) -> Event {
         .data(serde_json::to_string(&state).expect("SyncState serializes"))
 }
 
+/// A named `history` event: the space's history moved on (a commit, a sweep,
+/// a pull), so open history views should reload. It carries nothing; the
+/// views fetch what they show.
+fn history_event() -> Event {
+    Event::default().event("history").data("{}")
+}
+
 pub(crate) async fn handle_events(
     State(state): State<Arc<ServerState>>,
     axum::Extension(access): axum::Extension<crate::router::RevisionAccess>,
@@ -154,7 +161,16 @@ pub(crate) async fn handle_events(
             }
             None => Box::pin(tokio_stream::empty()),
         };
-    let stream = fs_stream.merge(sync_stream);
+    let history_stream: Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
+        match state.revisions.as_ref().filter(|_| access.0) {
+            // A lagged receiver still means the history moved: say so once.
+            Some(engine) => Box::pin(
+                BroadcastStream::new(engine.subscribe_history())
+                    .map(|_| Ok::<Event, Infallible>(history_event())),
+            ),
+            None => Box::pin(tokio_stream::empty()),
+        };
+    let stream = fs_stream.merge(sync_stream).merge(history_stream);
     // Gecko and WebKit wait for a body byte before EventSource.onopen;
     // send a comment now so reconnect catch-up does not wait for a real event.
     let stream =
@@ -396,6 +412,45 @@ mod tests {
         assert!(text.contains(r#""name":"test.md""#), "body was: {text}");
         assert!(text.contains(r#""action":"change""#));
         assert!(text.contains(r#""lastModified":42"#));
+    }
+
+    /// A commit reaches open clients as a named `history` frame, so their
+    /// history views reload instead of waiting for the next save.
+    #[tokio::test]
+    async fn a_commit_produces_a_named_history_frame() {
+        use tokio_stream::StreamExt as _;
+
+        let mut state = test_state();
+        let (tx, _keep) = broadcast::channel::<FsEvent>(16);
+        state.fs_events = Some(tx);
+        let (engine, dir) = crate::revisions::engine::engine_with_sync_for_test();
+        state.revisions = Some(engine.clone());
+        let app = build_router(Arc::new(state));
+
+        let resp = app
+            .oneshot(Request::get("/.events").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let mut frames = resp.into_body().into_data_stream();
+        // The opening comment and the initial sync frame come first.
+        for _ in 0..2 {
+            frames.next().await.unwrap().unwrap();
+        }
+
+        std::fs::write(dir.path().join("a.md"), b"one").unwrap();
+        engine.mark("a.md", crate::revisions::Attribution::LocalUser);
+        let committer = engine.clone();
+        tokio::task::spawn_blocking(move || committer.commit_now())
+            .await
+            .unwrap();
+
+        let frame = tokio::time::timeout(Duration::from_secs(5), frames.next())
+            .await
+            .expect("no history frame arrived")
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&frame);
+        assert!(text.starts_with("event: history\n"), "frame was: {text}");
     }
 
     /// The client's `EventSource.onmessage` never sees a named event, so a
