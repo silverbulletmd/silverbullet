@@ -134,6 +134,7 @@ export class RealtimeEvents {
   private loggedUnsupported = false;
   private lastHeartbeatAt = 0;
   private syncListeners: ((s: SyncState) => void)[] = [];
+  private historyListeners: (() => void)[] = [];
 
   constructor(private hooks: RealtimeHooks) {}
 
@@ -142,6 +143,13 @@ export class RealtimeEvents {
    * not panel-scoped: a caller must not need Space History open to hear it. */
   onSyncState(cb: (s: SyncState) => void) {
     this.syncListeners.push(cb);
+  }
+
+  /** Registers a listener for the named `history` SSE event: the space's
+   * history moved on (a commit, a sweep, a pull). Carries nothing; history
+   * views reload what they show. */
+  onHistoryChanged(cb: () => void) {
+    this.historyListeners.push(cb);
   }
 
   start(url: string) {
@@ -230,6 +238,11 @@ export class RealtimeEvents {
     }
   };
 
+  private onHistoryEvent = () => {
+    this.onReceipt();
+    for (const cb of this.historyListeners) cb();
+  };
+
   private onOnline = () => {
     if (this.stopped || !this.url) return;
     if (!this.retryTimer) {
@@ -295,6 +308,7 @@ export class RealtimeEvents {
     // liveness the browser gets. Carries no payload.
     source.addEventListener("ping", this.onReceipt);
     source.addEventListener("sync", this.onSyncEvent);
+    source.addEventListener("history", this.onHistoryEvent);
     source.onerror = () => {
       // A fatal error (404, wrong content-type) sets readyState to CLOSED
       // before onerror fires; a transient one (connection refused, DNS

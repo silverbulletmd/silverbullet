@@ -777,6 +777,10 @@ export class Client {
       },
     });
     this.realtimeEvents.onSyncState((state) => this.handleSyncState(state));
+    // A commit landed: refresh open history views (Recent Changes, Revisions).
+    this.realtimeEvents.onHistoryChanged(
+      () => void this.eventHook.dispatchEvent(REVISIONS_CHANGED_EVENT, {}),
+    );
     this.realtimeEvents.start(
       `${document.baseURI.replace(/\/*$/, "")}/.events`,
     );
