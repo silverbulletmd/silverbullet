@@ -66,6 +66,7 @@ import {
 } from "./editing/editor_paste.ts";
 import { iosCompletionTapHandling } from "./editing/ios_completion.ts";
 import { iosEnterHandling } from "./editing/ios_enter.ts";
+import { nonLatinChordKeys } from "./editing/layout_chords.ts";
 import {
   customDeleteMarkupBackward,
   customEnterCommand,
@@ -224,6 +225,7 @@ export function buildSharedEditorExtensions(
     // own handlers to trigger commands. This will mean some vim-mode
     // bindings wont trigger if they have the same keys.
     commandKeyBindings,
+    nonLatinChordKeys(),
 
     client.vimCompartment.of([]),
     readOnlyExtensions,
