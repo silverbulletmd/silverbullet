@@ -4,6 +4,7 @@ import { EditorSelection, EditorState } from "@codemirror/state";
 import {
   EditorView,
   keymap,
+  lineNumbers,
   runScopeHandlers,
   type ViewUpdate,
 } from "@codemirror/view";
@@ -552,4 +553,21 @@ test("a read-only editor rejects changes but allows selection and external updat
   } finally {
     warn.mockRestore();
   }
+});
+
+test("page mode shows line numbers only when the lineNumbers option is on", () => {
+  // The last item of lineNumbers() is CodeMirror's shared gutter extension
+  const gutter = (lineNumbers() as unknown[]).at(-1);
+  const hasGutter = (enabled: boolean) => {
+    const client = clientStub();
+    (client as any).config = {
+      get: (key: string, fallback: unknown) =>
+        key === "lineNumbers" ? enabled : fallback,
+    };
+    return (buildPageExtensions(client, "Example") as unknown[])
+      .flat(Infinity)
+      .includes(gutter);
+  };
+  expect(hasGutter(false)).toBe(false);
+  expect(hasGutter(true)).toBe(true);
 });

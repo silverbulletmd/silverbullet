@@ -216,6 +216,13 @@ config.define("autoCloseBrackets", {
   default = "([{",
 })
 
+config.define("lineNumbers", {
+  description = "Show line numbers beside the lines of a page in the editor",
+  type = "boolean",
+  default = false,
+  ui = { category = "Editor", label = "Show line numbers", priority = -4 },
+})
+
 config.define("shortWikiLinks", {
   description = "Render wiki links to just the last segment, e.g. Person/John becomes John",
   type = "boolean",

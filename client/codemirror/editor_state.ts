@@ -40,6 +40,7 @@ import {
   highlightSpecialChars,
   type KeyBinding,
   keymap,
+  lineNumbers,
   ViewPlugin,
   type ViewUpdate,
 } from "@codemirror/view";
@@ -307,6 +308,7 @@ export function buildPageExtensions(
     pointerPreview,
     ...cleanModePlugins(client),
     EditorView.lineWrapping,
+    client.config.get("lineNumbers", false) ? lineNumbers() : [],
     plugLinter(client),
     postScriptPrefacePlugin(client),
     lineWrapper([
