@@ -6,6 +6,8 @@ import {
 } from "@codemirror/autocomplete";
 import {
   defaultKeymap,
+  deleteCharBackward,
+  deleteCharForward,
   history,
   historyKeymap,
   indentWithTab,
@@ -637,6 +639,11 @@ export function createRegularKeyBindings(
               run: insertNewlineAndIndent,
               shift: insertNewlineAndIndent,
             },
+            // These commands are `disableInVim`, so without a binding insert
+            // mode leaves the key to the browser, which doesn't handle
+            // multiple cursors.
+            { key: "Backspace", run: deleteCharBackward },
+            { key: "Delete", run: deleteCharForward },
           ]
         : []),
     ]);
