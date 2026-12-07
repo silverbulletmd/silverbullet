@@ -19,6 +19,7 @@ export function RowItem({
   client,
   row,
   index,
+  optionId,
   selected,
   actions,
   actionIcons,
@@ -36,6 +37,8 @@ export function RowItem({
   row: Row;
   /** Position in the rendered list -- the hover tracking reads it back. */
   index: number;
+  /** Set when the row is an option of an ARIA listbox: its DOM id. */
+  optionId?: string;
   selected: boolean;
   actions?: ActionMeta[];
   actionIcons?: (Element | undefined)[];
@@ -77,6 +80,9 @@ export function RowItem({
         (row.cssClass ? ` ${row.cssClass}` : "")
       }
       data-index={index}
+      id={optionId}
+      role={optionId ? "option" : undefined}
+      aria-selected={optionId ? selected : undefined}
       onClick={onClick}
     >
       {hasIcon &&

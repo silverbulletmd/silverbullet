@@ -7,6 +7,11 @@ import type { Client } from "../../../client.ts";
 import type { ActionMeta } from "../../types.ts";
 import { RowItem } from "./row_item.tsx";
 
+/** The DOM id of the option at `index` in the list whose id is `listId`. */
+export function listOptionId(listId: string, index: number): string {
+  return `${listId}-option-${index}`;
+}
+
 export function ListView({
   client,
   rows,
@@ -20,6 +25,7 @@ export function ListView({
   readOnly,
   phrase,
   createRow,
+  listId,
   onSelect,
   onAction,
 }: {
@@ -41,7 +47,12 @@ export function ListView({
    * appending: it belongs *second*, under the best match, so one ArrowDown
    * from the top row means "create it instead".
    */
-  createRow?: (selected: boolean) => ComponentChildren;
+  createRow?: (selected: boolean, optionId?: string) => ComponentChildren;
+  /**
+   * Makes the list an ARIA listbox with this id, and each row an option, so
+   * the filter input can point at the selected row with `aria-activedescendant`.
+   */
+  listId?: string;
   onSelect?: (index: number) => void;
   onAction: (index: number, actionIndex: number) => void;
 }) {
@@ -79,18 +90,26 @@ export function ListView({
   return (
     <div
       className="sb-nav-list"
+      id={listId}
+      role={listId ? "listbox" : undefined}
       onPointerOver={(e) => hover.track(e, rowAt)}
       onPointerLeave={() => hover.set(undefined)}
     >
       {rows.map((entry, i) =>
         entry === undefined ? (
-          <Fragment key="create">{createRow?.(i === selectedIndex)}</Fragment>
+          <Fragment key="create">
+            {createRow?.(
+              i === selectedIndex,
+              listId ? listOptionId(listId, i) : undefined,
+            )}
+          </Fragment>
         ) : (
           <RowItem
             key={i}
             client={client}
             row={entry.row}
             index={i}
+            optionId={listId ? listOptionId(listId, i) : undefined}
             selected={i === selectedIndex}
             actions={actions}
             actionIcons={actionIcons}

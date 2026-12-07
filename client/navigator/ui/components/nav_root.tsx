@@ -52,7 +52,7 @@ import { markSlotReady, type NavActivation } from "../slots.ts";
 import { ContentNode, useRenderedValue } from "./content_view.tsx";
 import { CreateRow } from "./create_row.tsx";
 import { DockMenu } from "./dock_menu.tsx";
-import { ListView } from "./list_view.tsx";
+import { ListView, listOptionId } from "./list_view.tsx";
 import { LoadingIndicator } from "./loading_indicator.tsx";
 import { RowSummaryText } from "./row_summary.tsx";
 import { TableView } from "./table_view.tsx";
@@ -272,6 +272,20 @@ export function NavRoot({
   const placeholder =
     segments?.[segmentIndex]?.placeholder ?? view?.meta.placeholder ?? "Filter";
   const noFilter = !!view?.meta.noFilter;
+  // The filter input is an ARIA combobox for the list the body renders below;
+  // `listShown` has to match that render chain.
+  const listId = `sb-nav-list-${slot}`;
+  const isListView =
+    !!view &&
+    !hasContent &&
+    !NativeBody &&
+    !(isTreeMode && treeDisplay) &&
+    view.meta.mode !== "table";
+  const listShown =
+    isListView &&
+    !fatalError &&
+    !(view.notice && !error) &&
+    listItems.length > 0;
   const helpText = segments?.[segmentIndex]?.helpText ?? view?.meta.helpText;
 
   // With segments, the dropdown shares their row; without, it gets its own.
@@ -391,6 +405,13 @@ export function NavRoot({
             inputMode={noFilter ? "none" : undefined}
             aria-label={
               noFilter ? (view?.meta.label ?? view?.meta.title) : undefined
+            }
+            role={isListView ? "combobox" : undefined}
+            aria-autocomplete={isListView ? "list" : undefined}
+            aria-expanded={isListView ? listShown : undefined}
+            aria-controls={listShown ? listId : undefined}
+            aria-activedescendant={
+              listShown ? listOptionId(listId, activeIndex) : undefined
             }
             value={phrase}
             onInput={(e) => {
@@ -698,6 +719,7 @@ export function NavRoot({
         ) : view ? (
           <ListView
             client={client}
+            listId={listId}
             rows={listItems}
             selectedIndex={activeIndex}
             showEmpty={!canCreate}
@@ -711,12 +733,13 @@ export function NavRoot({
             createRow={
               createIndex < 0
                 ? undefined
-                : (selected) => (
+                : (selected, optionId) => (
                     <CreateRow
                       phrase={trimmedPhrase}
                       icon={view.createIcon}
                       hasIcon={!!view.meta.hasRowIcon}
                       selected={selected}
+                      optionId={optionId}
                       elRef={selected ? createRef : undefined}
                       onClick={() => void cmd.runCreate()}
                     />
