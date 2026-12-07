@@ -800,6 +800,17 @@ function renderHtmlBlock(
         break;
       }
       default: {
+        if (
+          child.type === undefined &&
+          /^\s*\n\s*$/.test(child.text ?? "") &&
+          !stack.some((element) =>
+            ["pre", "textarea"].includes(element.name.toLowerCase()),
+          )
+        ) {
+          // Indentation between tags collapses to a single space in HTML
+          currentBody().push(" ");
+          break;
+        }
         const rendered = posPreservingRender(child, options);
         if (rendered !== null) {
           currentBody().push(rendered);

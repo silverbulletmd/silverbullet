@@ -566,3 +566,33 @@ test("Markdown table cells with long text are marked to wrap", () => {
   expect(html).toContain("<td>Shed</td>");
   expect(html).toContain('<td data-table-cell-wrap="">Ask about');
 });
+
+test("Indentation between HTML block tags is not rendered as breaks", () => {
+  const tree = parse(
+    extendedMarkdownLanguage,
+    "<table>\n  <tr>\n    <td>foo</td>\n  </tr>\n</table>",
+  );
+  expect(renderMarkdownToHtml(tree)).toBe(
+    "<table> <tr> <td>foo</td> </tr> </table>",
+  );
+});
+
+test("A newline between inline elements in an HTML block stays a space", () => {
+  const tree = parse(
+    extendedMarkdownLanguage,
+    "<ul>\n<li><b>a</b>\n<i>b</i></li>\n</ul>",
+  );
+  const html = renderMarkdownToHtml(tree);
+  expect(html).toContain("</b> <i>");
+  expect(html).not.toContain("<br");
+});
+
+test("Whitespace inside pre in an HTML block is preserved", () => {
+  const tree = parse(
+    extendedMarkdownLanguage,
+    "<div>\n<pre><b>a</b>\n  <b>b</b></pre>\n</div>",
+  );
+  expect(renderMarkdownToHtml(tree)).toContain(
+    "<pre><b>a</b><br/>&nbsp; <b>b</b></pre>",
+  );
+});
