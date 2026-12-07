@@ -54,6 +54,28 @@ function formatMarkdownTable(tree)
   local tableDelimiter = nil
   local tableRows = {}
 
+  local function cellText(cell)
+    return string.trim(markdown.renderParseTree(cell))
+  end
+
+  local function collectRowLengths(row)
+    local column = 1
+    local isFirstCell = true
+    for _, cell in ipairs(row.children) do
+      if cell and cell.type == "TableCell" then
+        local trimmedContent = cellText(cell)
+        if trimmedContent ~= "" or not isFirstCell then
+          isFirstCell = false
+          local len = #trimmedContent
+          if len > (columnLengths[column] or 0) then
+            columnLengths[column] = len
+          end
+          column = column + 1
+        end
+      end
+    end
+  end
+
   for childIdx, child in ipairs(tree.children) do
     if child.type == "TableDelimiter" then
       tableDelimiter = child
@@ -96,76 +118,23 @@ function formatMarkdownTable(tree)
       end
     elseif child.type == "TableHeader" then
       tableHeader = child
-      local column = 1
-      local isFirstCell = true
-
-      for i, cell in ipairs(child.children) do
-        local cellType = cell and cell.type or "nil"
-        if cell and cell.type == "TableCell" then
-          local cellContent = ""
-          for _, next_child in ipairs(cell.children) do
-            cellContent = cellContent .. next_child.text
-          end
-          local trimmedContent = string.trim(cellContent)
-
-          if trimmedContent ~= "" or not isFirstCell then
-            isFirstCell = false
-            local len = #trimmedContent
-
-            if len > (columnLengths[column] or 0) then
-              columnLengths[column] = len
-            end
-            column = column + 1
-          end
-        end
-      end
+      collectRowLengths(child)
     elseif child.type == "TableRow" then
       table.insert(tableRows, child)
-      local column = 1
-      local isFirstCell = true
-      for i, cell in ipairs(child.children) do
-        if cell and cell.type == "TableCell" then
-          local cellContent = ""
-          for _, next_child in ipairs(cell.children) do
-            cellContent = cellContent .. next_child.text
-          end
-          local trimmedContent = string.trim(cellContent)
-
-          if trimmedContent ~= "" or not isFirstCell then
-            isFirstCell = false
-            local len = #trimmedContent
-
-            if len > (columnLengths[column] or 0) then
-              columnLengths[column] = len
-            end
-            column = column + 1
-          end
-        end
-      end
+      collectRowLengths(child)
     end
   end
 
   local function formatTableRow(child)
     local rowOutput = "|"
-    local column = 1
     local isFirstCell = true
-    for i, cell in ipairs(child.children) do
+    for _, cell in ipairs(child.children) do
       if cell and cell.type == "TableCell" then
-        local cellContent = ""
-        for _, next_child in ipairs(cell.children) do
-          cellContent = cellContent .. next_child.text
-        end
-
-        cellContent = string.trim(cellContent)
-
+        local cellContent = cellText(cell)
         if cellContent ~= "" or not isFirstCell then
           isFirstCell = false
-          local len = #cellContent
-
           -- Add exactly 1 space on each side (ignore alignment for content rows)
           rowOutput = rowOutput .. " " .. cellContent .. " |"
-
-          column = column + 1
         end
       end
     end
