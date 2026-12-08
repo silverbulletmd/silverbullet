@@ -32,6 +32,15 @@ import { fsEndpoint } from "../../spaces/constants.ts";
 import { ServerError, serverJson } from "../../spaces/server_api.ts";
 import type { SysCallMapping } from "../system.ts";
 
+/**
+ * A file path under `/.revisions/`. The server's own endpoints there start
+ * with `_` (`_feed`, `_conflicts/…`), so a file whose path does too has that
+ * `_` escaped to reach its history instead.
+ */
+function historyPath(path: string): string {
+  return encodePageURI(path).replace(/^_/, "%5F");
+}
+
 function revisionsUrl(client: Client, suffix: string): string {
   return `${client.httpSpacePrimitives.url.slice(0, -fsEndpoint.length)}/.revisions/${suffix}`;
 }
@@ -496,7 +505,7 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
       callback: (_ctx, path: string, before?: string): Promise<FileRevisions> =>
         fetchRevisionsJson(
           client,
-          `${encodePageURI(path)}${before ? `?before=${before}` : ""}`,
+          `${historyPath(path)}${before ? `?before=${before}` : ""}`,
         ),
       description: "Lists the revision history of a file.",
       signatures: ["space.listRevisions(path, before?)"],
@@ -511,7 +520,7 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
         const resp = await client.httpSpacePrimitives.authenticatedFetch(
           revisionsUrl(
             client,
-            `${encodePageURI(path)}?rev=${rev}${parent ? "&parent=1" : ""}`,
+            `${historyPath(path)}?rev=${rev}${parent ? "&parent=1" : ""}`,
           ),
           { method: "GET" },
         );
@@ -531,7 +540,7 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
       callback: (_ctx, path: string, rev?: string): Promise<string> =>
         fetchRevisionsDiff(
           client,
-          `${encodePageURI(path)}?${rev ? `rev=${rev}&` : ""}format=diff`,
+          `${historyPath(path)}?${rev ? `rev=${rev}&` : ""}format=diff`,
           "revision diff",
         ),
       description:
@@ -575,7 +584,7 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
         }`;
         return fetchRevisionsDiff(
           client,
-          `${encodePageURI(path)}?${query}`,
+          `${historyPath(path)}?${query}`,
           "range diff",
         );
       },
