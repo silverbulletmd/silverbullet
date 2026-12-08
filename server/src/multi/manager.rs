@@ -3,7 +3,7 @@
 //! path: validate -> persist (atomic) -> rebuild changed instances -> swap the
 //! routing table.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -50,6 +50,7 @@ pub struct VisibleSpace {
     /// What the space is for, as its settings say; empty when unset. Members
     /// can see it already: the MCP and public pages show it.
     pub description: String,
+    pub can_open: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -469,6 +470,13 @@ impl MultiManager {
         let mut retired = Retired::default();
         let mut inner = self.state.lock().unwrap();
         *self.known_users.write().unwrap() = new_known_users;
+        // Again under the lock, for a grant made since `forget_user`. The
+        // account is already gone, so the member sweep runs either way.
+        let forgotten = self
+            .deps
+            .access_extension
+            .forget_user(username)
+            .map_err(ApiError::Internal);
         let mut new_config = inner.config.clone();
         let mut changed = false;
         for space in new_config.spaces.values_mut() {
@@ -476,10 +484,21 @@ impl MultiManager {
                 changed = true;
             }
         }
-        if !changed {
-            return Ok(());
+        if changed {
+            self.apply_locked(&mut inner, new_config, &mut retired, None, true)?;
         }
-        self.apply_locked(&mut inner, new_config, &mut retired, None, true)
+        forgotten
+    }
+
+    /// Has the access extension drop what it holds for `username`. Run
+    /// before the account is deleted, so a failure leaves it in place and
+    /// the delete can be retried.
+    pub fn forget_user(&self, username: &str) -> Result<(), ApiError> {
+        let _inner = self.state.lock().unwrap();
+        self.deps
+            .access_extension
+            .forget_user(username)
+            .map_err(ApiError::Internal)
     }
 
     /// Validate + persist + rebuild + swap. Called with the state lock held by
@@ -710,6 +729,11 @@ impl MultiManager {
             let mut new_config = inner.config.clone();
             new_config.spaces.remove(id);
             self.apply_locked(&mut inner, new_config, &mut retired, None, true)?;
+            // Ids are never reused, so a grant left behind can't come back
+            // to life; the delete has already happened and stands.
+            if let Err(e) = self.deps.access_extension.forget_space(id) {
+                tracing::warn!("space {id} deleted, but forgetting its grants failed: {e}");
+            }
             folder
             // The lock, then the retired instance (its watcher and index
             // worker), drop here, before the folder is deleted.
@@ -748,6 +772,21 @@ impl MultiManager {
         serde_json::Value::Object(out)
     }
 
+    /// Whether admins may open every space without being a member.
+    pub fn admin_implicit_access(&self) -> bool {
+        self.deps.access_extension.admin_implicit()
+    }
+
+    /// Every space's id and display name.
+    pub fn space_names(&self) -> BTreeMap<String, String> {
+        let inner = self.state.lock().unwrap();
+        inner
+            .instances
+            .iter()
+            .map(|(id, inst)| (id.clone(), inst.config.name.clone()))
+            .collect()
+    }
+
     /// User-facing space list. Administrators can reach every space; ordinary
     /// accounts see public spaces and spaces that explicitly list them as a
     /// member. Computed from the live config on every request so access
@@ -759,17 +798,18 @@ impl MultiManager {
         let mut out: Vec<VisibleSpace> = inner
             .instances
             .iter()
-            .filter(|(_, inst)| {
-                admin
-                    || inst.config.access() != SpaceAccess::None
-                    || inst.config.members.contains_key(username)
-            })
-            .map(|(id, inst)| VisibleSpace {
-                id: id.clone(),
-                name: inst.config.name.clone(),
-                binding: inst.config.binding.clone(),
-                access: inst.config.access(),
-                description: inst.config.description.clone(),
+            .filter_map(|(id, inst)| {
+                let can_open =
+                    crate::auth::AccessPolicy::level_for(&*inst.access_policy, Some(username))
+                        > crate::auth::AccessLevel::None;
+                (admin || can_open).then(|| VisibleSpace {
+                    id: id.clone(),
+                    name: inst.config.name.clone(),
+                    binding: inst.config.binding.clone(),
+                    access: inst.config.access(),
+                    description: inst.config.description.clone(),
+                    can_open,
+                })
             })
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -949,6 +989,7 @@ mod tests {
             shell_disabled: false,
             shutdown: None,
             search: crate::search::SpaceSearch::in_memory(),
+            access_extension: std::sync::Arc::new(crate::multi::policy::NoAccessExtension),
         }
     }
 
@@ -1811,7 +1852,10 @@ mod tests {
         let obj = json.as_object().unwrap();
         let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
         keys.sort();
-        assert_eq!(keys, vec!["access", "binding", "description", "id", "name"]);
+        assert_eq!(
+            keys,
+            vec!["access", "binding", "canOpen", "description", "id", "name"]
+        );
         assert_eq!(obj["description"], "Team notes");
         // Named explicitly so a regression names the leaked field.
         for leaked in ["folder", "members", "shell", "runtimeApi", "logPush"] {
@@ -1909,5 +1953,82 @@ mod tests {
             .map(|s| s.name)
             .collect();
         assert_eq!(names, vec!["Public Wiki".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn list_accessible_sets_can_open_from_access_policy() {
+        use crate::multi::policy::AccessExtension;
+        use crate::multi::users::{Profile, UserStore};
+
+        struct AdminsNotImplicit;
+        impl AccessExtension for AdminsNotImplicit {
+            fn admin_implicit(&self) -> bool {
+                false
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = deps(dir.path());
+        let users = UserStore::create_empty(dir.path()).unwrap();
+        users
+            .create_user("root", "rootpw12345", true, Profile::default())
+            .unwrap();
+        d.auth = InstanceAuth::Accounts {
+            users,
+            authenticator: Arc::new(crate::auth::Authenticator::from_secret_bytes(
+                vec![8; 32],
+                "v1".into(),
+            )),
+            session: crate::multi::access::SessionPolicy::default(),
+        };
+        d.access_extension = Arc::new(AdminsNotImplicit);
+        let m = MultiManager::boot(dir.path().to_path_buf(), d, BTreeSet::new()).unwrap();
+
+        m.create(
+            SpaceConfig {
+                access: Some(SpaceAccess::None),
+                ..payload(
+                    "Denied",
+                    Binding::Prefix {
+                        prefix: "/denied".into(),
+                    },
+                )
+            },
+            PreparedStarter::None,
+        )
+        .unwrap();
+        m.create(
+            SpaceConfig {
+                access: Some(SpaceAccess::Read),
+                ..payload(
+                    "Readable",
+                    Binding::Prefix {
+                        prefix: "/readable".into(),
+                    },
+                )
+            },
+            PreparedStarter::None,
+        )
+        .unwrap();
+        m.create(
+            SpaceConfig {
+                access: Some(SpaceAccess::Write),
+                ..payload(
+                    "Writable",
+                    Binding::Prefix {
+                        prefix: "/writable".into(),
+                    },
+                )
+            },
+            PreparedStarter::None,
+        )
+        .unwrap();
+
+        let visible = m.list_accessible("root", true);
+        let by_name: HashMap<String, bool> =
+            visible.into_iter().map(|s| (s.name, s.can_open)).collect();
+        assert_eq!(by_name.get("Denied"), Some(&false));
+        assert_eq!(by_name.get("Readable"), Some(&true));
+        assert_eq!(by_name.get("Writable"), Some(&true));
     }
 }

@@ -3,7 +3,6 @@
 //! build failure produces an `Errored` instance (never a crash) so one broken
 //! space can't take the server down.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,7 +17,7 @@ use crate::auth::{
 use crate::multi::access::{SessionPolicy, SpaceUsersAuth, UserTokenAuthorizer};
 use crate::multi::config::{Binding, SpaceAccess, SpaceConfig};
 use crate::multi::data_root::{folder_conflict, watcher_ignore, ServerControlFileFilter};
-use crate::multi::policy::SpaceAccessPolicy;
+use crate::multi::policy::{AccessExtension, SpaceAccessPolicy};
 use crate::multi::users::UserStore;
 use crate::multi::validate::normalize_prefix;
 use crate::shell::ShellConfig;
@@ -76,6 +75,9 @@ pub struct InstanceDeps {
     /// The server's search: which engine serves each space and where its
     /// indexes live. `MultiManager::boot` boots it (`search_policy::boot`).
     pub search: crate::search::SpaceSearch,
+    /// What the host adds to the standard access rules; `NoAccessExtension`
+    /// for the standalone Server.
+    pub access_extension: Arc<dyn AccessExtension>,
 }
 
 /// An account-managed multi-space server shares one user store, JWT signing
@@ -92,7 +94,7 @@ pub enum InstanceAuth {
 
 struct AccountIdentity {
     store: Arc<UserStore>,
-    members: BTreeSet<String>,
+    policy: Arc<SpaceAccessPolicy>,
 }
 
 impl crate::auth::IdentityResolver for AccountIdentity {
@@ -115,13 +117,7 @@ impl crate::auth::IdentityResolver for AccountIdentity {
     }
 
     fn accounts(&self) -> Option<Vec<crate::auth::UserProfile>> {
-        let mut names = self.members.clone();
-        names.extend(
-            self.store
-                .usernames()
-                .into_iter()
-                .filter(|name| self.store.is_admin(name)),
-        );
+        let names = self.policy.roster();
         Some(
             names
                 .into_iter()
@@ -140,11 +136,11 @@ impl crate::auth::IdentityResolver for AccountIdentity {
 
 fn account_identity(
     users: Arc<UserStore>,
-    members: BTreeSet<String>,
+    policy: Arc<SpaceAccessPolicy>,
 ) -> Arc<dyn crate::auth::IdentityResolver> {
     Arc::new(AccountIdentity {
         store: users,
-        members,
+        policy,
     })
 }
 
@@ -165,6 +161,9 @@ pub struct SpaceInstance {
     pub status: InstanceStatus,
     /// `None` when errored.
     pub router: Option<axum::Router>,
+    /// Built before the rest of the space, so an errored space still answers
+    /// who may see it.
+    pub access_policy: Arc<SpaceAccessPolicy>,
     /// `None` when errored, or when the space is not managed-revisions. The
     /// admin git-sync routes reach the live engine through this rather than
     /// through the space's own router, which they are not nested inside.
@@ -214,7 +213,14 @@ fn any_account_filter(store: Arc<UserStore>) -> Box<dyn Fn(&str) -> bool + Send 
 pub fn build_instance(id: &str, config: &SpaceConfig, deps: &InstanceDeps) -> SpaceInstance {
     let prefix = normalize_prefix(config.binding.prefix());
     let started = std::time::Instant::now();
-    let result = try_build_parts(id, config, &prefix, deps);
+    let InstanceAuth::Accounts { users, .. } = &deps.auth;
+    let access_policy = Arc::new(SpaceAccessPolicy::new(
+        id.to_string(),
+        config,
+        users.clone(),
+        deps.access_extension.clone(),
+    ));
+    let result = try_build_parts(id, config, &prefix, deps, access_policy.clone());
     tracing::debug!(
         space_id = id,
         elapsed_ms = started.elapsed().as_millis(),
@@ -227,6 +233,7 @@ pub fn build_instance(id: &str, config: &SpaceConfig, deps: &InstanceDeps) -> Sp
             prefix,
             space_prefixes: state.space_prefixes.clone(),
             status: InstanceStatus::Running,
+            access_policy,
             runtime_authorizer: state.authorizer.clone(),
             revisions: state.revisions.clone(),
             runtime: state.runtime.clone(),
@@ -244,6 +251,7 @@ pub fn build_instance(id: &str, config: &SpaceConfig, deps: &InstanceDeps) -> Sp
                 status: InstanceStatus::Errored(reason),
                 space_prefixes: Default::default(),
                 router: None,
+                access_policy,
                 revisions: None,
                 runtime: None,
                 runtime_authorizer: None,
@@ -262,7 +270,14 @@ fn try_build_state(
     prefix: &str,
     deps: &InstanceDeps,
 ) -> Result<ServerState, String> {
-    try_build_parts(id, config, prefix, deps).map(|(state, _)| state)
+    let InstanceAuth::Accounts { users, .. } = &deps.auth;
+    let policy = Arc::new(SpaceAccessPolicy::new(
+        id.to_string(),
+        config,
+        users.clone(),
+        deps.access_extension.clone(),
+    ));
+    try_build_parts(id, config, prefix, deps, policy).map(|(state, _)| state)
 }
 
 fn try_build_parts(
@@ -270,6 +285,7 @@ fn try_build_parts(
     config: &SpaceConfig,
     prefix: &str,
     deps: &InstanceDeps,
+    access_policy: Arc<SpaceAccessPolicy>,
 ) -> Result<(ServerState, crate::search::PageSource), String> {
     let root = deps.root.as_deref();
     if let Some(reason) = root.and_then(|root| folder_conflict(root, id, &config.folder)) {
@@ -324,20 +340,12 @@ fn try_build_parts(
 
     // Authentication establishes identity. Account-managed servers share that
     // identity across every prefix; each space still grades it against its
-    // own live `SpaceAccessPolicy` (access level, member role, admin, freeze).
-    let members: BTreeSet<String> = config.members.keys().cloned().collect();
-
+    // own live access policy.
     let InstanceAuth::Accounts {
         users: account_store,
         authenticator,
         session,
     } = &deps.auth;
-    let access_policy: Arc<dyn crate::auth::AccessPolicy> = Arc::new(SpaceAccessPolicy::new(
-        account_store.clone(),
-        config.access(),
-        config.members.clone(),
-        config.read_only,
-    ));
 
     let anonymous_readable = config.access() != SpaceAccess::None;
 
@@ -580,7 +588,7 @@ fn try_build_parts(
         authorizer,
         anonymous_readable,
         anonymous_writable,
-        access_policy,
+        access_policy: access_policy.clone(),
         login,
         shell: ShellConfig {
             enabled: shell_enabled,
@@ -592,7 +600,7 @@ fn try_build_parts(
         shutdown: deps.shutdown.clone(),
         fs_guard,
         revisions,
-        identity: account_identity(account_store.clone(), members),
+        identity: account_identity(account_store.clone(), access_policy.clone()),
         search,
         search_gate: deps.search.gate.clone(),
         page_watch: Arc::new(
@@ -637,6 +645,7 @@ mod tests {
             shell_disabled: false,
             shutdown: None,
             search: crate::search::SpaceSearch::in_memory(),
+            access_extension: std::sync::Arc::new(crate::multi::policy::NoAccessExtension),
         }
     }
 
@@ -1632,7 +1641,19 @@ mod tests {
                 },
             )
             .unwrap();
-        let resolver = account_identity(store, BTreeSet::new());
+        let cfg = SpaceConfig::test(
+            "s",
+            Binding::Prefix {
+                prefix: "/s".into(),
+            },
+        );
+        let policy = Arc::new(SpaceAccessPolicy::new(
+            "s".into(),
+            &cfg,
+            store.clone(),
+            Arc::new(crate::multi::policy::NoAccessExtension),
+        ));
+        let resolver = account_identity(store, policy);
         assert_eq!(
             resolver.resolve(Some("ada")),
             crate::auth::UserProfile {
@@ -1683,8 +1704,21 @@ mod tests {
             )
             .unwrap();
 
-        let members: BTreeSet<String> = ["ada".to_string()].into_iter().collect();
-        let resolver = account_identity(store, members);
+        let mut cfg = SpaceConfig::test(
+            "S",
+            Binding::Prefix {
+                prefix: "/s".into(),
+            },
+        );
+        cfg.members
+            .insert("ada".to_string(), MemberEntry::default());
+        let policy = Arc::new(SpaceAccessPolicy::new(
+            "s".into(),
+            &cfg,
+            store.clone(),
+            Arc::new(crate::multi::policy::NoAccessExtension),
+        ));
+        let resolver = account_identity(store, policy);
 
         let accounts = resolver
             .accounts()
@@ -1701,5 +1735,115 @@ mod tests {
     #[test]
     fn a_deployment_without_accounts_has_no_directory() {
         assert!(crate::auth::username_only().accounts().is_none());
+    }
+
+    #[tokio::test]
+    async fn custom_access_extension_controls_policy_and_roster() {
+        use crate::multi::policy::AccessExtension;
+        use tower::ServiceExt;
+
+        /// Admins are not implicit; only `carol` is granted, on space `c`.
+        struct CarolOnly;
+        impl AccessExtension for CarolOnly {
+            fn admin_implicit(&self) -> bool {
+                false
+            }
+            fn grants(&self, space_id: &str, username: &str) -> Vec<MemberEntry> {
+                if space_id == "c" && username == "carol" {
+                    vec![MemberEntry::default()]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn grantees(&self, space_id: &str) -> std::collections::BTreeSet<String> {
+                (space_id == "c")
+                    .then(|| "carol".to_string())
+                    .into_iter()
+                    .collect()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut deps = test_deps(dir.path());
+        let store = crate::multi::users::UserStore::create_empty(dir.path()).unwrap();
+        store
+            .create_user("root", "rootpw12345", true, Profile::default())
+            .unwrap();
+        store
+            .create_user("carol", "carolpw12345", false, Profile::default())
+            .unwrap();
+        let root_token = store.create_token("root", "t").unwrap();
+        let carol_token = store.create_token("carol", "t").unwrap();
+        let authenticator = Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into()));
+        deps.auth = InstanceAuth::Accounts {
+            users: store,
+            authenticator,
+            session: SessionPolicy::default(),
+        };
+        deps.access_extension = Arc::new(CarolOnly);
+
+        let folder = dir.path().join("custom");
+        std::fs::create_dir_all(&folder).unwrap();
+        let cfg = space_users_model(
+            Binding::Prefix {
+                prefix: "/c".into(),
+            },
+            SpaceAccess::None,
+            Default::default(),
+            folder.to_str().unwrap(),
+        );
+        let inst = build_instance("c", &cfg, &deps);
+        let router = inst.router.unwrap();
+
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/.fs")
+                    .header("authorization", format!("Bearer {carol_token}"))
+                    .header("X-Sync-Mode", "true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/.fs")
+                    .header("authorization", format!("Bearer {root_token}"))
+                    .header("X-Sync-Mode", "true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/.accounts")
+                    .header("authorization", format!("Bearer {carol_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let names: Vec<&str> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["username"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["carol"], "body was {v}");
     }
 }

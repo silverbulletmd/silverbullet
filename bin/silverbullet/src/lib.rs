@@ -6,6 +6,7 @@
 //! target, not its `[[bin]]`).
 
 pub mod boot;
+pub mod cli;
 pub mod config;
 pub mod embed;
 mod legacy_env;

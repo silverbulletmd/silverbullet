@@ -43,6 +43,7 @@ impl SwappableRouter {
 pub(crate) async fn run_setup_server(
     config: crate::config::Config,
     shutdown: crate::server::Shutdown,
+    extensions: crate::multi::ExtensionsFactory,
 ) -> Result<(), String> {
     use silverbullet_server::multi::setup_api::{build_setup_router, SetupState};
 
@@ -72,11 +73,21 @@ pub(crate) async fn run_setup_server(
     // `shutdown.future` is consumed by `axum::serve`.
     let swap_config = config.clone();
     let swap_shutdown_rx = shutdown.rx.clone();
+    let swap_extensions = extensions.clone();
     tokio::spawn(async move {
         ready.notified().await;
-        let source =
-            crate::multi::StackSource::DataRoot(std::path::PathBuf::from(&swap_config.data_folder));
-        match crate::multi::build_multi_stack(&swap_config, source, Some(swap_shutdown_rx)).await {
+        let data_root = std::path::PathBuf::from(&swap_config.data_folder);
+        let ext = match swap_extensions(&data_root) {
+            Ok(ext) => ext,
+            Err(e) => {
+                tracing::error!("setup completed, but initializing extensions failed: {e}");
+                return;
+            }
+        };
+        let source = crate::multi::StackSource::DataRoot(data_root);
+        match crate::multi::build_multi_stack(&swap_config, source, Some(swap_shutdown_rx), ext)
+            .await
+        {
             Ok((router, log)) => {
                 handle.swap(router);
                 tracing::info!("setup complete: now serving multi-space: {log}");
@@ -107,6 +118,7 @@ pub(crate) async fn run_setup_server(
 pub(crate) async fn run_migrate_server(
     config: crate::config::Config,
     shutdown: crate::server::Shutdown,
+    extensions: crate::multi::ExtensionsFactory,
 ) -> Result<(), String> {
     use silverbullet_server::multi::migrate::api::{build_migrate_router, Gate, MigrateState};
 
@@ -119,27 +131,34 @@ pub(crate) async fn run_migrate_server(
         Gate::SetupCode(code) => format!("enter setup code {code}"),
     };
 
+    let root = std::path::PathBuf::from(&config.data_folder);
+
     let (handle, outer) = SwappableRouter::new(Router::new());
     let handle = Arc::new(handle);
     let swap = handle.clone();
     let swap_config = config.clone();
     let swap_shutdown_rx = shutdown.rx.clone();
+    let swap_extensions = extensions.clone();
     let state = Arc::new(MigrateState {
-        root: std::path::PathBuf::from(&config.data_folder),
+        root,
         env,
         secrets,
         gate,
         client_bundle: Box::new(EmbeddedSpace::<ClientAssets>::new()),
         version: crate::VERSION.to_string(),
         on_complete: Box::new(move || {
-            let (swap, config, shutdown_rx) =
-                (swap.clone(), swap_config.clone(), swap_shutdown_rx.clone());
+            let (swap, config, shutdown_rx, extensions) = (
+                swap.clone(),
+                swap_config.clone(),
+                swap_shutdown_rx.clone(),
+                swap_extensions.clone(),
+            );
             Box::pin(async move {
-                let source = crate::multi::StackSource::DataRoot(std::path::PathBuf::from(
-                    &config.data_folder,
-                ));
+                let data_root = std::path::PathBuf::from(&config.data_folder);
+                let ext = extensions(&data_root)?;
+                let source = crate::multi::StackSource::DataRoot(data_root);
                 let (router, log) =
-                    crate::multi::build_multi_stack(&config, source, Some(shutdown_rx))
+                    crate::multi::build_multi_stack(&config, source, Some(shutdown_rx), ext)
                         .await
                         .inspect_err(|e| {
                             tracing::error!("bringing up the multi-space stack failed: {e}")

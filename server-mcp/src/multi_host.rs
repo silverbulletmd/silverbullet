@@ -11,7 +11,6 @@ use silverbullet_server::auth::Authenticator;
 use silverbullet_server::multi::config::Binding;
 use silverbullet_server::multi::instance::SpaceInstance;
 use silverbullet_server::multi::manager::{MultiManager, VisibleSpace};
-use silverbullet_server::multi::policy::SpaceAccessPolicy;
 use silverbullet_server::multi::users::UserStore;
 
 use crate::host::{forward, HostError, McpHost, SpaceInfo, SpaceRequest, SpaceResponse};
@@ -49,19 +48,8 @@ impl MultiHost {
         self
     }
 
-    /// Computed from the live config on every call so role changes apply at once.
-    fn policy(&self, instance: &SpaceInstance) -> SpaceAccessPolicy {
-        let config = &instance.config;
-        SpaceAccessPolicy::new(
-            self.users.clone(),
-            config.access(),
-            config.members.clone(),
-            config.read_only,
-        )
-    }
-
     fn writable(&self, instance: &SpaceInstance, username: &str) -> bool {
-        self.policy(instance).level_for(Some(username)) == AccessLevel::Write
+        instance.access_policy.level_for(Some(username)) == AccessLevel::Write
     }
 
     /// Whether `caller` may use `instance` now: the user can write to it and
@@ -197,18 +185,19 @@ impl McpAccountHost for MultiHost {
     }
 
     fn writable_spaces(&self, username: &str) -> Vec<GrantableSpace> {
+        let admins_implicit = self.manager.admin_implicit_access();
         self.writable_listing(username)
             .into_iter()
             .map(|(space, instance)| {
-                // Admins can write to every space, so counting them would mark
-                // every space shared.
-                let policy = self.policy(&instance);
+                // Implicit admins can write to every space, so counting them
+                // would mark every space shared.
+                let policy = &instance.access_policy;
                 let shared = policy.level_for(None) == AccessLevel::Write
-                    || instance.config.members.keys().any(|member| {
-                        member != username
-                            && self.users.is_enabled(member)
-                            && !self.users.is_admin(member)
-                            && policy.level_for(Some(member)) == AccessLevel::Write
+                    || policy.roster().into_iter().any(|u| {
+                        u != username
+                            && self.users.is_enabled(&u)
+                            && !(admins_implicit && self.users.is_admin(&u))
+                            && policy.level_for(Some(&u)) == AccessLevel::Write
                     });
                 GrantableSpace {
                     id: space.id,
@@ -252,8 +241,8 @@ impl McpHost for MultiHost {
             .map(|(space, instance)| {
                 let runtime = self.manager.runtime_enabled()
                     && instance.runtime.is_some()
-                    && self
-                        .policy(&instance)
+                    && instance
+                        .access_policy
                         .runtime_allowed(Some(&caller.username));
                 let description =
                     Some(instance.config.description.clone()).filter(|d| !d.is_empty());

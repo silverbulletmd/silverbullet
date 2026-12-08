@@ -277,11 +277,21 @@ mod tests {
                 extra: Default::default(),
             },
         );
-        Arc::new(crate::multi::policy::SpaceAccessPolicy::new(
-            store,
-            crate::multi::config::SpaceAccess::None,
+        let config = crate::multi::config::SpaceConfig {
+            access: Some(crate::multi::config::SpaceAccess::None),
             members,
-            false,
+            ..crate::multi::config::SpaceConfig::test(
+                "s",
+                crate::multi::config::Binding::Prefix {
+                    prefix: "/s".into(),
+                },
+            )
+        };
+        Arc::new(crate::multi::policy::SpaceAccessPolicy::new(
+            "s".into(),
+            &config,
+            store,
+            Arc::new(crate::multi::policy::NoAccessExtension),
         ))
     }
 
