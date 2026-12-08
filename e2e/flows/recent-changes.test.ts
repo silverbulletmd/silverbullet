@@ -1,3 +1,4 @@
+import { platform } from "node:os";
 import { runCommandViaPalette } from "../fixtures/actions.ts";
 import {
   expect,
@@ -18,6 +19,9 @@ test.use({
     "Notes.md": "# Notes\n\n## Plans\n",
   },
 });
+
+const recentChangesKey =
+  platform() === "darwin" ? "Control+Alt+h" : "Control+Alt+u";
 
 test("recent changes lists an edited page, opens it, and docks", async ({
   page,
@@ -41,7 +45,7 @@ test("recent changes lists an edited page, opens it, and docks", async ({
   );
   await runCommandViaPalette(page, "Revision: Create snapshot");
 
-  await page.keyboard.press("Control+Alt+u");
+  await page.keyboard.press(recentChangesKey);
   const modal = page.locator('.sb-nav-root[data-slot="modal"]');
   await expect(modal.locator(".sb-nav-title")).toHaveText("Recent Changes");
   const row = modal.locator(".sb-nav-row", { hasText: "Notes" });
@@ -54,7 +58,7 @@ test("recent changes lists an edited page, opens it, and docks", async ({
   await expect(modal).toBeHidden();
   await expect.poll(() => page.url()).toContain("/Notes");
 
-  await page.keyboard.press("Control+Alt+u");
+  await page.keyboard.press(recentChangesKey);
   await expect(modal.locator(".sb-nav-title")).toHaveText("Recent Changes");
   await modal.locator(".sb-dock-button").click();
   await page
