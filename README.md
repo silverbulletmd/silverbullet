@@ -11,6 +11,12 @@ SilverBullet is a knowledge base that scales from keeping just a few personal no
 ## Installing SilverBullet
 Check out the [instructions](https://docs.silverbullet.md/Install).
 
+## Managed hosting
+
+Don't want to run it yourself? [CoreHost](https://corehost.io/p/silverbullet?utm_source=github&utm_medium=readme) runs SilverBullet for you as a managed app, with automatic updates and nightly backups, in Australia, the US and Poland.
+
+<a href="https://corehost.io/p/silverbullet?utm_source=github&utm_medium=readme"><picture><source media="(prefers-color-scheme: dark)" srcset="https://api.corehost.io/public/v1/apps/silverbullet/badge/price?theme=dark"><img alt="SilverBullet on CoreHost: from US$1.50/mo" src="https://api.corehost.io/public/v1/apps/silverbullet/badge/price?theme=light"></picture></a>
+
 ## Developing SilverBullet
 SilverBullet's frontend ("client") is written in [TypeScript](https://www.typescriptlang.org/) and built on top of the excellent [CodeMirror 6](https://codemirror.net/) editor component. Additional UI is built using [Preact](https://preactjs.com). [ESBuild](https://esbuild.github.io) is used to build the frontend.
 
