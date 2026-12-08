@@ -12,6 +12,8 @@ vi.mock("../api.ts", () => ({
   formatApiError: (e: any) => String(e?.message ?? e),
 }));
 
+import type { VisibleSpace } from "../types.ts";
+import { dashboardUrl } from "../routes.ts";
 import { SpaceList } from "./SpaceList.tsx";
 
 const spaces = [
@@ -132,4 +134,43 @@ test("rows show a space's description, and the filter matches it", async () => {
     filter.dispatchEvent(new Event("input", { bubbles: true }));
   });
   expect(rows().map((r) => r.name)).toEqual(["Garden"]);
+});
+
+test("SpaceList renders canOpen=false spaces with Manage only badge and links to settings", async () => {
+  const manageOnly: VisibleSpace[] = [
+    {
+      id: "alpha",
+      name: "Alpha",
+      binding: { prefix: "/alpha" },
+      access: "none",
+      canOpen: false,
+    },
+    {
+      id: "beta",
+      name: "Beta",
+      binding: { prefix: "/beta" },
+      access: "read",
+      canOpen: true,
+    },
+  ];
+  api.api.mockResolvedValue(manageOnly);
+  api.getSearchOverview.mockResolvedValue(overview({}));
+
+  await act(() =>
+    render(h(SpaceList, { admin: true, onUnauthorized: () => {} }), root),
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  const rows = [...root.querySelectorAll("li")];
+  expect(rows).toHaveLength(2);
+
+  const alphaLink = rows[0].querySelector<HTMLAnchorElement>(".sb-space-link")!;
+  expect(rows[0].textContent).toContain("Manage only");
+  expect(alphaLink.getAttribute("href")).toBe(dashboardUrl("/alpha"));
+
+  const betaLink = rows[1].querySelector<HTMLAnchorElement>(".sb-space-link")!;
+  expect(rows[1].textContent).not.toContain("Manage only");
+  expect(betaLink.getAttribute("href")).toBe("/beta/");
 });

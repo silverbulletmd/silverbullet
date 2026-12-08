@@ -10,13 +10,20 @@ import type { ComponentType } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { Alert, Button, SectionNav } from "@silverbulletmd/silverbullet/ui";
 import { formatApiError, getSession } from "../api.ts";
+import { useDashboardExtensions } from "../extensions.ts";
+import type { DashboardExtensions } from "../extensions.ts";
 import {
   NavigateProvider,
   canNavigate,
   shouldIntercept,
   useDashboardRouter,
 } from "../navigation.ts";
-import { loginUrl, safeDashboardDestination, dashboardUrl } from "../routes.ts";
+import {
+  dashboardNav,
+  dashboardUrl,
+  loginUrl,
+  safeDashboardDestination,
+} from "../routes.ts";
 import type { DashboardRoute } from "../routes.ts";
 import type { AuthState } from "../types.ts";
 import { SettingsView } from "./SettingsView.tsx";
@@ -39,7 +46,7 @@ type Screen<R extends DashboardRoute> = {
   view: ComponentType<ScreenProps<R>>;
   admin: boolean;
   /** The sidebar item that stays highlighted on this screen. */
-  nav: "spaces" | "users" | "profile" | "settings" | "status";
+  nav: string;
 };
 type ScreenFor<K extends DashboardRoute["screen"]> = Screen<
   Extract<DashboardRoute, { screen: K }>
@@ -127,13 +134,39 @@ const SCREENS: {
     nav: "profile",
   },
   login: undefined, // handled by the auth gate before this table is consulted
+  extension: undefined, // built per route by `screenFor`
   "not-found": undefined,
 };
 
+/** The screen for `route`: from the table, or the extension route it names. */
+function screenFor(
+  route: DashboardRoute,
+  extensions: DashboardExtensions,
+): Screen<DashboardRoute> | undefined {
+  if (route.screen !== "extension") {
+    // The table is keyed by screen, so each entry matches its own route.
+    return SCREENS[route.screen] as Screen<DashboardRoute> | undefined;
+  }
+  const item = extensions.navItems?.find((nav) => nav.id === route.navId);
+  const View = item?.routes[route.routeIndex]?.view;
+  if (!item || !View) return undefined;
+  return {
+    view: ({ route, onUnauthorized }) => (
+      <View
+        params={route.screen === "extension" ? route.params : {}}
+        onUnauthorized={onUnauthorized}
+      />
+    ),
+    admin: item.admin,
+    nav: item.id,
+  };
+}
+
 export function App() {
+  const extensions = useDashboardExtensions();
   const serverName = useServerName();
   const [auth, setAuth] = useState<AuthState>({ phase: "loading" });
-  const { route, navigate } = useDashboardRouter();
+  const { route, navigate } = useDashboardRouter(extensions);
   const [logoutError, setLogoutError] = useState("");
   const [canForceLogout, setCanForceLogout] = useState(false);
   async function logOut(force = false) {
@@ -226,8 +259,8 @@ export function App() {
   const onUnauthorized = () => {
     if (!logoutInProgress()) location.replace(loginUrl());
   };
-  // The table is keyed by screen, so each entry matches its own route.
-  const screen = SCREENS[route.screen] as Screen<DashboardRoute> | undefined;
+  const screen = screenFor(route, extensions);
+  const navItems = dashboardNav(extensions, auth.admin);
   return (
     <NavigateProvider value={navigate}>
       <div class="sb-management">
@@ -266,37 +299,7 @@ export function App() {
             active={screen?.nav ?? ""}
             navClass="sb-management-nav"
             itemClass="sb-management-nav-item"
-            items={[
-              { id: "spaces", label: "Spaces", href: dashboardUrl("/") },
-              ...(auth.admin
-                ? [
-                    {
-                      id: "users",
-                      label: "Users",
-                      href: dashboardUrl("/users"),
-                    },
-                  ]
-                : []),
-              {
-                id: "profile",
-                label: "Profile",
-                href: dashboardUrl("/profile"),
-              },
-              ...(auth.admin
-                ? [
-                    {
-                      id: "settings",
-                      label: "Settings",
-                      href: dashboardUrl("/settings"),
-                    },
-                    {
-                      id: "status",
-                      label: "Status",
-                      href: dashboardUrl("/status"),
-                    },
-                  ]
-                : []),
-            ]}
+            items={navItems}
             onSelect={() => {}}
           />
         </aside>

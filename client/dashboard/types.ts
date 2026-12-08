@@ -148,6 +148,8 @@ export type VisibleSpace = {
   access: SpaceAccess;
   /** What the space is for; empty when unset. */
   description?: string;
+  /** False when an admin may manage the space but not open it; the server decides, since admin access to content is a server policy. Defaults to true. */
+  canOpen?: boolean;
 };
 
 /** Where the Dashboard is in its session lifecycle. */

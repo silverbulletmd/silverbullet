@@ -1,5 +1,6 @@
 import {
   Alert,
+  Badge,
   ButtonLink,
   Input,
   overviewPollMs,
@@ -40,6 +41,11 @@ export function SpaceList({
       .includes(filter.trim().toLocaleLowerCase()),
   );
 
+  const rowHref = (space: VisibleSpace) =>
+    space.canOpen === false
+      ? dashboardUrl(`/${encodeURIComponent(space.id)}`)
+      : spaceEntryUrl(space.binding, encryptedLogin);
+
   const handleKey = (event: KeyboardEvent) => {
     if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey)
       return;
@@ -70,7 +76,7 @@ export function SpaceList({
       !(event.target as HTMLElement).closest(".sb-space-edit")
     ) {
       event.preventDefault();
-      location.assign(spaceEntryUrl(filtered[target].binding, encryptedLogin));
+      location.assign(rowHref(filtered[target]));
     }
   };
 
@@ -150,10 +156,11 @@ export function SpaceList({
           >
             <a
               class="sb-space-link sb-management-row-target"
-              href={spaceEntryUrl(space.binding, encryptedLogin)}
+              href={rowHref(space)}
             >
               <span class="sb-management-row-main">
                 {space.name}
+                {space.canOpen === false && <Badge>Manage only</Badge>}
                 {admin && (
                   <SearchBadge
                     indexes={search.data?.spaces[space.id]?.indexes ?? []}

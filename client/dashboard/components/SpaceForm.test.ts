@@ -6,8 +6,11 @@ import { settingsPayload } from "../space_settings.ts";
 import { BindingFields } from "./BindingFields.tsx";
 import { SpaceForm } from "./SpaceForm.tsx";
 
-// GitSyncPage pulls in the router, which needs a browser document at load.
+// The router reads the browser document at load, which server rendering lacks.
 vi.mock("./GitSyncPage.tsx", () => ({ GitSyncPage: () => null }));
+vi.mock("../routes.ts", () => ({
+  dashboardUrl: (path: string) => `/.dashboard${path}`,
+}));
 
 // Server rendering never runs the effects, so a pick has to be forced.
 let picked = false;

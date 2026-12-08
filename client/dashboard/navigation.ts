@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
 } from "preact/hooks";
+import type { DashboardExtensions } from "./extensions.ts";
 import {
   DASHBOARD_BASE,
   type DashboardRoute,
@@ -114,11 +115,13 @@ export function returnToList(listUrl: string): boolean {
  * history entry and re-renders; the browser's back and forward buttons work
  * because `popstate` re-parses the URL the same way the initial render did.
  */
-export function useDashboardRouter(): {
+export function useDashboardRouter(extensions: DashboardExtensions): {
   route: DashboardRoute;
   navigate: Navigate;
 } {
-  const [route, setRoute] = useState<DashboardRoute>(parseDashboardRoute);
+  const [route, setRoute] = useState<DashboardRoute>(() =>
+    parseDashboardRoute(extensions),
+  );
   const entry = useRef<Entry>({
     url: `${location.pathname}${location.search}`,
     index: history.state?.dashboardIndex ?? 0,
@@ -161,7 +164,7 @@ export function useDashboardRouter(): {
         index: index ?? 0,
         origin: event.state?.dashboardOrigin,
       });
-      setRoute(parseDashboardRoute());
+      setRoute(parseDashboardRoute(extensions));
     };
     addEventListener("popstate", onPopState);
     return () => removeEventListener("popstate", onPopState);
@@ -177,7 +180,7 @@ export function useDashboardRouter(): {
       "",
       url,
     );
-    setRoute(parseDashboardRoute());
+    setRoute(parseDashboardRoute(extensions));
     // A screen change is a fresh page as far as the reader is concerned; a
     // long list left the next screen scrolled into its middle.
     scrollTo(0, 0);

@@ -90,6 +90,7 @@ export function apiErrorText(
 export function getServerInfo(): Promise<{
   runtimeApi: RuntimeAvailability;
   runtimeApiEnabled: boolean;
+  adminImplicitAccess: boolean;
   mcp: McpAvailability;
   mcpEnabled: boolean;
   primaryUrl?: string | null;

@@ -1,10 +1,15 @@
 import { Badge, Checkbox } from "@silverbulletmd/silverbullet/ui";
-import type {
-  MemberEntry,
-  MemberRole,
-  SpaceAccess,
-  UserInfo,
-} from "../types.ts";
+import { changeMemberAccess } from "../runtime_permissions.ts";
+import type { MemberEntry, MemberRole, SpaceAccess } from "../types.ts";
+
+/** One grantee in the grid. A `locked` row always has full access. */
+export type AccessGridRow = {
+  id: string;
+  label: string;
+  note?: string;
+  badge?: string;
+  locked?: boolean;
+};
 
 const PERMISSIONS: {
   role: MemberRole;
@@ -15,27 +20,31 @@ const PERMISSIONS: {
   { role: "write", label: "Write", requiresWrite: true },
 ];
 
+/** Read, Write and Runtime API checkboxes per row; edits arrive as entries. */
 export function AccessGrid({
-  users,
+  heading,
+  rows,
   members,
   frozen,
-  onChange,
   runtimeAvailable,
-  onRuntimeChange,
+  onChange,
 }: {
-  users: Record<string, UserInfo>;
+  /** The first column's title, e.g. "User". */
+  heading: string;
+  rows: AccessGridRow[];
   members: Record<string, MemberEntry>;
-  runtimeAvailable: boolean;
-  onRuntimeChange: (username: string, enabled: boolean) => void;
   frozen: boolean;
-  onChange: (username: string, role: SpaceAccess) => void;
+  runtimeAvailable: boolean;
+  onChange: (id: string, entry: MemberEntry | undefined) => void;
 }) {
+  const setRole = (id: string, role: SpaceAccess) =>
+    onChange(id, changeMemberAccess(members[id], role));
   return (
     <div class="sb-access-grid-scroll">
-      <table class="sb-access-grid" aria-label="User permissions">
+      <table class="sb-access-grid" aria-label={`${heading} permissions`}>
         <thead>
           <tr>
-            <th scope="col">User</th>
+            <th scope="col">{heading}</th>
             {PERMISSIONS.map(({ role, label }) => (
               <th scope="col" key={role}>
                 {label}
@@ -45,55 +54,56 @@ export function AccessGrid({
           </tr>
         </thead>
         <tbody>
-          {Object.entries(users)
-            .sort(([a], [b]) => a.localeCompare(b))
-            .map(([username, user]) => {
-              const level = user.admin
-                ? PERMISSIONS.length - 1
-                : PERMISSIONS.findIndex(
-                    ({ role }) => role === members[username]?.role,
-                  );
-              return (
-                <tr key={username}>
-                  <th scope="row">
-                    {username} {user.admin && <Badge>Admin</Badge>}
-                  </th>
-                  {PERMISSIONS.map(({ role, label, requiresWrite }, index) => (
-                    <td key={role}>
-                      <Checkbox
-                        aria-label={`${username}: ${label}`}
-                        checked={level >= index}
-                        disabled={user.admin || (frozen && requiresWrite)}
-                        onChange={(event) =>
-                          onChange(
-                            username,
-                            event.currentTarget.checked
-                              ? role
-                              : (PERMISSIONS[index - 1]?.role ?? "none"),
-                          )
-                        }
-                      />
-                    </td>
-                  ))}
-                  <td>
+          {rows.map(({ id, label: name, note, badge, locked = false }) => {
+            const member = members[id];
+            const level = locked
+              ? PERMISSIONS.length - 1
+              : PERMISSIONS.findIndex(({ role }) => role === member?.role);
+            return (
+              <tr key={id}>
+                <th scope="row">
+                  {name} {badge && <Badge>{badge}</Badge>}
+                  {note && <span class="sb-help-text">{note}</span>}
+                </th>
+                {PERMISSIONS.map(({ role, label, requiresWrite }, index) => (
+                  <td key={role}>
                     <Checkbox
-                      aria-label={`${username}: Runtime API`}
-                      checked={
-                        !frozen &&
-                        level >= 1 &&
-                        (user.admin || (members[username]?.runtimeApi ?? true))
-                      }
-                      disabled={
-                        user.admin || frozen || level < 1 || !runtimeAvailable
-                      }
+                      aria-label={`${name}: ${label}`}
+                      checked={level >= index}
+                      disabled={locked || (frozen && requiresWrite)}
                       onChange={(event) =>
-                        onRuntimeChange(username, event.currentTarget.checked)
+                        setRole(
+                          id,
+                          event.currentTarget.checked
+                            ? role
+                            : (PERMISSIONS[index - 1]?.role ?? "none"),
+                        )
                       }
                     />
                   </td>
-                </tr>
-              );
-            })}
+                ))}
+                <td>
+                  <Checkbox
+                    aria-label={`${name}: Runtime API`}
+                    checked={
+                      !frozen &&
+                      level >= 1 &&
+                      (locked || (member?.runtimeApi ?? true))
+                    }
+                    disabled={
+                      locked || frozen || level < 1 || !runtimeAvailable
+                    }
+                    onChange={(event) =>
+                      onChange(id, {
+                        ...member!,
+                        runtimeApi: event.currentTarget.checked,
+                      })
+                    }
+                  />
+                </td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
     </div>

@@ -17,10 +17,12 @@ import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import {
   adminApi,
+  formatApiError,
   getServerInfo,
   listSpaceBindings,
   listUsers,
 } from "../api.ts";
+import { useDashboardExtensions } from "../extensions.ts";
 import { FolderPicker } from "../FolderPicker.tsx";
 import { removeSpace, removeSpacePrompt } from "../remove_space.ts";
 import { formatDuration } from "../git_sync_copy.ts";
@@ -30,8 +32,9 @@ import {
   type RuntimeAvailability,
   runtimeApiUnavailableReason,
 } from "../runtime_availability.ts";
-import { changeMemberAccess } from "../runtime_permissions.ts";
 import { splitFieldErrors } from "../field_errors.ts";
+import { useNavigate } from "../navigation.ts";
+import { dashboardUrl } from "../routes.ts";
 import { FieldErrors, InlineError, useSlugDefaults } from "../space_fields.tsx";
 import {
   SPACE_SECTIONS,
@@ -94,6 +97,8 @@ export function SpaceForm({
   onDeleted: () => void;
   onUnauthorized: () => void;
 }) {
+  const slot = useDashboardExtensions().spaceAccessSlot;
+  const navigate = useNavigate();
   const [name, setName] = useState(initial?.name ?? "");
   // The folder and prefix track a sanitized version of the name until the
   // user edits them by hand. Hostnames never derive from the name, so they
@@ -121,6 +126,15 @@ export function SpaceForm({
   const [members, setMembers] = useState<Record<string, MemberEntry>>(
     initial?.members ?? {},
   );
+  // The slot's value as edited and as last saved; unset until it loads.
+  const [slotState, setSlotState] = useState<{
+    value: unknown;
+    saved: unknown;
+  }>();
+  const [slotError, setSlotError] = useState<string>();
+  const slotDirty =
+    !!slot && !!slotState && !slot.equals(slotState.value, slotState.saved);
+  const [adminImplicitAccess, setAdminImplicitAccess] = useState(true);
   const [users, setUsers] = useState<Record<string, UserInfo>>({});
   const [usersError, setUsersError] = useState(false);
   const [readOnly, setReadOnly] = useState(initial?.readOnly ?? false);
@@ -174,11 +188,22 @@ export function SpaceForm({
   useEffect(loadUsers, []);
 
   useEffect(() => {
+    slot
+      ?.load(id)
+      .then((value) => setSlotState({ value, saved: value }))
+      .catch((e: any) => {
+        if (e.unauthorized) onUnauthorized();
+        else setSlotError(formatApiError(e));
+      });
+  }, [slot, id]);
+
+  useEffect(() => {
     getServerInfo()
       .then((info) => {
         setRuntimeAvailability(info.runtimeApi);
         setRuntimeServerEnabled(info.runtimeApiEnabled);
         setPrimaryUrl(info.primaryUrl ?? null);
+        setAdminImplicitAccess(info.adminImplicitAccess);
         setSearchModel(info.searchModel);
       })
       .catch((e: any) => {
@@ -218,8 +243,9 @@ export function SpaceForm({
   }));
   const dirtySections = (Object.keys(SPACE_SECTIONS) as SpaceSection[]).filter(
     (key) =>
+      (key === "access" && slotDirty) ||
       JSON.stringify(settingsPayload(values, key)) !==
-      JSON.stringify(settingsPayload(savedValues, key)),
+        JSON.stringify(settingsPayload(savedValues, key)),
   );
   const dirtyKey = dirtySections.join(",");
   useEffect(() => {
@@ -302,10 +328,31 @@ export function SpaceForm({
               payload,
             );
             setSavedValues((previous) => ({ ...previous, ...payload }));
+            if (section === "access" && slotDirty) {
+              await slot.save(id, slotState.value);
+              setSlotState({ ...slotState, saved: slotState.value });
+            }
             notify("Space settings saved.");
             onSaved(id, payload);
           } else {
             const result = await adminApi("POST", "spaces", payload);
+            if (slotDirty) {
+              try {
+                await slot.save(result.id, slotState.value);
+              } catch (cause) {
+                if ((cause as any)?.unauthorized) return onUnauthorized();
+                notify(
+                  `Space created, but its extra access settings were not saved: ${formatApiError(cause)}`,
+                  "error",
+                );
+                navigate(
+                  dashboardUrl(
+                    `/${encodeURIComponent(result.id)}?section=access`,
+                  ),
+                );
+                return;
+              }
+            }
             notify(starterNotice(result) ?? "Space created.");
             if (starter.choice?.type === "git" && starter.gitMode === "sync")
               setConnectId(result.id);
@@ -448,26 +495,36 @@ export function SpaceForm({
               <p>No other users yet — create some under Users.</p>
             )}
             <AccessGrid
-              users={users}
+              heading="User"
+              rows={Object.entries(users)
+                .sort(([a], [b]) => a.localeCompare(b))
+                .map(([username, user]) => ({
+                  id: username,
+                  label: username,
+                  badge: user.admin ? "Admin" : undefined,
+                  locked: user.admin && adminImplicitAccess,
+                }))}
               members={members}
               frozen={readOnly}
               runtimeAvailable={runtimeApiUnavailable === null}
-              onRuntimeChange={(username, enabled) =>
-                setMembers((previous) => ({
-                  ...previous,
-                  [username]: { ...previous[username], runtimeApi: enabled },
-                }))
-              }
-              onChange={(username, role) =>
+              onChange={(username, entry) =>
                 setMembers((previous) => {
                   const next = { ...previous };
-                  const member = changeMemberAccess(previous[username], role);
-                  if (member) next[username] = member;
+                  if (entry) next[username] = entry;
                   else delete next[username];
                   return next;
                 })
               }
             />
+            {slotError && <Alert variant="error">{slotError}</Alert>}
+            {slot && slotState && (
+              <slot.render
+                value={slotState.value}
+                onChange={(value) => setSlotState({ ...slotState, value })}
+                frozen={readOnly}
+                runtimeAvailable={runtimeApiUnavailable === null}
+              />
+            )}
             {runtimeApiUnavailable && (
               <p class="sb-help-text">{runtimeApiUnavailable}</p>
             )}
