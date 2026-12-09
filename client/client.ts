@@ -426,6 +426,13 @@ export class Client {
       state: createEditorState(this, { kind: "page", pageName: "" }, "", true),
       parent: document.getElementById("sb-editor")!,
     });
+    const contentDOM = this.editorView.contentDOM;
+    this.widgetCache.setWidth(contentDOM.clientWidth);
+    if (typeof ResizeObserver !== "undefined") {
+      new ResizeObserver(() =>
+        this.widgetCache.setWidth(contentDOM.clientWidth),
+      ).observe(contentDOM);
+    }
 
     this.focus();
 

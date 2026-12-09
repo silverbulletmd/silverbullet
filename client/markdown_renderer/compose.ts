@@ -97,6 +97,9 @@ export type RenderContext = {
   budgetReported: { value: boolean };
   limiter: ConcurrencyLimiter;
   usedNodes: WeakSet<Node>;
+  // Clone every element result, used or not: the render is never mounted
+  // (measured off-screen), so it must not take an element its widget shows
+  cloneElements?: boolean;
   // "page" when the rendered text is `sourcePage`'s own source; nested
   // (Lua-generated) values are "transcluded"
   taskRefs: TaskRefs;
@@ -191,6 +194,7 @@ export function createRenderContext(
     sourcePage?: string;
     taskRefs?: TaskRefs;
     track?: Tracker;
+    cloneElements?: boolean;
   },
 ): RenderContext {
   return {
@@ -209,6 +213,7 @@ export function createRenderContext(
     usedNodes: new WeakSet(),
     taskRefs: opts.taskRefs ?? "transcluded",
     track: opts.track,
+    cloneElements: opts.cloneElements,
   };
 }
 
@@ -751,9 +756,10 @@ export async function renderValue(
       if (typeof plan.html === "string") {
         node = parseHtmlString(plan.html);
       } else {
-        node = ctx.usedNodes.has(plan.html)
-          ? (plan.html.cloneNode(true) as HTMLElement)
-          : plan.html;
+        node =
+          ctx.cloneElements || ctx.usedNodes.has(plan.html)
+            ? (plan.html.cloneNode(true) as HTMLElement)
+            : plan.html;
         ctx.usedNodes.add(node);
       }
       out = {

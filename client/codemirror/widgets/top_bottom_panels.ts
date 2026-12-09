@@ -11,7 +11,7 @@ import { isViewValue } from "../../navigator/view_value.ts";
 import { decoratorStateField, widgetRenderMode } from "../util.ts";
 import { activeWidgets, type DomWidget } from "./code_widget.ts";
 import { LuaWidget, type LuaWidgetContent } from "./lua_widget.ts";
-import { trackRender } from "./render_settle.ts";
+import { beforeDeadline, trackRender } from "./render_settle.ts";
 
 class ArrayWidget extends WidgetType {
   public dom?: HTMLElement;
@@ -179,6 +179,39 @@ export class NavPageSlotWidget extends WidgetType implements DomWidget {
   }
 
   invalidatePrewarm(): void {}
+
+  /**
+   * Renders the slot's views into `container` (a hidden copy of the editor's
+   * content, see height_probe.ts) and caches the slot's height once they have
+   * all settled, if that is by `deadline`. Unmounts them again either way.
+   */
+  async measureDetached(
+    container: HTMLElement,
+    deadline: number,
+  ): Promise<void> {
+    if (!this.ready) return;
+    const div = document.createElement("div");
+    div.className = `sb-page-slot sb-page-slot-${this.slot}`;
+    container.append(div);
+    try {
+      const views = await beforeDeadline(pageSlotViews(this.slot), deadline);
+      if (!views) return;
+      const settled = new Promise<true>((resolve) =>
+        renderPageSlot(div, views, this.slot, this.client, () =>
+          // As `measure` does: once what settling set off has laid out
+          setTimeout(() => resolve(true), 0),
+        ),
+      );
+      if (!(await beforeDeadline(settled, deadline))) return;
+      this.client.widgetCache.setCachedWidgetMeta(this.cacheKey, {
+        height: div.clientHeight,
+        block: true,
+      });
+    } finally {
+      unmountPageSlot(div);
+      div.remove();
+    }
+  }
 
   // `reloadAllWidgets` empties `dom` and appends `div` after this resolves, so
   // the old Preact root must be unmounted here, before its DOM disappears.
