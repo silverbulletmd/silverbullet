@@ -227,21 +227,30 @@ pub fn build_instance(id: &str, config: &SpaceConfig, deps: &InstanceDeps) -> Sp
         "space state built"
     );
     match result {
-        Ok((state, pages)) => SpaceInstance {
-            id: id.to_string(),
-            config: config.clone(),
-            prefix,
-            space_prefixes: state.space_prefixes.clone(),
-            status: InstanceStatus::Running,
-            access_policy,
-            runtime_authorizer: state.authorizer.clone(),
-            revisions: state.revisions.clone(),
-            runtime: state.runtime.clone(),
-            search: Some(state.search.clone()),
-            pages: Some(pages),
-            last_pages: None,
-            router: Some(crate::build_router(Arc::new(state))),
-        },
+        Ok((state, pages)) => {
+            // A public space renders pages with aliases from its catalog;
+            // starting the scan now keeps the first visitor from waiting on it.
+            if crate::handlers::seo::is_public(&state)
+                && tokio::runtime::Handle::try_current().is_ok()
+            {
+                state.page_watch.catalog();
+            }
+            SpaceInstance {
+                id: id.to_string(),
+                config: config.clone(),
+                prefix,
+                space_prefixes: state.space_prefixes.clone(),
+                status: InstanceStatus::Running,
+                access_policy,
+                runtime_authorizer: state.authorizer.clone(),
+                revisions: state.revisions.clone(),
+                runtime: state.runtime.clone(),
+                search: Some(state.search.clone()),
+                pages: Some(pages),
+                last_pages: None,
+                router: Some(crate::build_router(Arc::new(state))),
+            }
+        }
         Err(reason) => {
             tracing::warn!("space {id} is errored: {reason}");
             SpaceInstance {

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::State;
@@ -6,6 +7,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
 use crate::handlers::{if_none_match_hits, seo};
+use server_space_tools::help::SCAN_WAIT_SECS;
 use silverbullet_server_common::page::{is_library_page, parse_page};
 use silverbullet_server_common::revision::{etag_for_hash, sha256_hex};
 
@@ -16,9 +18,14 @@ struct PageHead {
     image: Option<String>,
     noindex: bool,
 }
+use crate::link_resolve::{normalize_path, resolve_path, BasenameIndex};
 use crate::router::run_blocking;
-use crate::ssr::{render_page_markdown, SpaceLinks};
+use crate::ssr::{page_href_path, render_page_markdown, Aliases, SpaceLinks};
 use crate::state::ServerState;
+
+/// How long a public page request waits for the space's first catalog scan
+/// before rendering without aliases (the same wait `help` uses).
+const ALIAS_WAIT: Duration = Duration::from_secs(SCAN_WAIT_SECS);
 
 #[derive(Clone)]
 pub struct ServerName(pub String);
@@ -183,6 +190,15 @@ pub async fn handle_client_bundle(
             .unwrap();
     }
 
+    if let Some(location) = alias_redirect(&state, &path).await {
+        return Response::builder()
+            .status(StatusCode::FOUND)
+            .header(axum::http::header::LOCATION, location)
+            .header(axum::http::header::CACHE_CONTROL, "private, no-cache")
+            .body(Body::empty())
+            .unwrap();
+    }
+
     let server_name = req
         .extensions()
         .get::<ServerName>()
@@ -243,6 +259,60 @@ fn bundle_asset_response(
         .status(StatusCode::OK)
         .body(Body::from(data))
         .unwrap()
+}
+
+/// The space's aliases for a render: unknown while its catalog has not
+/// scanned within [`ALIAS_WAIT`], none when the space has no catalog.
+async fn space_aliases(state: &ServerState) -> Aliases {
+    match state.page_watch.catalog() {
+        Some(catalog) => catalog
+            .aliases(ALIAS_WAIT)
+            .await
+            .map_or(Aliases::Unknown, Aliases::Known),
+        None => Aliases::none(),
+    }
+}
+
+/// Where an old page URL lives now: on a public space, a request for a page
+/// that doesn't exist but is a single page's alias is answered with that
+/// page's URL (the `Location` value), so bookmarks and printed links survive
+/// renames. `None` on private spaces (the client resolves aliases there), for
+/// pages that exist, and for names that match no alias or several.
+async fn alias_redirect(state: &Arc<ServerState>, path: &str) -> Option<String> {
+    if path.is_empty() || !seo::is_public(state) {
+        return None;
+    }
+    let page_name = percent_encoding::percent_decode_str(path)
+        .decode_utf8()
+        .ok()?
+        .into_owned();
+    let s = state.clone();
+    let md_path = format!("{page_name}.md");
+    match run_blocking(move || s.space.get_file_meta(&md_path)).await {
+        Err(silverbullet_server_common::SpaceError::NotFound) => {}
+        _ => return None,
+    }
+    // A name some page matches by basename or suffix opens that page, as a
+    // link would: aliases only fill in for a missing page.
+    let s = state.clone();
+    let files = run_blocking(move || s.space.fetch_file_list()).await.ok()?;
+    let Aliases::Known(aliases) = space_aliases(state).await else {
+        return None;
+    };
+    let resolved = resolve_path(
+        &normalize_path(&page_name),
+        "",
+        &BasenameIndex::from_paths(files.into_iter().map(|f| f.name)),
+        &aliases,
+    );
+    if !resolved.exists || resolved.ambiguous || !resolved.via_alias {
+        return None;
+    }
+    Some(format!(
+        "{}/{}",
+        state.host_url_prefix,
+        page_href_path(&resolved.path)
+    ))
 }
 
 /// Decide the `<title>` and content HTML for the fallback shell. Real page
@@ -308,6 +378,10 @@ async fn server_side_content(
                 .map(|files| {
                     SpaceLinks::new(files.into_iter().map(|f| f.name), &state.host_url_prefix)
                 });
+            let links = match links {
+                Some(links) => Some(links.with_aliases(space_aliases(state).await)),
+                None => None,
+            };
             let text = String::from_utf8_lossy(&data);
             let parsed = parse_page(&text);
             head.noindex = is_library_page(&page_name);
@@ -825,6 +899,106 @@ mod tests {
             html.contains(r#"<div class="cm-content"></div>"#),
             "missing page → empty content: {html}"
         );
+    }
+
+    /// A space whose pages the catalog follows, seeded with `pages`, public
+    /// (anonymously readable, not writable) when `public`.
+    fn aliased_state(public: bool, prefix: &str, pages: &[(&str, &str)]) -> Arc<ServerState> {
+        use crate::page_watch::PageWatch;
+        use crate::search::{PageSource, SpaceSearchView};
+        use silverbullet_server_common::space::GitignoreMatcher;
+
+        let mut s = test_state();
+        s.anonymous_readable = public;
+        s.anonymous_writable = false;
+        s.host_url_prefix = prefix.to_string();
+        seed_bundle(&s, ".client/index.html", INDEX_TPL);
+        for (path, text) in pages {
+            seed_space(&s, path, text.as_bytes());
+        }
+        s.page_watch = Arc::new(PageWatch::new(Some(PageSource::new(
+            Arc::new(SpaceSearchView::new(
+                s.space.clone(),
+                GitignoreMatcher::default(),
+            )),
+            tokio::sync::broadcast::channel(4).0,
+        ))));
+        Arc::new(s)
+    }
+
+    const PLAN: &str = "---\naliases: [Old Plan]\n---\n# Plan\n";
+
+    async fn get(state: Arc<ServerState>, uri: &str) -> axum::response::Response {
+        crate::build_router(state)
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn public_space_redirects_an_alias_url() {
+        let state = aliased_state(true, "/wiki", &[("Projects/Plan.md", PLAN)]);
+        let resp = get(state, "/Old%20Plan").await;
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        assert_eq!(resp.headers()["location"], "/wiki/Projects/Plan");
+    }
+
+    #[tokio::test]
+    async fn ambiguous_alias_url_is_not_found() {
+        let state = aliased_state(
+            true,
+            "",
+            &[("Projects/Plan.md", PLAN), ("Archive/Plan.md", PLAN)],
+        );
+        let resp = get(state, "/Old%20Plan").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(resp.headers().get("location").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_page_matched_by_suffix_wins_over_an_alias_url() {
+        // `[[Plan]]` opens Projects/Plan, so `/Plan` must not redirect to the
+        // page that declares "Plan" as an alias.
+        let state = aliased_state(
+            true,
+            "",
+            &[
+                ("Projects/Plan.md", "# Plan\n"),
+                ("Notes/Other.md", "---\naliases: [Plan]\n---\n"),
+            ],
+        );
+        let resp = get(state, "/Plan").await;
+        assert_ne!(resp.status(), StatusCode::FOUND);
+        assert!(resp.headers().get("location").is_none());
+    }
+
+    #[tokio::test]
+    async fn private_space_serves_the_shell_for_an_alias_url() {
+        let state = aliased_state(false, "", &[("Projects/Plan.md", PLAN)]);
+        let resp = get(state, "/Old%20Plan").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("location").is_none());
+    }
+
+    #[tokio::test]
+    async fn public_page_links_resolve_through_aliases() {
+        let state = aliased_state(
+            true,
+            "",
+            &[
+                ("Projects/Plan.md", PLAN),
+                (
+                    "Library/Custom/Slash Callout.md",
+                    "---\ntags: meta/template/slash\naliases: [callout]\n---\n",
+                ),
+                ("Notes/Foo.md", "See [[Old Plan]] and [[callout]]."),
+            ],
+        );
+        let resp = get(state, "/Notes/Foo").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = body_string(resp).await;
+        assert!(html.contains(r#"href="/Projects/Plan""#), "{html}");
+        assert!(html.contains(r#"href="callout""#), "{html}");
     }
 
     #[tokio::test]

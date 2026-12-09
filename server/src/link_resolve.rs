@@ -10,6 +10,8 @@ pub struct ResolveResult {
     pub exists: bool,
     pub ambiguous: bool,
     pub candidates: Option<Vec<String>>,
+    /// True when an alias step (not a page path) decided the result.
+    pub via_alias: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -68,6 +70,53 @@ impl BasenameIndex {
     }
 }
 
+/// Page aliases as link targets: alias path to the pages declaring it. Exact
+/// lookups are case-sensitive, like a page path; `by_basename` is keyed by the
+/// alias's lower-cased basename, like [`BasenameIndex`], for the suffix step.
+#[derive(Debug, Default, Clone)]
+pub struct AliasIndex {
+    by_alias: HashMap<String, BTreeSet<String>>,
+    by_basename: HashMap<String, BTreeSet<(String, String)>>,
+}
+
+impl AliasIndex {
+    /// Each entry is `(alias_path, page_path)`, both already normalized the
+    /// way link targets are (see [`normalize_path`]).
+    pub fn from_entries<I: IntoIterator<Item = (String, String)>>(entries: I) -> Self {
+        let mut index = Self::default();
+        for (alias, page) in entries {
+            if alias.is_empty() {
+                continue;
+            }
+            index
+                .by_basename
+                .entry(basename_key(&alias))
+                .or_default()
+                .insert((alias.clone(), page.clone()));
+            index.by_alias.entry(alias).or_default().insert(page);
+        }
+        index
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_alias.is_empty()
+    }
+
+    fn targets(&self, alias: &str) -> Vec<String> {
+        self.by_alias
+            .get(alias)
+            .map(|pages| pages.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn candidates(&self, basename: &str) -> Vec<(String, String)> {
+        self.by_basename
+            .get(&basename.to_lowercase())
+            .map(|bucket| bucket.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
 fn basename_key(path: &str) -> String {
     file_name(path).to_lowercase()
 }
@@ -111,66 +160,98 @@ pub fn rank_candidates(candidates: &[String], from_page: &str) -> Vec<String> {
 /// falls back to a space-wide basename lookup; more than one survivor means the
 /// "bare link iff unique basename" invariant is violated, which resolves
 /// deterministically but is reported as ambiguous so callers can flag it.
-pub fn resolve_path(path: &str, from_page: &str, index: &BasenameIndex) -> ResolveResult {
-    if path.is_empty() {
-        return ResolveResult {
-            path: String::new(),
-            exists: true,
-            ambiguous: false,
-            candidates: None,
-        };
+///
+/// When no page matches, `aliases` fill in: (3) an exact alias, then (4) the
+/// same basename/suffix step on alias names. Aliases only ever fill in for a
+/// missing page, so adding one never changes where a link that already
+/// resolves goes. Mirrors `resolvePath` in `plug-api/lib/resolve_path.ts`.
+pub fn resolve_path(
+    path: &str,
+    from_page: &str,
+    index: &BasenameIndex,
+    aliases: &AliasIndex,
+) -> ResolveResult {
+    if path.is_empty() || index.has(path) {
+        // An exact path match is fully determined by the link text, so it is
+        // never reported ambiguous, even when other files share the basename.
+        return found(path.to_string());
     }
-    if index.has(path) {
-        // Exact paths are unambiguous. For root files there is no more qualified
-        // spelling the author could use to clear an ambiguity warning.
-        return ResolveResult {
-            path: path.to_string(),
-            exists: true,
-            ambiguous: false,
-            candidates: None,
-        };
-    }
-
-    // Suffix matching keeps qualified links working when a space opens at a wider root.
-    let suffix = format!("/{}", path.to_lowercase());
-    let mut candidates = index.candidates(file_name(path));
-    candidates.retain(|candidate| format!("/{}", candidate.to_lowercase()).ends_with(&suffix));
-    if candidates.is_empty() {
-        return ResolveResult {
-            path: path.to_string(),
-            exists: false,
-            ambiguous: false,
-            candidates: None,
-        };
-    }
-    if candidates.len() == 1 {
-        return ResolveResult {
-            path: candidates.into_iter().next().expect("length checked"),
-            exists: true,
-            ambiguous: false,
-            candidates: None,
-        };
-    }
-
-    let case_suffix = format!("/{path}");
-    let exact_case: Vec<String> = candidates
-        .iter()
-        .filter(|candidate| format!("/{candidate}").ends_with(&case_suffix))
-        .cloned()
+    let candidates: Vec<(String, String)> = index
+        .candidates(file_name(path))
+        .into_iter()
+        .map(|candidate| (candidate.clone(), candidate))
         .collect();
-    if exact_case.len() == 1 {
-        return ResolveResult {
-            path: exact_case.into_iter().next().expect("length checked"),
-            exists: true,
-            ambiguous: false,
-            candidates: None,
-        };
+    match_suffix(path, from_page, &candidates)
+        .unwrap_or_else(|| resolve_alias(path, from_page, aliases))
+}
+
+/// The alias steps of link resolution, for a path no page matched. Aliases are
+/// absolute names, so `from_page` only ranks ambiguous candidates.
+fn resolve_alias(path: &str, from_page: &str, aliases: &AliasIndex) -> ResolveResult {
+    let exact = aliases.targets(path);
+    let result = if exact.is_empty() {
+        match_suffix(path, from_page, &aliases.candidates(file_name(path)))
+    } else {
+        Some(pick(&exact, &exact, from_page))
+    };
+    match result {
+        Some(result) => ResolveResult {
+            via_alias: true,
+            ..result
+        },
+        None => ResolveResult {
+            exists: false,
+            ..found(path.to_string())
+        },
+    }
+}
+
+/// The suffix step, shared by pages and aliases: each candidate is a `(name,
+/// target)` pair. A candidate matches when, `/`-prefixed, its name ends with
+/// `/` plus the ref, ignoring case; of several matches, those matching in case
+/// win. `None` when nothing matches.
+fn match_suffix(
+    path: &str,
+    from_page: &str,
+    candidates: &[(String, String)],
+) -> Option<ResolveResult> {
+    let suffix = format!("/{}", path.to_lowercase());
+    let matches: Vec<&(String, String)> = candidates
+        .iter()
+        .filter(|(name, _)| format!("/{}", name.to_lowercase()).ends_with(&suffix))
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    let case_suffix = format!("/{path}");
+    let exact_case = distinct_targets(
+        matches
+            .iter()
+            .copied()
+            .filter(|(name, _)| format!("/{name}").ends_with(&case_suffix)),
+    );
+    Some(pick(
+        &distinct_targets(matches.into_iter()),
+        &exact_case,
+        from_page,
+    ))
+}
+
+/// The result for a non-empty set of matching pages: the only one, else the
+/// only exact-case one, else the best ranked of the exact-case ones (or of all,
+/// when none match in case), reported ambiguous.
+fn pick(all: &[String], exact_case: &[String], from_page: &str) -> ResolveResult {
+    if let [only] = all {
+        return found(only.clone());
+    }
+    if let [only] = exact_case {
+        return found(only.clone());
     }
     let ranked = rank_candidates(
         if exact_case.is_empty() {
-            &candidates
+            all
         } else {
-            &exact_case
+            exact_case
         },
         from_page,
     );
@@ -179,6 +260,25 @@ pub fn resolve_path(path: &str, from_page: &str, index: &BasenameIndex) -> Resol
         exists: true,
         ambiguous: true,
         candidates: Some(ranked),
+        via_alias: false,
+    }
+}
+
+fn distinct_targets<'a>(matches: impl Iterator<Item = &'a (String, String)>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    matches
+        .filter(|(_, target)| seen.insert(target.as_str()))
+        .map(|(_, target)| target.clone())
+        .collect()
+}
+
+fn found(path: String) -> ResolveResult {
+    ResolveResult {
+        path,
+        exists: true,
+        ambiguous: false,
+        candidates: None,
+        via_alias: false,
     }
 }
 
@@ -226,6 +326,11 @@ pub fn split_ref(target: &str) -> Option<(&str, &str)> {
 mod tests {
     use super::*;
 
+    /// Page-only resolution, as most of these tests exercise it.
+    fn resolve_path(path: &str, from_page: &str, index: &BasenameIndex) -> ResolveResult {
+        super::resolve_path(path, from_page, index, &AliasIndex::default())
+    }
+
     fn index(paths: &[&str]) -> BasenameIndex {
         BasenameIndex::from_paths(paths.iter().copied())
     }
@@ -236,6 +341,7 @@ mod tests {
             exists: true,
             ambiguous: false,
             candidates: None,
+            via_alias: false,
         }
     }
 
@@ -289,6 +395,7 @@ mod tests {
                 exists: false,
                 ambiguous: false,
                 candidates: None,
+                via_alias: false,
             }
         );
     }
@@ -312,6 +419,7 @@ mod tests {
                 exists: false,
                 ambiguous: false,
                 candidates: None,
+                via_alias: false,
             }
         );
     }
@@ -516,6 +624,47 @@ mod tests {
         assert_eq!(split_ref("a|b"), None);
     }
 
+    #[test]
+    fn numeric_alias_resolves() {
+        let result = super::resolve_path(
+            "429.md",
+            "Page.md",
+            &BasenameIndex::from_paths(["Notes/HTTP Errors.md"]),
+            &AliasIndex::from_entries([("429.md".into(), "Notes/HTTP Errors.md".into())]),
+        );
+        assert_eq!(result.path, "Notes/HTTP Errors.md");
+        assert!(result.exists);
+        assert!(!result.ambiguous);
+        assert!(result.via_alias);
+    }
+
+    #[test]
+    fn a_page_match_is_not_via_alias() {
+        let aliases = AliasIndex::from_entries([("Old Plan.md".into(), "Projects/Plan.md".into())]);
+        let result = super::resolve_path(
+            "Old Plan.md",
+            "Page.md",
+            &index(&["Old Plan.md", "Projects/Plan.md"]),
+            &aliases,
+        );
+        assert_eq!(result.path, "Old Plan.md");
+        assert!(!result.via_alias);
+        assert!(!aliases.is_empty());
+        assert!(AliasIndex::default().is_empty());
+    }
+
+    #[test]
+    fn without_aliases_a_missing_name_stays_missing() {
+        let result = super::resolve_path(
+            "Old Plan.md",
+            "Page.md",
+            &index(&["Projects/Plan.md"]),
+            &AliasIndex::default(),
+        );
+        assert!(!result.exists);
+        assert!(!result.via_alias);
+    }
+
     /// Runs the shared fixture that `plug-api/lib/resolve_path.test.ts` also
     /// runs, so this resolver and the TypeScript one cannot drift.
     #[test]
@@ -534,10 +683,24 @@ mod tests {
                 .map(|f| f.as_str().unwrap().to_string())
                 .collect();
             let idx = BasenameIndex::from_paths(files);
-            let result = resolve_path(
+            let aliases = AliasIndex::from_entries(
+                case["aliases"]
+                    .as_array()
+                    .map(|entries| entries.as_slice())
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|entry| {
+                        (
+                            entry["alias"].as_str().unwrap().to_string(),
+                            entry["page"].as_str().unwrap().to_string(),
+                        )
+                    }),
+            );
+            let result = super::resolve_path(
                 case["link"].as_str().unwrap(),
                 case["from"].as_str().unwrap(),
                 &idx,
+                &aliases,
             );
             let expect = &case["expect"];
             assert_eq!(result.path, expect["path"].as_str().unwrap(), "{name}");
