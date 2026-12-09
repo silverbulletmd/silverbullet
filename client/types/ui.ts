@@ -10,6 +10,7 @@ import type {
   PageMeta,
 } from "@silverbulletmd/silverbullet/type/index";
 import type {
+  ChooseOptions,
   ChooseVersionOptions,
   PickManyOptions,
 } from "../../plug-api/syscalls/editor.ts";
@@ -78,6 +79,13 @@ export type AppViewState = {
 
   /** The device code of a sign-in in progress (see MainUI.showDeviceCode) */
   deviceCode?: { id: number; code: DeviceCode; onCancel: () => void };
+
+  /** The open editor.choose dialog, if any */
+  choose?: {
+    id: number;
+    options: ChooseOptions;
+    callback: (choice: string | undefined) => void;
+  };
 
   /** The open editor.chooseVersion dialog, if any */
   chooseVersion?: {
@@ -187,6 +195,13 @@ export type Action =
       onCancel: () => void;
     }
   | { type: "hide-device-code"; id: number }
+  | {
+      type: "show-choose";
+      id: number;
+      options: ChooseOptions;
+      callback: (choice: string | undefined) => void;
+    }
+  | { type: "hide-choose"; id: number }
   | {
       type: "show-choose-version";
       id: number;

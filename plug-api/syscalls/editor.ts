@@ -361,6 +361,30 @@ export function pickMany(
   return syscall("editor.pickMany", options);
 }
 
+export type ChooseOptions = {
+  title: string;
+  /** Markdown, rendered without transclusions or Lua */
+  message?: string;
+  choices: {
+    id: string;
+    label: string;
+    /** Focused, so Enter picks it; at most one */
+    default?: boolean;
+    /** Styled as a destructive (danger) action */
+    destructive?: boolean;
+  }[];
+};
+
+/**
+ * Shows a dialog with a title, an optional Markdown message and one button per
+ * choice, in order. Following a link in the message dismisses the dialog.
+ *
+ * @returns the clicked choice's `id`, or undefined when dismissed
+ */
+export function choose(options: ChooseOptions): Promise<string | undefined> {
+  return syscall("editor.choose", options);
+}
+
 export type ChooseVersionOptions = {
   title: string;
   message?: string;

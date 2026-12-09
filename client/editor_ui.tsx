@@ -12,6 +12,7 @@ import { h, render as preactRender } from "preact";
 import { useEffect, useMemo, useReducer, useState } from "preact/hooks";
 import { isMacLike, keyboardHint } from "../plug-api/lib/shortcut.ts";
 import type {
+  ChooseOptions,
   ChooseVersionOptions,
   PickManyOptions,
 } from "../plug-api/syscalls/editor.ts";
@@ -29,6 +30,7 @@ import {
   DeviceCodeModal,
   Prompt,
 } from "./components/basic_modals.tsx";
+import { ChooseModal } from "./components/choose.tsx";
 import { ChooseVersionModal } from "./components/choose_version.tsx";
 import { FilterList } from "./components/filter.tsx";
 import { iconComponent } from "./components/icon_component.tsx";
@@ -355,6 +357,25 @@ export class MainUI {
     });
   }
 
+  private lastChooseId = 0;
+
+  /** Resolves with the clicked choice's id, or undefined when dismissed. */
+  choose(options: ChooseOptions): Promise<string | undefined> {
+    return new Promise((resolve) => {
+      const id = ++this.lastChooseId;
+      this.viewDispatch({
+        type: "show-choose",
+        id,
+        options,
+        callback: (choice) => {
+          this.viewDispatch({ type: "hide-choose", id });
+          this.client.focus();
+          resolve(choice);
+        },
+      });
+    });
+  }
+
   private lastPickManyId = 0;
 
   /** Resolves with the ticked items' ids, or undefined when canceled. */
@@ -559,6 +580,14 @@ export class MainUI {
             callback={viewState.chooseVersion.callback}
           />
         )}
+        {viewState.choose && (
+          <ChooseModal
+            key={viewState.choose.id}
+            options={viewState.choose.options}
+            client={this.client}
+            callback={viewState.choose.callback}
+          />
+        )}
         {viewState.pickMany && (
           <PickManyModal
             key={viewState.pickMany.id}
@@ -599,7 +628,7 @@ export class MainUI {
               console.log("Now renaming document to...", newName);
               await client.clientSystem.system.invokeFunction(
                 "index.renameDocumentCommand",
-                [{ document: newName }],
+                [{ document: newName, onUnwritableBacklinks: "ask" }],
               );
             } else {
               if (!newName) {
@@ -612,7 +641,7 @@ export class MainUI {
               console.log("Now renaming page to...", newName);
               await client.clientSystem.system.invokeFunction(
                 "index.renamePageCommand",
-                [{ page: newName }],
+                [{ page: newName, onUnwritableBacklinks: "ask" }],
               );
               client.focus();
             }

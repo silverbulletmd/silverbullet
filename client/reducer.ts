@@ -198,6 +198,19 @@ export default function reducer(
       return state.deviceCode?.id === action.id
         ? { ...state, deviceCode: undefined }
         : state;
+    case "show-choose":
+      return {
+        ...state,
+        choose: {
+          id: action.id,
+          options: action.options,
+          callback: action.callback,
+        },
+      };
+    case "hide-choose":
+      return state.choose?.id === action.id
+        ? { ...state, choose: undefined }
+        : state;
     case "show-choose-version":
       return {
         ...state,
