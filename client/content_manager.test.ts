@@ -1002,6 +1002,186 @@ describe("ContentManager read-only missing pages", () => {
   });
 });
 
+describe("ContentManager missing pages that are aliases", () => {
+  function aliasPage(name: string, aliases: string[]): PageMeta {
+    return { ...pageMeta(""), ref: name, name, aliases };
+  }
+
+  function setup(
+    allPages: PageMeta[],
+    opts: { current?: string; pick?: string } = {},
+  ) {
+    const client = makeClientStub({
+      initialDoc: "Current page\n",
+      readPage: async () => {
+        throw notFoundError;
+      },
+    });
+    if (opts.current) {
+      client.currentPathValue = opts.current;
+      client.viewState.current = {
+        path: opts.current,
+        meta: pageMeta("2026-01-01T00:00:00.000"),
+      };
+    }
+    const dispatchAppEvent = vi.fn(async () => []);
+    const navigate = vi.fn(async () => {});
+    const open = vi.fn(async () => {});
+    const filterBox = vi.fn(
+      async (_label: string, options: { path?: string }[]) =>
+        options.find((o) => o.path === opts.pick),
+    );
+    Object.assign(client, {
+      dispatchAppEvent,
+      navigate,
+      open,
+      getIndexRef: () => ({ path: "Home.md" }),
+    });
+    Object.assign(client.ui, { filterBox });
+    Object.assign(client.viewState, { allPages });
+    const cm = new ContentManager(client as unknown as Client);
+    return { client, cm, dispatchAppEvent, navigate, open, filterBox };
+  }
+
+  function expectNoPageCreated(
+    client: ReturnType<typeof setup>["client"],
+    dispatchAppEvent: ReturnType<typeof setup>["dispatchAppEvent"],
+    cm: ReturnType<typeof setup>["cm"],
+  ) {
+    expect(dispatchAppEvent).not.toHaveBeenCalled();
+    expect(
+      client.viewDispatched.filter((a) => a.type === "page-loaded"),
+    ).toEqual([]);
+    expect(cm.hostEditorMode).not.toEqual(
+      expect.objectContaining({ kind: "page", pageName: "Old Plan" }),
+    );
+  }
+
+  test("loading a missing page that is an alias redirects with replaceState", async () => {
+    const { client, cm, dispatchAppEvent, navigate, filterBox } = setup([
+      aliasPage("Projects/Plan", ["Old Plan"]),
+    ]);
+
+    await cm.loadPage(
+      { path: "Old Plan.md", details: { type: "header", header: "Goals" } },
+      false,
+    );
+
+    expect(navigate).toHaveBeenCalledWith(
+      {
+        path: "Projects/Plan.md",
+        details: { type: "header", header: "Goals" },
+      },
+      true,
+    );
+    expect(filterBox).not.toHaveBeenCalled();
+    expectNoPageCreated(client, dispatchAppEvent, cm);
+  });
+
+  test("on a fresh load, before the page list is filled, the index's aliases redirect", async () => {
+    const { client, cm, dispatchAppEvent, navigate } = setup([]);
+    const queryLuaObjects = vi.fn(async (tag: string) =>
+      tag === "page-alias"
+        ? [{ tag: "page-alias", page: "Projects/Plan", name: "Old Plan" }]
+        : [],
+    );
+    Object.assign(client, { queryLuaObjects });
+
+    await cm.loadPage({ path: "Old Plan.md" }, false);
+
+    expect(queryLuaObjects).toHaveBeenCalledWith("page-alias", {});
+    expect(navigate).toHaveBeenCalledWith({ path: "Projects/Plan.md" }, true);
+    expectNoPageCreated(client, dispatchAppEvent, cm);
+  });
+
+  test("an ambiguous alias asks which page, then redirects to the pick", async () => {
+    const { client, cm, dispatchAppEvent, navigate, filterBox } = setup(
+      [
+        aliasPage("Projects/Plan", ["Old Plan"]),
+        aliasPage("Notes/Foo", ["Old Plan"]),
+      ],
+      { current: "Notes/Bar.md", pick: "Notes/Foo.md" },
+    );
+
+    await cm.loadPage({ path: "Old Plan.md" }, false);
+
+    expect(filterBox).toHaveBeenCalledOnce();
+    const [label, options] = filterBox.mock.calls[0];
+    expect(label).toBe("Which page?");
+    expect(options.map((o) => o.path).sort()).toEqual([
+      "Notes/Foo.md",
+      "Projects/Plan.md",
+    ]);
+    expect(navigate).toHaveBeenCalledWith({ path: "Notes/Foo.md" }, true);
+    expectNoPageCreated(client, dispatchAppEvent, cm);
+  });
+
+  test("dismissing the picker stays on the current page", async () => {
+    const { client, cm, dispatchAppEvent, navigate, open } = setup(
+      [
+        aliasPage("Projects/Plan", ["Old Plan"]),
+        aliasPage("Notes/Foo", ["Old Plan"]),
+      ],
+      { current: "Notes/Bar.md" },
+    );
+
+    await cm.loadPage({ path: "Old Plan.md" }, false);
+
+    // The alias's history entry is replaced by the current page's ref.
+    expect(open).toHaveBeenCalledWith({ path: "Notes/Bar.md" }, true);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(client.editorView.state.sliceDoc()).toBe("Current page\n");
+    expectNoPageCreated(client, dispatchAppEvent, cm);
+  });
+
+  test("dismissing the picker on a fresh load opens the index page", async () => {
+    const { client, cm, dispatchAppEvent, navigate, open } = setup([
+      aliasPage("Projects/Plan", ["Old Plan"]),
+      aliasPage("Notes/Foo", ["Old Plan"]),
+    ]);
+
+    await cm.loadPage({ path: "Old Plan.md" }, false);
+
+    expect(navigate).toHaveBeenCalledWith({ path: "Home.md" }, true);
+    expect(open).not.toHaveBeenCalled();
+    expectNoPageCreated(client, dispatchAppEvent, cm);
+  });
+
+  test("dismissing the picker while on the missing page itself opens the index page", async () => {
+    // Reloading an unsaved "Old Plan" mock page: reopening it would hit
+    // not-found again and show the picker in a loop.
+    const { client, cm, dispatchAppEvent, navigate, open } = setup(
+      [
+        aliasPage("Projects/Plan", ["Old Plan"]),
+        aliasPage("Notes/Foo", ["Old Plan"]),
+      ],
+      { current: "Old Plan.md" },
+    );
+
+    await cm.loadPage({ path: "Old Plan.md" }, false);
+
+    expect(navigate).toHaveBeenCalledWith({ path: "Home.md" }, true);
+    expect(open).not.toHaveBeenCalled();
+    expectNoPageCreated(client, dispatchAppEvent, cm);
+  });
+
+  test("a missing name with no alias creates the page as today", async () => {
+    const { client, cm, dispatchAppEvent, navigate, filterBox } = setup([
+      aliasPage("Projects/Plan", ["Old Plan"]),
+    ]);
+
+    await cm.loadPage({ path: "Nothing.md" }, false);
+
+    expect(navigate).not.toHaveBeenCalled();
+    expect(filterBox).not.toHaveBeenCalled();
+    expect(dispatchAppEvent).toHaveBeenCalledWith("editor:pageCreating", {
+      name: "Nothing",
+    });
+    expect(cm.hostEditorMode).toEqual({ kind: "page", pageName: "Nothing" });
+    expect(client.editorView.state.sliceDoc()).toBe("");
+  });
+});
+
 describe("ContentManager.loadPage base tracking (regression)", () => {
   test("same-page reload merges against the previous disk text, not the newly-fetched one", async () => {
     let diskText = "hello world\nsecond\nthird\n";

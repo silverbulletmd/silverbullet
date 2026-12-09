@@ -9,6 +9,7 @@ import {
 } from "@silverbulletmd/silverbullet/lib/transclusion";
 import { identityId } from "../../../plugs/index/identity_id.ts";
 import type { Client } from "../../client.ts";
+import { aliasIndex } from "../../lib/page_meta.ts";
 import { revealSource } from "../util.ts";
 
 /**
@@ -24,6 +25,7 @@ export function buildResolveTransclusion(
       t,
       (fromPage ? `${fromPage}.md` : client.currentPath()) as Path,
       client.clientSystem.allKnownFiles,
+      aliasIndex(client.ui.viewState.allPages),
     );
 }
 

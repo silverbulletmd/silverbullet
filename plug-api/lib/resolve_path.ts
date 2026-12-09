@@ -1,3 +1,4 @@
+import type { AliasEntry } from "./aliases.ts";
 import type { Path } from "./ref.ts";
 import { fileName, folderName } from "./resolve.ts";
 
@@ -6,6 +7,8 @@ export type ResolveResult = {
   exists: boolean;
   ambiguous: boolean;
   candidates?: Path[];
+  /** True when an alias step (not a page path) decided the result. */
+  viaAlias?: boolean;
 };
 
 export type PathIndex = {
@@ -99,6 +102,73 @@ export class BasenameIndex implements PathIndex {
 function basenameKey(path: string): string {
   return fileName(path).toLowerCase();
 }
+
+/**
+ * Page aliases as link targets: alias path to the pages declaring it. `targets`
+ * is exact and case-sensitive, like a page path; `candidates` is keyed by the
+ * alias's lower-cased basename, like {@link BasenameIndex}, for the suffix step.
+ */
+export class AliasIndex {
+  private byAlias = new Map<string, Set<Path>>();
+  private byBasename = new Map<string, AliasEntry[]>();
+  private count = 0;
+
+  constructor(entries: Iterable<AliasEntry> = []) {
+    for (const entry of entries) {
+      let pages = this.byAlias.get(entry.alias);
+      if (!pages) {
+        pages = new Set();
+        this.byAlias.set(entry.alias, pages);
+      }
+      if (pages.has(entry.page)) {
+        continue;
+      }
+      pages.add(entry.page);
+      this.count++;
+      const key = basenameKey(entry.alias);
+      let bucket = this.byBasename.get(key);
+      if (!bucket) {
+        bucket = [];
+        this.byBasename.set(key, bucket);
+      }
+      bucket.push({ alias: entry.alias, page: entry.page });
+    }
+  }
+
+  targets(alias: Path): Path[] {
+    const pages = this.byAlias.get(alias);
+    return pages ? [...pages] : [];
+  }
+
+  candidates(basename: string): AliasEntry[] {
+    return [...(this.byBasename.get(basename.toLowerCase()) ?? [])];
+  }
+
+  /**
+   * Every page with an alias `path` reaches on its own: equal to it, or ending
+   * in it as a case-insensitive suffix. Unlike {@link resolveAlias}, no page
+   * is ranked out, so this says whose aliases a link depends on.
+   */
+  pagesMatching(path: Path): Set<Path> {
+    const pages = new Set(this.targets(path));
+    const suffix = `/${path.toLowerCase()}`;
+    for (const { alias, page } of this.byBasename.get(basenameKey(path)) ??
+      []) {
+      if (`/${alias.toLowerCase()}`.endsWith(suffix)) {
+        pages.add(page);
+      }
+    }
+    return pages;
+  }
+
+  /** Number of distinct (alias, page) entries. */
+  get size(): number {
+    return this.count;
+  }
+}
+
+/** The alias index of a space without aliases, for page-only resolution. */
+export const NO_ALIASES = new AliasIndex();
 
 function folderSegments(path: Path): string[] {
   const folder = folderName(path);
@@ -250,6 +320,7 @@ export function resolvePath(
   path: Path,
   fromPage: Path,
   index: PathIndex,
+  aliases: AliasIndex = NO_ALIASES,
 ): ResolveResult {
   if (path === "") {
     return { path, exists: true, ambiguous: false };
@@ -262,33 +333,103 @@ export function resolvePath(
     // never be cleared.
     return { path, exists: true, ambiguous: false };
   }
-
-  // A bare name is just the degenerate suffix, so one matcher serves both
-  // lookups: a candidate matches when, `/`-prefixed, its path ends with `/`
-  // plus the ref.
-  const suffix = `/${path.toLowerCase()}`;
-  const candidates = index
-    .candidates(fileName(path))
-    .filter((candidate) => `/${candidate.toLowerCase()}`.endsWith(suffix));
-  if (candidates.length === 0) {
-    return { path, exists: false, ambiguous: false };
-  }
+  const candidates = index.candidates(fileName(path));
   // The overwhelmingly common case under the bare-iff-unique invariant, on
-  // the per-rendered-link path: skip the case filter and the ranking sort.
-  if (candidates.length === 1) {
+  // the per-rendered-link path: skip building suffix matches.
+  if (
+    candidates.length === 1 &&
+    `/${candidates[0].toLowerCase()}`.endsWith(`/${path.toLowerCase()}`)
+  ) {
     return { path: candidates[0], exists: true, ambiguous: false };
   }
-
-  const caseSuffix = `/${path}`;
-  const exactCase = candidates.filter((candidate) =>
-    `/${candidate}`.endsWith(caseSuffix),
+  // Aliases only ever fill in for a missing page, so no link that resolves
+  // to a real page changes target when an alias is added.
+  return (
+    matchSuffix(
+      path,
+      fromPage,
+      candidates.map((candidate) => ({ name: candidate, target: candidate })),
+    ) ?? resolveAlias(path, fromPage, aliases)
   );
+}
+
+/**
+ * The alias steps of link resolution, for a path no page matched: (3) an exact
+ * alias, then (4) the same basename/suffix step pages go through, on alias
+ * names. Aliases are absolute names, so `fromPage` only ranks ambiguous
+ * candidates.
+ */
+export function resolveAlias(
+  path: Path,
+  fromPage: Path,
+  aliases: AliasIndex,
+): ResolveResult {
+  const exact = aliases.targets(path);
+  const result =
+    exact.length > 0
+      ? pick(exact, exact, fromPage)
+      : matchSuffix(
+          path,
+          fromPage,
+          aliases
+            .candidates(fileName(path))
+            .map(({ alias, page }) => ({ name: alias, target: page })),
+        );
+  return result
+    ? { ...result, viaAlias: true }
+    : { path, exists: false, ambiguous: false };
+}
+
+/** A name a link can match (a page path or an alias) and the page it opens. */
+type SuffixCandidate = { name: string; target: Path };
+
+/**
+ * The suffix step, shared by pages and aliases. A bare name is just the
+ * degenerate suffix, so one matcher serves both lookups: a candidate matches
+ * when, `/`-prefixed, its name ends with `/` plus the ref, ignoring case. Of
+ * several matches, the ones matching in case win. Undefined when none match.
+ */
+function matchSuffix(
+  path: Path,
+  fromPage: Path,
+  candidates: SuffixCandidate[],
+): ResolveResult | undefined {
+  const suffix = `/${path.toLowerCase()}`;
+  const matches = candidates.filter(({ name }) =>
+    `/${name.toLowerCase()}`.endsWith(suffix),
+  );
+  if (matches.length === 0) {
+    return undefined;
+  }
+  const caseSuffix = `/${path}`;
+  return pick(
+    distinctTargets(matches),
+    distinctTargets(
+      matches.filter(({ name }) => `/${name}`.endsWith(caseSuffix)),
+    ),
+    fromPage,
+  );
+}
+
+/**
+ * The result for a non-empty set of matching pages: the only one, else the
+ * only exact-case one, else the best ranked of the exact-case ones (or of all,
+ * when none match in case), reported ambiguous.
+ */
+function pick(all: Path[], exactCase: Path[], fromPage: Path): ResolveResult {
+  if (all.length === 1) {
+    return { path: all[0], exists: true, ambiguous: false };
+  }
   if (exactCase.length === 1) {
     return { path: exactCase[0], exists: true, ambiguous: false };
   }
   const ranked = rankCandidates(
-    exactCase.length > 0 ? exactCase : candidates,
+    exactCase.length > 0 ? exactCase : all,
     fromPage,
   );
   return { path: ranked[0], exists: true, ambiguous: true, candidates: ranked };
+}
+
+function distinctTargets(matches: SuffixCandidate[]): Path[] {
+  return [...new Set(matches.map(({ target }) => target))];
 }

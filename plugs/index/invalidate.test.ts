@@ -1,6 +1,8 @@
 import { expect, test } from "vitest";
 import { createMockSystem } from "../../plug-api/system_mock.ts";
-import { collectPagesToReindex } from "./invalidate.ts";
+import { collectPagesForAliases, collectPagesToReindex } from "./invalidate.ts";
+import type { AliasEntry } from "../../plug-api/lib/aliases.ts";
+import { extractFrontMatter } from "./frontmatter.ts";
 import { indexRelations } from "./relation.ts";
 
 async function indexPage(name: string, text: string) {
@@ -104,4 +106,91 @@ test("a burst of file events scans the relations once", async () => {
   } finally {
     (globalThis as any).syscall = syscall;
   }
+});
+
+const planAliasEntry = {
+  alias: "Old Plan.md",
+  page: "Projects/Plan.md",
+} as AliasEntry;
+
+async function declareAlias(page: string, alias: string) {
+  await (globalThis as any).syscall("index.indexObjects", page, [
+    { tag: "page-alias", ref: `${page}@0`, page, name: `${alias}.md` },
+  ]);
+}
+
+test("an added alias re-queues aspiring links it now reaches, once", async () => {
+  const { space } = createMockSystem();
+  await space.writePage("Projects/Plan", "");
+  await indexPage("Notes/Foo", "See [[old plan]]");
+  await indexPage("Notes/Baz", "See [[Something Else]]");
+
+  const changes = new Map([["Projects/Plan", [planAliasEntry]]]);
+  expect(await collectPagesForAliases(changes)).toEqual(new Set(["Notes/Foo"]));
+
+  // Once Notes/Foo is re-indexed it resolves through the alias, and saving
+  // Projects/Plan again re-queues nothing.
+  await declareAlias("Projects/Plan", "Old Plan");
+  await (globalThis as any).syscall("index.clearFileIndex", "Notes/Foo.md");
+  await indexPage("Notes/Foo", "See [[old plan]]");
+  expect(await collectPagesForAliases(changes)).toEqual(new Set());
+});
+
+test("a removed alias re-queues the links that resolved through it", async () => {
+  const { space } = createMockSystem();
+  await space.writePage("Projects/Plan", "");
+  await declareAlias("Projects/Plan", "Old Plan");
+  await indexPage("Notes/Bar", "See [[Old Plan]] and [[Projects/Plan]]");
+
+  const kept = new Map([["Projects/Plan", [planAliasEntry]]]);
+  expect(await collectPagesForAliases(kept)).toEqual(new Set());
+  const removed = new Map([["Projects/Plan", [] as AliasEntry[]]]);
+  expect(await collectPagesForAliases(removed)).toEqual(new Set(["Notes/Bar"]));
+});
+
+test("a page never re-queues itself for links to its own alias", async () => {
+  const { space } = createMockSystem();
+  await space.writePage("Projects/Plan", "");
+  const { parseMarkdown } = await import(
+    "../../client/markdown_parser/parser.ts"
+  );
+  const text = "---\naliases: [Old Plan]\n---\nSee [[Old Plan]]\n";
+  const tree = parseMarkdown(text);
+  // Indexing clears the page's own page-alias objects first, so only its
+  // frontmatter can tell the link where to go.
+  const objects = await indexRelations(
+    {
+      ref: "Projects/Plan",
+      name: "Projects/Plan",
+      tag: "page",
+      lastModified: "0",
+      created: "0",
+      perm: "rw",
+    },
+    extractFrontMatter(tree),
+    tree,
+    text,
+  );
+  expect(objects.filter((o: any) => o.tag === "aspiring-page")).toEqual([]);
+  const link = objects.find((o: any) => o.tag === "relation") as any;
+  expect(link.to).toBe("Projects/Plan");
+  expect(link.toAlias).toBe("Old Plan");
+  await (globalThis as any).syscall(
+    "index.indexObjects",
+    "Projects/Plan",
+    objects,
+  );
+  const changes = new Map([["Projects/Plan", [planAliasEntry]]]);
+  expect(await collectPagesForAliases(changes)).toEqual(new Set());
+});
+
+test("a page taking over an alias's name re-queues links that used the alias", async () => {
+  const { space } = createMockSystem();
+  await space.writePage("Projects/Plan", "");
+  await declareAlias("Projects/Plan", "Old Plan");
+  await indexPage("Notes/Bar", "See [[Old Plan]]");
+  await space.writePage("Old Plan", "");
+  expect(await collectPagesToReindex(["Old Plan.md"])).toEqual(
+    new Set(["Notes/Bar"]),
+  );
 });

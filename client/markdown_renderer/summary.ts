@@ -7,6 +7,7 @@ import {
   parseToRef,
 } from "@silverbulletmd/silverbullet/lib/ref";
 import {
+  type AliasIndex,
   type PathIndex,
   resolvePath,
 } from "@silverbulletmd/silverbullet/lib/resolve_path";
@@ -56,7 +57,12 @@ function linkHref(url: string, sourcePage: string): string {
   return `/${resolveMarkdownLink(sourcePage, url)}`;
 }
 
-type SummarySource = { page: string; files?: PathIndex; language: Language };
+type SummarySource = {
+  page: string;
+  files?: PathIndex;
+  aliases?: AliasIndex;
+  language: Language;
+};
 
 function project(node: ParseTree, source: SummarySource): Tag {
   if (!node.type) return node.text ?? "";
@@ -115,7 +121,12 @@ function project(node: ParseTree, source: SummarySource): Tag {
       if (!ref.path) {
         ref.path = from;
       } else if (source.files && !isBuiltinPath(ref.path)) {
-        ref.path = resolvePath(ref.path, from, source.files).path;
+        ref.path = resolvePath(
+          ref.path,
+          from,
+          source.files,
+          source.aliases,
+        ).path;
       }
       link.attrs["data-ref"] = encodeLinkText(ref);
       link.attrs.href = `/${encodePageURI(encodeRef(ref))}`;

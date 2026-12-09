@@ -1,6 +1,7 @@
 import {
   isMarkdownPath,
   isValidName,
+  type Path,
   parseToRef,
 } from "@silverbulletmd/silverbullet/lib/ref";
 import { isLibraryPage } from "@silverbulletmd/silverbullet/lib/library_pages";
@@ -15,6 +16,8 @@ import type {
   DocumentMeta,
   ObjectValue,
 } from "@silverbulletmd/silverbullet/type/index";
+import { resolveAlias } from "@silverbulletmd/silverbullet/lib/resolve_path";
+import { loadAliasIndex } from "../../../plugs/index/alias_index.ts";
 import { parsePageMetaLastModified } from "../../lib/page_meta.ts";
 import { expandRefreshTriggers } from "../refresh_triggers.ts";
 import type { Decoration } from "../types.ts";
@@ -122,12 +125,21 @@ export async function spaceContents(): Promise<PageObj[]> {
 /** Linked-to pages that don't exist yet, one row per target rather than per link. */
 async function aspiringRows(): Promise<PageObj[]> {
   if (!(await index.isAvailable())) return [];
-  const names = await index.queryLuaObjects<string>("aspiring-page", {
-    select: { type: "Variable", name: "name", ctx: {} } as any,
-    distinct: true,
-  } as any);
+  const [names, aliases] = await Promise.all([
+    index.queryLuaObjects<string>("aspiring-page", {
+      select: { type: "Variable", name: "name", ctx: {} } as any,
+      distinct: true,
+    } as any),
+    loadAliasIndex(),
+  ]);
+  // A name that resolves through an alias already opens a page, so it is not
+  // offered for creation (the index may not have cleared it yet).
+  const unresolved = names.filter((name) => {
+    const path = parseToRef(name)?.path;
+    return !path || !resolveAlias(path, "" as Path, aliases).exists;
+  });
   // Aspiring pages use the reference they would be created under.
-  return names.map((name) => ({
+  return unresolved.map((name) => ({
     name,
     ref: name,
     tag: "page",

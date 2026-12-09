@@ -2,8 +2,8 @@ import { isolateHistory } from "@codemirror/commands";
 import { type ChangeSet, StateEffect, Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { notFoundError } from "@silverbulletmd/silverbullet/constants";
-import { hashSHA256 } from "@silverbulletmd/silverbullet/lib/crypto";
 import { throttle } from "@silverbulletmd/silverbullet/lib/async";
+import { hashSHA256 } from "@silverbulletmd/silverbullet/lib/crypto";
 import {
   encodePageURI,
   encodeRef,
@@ -14,6 +14,11 @@ import {
   type Path,
   type Ref,
 } from "@silverbulletmd/silverbullet/lib/ref";
+import {
+  type AliasIndex,
+  NO_ALIASES,
+  resolveAlias,
+} from "@silverbulletmd/silverbullet/lib/resolve_path";
 import type {
   PageCreatingContent,
   PageCreatingEvent,
@@ -22,6 +27,7 @@ import type {
   DocumentMeta,
   PageMeta,
 } from "@silverbulletmd/silverbullet/type/index";
+import { aliasIndexOf, type PageAliasRecord } from "../plug-api/lib/aliases.ts";
 import type { Client } from "./client.ts";
 import { diffAndPrepareChanges } from "./codemirror/cm_util.ts";
 import {
@@ -39,6 +45,7 @@ import {
   type ConflictHunk,
   findConflictHunks,
 } from "./codemirror/syntax/conflict_markers.ts";
+import { settleWidgetHeights } from "./codemirror/widgets/height_probe.ts";
 import {
   type ActiveDocumentEditor,
   IFrameDocumentEditor,
@@ -48,13 +55,17 @@ import {
   resolveDocumentEditor,
 } from "./document_editor_resolver.ts";
 import { computeExternalChanges } from "./external_merge.ts";
-import { parsePageMetaLastModified } from "./lib/page_meta.ts";
-import { RemoteMoves, type RemoteRename } from "./remote_moves.ts";
+import {
+  aliasIndex,
+  parsePageMetaLastModified,
+  whichPagePicker,
+} from "./lib/page_meta.ts";
 import { recordMark } from "./lib/perf.ts";
 import { parseMarkdown } from "./markdown_parser/parser.ts";
 import { browserMediaCapabilities, type MediaCapabilities } from "./media.ts";
 import { MediaDocumentViewer } from "./media_document_viewer.ts";
 import type { LocationState } from "./navigator.ts";
+import { RemoteMoves, type RemoteRename } from "./remote_moves.ts";
 import { fsEndpoint } from "./spaces/constants.ts";
 import { PermissionDeniedError } from "./spaces/http_space_primitives.ts";
 import {
@@ -108,6 +119,8 @@ export class ContentManager {
   /** The last save failed and waits on its retry timer. */
   private saveFailed = false;
   private scrollRestoreCleanup?: () => void;
+  // Counts loadPage calls, so one that waited can tell a later one took over
+  private pageLoads = 0;
   // Last content known to be on disk (base for 3-way external merges)
   private diskText = "";
   private get lastKnownDiskText(): string {
@@ -844,12 +857,87 @@ export class ContentManager {
     throw new Error("Opened externally");
   }
 
+  /**
+   * A missing page name that is another page's alias (an old URL, a bookmark,
+   * `editor.navigate` from Lua) opens that page instead of a new empty one.
+   * Returns true when it took the load over; nothing is created then.
+   *
+   * The follow-up navigation is not awaited: this runs inside the navigator's
+   * current navigation, which a nested `navigate` waits for.
+   */
+  private async redirectThroughAlias(
+    locationState: LocationState,
+    previousPath: Path | undefined,
+  ): Promise<boolean> {
+    const resolution = resolveAlias(
+      locationState.path,
+      previousPath ?? locationState.path,
+      await this.aliasesForRedirect(),
+    );
+    if (!resolution.exists) {
+      return false;
+    }
+    let target = resolution.path;
+    if (resolution.ambiguous && resolution.candidates) {
+      const picker = whichPagePicker(
+        getNameFromPath(locationState.path),
+        resolution.candidates,
+      );
+      const selected = (await this.client.ui.filterBox(
+        picker.label,
+        picker.options,
+        picker.helpText,
+      )) as (typeof picker.options)[number] | undefined;
+      if (!selected) {
+        // Stay where we were: replace the alias's history entry with the
+        // current page, or the index page on a fresh load. When the current
+        // page is this missing path (a reload of its unsaved mock page),
+        // reopening it would show the picker again, so go to the index too.
+        const back =
+          previousPath && previousPath !== locationState.path
+            ? this.client.open({ path: previousPath }, true)
+            : this.client.navigate(this.client.getIndexRef(), true);
+        back.catch(console.error);
+        return true;
+      }
+      target = selected.path;
+    }
+    const ref: Ref = { path: target };
+    if (locationState.details) {
+      ref.details = locationState.details;
+    }
+    this.client.navigate(ref, true).catch(console.error);
+    return true;
+  }
+
+  /**
+   * The editor's alias map, or, while the page list is still empty, the
+   * aliases stored in the index. On a fresh load the first page opens before
+   * the page list is filled, and that first page is exactly the bookmark or
+   * shared link the redirect exists for.
+   */
+  private async aliasesForRedirect(): Promise<AliasIndex> {
+    const allPages = this.client.ui.viewState.allPages ?? [];
+    if (allPages.length > 0) {
+      return aliasIndex(allPages);
+    }
+    try {
+      return aliasIndexOf(
+        await this.client.queryLuaObjects<PageAliasRecord>("page-alias", {}),
+      );
+    } catch (e) {
+      console.warn("Could not read page aliases from the index", e);
+      return NO_ALIASES;
+    }
+  }
+
   async loadPage(
     locationState: LocationState,
     navigateWithinPage: boolean = true,
   ) {
     const path = locationState.path;
     if (!isMarkdownPath(path)) throw Error("This is not a markdown path");
+    const load = ++this.pageLoads;
 
     const { previousPath, loadingDifferentPath } =
       await this.leaveCurrentPage(path);
@@ -862,6 +950,10 @@ export class ContentManager {
     } catch (e: any) {
       if (e.message !== notFoundError.message) {
         throw e;
+      }
+
+      if (await this.redirectThroughAlias(locationState, previousPath)) {
+        return;
       }
 
       console.log(`Page doesn't exist, creating new page: ${pageName}`);
@@ -938,12 +1030,16 @@ export class ContentManager {
       this.lastKnownDiskModified = parsePageMetaLastModified(
         doc.meta.lastModified,
       );
-      const editorState = createEditorState(
+      const editorState = await settleWidgetHeights(
         this.client,
-        this.hostEditorMode,
-        doc.text,
-        doc.meta.perm === "ro",
+        createEditorState(
+          this.client,
+          this.hostEditorMode,
+          doc.text,
+          doc.meta.perm === "ro",
+        ),
       );
+      if (load !== this.pageLoads) return;
       // A native selection left in an unfocused (e.g. read-only) editor, say
       // by a click, would be collapsed by the browser when the old content is
       // replaced and then read back, moving the cursor to the end of the page.
