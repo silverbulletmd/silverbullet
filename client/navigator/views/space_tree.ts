@@ -210,14 +210,16 @@ async function renameTreeRow(obj: TreeObj): Promise<void> {
     if (newName == null) return;
     const trimmed = newName.trim();
     if (trimmed === "" || trimmed === obj.name) return;
-    await moveByRename(obj, trimmed);
+    await moveByRename(obj, trimmed, "ask");
   } else if (obj.tag === "document") {
     await system.invokeFunction("index.renameDocumentCommand", {
       oldDocument: obj.name,
+      onUnwritableBacklinks: "ask",
     });
   } else {
     await system.invokeFunction("index.renamePageCommand", {
       oldPage: obj.name,
+      onUnwritableBacklinks: "ask",
     });
   }
 }
@@ -468,7 +470,7 @@ export const spaceTreeView: BuiltinView<TreeObj> = {
     // back on its own afterwards.
     " ": (obj) => editor.navigate(obj.ref ?? obj.name),
   },
-  onMove: moveByRename,
+  onMove: (obj, newName) => moveByRename(obj, newName, "ask"),
   onReorder: reorderSibling,
   source: spaceTreeSource,
   onSelect: (obj) => editor.navigate(obj.ref ?? obj.name),
