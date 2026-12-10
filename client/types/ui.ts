@@ -327,6 +327,11 @@ export type ServiceWorkerSourceMessage =
       path: string;
     }
   | {
+      // The server refused a change to a file this user may only read
+      type: "write-refused";
+      path: string;
+    }
+  | {
       type: "space-sync-complete";
       operations: number;
     }
@@ -393,6 +398,11 @@ export function syncMessageNotification(
       return {
         style: "info",
         text: `Deletion of ${msg.path} was suppressed — it was edited elsewhere`,
+      };
+    case "write-refused":
+      return {
+        style: "error",
+        text: `You can only read ${msg.path}, so your change wasn't saved to the server`,
       };
     default:
       return null;

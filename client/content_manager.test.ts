@@ -251,6 +251,13 @@ function makeClientStub(opts: {
       reconcilePage: opts.reconcilePage ?? (async () => null),
       unwatchFile: (path: string) => unwatchedFiles.push(path),
       watchFile: (path: string) => watchedFiles.push(path),
+      spacePrimitives: {
+        fetchListing: async () => ({
+          files: [],
+          folders: ["Shared"],
+          readOnlyFolders: ["Shared"],
+        }),
+      },
     },
     objectIndex: {
       hasFullIndexCompleted: opts.hasFullIndexCompleted ?? (async () => false),
@@ -999,6 +1006,113 @@ describe("ContentManager read-only missing pages", () => {
     await cm.loadPage({ path: "Virtual.md" }, false);
     expect(client.editorView.state.sliceDoc()).toBe("# Virtual content");
     expect(client.editorView.state.readOnly).toBe(true);
+  });
+});
+
+describe("ContentManager missing pages in read-only folders", () => {
+  function setup(current?: string) {
+    const notices: string[] = [];
+    const client = makeClientStub({
+      initialDoc: "Current page\n",
+      readPage: async () => {
+        throw notFoundError;
+      },
+      flashNotification: (message) => notices.push(message),
+    });
+    if (current) {
+      client.currentPathValue = current;
+      client.viewState.current = {
+        path: current,
+        meta: pageMeta("2026-01-01T00:00:00.000"),
+      };
+    }
+    const navigate = vi.fn(async () => {});
+    const open = vi.fn(async () => {});
+    Object.assign(client, {
+      navigate,
+      open,
+      getIndexRef: () => ({ path: "Home.md" }),
+      bootConfig: { readOnly: false, folders: true },
+    });
+    const cm = new ContentManager(client as unknown as Client);
+    return { client, cm, notices, navigate, open };
+  }
+
+  test("a new page in a folder the user may only read goes back to the page it came from", async () => {
+    const { client, cm, notices, navigate, open } = setup("Notes.md");
+    await cm.loadPage({ path: "Shared/hello 3.md" }, false);
+    expect(notices).toEqual([
+      "You can only read this folder, so new pages can't be created here",
+    ]);
+    // Replacing the new page's history entry
+    expect(open).toHaveBeenCalledWith({ path: "Notes.md" }, true);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(
+      client.viewDispatched.filter((a) => a.type === "page-loaded"),
+    ).toEqual([]);
+    expect(client.editorView.state.sliceDoc()).toBe("Current page\n");
+  });
+
+  test("opened directly, it goes to the index page instead", async () => {
+    const { cm, navigate, open } = setup();
+    await cm.loadPage({ path: "Shared/hello 3.md" }, false);
+    expect(navigate).toHaveBeenCalledWith({ path: "Home.md" }, true);
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  test("a new page elsewhere still opens", async () => {
+    const { client, cm, open, navigate } = setup("Notes.md");
+    await cm.loadPage({ path: "Elsewhere.md" }, false);
+    expect(open).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(client.viewDispatched).toContainEqual(
+      expect.objectContaining({ type: "page-loaded", path: "Elsewhere.md" }),
+    );
+  });
+});
+
+describe("ContentManager permission changes", () => {
+  test("the open page switches between read-only and editable in place", async () => {
+    const writePage = vi.fn(async () => pageMeta("2026-01-02T00:00:00.000"));
+    const client = makeClientStub({
+      initialDoc: "",
+      readPage: async () => ({
+        text: "# Plan\n",
+        meta: { ...pageMeta("2026-01-01T00:00:00.000"), name: "Shared/Plan" },
+      }),
+      writePage,
+    });
+    // As the real client decides it: from the open page's perm
+    client.isReadOnlyMode = () => client.viewState.current?.meta?.perm === "ro";
+    const cm = new ContentManager(client as unknown as Client);
+    client.contentManager = cm;
+    await cm.loadPage({ path: "Shared/Plan.md" }, false);
+    // As in the real UI, the view state only updates on the next render
+    const dispatch = client.ui.viewDispatch;
+    const pending: (() => void)[] = [];
+    client.ui.viewDispatch = (action) => {
+      pending.push(() => dispatch(action));
+    };
+    const render = () => {
+      for (const apply of pending.splice(0)) apply();
+    };
+    expect(client.editorView.state.readOnly).toBe(false);
+
+    cm.applyPermission("Other.md", "ro");
+    expect(client.editorView.state.readOnly).toBe(false);
+
+    cm.applyPermission("Shared/Plan.md", "ro");
+    expect(client.editorView.state.readOnly).toBe(true);
+    render();
+    expect(client.viewState.current?.meta?.perm).toBe("ro");
+    expect(client.editorView.state.readOnly).toBe(true);
+    expect(client.editorView.state.sliceDoc()).toBe("# Plan\n");
+
+    cm.applyPermission("Shared/Plan.md", "rw");
+    expect(client.editorView.state.readOnly).toBe(false);
+    render();
+    expect(client.viewState.current?.meta?.perm).toBe("rw");
+    expect(client.editorView.state.readOnly).toBe(false);
   });
 });
 

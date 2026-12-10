@@ -124,6 +124,21 @@ test("metadata probe options pass through checked and filtered wrappers", async 
   expect(calls).toEqual([["clip.mp4", true, "cheap"]]);
 });
 
+test("the server's read-only folders pass through checked and filtered wrappers", async () => {
+  const wrapped = {
+    fetchListing: async () => ({
+      files: [meta("Shared/Plan.md", 1)],
+      folders: ["Shared"],
+      readOnlyFolders: ["Shared"],
+    }),
+  } as unknown as SpacePrimitives;
+  const filtered = new FilteredSpacePrimitives(
+    new CheckedSpacePrimitives(wrapped, false),
+    () => true,
+  );
+  expect((await filtered.fetchListing()).readOnlyFolders).toEqual(["Shared"]);
+});
+
 // file:changedBatch aggregates a dispatch cascade's file:changed events into
 // one event so listeners can act on the whole set at once (e.g. a single
 // index-queue batch send). It is dispatched and awaited BEFORE file:listed —
@@ -312,5 +327,67 @@ describe("EventedSpacePrimitives overlapping probes", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(listings).toBe(0);
+  });
+});
+
+describe("EventedSpacePrimitives permission changes", () => {
+  function listingSetup(files: FileMeta[]) {
+    const base = setup();
+    (base.sp as unknown as { wrapped: SpacePrimitives }).wrapped = {
+      fetchFileList: async () => files,
+    } as unknown as SpacePrimitives;
+    return base;
+  }
+
+  test("a file whose permission changed is reindexed and announced, both ways", async () => {
+    const files = [meta("Shared/Plan.md", 100), meta("Other.md", 100)];
+    const { sp, events } = listingSetup(files);
+    await sp.enable();
+    await sp.fetchFileList();
+    events.length = 0;
+
+    files[0] = { ...meta("Shared/Plan.md", 100), perm: "ro" };
+    await sp.fetchFileList();
+    expect(events.filter((e) => e.name === "file:permissionChanged")).toEqual([
+      { name: "file:permissionChanged", args: ["Shared/Plan.md", "ro"] },
+    ]);
+    expect(
+      events.filter((e) => e.name === "file:changedBatch").map((e) => e.args),
+    ).toEqual([[[{ name: "Shared/Plan.md", isNew: false }]]]);
+
+    events.length = 0;
+    await sp.fetchFileList();
+    expect(events.map((e) => e.name)).not.toContain("file:permissionChanged");
+
+    files[0] = meta("Shared/Plan.md", 100);
+    await sp.fetchFileList();
+    expect(events.filter((e) => e.name === "file:permissionChanged")).toEqual([
+      { name: "file:permissionChanged", args: ["Shared/Plan.md", "rw"] },
+    ]);
+  });
+});
+
+describe("EventedSpacePrimitives permission changes across sessions", () => {
+  test("a permission that changed while no tab was open is noticed on the next listing", async () => {
+    const files = [meta("Shared/Plan.md", 100)];
+    const { sp, events } = setup();
+    const wrapped = {
+      fetchFileList: async () => files,
+    } as unknown as SpacePrimitives;
+    (sp as unknown as { wrapped: SpacePrimitives }).wrapped = wrapped;
+    await sp.enable();
+    await sp.fetchFileList();
+
+    // The next session, sharing the same store
+    files[0] = { ...meta("Shared/Plan.md", 100), perm: "ro" };
+    const ds = (sp as unknown as { ds: DataStore }).ds;
+    const eventHook = (sp as unknown as { eventHook: EventHook }).eventHook;
+    const next = new EventedSpacePrimitives(wrapped, eventHook, ds);
+    await next.enable();
+    events.length = 0;
+    await next.fetchFileList();
+    expect(
+      events.filter((e) => e.name === "file:changedBatch").map((e) => e.args),
+    ).toEqual([[[{ name: "Shared/Plan.md", isNew: false }]]]);
   });
 });

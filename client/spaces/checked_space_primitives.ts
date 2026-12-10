@@ -24,8 +24,9 @@ export class CheckedSpacePrimitives implements SpacePrimitives {
   }
 
   async fetchListing(): Promise<SpaceListing> {
-    const { files, folders } = await this.wrapped.fetchListing();
+    const { files, folders, ...rest } = await this.wrapped.fetchListing();
     return {
+      ...rest,
       files: files.filter(({ name }) => this.isReadable(name)),
       folders: folders?.filter((folder) => this.isReadable(folder)),
     };

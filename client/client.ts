@@ -678,6 +678,14 @@ export class Client {
       if (pages.includes(this.currentName())) this.editorView.dispatch({});
     });
 
+    // The user's role changed: the open page switches mode in place
+    this.eventHook.addLocalListener(
+      "file:permissionChanged",
+      (path: string, perm: FileMeta["perm"]) => {
+        this.contentManager.applyPermission(path, perm);
+      },
+    );
+
     // Links show whether their target exists
     this.eventHook.addLocalListener("file:changed", (fileName: string) => {
       const known = this.clientSystem.allKnownFiles;
@@ -1639,6 +1647,11 @@ export class Client {
           void this.objectIndex.ensureFullIndex(this.space);
         }
 
+        if (!isFirstSync && message.operations > 0) {
+          // What the sync changed locally (a permission included) shows in
+          // this tab without waiting for the next poll
+          void this.eventedSpacePrimitives.fetchFileListWhenIdle();
+        }
         if (isFirstSync && message.operations > 0) {
           // First sync pulled new content — reload the current page
           // (it may have been empty because the file didn't exist locally yet)

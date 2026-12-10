@@ -661,12 +661,13 @@ test("a chunk from the previous build is served from the previous generation's c
   }
 });
 
-function routerWithFolders() {
+function routerWithFolders(readOnlyFolders: string[] = []) {
   const router = new ProxyRouter("", "http://localhost/", {});
   const local = new DataStoreSpacePrimitives(new MemoryKvPrimitives());
   let spaceSyncs = 0;
   router.localSpacePrimitives = local;
   router.syncEngine = {
+    readOnlyFolders,
     snapshot: { nonSyncedFiles: new Map() },
     requestSpaceSync: () => spaceSyncs++,
   } as any;
@@ -702,6 +703,16 @@ test("the local listing includes folders only when asked for", async () => {
   const listing = await (await request("GET", "/.fs?folders=1")).json();
   expect(listing.files.map((f: any) => f.name)).toEqual(["Projects/Plan.md"]);
   expect(listing.folders).toEqual(["Projects"]);
+});
+
+test("the folder listing passes on the server's read-only folders", async () => {
+  const { request } = routerWithFolders(["Shared"]);
+  const listing = await (await request("GET", "/.fs?folders=1")).json();
+  expect(listing.readOnlyFolders).toEqual(["Shared"]);
+  const { request: plain } = routerWithFolders();
+  expect(
+    await (await plain("GET", "/.fs?folders=1")).json(),
+  ).not.toHaveProperty("readOnlyFolders");
 });
 
 test("file listing skips non-synced entries without meta", async () => {

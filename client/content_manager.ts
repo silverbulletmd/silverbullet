@@ -1,3 +1,4 @@
+import { inListedReadOnlyFolder } from "./spaces/read_only_folders.ts";
 import { isolateHistory } from "@codemirror/commands";
 import { type ChangeSet, StateEffect, Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
@@ -25,6 +26,7 @@ import type {
 } from "@silverbulletmd/silverbullet/type/event";
 import type {
   DocumentMeta,
+  FileMeta,
   PageMeta,
 } from "@silverbulletmd/silverbullet/type/index";
 import { aliasIndexOf, type PageAliasRecord } from "../plug-api/lib/aliases.ts";
@@ -184,7 +186,14 @@ export class ContentManager {
   }
 
   /** Rebuild the editor's extensions from the current configuration */
-  rebuildEditorState(): void {
+  /**
+   * `readOnly` defaults to the open page's permission in the view state, which
+   * a dispatch only updates on the next render: pass a permission just
+   * dispatched explicitly.
+   */
+  rebuildEditorState(
+    readOnly = this.client.currentPageMeta()?.perm === "ro",
+  ): void {
     const editorView = this.client.editorView;
     // Boot creates the editor only after the theme is applied, and the UI's
     // first effects can run before that; the editor starts from the current
@@ -198,11 +207,7 @@ export class ContentManager {
       // their elements; they render again in them, so their heights hold.
       editorView.dispatch({
         effects: StateEffect.reconfigure.of(
-          buildEditorExtensions(
-            this.client,
-            mode,
-            this.client.currentPageMeta()?.perm === "ro",
-          ),
+          buildEditorExtensions(this.client, mode, readOnly),
         ),
       });
       return;
@@ -229,7 +234,7 @@ export class ContentManager {
             this.client,
             this.hostEditorMode,
             text,
-            this.client.currentPageMeta()?.perm === "ro",
+            readOnly,
             previousSelection,
           )
         : createInactiveEditorState(
@@ -865,6 +870,19 @@ export class ContentManager {
    * The follow-up navigation is not awaited: this runs inside the navigator's
    * current navigation, which a nested `navigate` waits for.
    */
+  /**
+   * Leaves `path` without opening it: back to `previousPath`, or the index
+   * page on a fresh load (or when `previousPath` is `path` itself), replacing
+   * `path`'s history entry.
+   */
+  private stayWhereWeWere(path: Path, previousPath: Path | undefined): void {
+    const back =
+      previousPath && previousPath !== path
+        ? this.client.open({ path: previousPath }, true)
+        : this.client.navigate(this.client.getIndexRef(), true);
+    back.catch(console.error);
+  }
+
   private async redirectThroughAlias(
     locationState: LocationState,
     previousPath: Path | undefined,
@@ -889,15 +907,9 @@ export class ContentManager {
         picker.helpText,
       )) as (typeof picker.options)[number] | undefined;
       if (!selected) {
-        // Stay where we were: replace the alias's history entry with the
-        // current page, or the index page on a fresh load. When the current
-        // page is this missing path (a reload of its unsaved mock page),
-        // reopening it would show the picker again, so go to the index too.
-        const back =
-          previousPath && previousPath !== locationState.path
-            ? this.client.open({ path: previousPath }, true)
-            : this.client.navigate(this.client.getIndexRef(), true);
-        back.catch(console.error);
+        // When the current page is this missing path (a reload of its unsaved
+        // mock page), reopening it would show the picker again
+        this.stayWhereWeWere(locationState.path, previousPath);
         return true;
       }
       target = selected.path;
@@ -978,6 +990,21 @@ export class ContentManager {
           name: pageName,
         } as PageCreatingEvent,
       )) as PageCreatingContent[];
+
+      if (
+        results.length === 0 &&
+        this.client.bootConfig.folders &&
+        (await inListedReadOnlyFolder(this.client.space.spacePrimitives, path))
+      ) {
+        // A folder another space mounts, where this user may only read: no
+        // page can be created here
+        this.client.ui.flashNotification(
+          "You can only read this folder, so new pages can't be created here",
+          "error",
+        );
+        this.stayWhereWeWere(path, previousPath);
+        return;
+      }
 
       if (results.length === 1) {
         doc.text = results[0].text;
@@ -1311,6 +1338,23 @@ export class ContentManager {
       this.dispatchExternal(changes, pending.source);
     }
     return undefined;
+  }
+
+  /**
+   * `path`'s permission changed on the server (the user's role in its space,
+   * or in a space it's mounted from): if it's the open page, the editor
+   * switches between read-only and editable in place.
+   */
+  applyPermission(path: string, perm: FileMeta["perm"]): void {
+    const current = this.client.ui.viewState.current;
+    if (current?.path !== path || !current.meta || current.meta.perm === perm) {
+      return;
+    }
+    this.client.ui.viewDispatch({
+      type: "update-current-page-meta",
+      meta: { ...current.meta, perm },
+    });
+    this.rebuildEditorState(perm === "ro");
   }
 
   async reloadPageContent(source = "external"): Promise<void> {

@@ -454,6 +454,12 @@ self.addEventListener("message", async (event: any) => {
               path,
             });
           },
+          writeRefused: (path) => {
+            broadcastMessage({
+              type: "write-refused",
+              path,
+            });
+          },
           spaceSyncComplete: (operations) => {
             broadcastMessage({
               type: "space-sync-complete",
