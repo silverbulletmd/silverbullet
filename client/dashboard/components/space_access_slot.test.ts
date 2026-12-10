@@ -30,8 +30,8 @@ vi.mock("./NewSpaceStarter.tsx", async (importOriginal) => {
   };
 });
 
-import { DashboardExtensionsContext, spaceFormSlot } from "../extensions.ts";
 import type { SpaceFormSlot } from "../extensions.ts";
+import { DashboardExtensionsContext, spaceFormSlot } from "../extensions.ts";
 import { NavigateProvider } from "../navigation.ts";
 import { NotificationProvider } from "../notifications.tsx";
 import type { SpaceInfo } from "../types.ts";
@@ -82,7 +82,6 @@ beforeEach(() => {
   api.getServerInfo.mockReset().mockResolvedValue({
     runtimeApi: { available: true },
     runtimeApiEnabled: true,
-    adminImplicitAccess: true,
     searchModel: null,
   });
   api.listSpaceBindings.mockReset().mockResolvedValue([]);

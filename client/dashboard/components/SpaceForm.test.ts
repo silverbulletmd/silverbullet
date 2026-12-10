@@ -1,8 +1,8 @@
 import { h } from "preact";
 import { render } from "preact-render-to-string";
 import { afterEach, expect, test, vi } from "vitest";
-import type { SpaceInfo, VisibleSpace } from "../types.ts";
 import { settingsPayload } from "../space_settings.ts";
+import type { SpaceBinding, SpaceInfo } from "../types.ts";
 import { BindingFields } from "./BindingFields.tsx";
 import { SpaceForm } from "./SpaceForm.tsx";
 
@@ -85,7 +85,7 @@ test("new spaces start with managed revisions and shell commands disabled", () =
   expect(html).toContain("New hostname");
 });
 
-const spaces: VisibleSpace[] = [
+const spaces: SpaceBinding[] = [
   {
     id: "wiki",
     name: "Wiki",
@@ -202,6 +202,10 @@ test("General renders the derived warning without including it in its saved fiel
     }),
   );
   expect(html).toContain(`sb-alert-warning">${initial.bindingWarning}</div>`);
+  // The folder field completes folder names; there's no Browse panel.
+  const folder = html.match(/<input[^>]*id="space-folder"[^>]*>/)?.[0] ?? "";
+  expect(folder).toContain('role="combobox"');
+  expect(html).not.toContain("Browse");
   expect(settingsPayload(initial, "general")).toEqual({
     name: "Work",
     folder: "spaces/work",

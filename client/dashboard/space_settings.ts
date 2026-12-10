@@ -3,6 +3,7 @@ import type { SpaceInfo } from "./types.ts";
 export const SPACE_SECTIONS = {
   general: "General",
   access: "Access",
+  mounts: "Mounts",
   revisions: "Revisions",
   search: "Search",
   advanced: "Advanced",
@@ -13,6 +14,7 @@ export type SpaceSection = keyof typeof SPACE_SECTIONS;
 const SECTION_FIELDS = {
   general: ["name", "binding", "folder", "indexPage", "description"],
   access: ["access", "members", "readOnly"],
+  mounts: ["mounts"],
   revisions: ["revisions", "revisionsCommit"],
   search: ["semanticSearch"],
   advanced: ["shell"],
@@ -27,13 +29,12 @@ export function settingsPayload(
   );
 }
 
-export function applySpacePatch(
-  space: SpaceInfo,
-  patch: Partial<SpaceInfo>,
-): SpaceInfo {
-  return {
-    ...space,
-    ...patch,
-    bindingWarning: patch.binding ? undefined : space.bindingWarning,
-  };
+/** Section ids whose saving changes server-derived `SpaceInfo` fields (`bindingWarning`, `mountClashes`). */
+const DERIVED_STATE_SECTIONS: readonly SpaceSection[] = ["general", "mounts"];
+
+/** Whether a saved `patch` touched a section that invalidates derived state. */
+export function invalidatesDerivedState(patch: Partial<SpaceInfo>): boolean {
+  return DERIVED_STATE_SECTIONS.some((section) =>
+    SECTION_FIELDS[section].some((key) => key in patch),
+  );
 }

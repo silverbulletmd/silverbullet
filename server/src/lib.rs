@@ -99,6 +99,7 @@ mod test_support {
             revisions: None,
             identity: crate::auth::username_only(),
             page_watch: std::sync::Arc::new(crate::page_watch::PageWatch::none()),
+            mounts: None,
         }
     }
 }

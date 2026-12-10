@@ -633,6 +633,7 @@ impl McpHost for HelpHost {
             name: "Notes".into(),
             runtime: true,
             description: None,
+            listed: true,
         }]
     }
 
@@ -797,6 +798,7 @@ impl McpHost for SpaceCopyHost {
             name: "Notes".into(),
             runtime: true,
             description: None,
+            listed: true,
         }]
     }
 
@@ -835,5 +837,76 @@ async fn a_reachable_spaces_copy_of_a_std_skill_wins_over_the_bundled_one() {
     assert_eq!(
         text(&r),
         "Source: Library/Std/Docs/Querying — built in\n\nThe space's own querying notes."
+    );
+}
+
+/// Two spaces: `Notes`, listed, and `Team Library`, unlisted for the caller.
+/// Neither answers `/.help`, which `help` survives.
+struct UnlistedHost;
+
+#[async_trait]
+impl McpHost for UnlistedHost {
+    fn spaces(&self, _: &Caller) -> Vec<SpaceInfo> {
+        vec![
+            SpaceInfo {
+                id: "notes".into(),
+                name: "Notes".into(),
+                runtime: true,
+                description: None,
+                listed: true,
+            },
+            SpaceInfo {
+                id: "library".into(),
+                name: "Team Library".into(),
+                runtime: true,
+                description: None,
+                listed: false,
+            },
+        ]
+    }
+
+    async fn request(
+        &self,
+        _: &Caller,
+        _: &str,
+        _: SpaceRequest,
+    ) -> Result<SpaceResponse, HostError> {
+        Ok(SpaceResponse {
+            status: StatusCode::NOT_FOUND,
+            headers: HeaderMap::new(),
+            body: Vec::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn overview_leaves_out_unlisted_spaces() {
+    let tools = Tools::new(Arc::new(UnlistedHost), "2.12.1").with_bundled_pages(bundled_pages());
+    let r = tools.call(&some_caller(), "help", json!({})).await;
+    assert!(!is_error(&r), "{r}");
+    let t = text(&r);
+    assert!(t.contains("Notes"), "{t}");
+    assert!(!t.contains("Team Library"), "{t}");
+}
+
+#[tokio::test]
+async fn overview_for_a_selected_unlisted_space_shows_it() {
+    let tools = Tools::new(Arc::new(UnlistedHost), "2.12.1").with_bundled_pages(bundled_pages());
+    let r = tools
+        .call(&some_caller(), "help", json!({"space": "Team Library"}))
+        .await;
+    assert!(!is_error(&r), "{r}");
+    assert!(text(&r).contains("Team Library"), "{r}");
+}
+
+#[tokio::test]
+async fn the_only_listed_space_is_selected_despite_unlisted_ones() {
+    let tools = Tools::new(Arc::new(UnlistedHost), "2.12.1").with_bundled_pages(bundled_pages());
+    let r = tools.call(&some_caller(), "help", json!({})).await;
+    assert!(!is_error(&r), "{r}");
+    // Selecting Notes asks it for its outline; UnlistedHost can't answer.
+    assert!(
+        text(&r).contains("Could not read the outline and own skills of Notes"),
+        "{r}"
     );
 }

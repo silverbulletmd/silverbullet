@@ -1195,14 +1195,13 @@ async fn handle_server_info(State(state): State<Arc<AdminState>>) -> Response {
         "mcpEnabled": state.manager.mcp_enabled(),
         "primaryUrl": state.manager.primary_url(),
         "searchModel": search_model,
-        "adminImplicitAccess": state.manager.admin_implicit_access(),
         // With the check off, admins just never see a notice
         "updateCheck": state.update_check.as_ref().map(|check| check.answer()).unwrap_or_default(),
     }))
     .into_response()
 }
 
-/// Path status + subdirectory suggestions for a folder-picker field. Relative
+/// Path status + subdirectory suggestions for a folder input. Relative
 /// input resolves against the server root; directory names only. Shared with
 /// the setup surface (`GET /.setup/api/fs/dirs`) so both the admin space form
 /// and the first-run wizard drive the same picker off one implementation.
@@ -1226,7 +1225,10 @@ pub(crate) fn dir_completion(root: &std::path::Path, input: &str) -> serde_json:
             .map(|m| !m.permissions().readonly())
             .unwrap_or(false);
 
-    let (parent, partial) = if status == "exists" || input.ends_with('/') {
+    // An input ending in `/` (or none) lists that folder's subfolders; any
+    // other lists its parent's whose names start with its last segment, so
+    // the suggestions narrow as a name is typed.
+    let (parent, partial) = if input.is_empty() || input.ends_with('/') {
         (resolved.clone(), String::new())
     } else {
         (
@@ -1284,6 +1286,7 @@ fn admin_api_routes() -> Router<Arc<AdminState>> {
         )
         .merge(super::git_connection::routes())
         .merge(super::search_admin::routes())
+        .merge(super::mounts::folders::routes())
         .route("/mcp/grants", get(handle_list_mcp_grants))
         .route(
             "/mcp/grants/{id}",
@@ -1402,6 +1405,7 @@ pub(crate) mod tests {
             shutdown: None,
             search: SpaceSearch::in_memory(),
             access_extension: std::sync::Arc::new(crate::multi::policy::NoAccessExtension),
+            mount_directory: Default::default(),
         }
     }
 
@@ -2615,7 +2619,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn fs_dirs_completion_and_status() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("alpha")).unwrap();
+        std::fs::create_dir_all(dir.path().join("alpha/inner")).unwrap();
         std::fs::create_dir_all(dir.path().join("alps")).unwrap();
         std::fs::create_dir_all(dir.path().join("beta")).unwrap();
         std::fs::write(dir.path().join("afile"), "x").unwrap();
@@ -2660,6 +2664,11 @@ pub(crate) mod tests {
 
         let v = body_json(authed(&r, "GET", "/api/fs/dirs?path=alpha", "", &cookie).await).await;
         assert_eq!(v["status"], "exists");
+        // Without a trailing slash a name is still being typed: its siblings,
+        // not its children. With one, its children.
+        assert_eq!(v["suggestions"], json!(["alpha"]));
+        let v = body_json(authed(&r, "GET", "/api/fs/dirs?path=alpha/", "", &cookie).await).await;
+        assert_eq!(v["suggestions"], json!(["alpha/inner"]));
 
         let v = body_json(authed(&r, "GET", "/api/fs/dirs?path=afile", "", &cookie).await).await;
         assert_eq!(v["status"], "notADirectory");
@@ -3226,44 +3235,6 @@ pub(crate) mod tests {
             &["alice".to_string(), "alice".to_string()],
             "before the account is deleted, and again under the lock after"
         );
-    }
-
-    #[tokio::test]
-    async fn server_info_reports_admin_implicit_access() {
-        struct AdminsNotImplicit;
-        impl crate::multi::policy::AccessExtension for AdminsNotImplicit {
-            fn admin_implicit(&self) -> bool {
-                false
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let (router, _, users) = admin_router(&dir);
-        let cookie = session_cookie(&users, "admin");
-        let info = body_json(authed(&router, "GET", "/api/server-info", "", &cookie).await).await;
-        assert_eq!(info["adminImplicitAccess"], true, "{info}");
-
-        let dir = tempfile::tempdir().unwrap();
-        let users = UserStore::create_empty(dir.path()).unwrap();
-        users
-            .create_user("admin", "adminpw1", true, Profile::default())
-            .unwrap();
-        let authenticator = test_authenticator();
-        let deps = InstanceDeps {
-            access_extension: Arc::new(AdminsNotImplicit),
-            ..deps(dir.path(), users.clone(), authenticator.clone())
-        };
-        let manager =
-            MultiManager::boot(dir.path().to_path_buf(), deps, users.usernames()).unwrap();
-        let state = Arc::new(AdminState::new(
-            manager,
-            users.clone(),
-            authenticator,
-            crate::runtime::RuntimeAvailability::Available,
-        ));
-        let router = axum::Router::new().nest("/api", build_admin_api_router(state, Router::new()));
-        let cookie = session_cookie(&users, "admin");
-        let info = body_json(authed(&router, "GET", "/api/server-info", "", &cookie).await).await;
-        assert_eq!(info["adminImplicitAccess"], false, "{info}");
     }
 
     #[tokio::test]

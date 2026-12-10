@@ -78,6 +78,8 @@ pub struct InstanceDeps {
     /// What the host adds to the standard access rules; `NoAccessExtension`
     /// for the standalone Server.
     pub access_extension: Arc<dyn AccessExtension>,
+    /// The running instances, where a host space finds the spaces it mounts.
+    pub mount_directory: Arc<crate::multi::mounts::MountDirectory>,
 }
 
 /// An account-managed multi-space server shares one user store, JWT signing
@@ -176,6 +178,19 @@ pub struct SpaceInstance {
     /// the router (the MCP skill list). `None` when errored.
     pub pages: Option<crate::search::PageSource>,
     pub(super) last_pages: Option<u64>,
+    /// The space's own files (its disk stack, read-only wrap included,
+    /// before any mount overlay) as other spaces mount them. `None` when
+    /// errored.
+    pub source_view: Option<Arc<crate::multi::mounts::SourceView>>,
+    /// The space's own change events: its watcher, or its write events when
+    /// unwatched; never what it mounts. `None` when errored.
+    pub own_events: Option<tokio::sync::broadcast::Sender<crate::watcher::FsEvent>>,
+    /// `Some` only when the space mounts others (`config.mounts`).
+    pub mounts: Option<Arc<crate::multi::mounts::HostMounts>>,
+    /// Fired when this instance is replaced (`retire_services`), or dropped,
+    /// to end the `/.events` streams it serves: the client then reconnects
+    /// to the new instance and catches up. `None` when errored.
+    pub(super) retired: Option<Arc<tokio::sync::watch::Sender<()>>>,
 }
 
 /// Resolve a space's folder: empty -> `<root>/spaces/<id>`, `"."` -> `<root>`
@@ -227,7 +242,13 @@ pub fn build_instance(id: &str, config: &SpaceConfig, deps: &InstanceDeps) -> Sp
         "space state built"
     );
     match result {
-        Ok((state, pages)) => {
+        Ok(BuiltParts {
+            state,
+            pages,
+            source_view,
+            own_events,
+            retired,
+        }) => {
             // A public space renders pages with aliases from its catalog;
             // starting the scan now keeps the first visitor from waiting on it.
             if crate::handlers::seo::is_public(&state)
@@ -248,6 +269,10 @@ pub fn build_instance(id: &str, config: &SpaceConfig, deps: &InstanceDeps) -> Sp
                 search: Some(state.search.clone()),
                 pages: Some(pages),
                 last_pages: None,
+                source_view: Some(source_view),
+                own_events: Some(own_events),
+                mounts: state.mounts.clone(),
+                retired: Some(retired),
                 router: Some(crate::build_router(Arc::new(state))),
             }
         }
@@ -267,6 +292,10 @@ pub fn build_instance(id: &str, config: &SpaceConfig, deps: &InstanceDeps) -> Sp
                 search: None,
                 pages: None,
                 last_pages: None,
+                source_view: None,
+                own_events: None,
+                mounts: None,
+                retired: None,
             }
         }
     }
@@ -286,7 +315,17 @@ fn try_build_state(
         users.clone(),
         deps.access_extension.clone(),
     ));
-    try_build_parts(id, config, prefix, deps, policy).map(|(state, _)| state)
+    try_build_parts(id, config, prefix, deps, policy).map(|parts| parts.state)
+}
+
+/// A built space: its state, plus the [`SpaceInstance`] fields of the same
+/// names.
+struct BuiltParts {
+    state: ServerState,
+    pages: crate::search::PageSource,
+    source_view: Arc<crate::multi::mounts::SourceView>,
+    own_events: tokio::sync::broadcast::Sender<crate::watcher::FsEvent>,
+    retired: Arc<tokio::sync::watch::Sender<()>>,
 }
 
 fn try_build_parts(
@@ -295,7 +334,7 @@ fn try_build_parts(
     prefix: &str,
     deps: &InstanceDeps,
     access_policy: Arc<SpaceAccessPolicy>,
-) -> Result<(ServerState, crate::search::PageSource), String> {
+) -> Result<BuiltParts, String> {
     let root = deps.root.as_deref();
     if let Some(reason) = root.and_then(|root| folder_conflict(root, id, &config.folder)) {
         return Err(reason);
@@ -340,7 +379,10 @@ fn try_build_parts(
     } else {
         Arc::from(disk)
     };
-    // Search indexes only the space's own files, not the bundled fallback.
+    let source_view = Arc::new(crate::multi::mounts::SourceView::new(config, disk.clone()));
+    let (disk, mounts) = crate::multi::mounts::overlay(config, deps, disk);
+    // Search indexes only the space's own files (and what it mounts), not
+    // the bundled fallback.
     let search_space = disk.clone();
     let base_fs = (deps.assets.base_fs)();
     let bundled_repositories = silverbullet_server_common::space::bundled_repositories(&*base_fs);
@@ -439,15 +481,6 @@ fn try_build_parts(
         }) as Arc<dyn RequestAuthorizer>),
     };
     let runtime = runtime.map(|runtime| runtime as Arc<dyn crate::runtime::RuntimeBackend>);
-    if let (Some(runtime), Some(mut shutdown)) = (&runtime, deps.shutdown.clone()) {
-        let runtime = Arc::downgrade(runtime);
-        tokio::spawn(async move {
-            let _ = shutdown.changed().await;
-            if let Some(runtime) = runtime.upgrade() {
-                runtime.shutdown();
-            }
-        });
-    }
 
     let shell_enabled = config.shell.enabled && !config.read_only && !deps.shell_disabled;
     let fs_guard = Arc::new(crate::fs_guard::FsGuard::default());
@@ -534,13 +567,18 @@ fn try_build_parts(
         "space revisions started"
     );
 
-    let (space, search_events) = crate::search::change_events(space, fs_events.as_ref());
+    // `own_events`: the watcher, or write events when unwatched. A host
+    // serves them, minus what its mounted folders hide, with its sources' relayed
+    // events; the revision engine and listing cache keep the raw watcher.
+    let (space, own_events) = crate::search::change_events(space, fs_events.as_ref());
+    let served_events =
+        crate::multi::mounts::served_events(mounts.as_ref(), &own_events, fs_events.is_some());
     let pages = crate::search::PageSource::new(
         Arc::new(crate::search::SpaceSearchView::new(
             search_space.clone(),
             search_ignore.clone(),
         )),
-        search_events.clone(),
+        served_events.clone(),
     );
     let search = super::search_policy::open(
         deps,
@@ -549,12 +587,38 @@ fn try_build_parts(
         &folder,
         search_space,
         search_ignore,
-        search_events.subscribe(),
+        served_events.subscribe(),
     );
     let client_space_path = config
         .client_identity_path
         .clone()
         .unwrap_or_else(|| folder_str.clone());
+    // Ends this instance's `/.events` streams when it's replaced or dropped,
+    // and on process shutdown.
+    let (retired, streams_end) = tokio::sync::watch::channel(());
+    let retired = Arc::new(retired);
+    if let (Some(mut shutdown), Ok(_)) =
+        (deps.shutdown.clone(), tokio::runtime::Handle::try_current())
+    {
+        // Process shutdown also stops the runtime. Retiring the instance does
+        // both itself (`retire_services`), and ends this watch with it
+        let mut replaced = retired.subscribe();
+        let retired = Arc::downgrade(&retired);
+        let runtime = runtime.as_ref().map(Arc::downgrade);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if let Some(retired) = retired.upgrade() {
+                        retired.send_replace(());
+                    }
+                    if let Some(runtime) = runtime.and_then(|r| r.upgrade()) {
+                        runtime.shutdown();
+                    }
+                }
+                _ = replaced.changed() => {}
+            }
+        });
+    }
     let state = ServerState {
         space,
         client_bundle: (deps.assets.client_bundle)(),
@@ -605,8 +669,9 @@ fn try_build_parts(
         },
         metrics: deps.metrics.clone(),
         runtime,
-        fs_events,
-        shutdown: deps.shutdown.clone(),
+        // `/.events` needs a watcher, or mounts to relay.
+        fs_events: (fs_events.is_some() || mounts.is_some()).then(|| served_events.clone()),
+        shutdown: Some(streams_end),
         fs_guard,
         revisions,
         identity: account_identity(account_store.clone(), access_policy.clone()),
@@ -616,8 +681,15 @@ fn try_build_parts(
             crate::page_watch::PageWatch::new(Some(pages.clone()))
                 .with_base(Arc::from((deps.assets.base_fs)())),
         ),
+        mounts,
     };
-    Ok((state, pages))
+    Ok(BuiltParts {
+        state,
+        pages,
+        source_view,
+        own_events,
+        retired,
+    })
 }
 
 #[cfg(test)]
@@ -655,6 +727,7 @@ mod tests {
             shutdown: None,
             search: crate::search::SpaceSearch::in_memory(),
             access_extension: std::sync::Arc::new(crate::multi::policy::NoAccessExtension),
+            mount_directory: Default::default(),
         }
     }
 
@@ -709,6 +782,52 @@ mod tests {
         );
         assert_eq!(inst.prefix, "/work");
         assert!(inst.router.is_some());
+    }
+
+    /// An instance's own process-shutdown watcher ends with the instance, so
+    /// rebuilding a space doesn't leave one behind each time.
+    #[tokio::test]
+    async fn a_replaced_or_dropped_instance_stops_watching_for_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown, rx) = tokio::sync::watch::channel(());
+        let deps = InstanceDeps {
+            shutdown: Some(rx.clone()),
+            ..test_deps(dir.path())
+        };
+        let folder = dir.path().join("spaces/x");
+        std::fs::create_dir_all(&folder).unwrap();
+        let cfg = space(
+            Binding::Prefix {
+                prefix: "/x/".into(),
+            },
+            folder.to_str().unwrap(),
+        );
+        let watchers = || shutdown.receiver_count();
+        let before = watchers();
+        let settled = |count: usize| async move {
+            for _ in 0..100 {
+                if watchers() == count {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            false
+        };
+
+        let replaced = build_instance("x", &cfg, &deps);
+        assert!(
+            settled(before + 1).await,
+            "the instance watches for shutdown: {before} -> {}",
+            watchers()
+        );
+        crate::multi::manager::retire_services(&replaced);
+        assert!(settled(before).await, "a retired instance still watches");
+        drop(replaced);
+
+        let dropped = build_instance("x", &cfg, &deps);
+        assert!(settled(before + 1).await);
+        drop(dropped);
+        assert!(settled(before).await, "a dropped instance still watches");
     }
 
     #[tokio::test]
@@ -1751,12 +1870,9 @@ mod tests {
         use crate::multi::policy::AccessExtension;
         use tower::ServiceExt;
 
-        /// Admins are not implicit; only `carol` is granted, on space `c`.
+        /// Only `carol` is granted, on space `c`; `root` gave up admin access.
         struct CarolOnly;
         impl AccessExtension for CarolOnly {
-            fn admin_implicit(&self) -> bool {
-                false
-            }
             fn grants(&self, space_id: &str, username: &str) -> Vec<MemberEntry> {
                 if space_id == "c" && username == "carol" {
                     vec![MemberEntry::default()]
@@ -1798,7 +1914,10 @@ mod tests {
                 prefix: "/c".into(),
             },
             SpaceAccess::None,
-            Default::default(),
+            std::collections::BTreeMap::from([(
+                "root".to_string(),
+                MemberEntry::with_role(crate::multi::config::MemberRole::None),
+            )]),
             folder.to_str().unwrap(),
         );
         let inst = build_instance("c", &cfg, &deps);

@@ -2,6 +2,7 @@ mod support;
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use serde_json::json;
+use silverbullet_server::auth::mcp::McpAccountHost;
 use silverbullet_server_mcp::{
     AuthFailure, Authenticate, Caller, HostError, McpHost, SpaceRequest, SpaceResponse,
 };
@@ -81,6 +82,64 @@ async fn spaces_lists_only_writable() {
     assert_eq!(names(&fixture, "writer-one"), ["Alpha"]);
     assert_eq!(names(&fixture, "reader"), Vec::<String>::new());
     assert_eq!(names(&fixture, "keeper"), ["Alpha", "Beta", "Gamma"]);
+}
+
+#[tokio::test]
+async fn spaces_keeps_unlisted_spaces_and_marks_them() {
+    let fixture = Fixture::new();
+    fixture.space(
+        "Team Library",
+        "/lib",
+        "none",
+        json!({"writer-one": {"role": "write", "listed": false}}),
+    );
+    fixture.space(
+        "Recipes",
+        "/recipes",
+        "none",
+        json!({"writer-one": {"role": "write"}}),
+    );
+    let mut spaces: Vec<(String, bool)> = fixture
+        .host
+        .spaces(&caller(&fixture, "writer-one"))
+        .into_iter()
+        .map(|space| (space.name, space.listed))
+        .collect();
+    spaces.sort();
+    assert_eq!(
+        spaces,
+        [
+            ("Recipes".to_string(), true),
+            ("Team Library".to_string(), false)
+        ]
+    );
+    let granted: Vec<String> = fixture
+        .host
+        .writable_spaces("writer-one")
+        .into_iter()
+        .map(|space| space.name)
+        .collect();
+    assert!(granted.contains(&"Team Library".to_string()), "{granted:?}");
+}
+
+#[tokio::test]
+async fn admin_with_none_entry_is_not_offered() {
+    let fixture = Fixture::new();
+    fixture.space(
+        "Payroll",
+        "/payroll",
+        "none",
+        json!({"keeper": {"role": "none"}, "writer-one": {"role": "write"}}),
+    );
+    fixture.space("Recipes", "/recipes", "none", json!({}));
+    assert_eq!(names(&fixture, "keeper"), ["Recipes"]);
+    let offered: Vec<String> = fixture
+        .host
+        .writable_spaces("keeper")
+        .into_iter()
+        .map(|space| space.name)
+        .collect();
+    assert_eq!(offered, ["Recipes"]);
 }
 
 #[tokio::test]

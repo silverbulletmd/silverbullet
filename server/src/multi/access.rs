@@ -265,6 +265,7 @@ mod tests {
                 role: crate::multi::config::MemberRole::Write,
                 runtime_api: true,
                 runtime_api_explicit: true,
+                listed: true,
                 extra: Default::default(),
             },
         );
@@ -274,6 +275,7 @@ mod tests {
                 role: crate::multi::config::MemberRole::Read,
                 runtime_api: false,
                 runtime_api_explicit: true,
+                listed: true,
                 extra: Default::default(),
             },
         );

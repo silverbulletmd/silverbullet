@@ -213,6 +213,7 @@ pub async fn build_multi_stack(
             None => silverbullet_server::search::SpaceSearch::in_memory(),
         },
         access_extension: extension.access(),
+        mount_directory: Default::default(),
     };
 
     let known_users = store.usernames();

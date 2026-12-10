@@ -246,7 +246,7 @@ async fn server_info_reports_runtime_availability_and_is_admin_gated() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
         body_json(resp).await,
-        serde_json::json!({ "runtimeApi": { "status": "no_chrome" }, "runtimeApiEnabled": true, "mcp": { "status": "available" }, "mcpEnabled": false, "primaryUrl": null, "searchModel": null, "adminImplicitAccess": true, "updateCheck": { "update": null, "security": [] } }),
+        serde_json::json!({ "runtimeApi": { "status": "no_chrome" }, "runtimeApiEnabled": true, "mcp": { "status": "available" }, "mcpEnabled": false, "primaryUrl": null, "searchModel": null, "updateCheck": { "update": null, "security": [] } }),
     );
 }
 

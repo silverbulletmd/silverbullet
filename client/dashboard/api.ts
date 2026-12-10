@@ -9,6 +9,7 @@ import type {
   McpAvailability,
   RuntimeAvailability,
 } from "./runtime_availability.ts";
+import type { FolderStatus } from "./FolderInput.tsx";
 import type {
   AuthenticationStatus,
   FieldError,
@@ -17,7 +18,7 @@ import type {
   ProfileInfo,
   UserInfo,
   SpaceInfo,
-  VisibleSpace,
+  SpaceBinding,
 } from "./types.ts";
 
 export async function api(
@@ -90,7 +91,6 @@ export function apiErrorText(
 export function getServerInfo(): Promise<{
   runtimeApi: RuntimeAvailability;
   runtimeApiEnabled: boolean;
-  adminImplicitAccess: boolean;
   mcp: McpAvailability;
   mcpEnabled: boolean;
   primaryUrl?: string | null;
@@ -122,7 +122,21 @@ export function rebuildSpaceSearch(id: string): Promise<SpaceSearchInfo> {
   return adminApi("POST", `spaces/${encodeURIComponent(id)}/search/rebuild`);
 }
 
-export async function listSpaceBindings(): Promise<VisibleSpace[]> {
+/**
+ * The folders of space `id` a host can mount, completing `path` (relative to
+ * the space's root): the protocol of `fs/dirs`, see `FolderInput`.
+ */
+export function listSpaceFolders(
+  id: string,
+  path: string,
+): Promise<FolderStatus> {
+  return adminApi(
+    "GET",
+    `spaces/${encodeURIComponent(id)}/folders?path=${encodeURIComponent(path)}`,
+  );
+}
+
+export async function listSpaceBindings(): Promise<SpaceBinding[]> {
   const spaces: Record<string, SpaceInfo> = await adminApi("GET", "spaces");
   return Object.entries(spaces).map(([id, space]) => ({
     id,

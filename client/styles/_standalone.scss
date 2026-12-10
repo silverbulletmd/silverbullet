@@ -382,8 +382,8 @@ body.sb-standalone.sb-page:has(.sb-auth-header) {
   border-top: 1px solid var(--ui-surface-border-color);
 }
 
-/* Server-side folder picker (client/dashboard/FolderPicker.tsx). */
-.sb-standalone .sb-folder-picker-status {
+/* A folder input's status line (client/dashboard/FolderInput.tsx). */
+.sb-standalone .sb-folder-status {
   display: flex;
   align-items: center;
   gap: 0.75rem;
@@ -391,78 +391,42 @@ body.sb-standalone.sb-page:has(.sb-auth-header) {
   font-size: 0.9em;
 }
 
-.sb-standalone .sb-link-button {
-  background: none;
-  color: var(--ui-accent-text-color);
-  border: none;
-  box-shadow: none;
-  padding: 0;
-  font-size: inherit;
-  font-family: inherit;
-  text-decoration: var(--editor-link-text-decoration);
-  text-underline-offset: 3px;
-  cursor: pointer;
+/* Folder input: its suggestions pop up under it, over what follows. */
+.sb-standalone .sb-folder-input {
+  position: relative;
 }
 
-.sb-standalone .sb-link-button:hover {
-  background: none;
-}
-
-/* No focus ring on mouse clicks; keep a subtle one for keyboard focus. */
-.sb-standalone .sb-link-button:focus {
-  outline: none;
-  box-shadow: none;
-}
-
-.sb-standalone .sb-link-button:focus-visible {
-  outline: var(--ui-focus-ring);
-  outline-offset: 1px;
-  border-radius: var(--ui-radius-sm);
-}
-
-.sb-standalone .sb-folder-browser {
-  margin-top: 0.5rem;
+.sb-standalone .sb-folder-options {
+  position: absolute;
+  z-index: 10;
+  left: 0;
+  right: 0;
+  max-height: 14rem;
+  overflow-y: auto;
+  margin: 0.25rem 0 0;
+  padding: 0.25rem 0;
+  list-style: none;
   border: 1px solid var(--ui-surface-border-color);
   border-radius: var(--ui-radius-lg);
-  padding: 0.6rem 0.85rem;
   background: var(--panel-background-color);
+  box-shadow: var(--ui-shadow-popover);
 }
 
-.sb-standalone .sb-folder-crumbs {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.25rem;
-  margin-bottom: 0.5rem;
+.sb-standalone .sb-folder-options[hidden] {
+  display: none;
 }
 
-.sb-standalone .sb-folder-crumb-sep {
-  color: var(--meta-subtle-color);
-}
-
-// Directory names have no length limit, and a crumb or listing entry is one
-// unbroken word, so without this a single long name pushes the whole page
-// sideways rather than wrapping.
-.sb-standalone .sb-folder-crumbs .sb-link-button,
-.sb-standalone .sb-folder-dirs li {
+// Folder names have no length limit and are one unbroken word: wrap them
+// rather than pushing the page sideways.
+.sb-standalone .sb-folder-options li {
+  padding: 0.2rem 0.75rem;
+  cursor: pointer;
   overflow-wrap: anywhere;
-  text-align: left;
 }
 
-.sb-standalone .sb-folder-dirs {
-  list-style: none;
-  max-height: 12rem;
-  overflow-y: auto;
-  margin: 0;
-}
-
-.sb-standalone .sb-folder-dirs li {
-  padding: 0.15rem 0;
-}
-
-.sb-standalone .sb-folder-empty {
-  color: var(--subtle-color);
-  font-style: italic;
+.sb-standalone .sb-folder-options li:hover,
+.sb-standalone .sb-folder-options li.sb-folder-option-active {
+  background: var(--ui-surface-hover-background-color);
 }
 
 /* Users table: a raised card with a tinted header, as tables in the editor. */
@@ -475,6 +439,20 @@ body.sb-standalone.sb-page:has(.sb-auth-header) {
   border-radius: var(--ui-radius-xl);
   overflow: hidden;
   box-shadow: var(--ui-shadow-card);
+}
+
+/* A table whose cells open popups (the Mounts folder suggestions) can't clip
+   its overflow for the rounded corners: round the corner cells instead. */
+.sb-standalone .sb-user-table.sb-table-popovers {
+  overflow: visible;
+}
+
+.sb-standalone .sb-user-table.sb-table-popovers thead th:first-child {
+  border-top-left-radius: var(--ui-radius-xl);
+}
+
+.sb-standalone .sb-user-table.sb-table-popovers thead th:last-child {
+  border-top-right-radius: var(--ui-radius-xl);
 }
 
 .sb-standalone .sb-user-table th {
@@ -653,7 +631,7 @@ body.sb-standalone.sb-page:has(.sb-auth-header) {
     // Wrap field buttons on narrow screens without forcing the card wider.
     .row,
     .password-field,
-    .sb-folder-picker-status,
+    .sb-folder-status,
     .sb-token-list li {
       flex-wrap: wrap;
     }

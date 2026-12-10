@@ -147,9 +147,17 @@ async fn require_authorization(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let outcome = match state.authorizer.clone() {
-        None => Some(AuthOutcome::trusted()),
-        Some(authorizer) => {
+    // An outcome already on the request was put there in-process (a host
+    // forwarding a write to a mounted space); extensions never come off the
+    // network.
+    let preset = req
+        .extensions()
+        .get::<crate::auth::authorizer::Forwarded>()
+        .map(|f| f.outcome());
+    let outcome = match (preset, state.authorizer.clone()) {
+        (Some(preset), _) => Some(preset),
+        (None, None) => Some(AuthOutcome::trusted()),
+        (None, Some(authorizer)) => {
             let ctx = crate::auth::AuthContext {
                 method: req.method(),
                 path: req.uri().path(),
@@ -287,7 +295,13 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             "/.fs/{*path}",
             post(fs::handle_fs_reconcile).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
-        .route_layer(middleware::from_fn(refuse_hidden_fs_paths));
+        .route_layer(middleware::from_fn(refuse_hidden_fs_paths))
+        // Inner to `require_authorization` (merged under it below), so it
+        // sees the caller's `Actor`.
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::multi::mounts::mount_layer,
+        ));
     let protected = Router::new()
         .route("/.config", get(control::handle_config))
         .route(

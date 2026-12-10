@@ -49,9 +49,10 @@ test("hostname validation accepts DNS and IPv4 authorities with optional ports",
   ])
     expect(validHostAuthority(host)).toBe(false);
 });
-import type { Binding, VisibleSpace } from "./types.ts";
 
-function space(id: string, binding: Binding): VisibleSpace {
+import type { Binding, SpaceBinding } from "./types.ts";
+
+function space(id: string, binding: Binding): SpaceBinding {
   return { id, name: id, binding, access: "read" };
 }
 

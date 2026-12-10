@@ -1,14 +1,22 @@
 import { Badge, Checkbox } from "@silverbulletmd/silverbullet/ui";
-import { changeMemberAccess } from "../runtime_permissions.ts";
+import {
+  changeMemberAccess,
+  changeMemberEntry,
+  effectiveEntry,
+} from "../member_entry.ts";
 import type { MemberEntry, MemberRole, SpaceAccess } from "../types.ts";
 
-/** One grantee in the grid. A `locked` row always has full access. */
+/** One grantee in the grid. */
 export type AccessGridRow = {
   id: string;
   label: string;
   note?: string;
   badge?: string;
-  locked?: boolean;
+  /**
+   * An admin: without an entry the row has full access, so giving up access
+   * stores `{ role: "none" }` instead of removing the entry.
+   */
+  implicitFull?: boolean;
 };
 
 const PERMISSIONS: {
@@ -20,7 +28,7 @@ const PERMISSIONS: {
   { role: "write", label: "Write", requiresWrite: true },
 ];
 
-/** Read, Write and Runtime API checkboxes per row; edits arrive as entries. */
+/** Read, Write, Runtime API and Listed checkboxes per row; edits arrive as entries. */
 export function AccessGrid({
   heading,
   rows,
@@ -37,8 +45,6 @@ export function AccessGrid({
   runtimeAvailable: boolean;
   onChange: (id: string, entry: MemberEntry | undefined) => void;
 }) {
-  const setRole = (id: string, role: SpaceAccess) =>
-    onChange(id, changeMemberAccess(members[id], role));
   return (
     <div class="sb-access-grid-scroll">
       <table class="sb-access-grid" aria-label={`${heading} permissions`}>
@@ -51,59 +57,82 @@ export function AccessGrid({
               </th>
             ))}
             <th scope="col">Runtime API</th>
+            <th scope="col" title="Show the space in this grantee's space list">
+              Listed
+            </th>
           </tr>
         </thead>
         <tbody>
-          {rows.map(({ id, label: name, note, badge, locked = false }) => {
-            const member = members[id];
-            const level = locked
-              ? PERMISSIONS.length - 1
-              : PERMISSIONS.findIndex(({ role }) => role === member?.role);
-            return (
-              <tr key={id}>
-                <th scope="row">
-                  {name} {badge && <Badge>{badge}</Badge>}
-                  {note && <span class="sb-help-text">{note}</span>}
-                </th>
-                {PERMISSIONS.map(({ role, label, requiresWrite }, index) => (
-                  <td key={role}>
+          {rows.map(
+            ({ id, label: name, note, badge, implicitFull = false }) => {
+              const member = effectiveEntry(members[id], implicitFull);
+              const setRole = (role: SpaceAccess) =>
+                onChange(
+                  id,
+                  changeMemberAccess(members[id], role, implicitFull),
+                );
+              const change = (entry: Partial<MemberEntry>) =>
+                onChange(
+                  id,
+                  changeMemberEntry(members[id], entry, implicitFull),
+                );
+              const level = PERMISSIONS.findIndex(
+                ({ role }) => role === member?.role,
+              );
+              return (
+                <tr key={id}>
+                  <th scope="row">
+                    {name} {badge && <Badge>{badge}</Badge>}
+                    {note && <span class="sb-help-text">{note}</span>}
+                    {implicitFull && !members[id] && (
+                      <span class="sb-help-text">Full access by default</span>
+                    )}
+                  </th>
+                  {PERMISSIONS.map(({ role, label, requiresWrite }, index) => (
+                    <td key={role}>
+                      <Checkbox
+                        aria-label={`${name}: ${label}`}
+                        checked={level >= index}
+                        disabled={frozen && requiresWrite}
+                        onChange={(event) =>
+                          setRole(
+                            event.currentTarget.checked
+                              ? role
+                              : (PERMISSIONS[index - 1]?.role ?? "none"),
+                          )
+                        }
+                      />
+                    </td>
+                  ))}
+                  <td>
                     <Checkbox
-                      aria-label={`${name}: ${label}`}
-                      checked={level >= index}
-                      disabled={locked || (frozen && requiresWrite)}
+                      aria-label={`${name}: Runtime API`}
+                      checked={
+                        !frozen && level >= 1 && (member?.runtimeApi ?? true)
+                      }
+                      disabled={frozen || level < 1 || !runtimeAvailable}
                       onChange={(event) =>
-                        setRole(
-                          id,
-                          event.currentTarget.checked
-                            ? role
-                            : (PERMISSIONS[index - 1]?.role ?? "none"),
-                        )
+                        change({ runtimeApi: event.currentTarget.checked })
                       }
                     />
                   </td>
-                ))}
-                <td>
-                  <Checkbox
-                    aria-label={`${name}: Runtime API`}
-                    checked={
-                      !frozen &&
-                      level >= 1 &&
-                      (locked || (member?.runtimeApi ?? true))
-                    }
-                    disabled={
-                      locked || frozen || level < 1 || !runtimeAvailable
-                    }
-                    onChange={(event) =>
-                      onChange(id, {
-                        ...member!,
-                        runtimeApi: event.currentTarget.checked,
-                      })
-                    }
-                  />
-                </td>
-              </tr>
-            );
-          })}
+                  <td>
+                    {/* Only hides the space from lists, so a frozen space can
+                      still be unlisted; rows without an entry have nothing
+                      to unlist. */}
+                    <Checkbox
+                      aria-label={`${name}: Listed`}
+                      checked={level >= 0 && (member?.listed ?? true)}
+                      disabled={level < 0}
+                      onChange={(event) =>
+                        change({ listed: event.currentTarget.checked })
+                      }
+                    />
+                  </td>
+                </tr>
+              );
+            },
+          )}
         </tbody>
       </table>
     </div>

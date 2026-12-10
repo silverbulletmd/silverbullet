@@ -11,7 +11,7 @@ SilverBullet Server authenticates people with accounts, managed in the [[Dashboa
 Authentication is account-based:
 
 * Each member has an [[Account]], provisioned by an administrator with local credentials or [[Single Sign-On]].
-* Each [[Reference/Concepts/Space]] has an [[Dashboard#Access|access level]] — `none`, `read`, or `write` — for visitors with no account, plus per-member `read`/`write` roles. Admins can reach every space and the admin UI.
+* Each [[Reference/Concepts/Space]] has an [[Dashboard#Access|access level]] — `none`, `read`, or `write` — for visitors with no account, plus per-member `read`/`write` roles. Admins can manage every space in the admin UI and, by default, open every space.
 * Accounts, spaces, and access are all managed in the [[Dashboard]], which every account can open.
 * Every space has a login page, including one that permits anonymous access.
 

@@ -337,6 +337,7 @@ impl Fixture {
             shutdown: None,
             search: silverbullet_server::search::SpaceSearch::in_memory(),
             access_extension,
+            mount_directory: Default::default(),
         };
         let manager = MultiManager::boot(
             dir.path().into(),

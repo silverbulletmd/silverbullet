@@ -507,6 +507,7 @@ mod tests {
             shutdown: None,
             search: crate::search::SpaceSearch::in_memory(),
             access_extension: std::sync::Arc::new(crate::multi::policy::NoAccessExtension),
+            mount_directory: Default::default(),
         };
         let manager =
             MultiManager::boot(dir.path().to_path_buf(), deps, users.usernames()).unwrap();
@@ -665,7 +666,15 @@ mod tests {
             keys.sort();
             assert_eq!(
                 keys,
-                vec!["access", "binding", "canOpen", "description", "id", "name"]
+                vec![
+                    "access",
+                    "binding",
+                    "canOpen",
+                    "description",
+                    "id",
+                    "listed",
+                    "name"
+                ]
             );
         }
     }
@@ -1393,6 +1402,7 @@ mod tests {
             shutdown: None,
             search: crate::search::SpaceSearch::in_memory(),
             access_extension: std::sync::Arc::new(crate::multi::policy::NoAccessExtension),
+            mount_directory: Default::default(),
         };
         let manager =
             MultiManager::boot(dir.path().to_path_buf(), deps, users.usernames()).unwrap();

@@ -72,6 +72,7 @@ impl Fixture {
             access_extension: std::sync::Arc::new(
                 silverbullet_server::multi::policy::NoAccessExtension,
             ),
+            mount_directory: Default::default(),
         };
         let manager = MultiManager::boot(
             dir.path().into(),

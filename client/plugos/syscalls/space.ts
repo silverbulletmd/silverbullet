@@ -550,7 +550,7 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
     "space.getSpaceLog": {
       callback: (_ctx, before?: string, q?: string): Promise<SpaceLog> => {
         const params: string[] = [];
-        if (before) params.push(`before=${before}`);
+        if (before) params.push(`before=${encodeURIComponent(before)}`);
         if (q) params.push(`q=${encodeURIComponent(q)}`);
         return fetchRevisionsJson(
           client,
@@ -558,7 +558,7 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
         );
       },
       description:
-        "Lists the space-wide commit log. Each commit's `files` — and the `uncommitted` list — are tables of `{path, status}`, where `status` is `added`, `modified`, `deleted` or `renamed`.",
+        "Lists the space-wide commit log. Each commit's `files` — and the `uncommitted` list — are tables of `{path, status}`, where `status` is `added`, `modified`, `deleted` or `renamed`. When `more` is true, pass the result's `cursor` as `before` to load older commits. On a space that mounts folders of others, the log includes their commits to those folders, each labeled with its `space`.",
       signatures: ["space.getSpaceLog(before?, q?)"],
     },
     "space.getRecentChanges": {

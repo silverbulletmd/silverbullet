@@ -136,7 +136,7 @@ impl MultiHost {
     fn writable_listing(&self, username: &str) -> Vec<(VisibleSpace, Arc<SpaceInstance>)> {
         let admin = self.users.is_admin(username);
         self.manager
-            .list_accessible(username, admin)
+            .list_openable(username, admin)
             .into_iter()
             .filter_map(|space| {
                 let instance = self.manager.instance(&space.id)?;
@@ -185,18 +185,18 @@ impl McpAccountHost for MultiHost {
     }
 
     fn writable_spaces(&self, username: &str) -> Vec<GrantableSpace> {
-        let admins_implicit = self.manager.admin_implicit_access();
         self.writable_listing(username)
             .into_iter()
             .map(|(space, instance)| {
-                // Implicit admins can write to every space, so counting them
-                // would mark every space shared.
+                // Admins can write to every space by default, and creating a
+                // space makes its admin a member, so counting them would mark
+                // nearly every space shared.
                 let policy = &instance.access_policy;
                 let shared = policy.level_for(None) == AccessLevel::Write
                     || policy.roster().into_iter().any(|u| {
                         u != username
                             && self.users.is_enabled(&u)
-                            && !(admins_implicit && self.users.is_admin(&u))
+                            && !self.users.is_admin(&u)
                             && policy.level_for(Some(&u)) == AccessLevel::Write
                     });
                 GrantableSpace {
@@ -251,6 +251,7 @@ impl McpHost for MultiHost {
                     name: space.name,
                     runtime,
                     description,
+                    listed: space.listed,
                 }
             })
             .collect()

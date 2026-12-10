@@ -184,6 +184,12 @@ describe("toRows", () => {
     expect(row.peopleText).toBe("Bob, you");
     expect(row.people).toEqual(["Bob", "Sam", "Bob, you"]);
   });
+  it("labels an entry from a merged feed with its space", () => {
+    const [, row] = toRows([entry({ space: "Team Library" })], false, now);
+    expect(row.entry?.space).toBe("Team Library");
+    const [, plain] = toRows([entry()], false, now);
+    expect(plain.entry?.space).toBeUndefined();
+  });
   it("handles an empty page", () => {
     expect(toRows([], false, now)).toEqual([]);
     expect(toRows([], true, now).map((r) => r.name)).toEqual(["@more"]);

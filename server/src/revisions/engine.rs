@@ -1318,6 +1318,19 @@ impl RevisionEngine {
         });
     }
 
+    /// Stops sync for good on an engine whose space is being replaced, and
+    /// waits out a sync in flight. Unlike `quiesce_sync` it says nothing:
+    /// clients still connected to the old space would otherwise show "Sync
+    /// paused" for a pause nobody asked for.
+    pub fn retire_sync(&self) {
+        self.inner.sync_paused.store(true, Ordering::Release);
+        let _guard = self
+            .inner
+            .commit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
     pub fn set_sync_paused(&self, paused: bool) {
         if paused {
             self.quiesce_sync();
@@ -1811,6 +1824,22 @@ mod tests {
         handle.commit_now();
         let authors = git_out(dir.path(), &["log", "--format=%an"]);
         assert!(authors.contains("carol"), "{authors}");
+    }
+
+    #[test]
+    fn retiring_sync_stops_it_without_telling_clients_it_paused() {
+        let (engine, _dir) = engine_with_sync_for_test();
+        let mut rx = engine.subscribe_sync();
+        engine.retire_sync();
+        assert!(engine.sync_snapshot().paused);
+        assert!(
+            rx.try_recv().is_err(),
+            "a retired engine broadcast a sync state"
+        );
+        assert!(!matches!(
+            engine.sync_snapshot().sync,
+            SyncState::Paused { .. }
+        ));
     }
 
     #[test]

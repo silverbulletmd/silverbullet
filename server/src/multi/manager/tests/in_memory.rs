@@ -26,6 +26,7 @@ fn in_memory_deps() -> InstanceDeps {
         shutdown: None,
         search: crate::search::SpaceSearch::in_memory(),
         access_extension: std::sync::Arc::new(crate::multi::policy::NoAccessExtension),
+        mount_directory: Default::default(),
     }
 }
 

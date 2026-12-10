@@ -717,14 +717,10 @@ async fn code_from_before_a_sign_in_change_is_refused() {
 }
 
 #[tokio::test]
-async fn consent_counts_member_admins_as_sharers_when_admins_are_not_implicit() {
-    struct AdminsNotImplicit;
-    impl silverbullet_server::multi::policy::AccessExtension for AdminsNotImplicit {
-        fn admin_implicit(&self) -> bool {
-            false
-        }
-    }
-    let fixture = Fixture::with_access_extension(std::sync::Arc::new(AdminsNotImplicit));
+async fn consent_does_not_count_member_admins_as_sharers() {
+    // `keeper` is an admin with their own write entry on "Pair"; admins never
+    // make a space shared, so neither space is marked.
+    let fixture = Fixture::new();
     let with_admin = fixture.space(
         "Pair",
         "/pair",
@@ -744,7 +740,6 @@ async fn consent_counts_member_admins_as_sharers_when_admins_are_not_implicit() 
 
     let shown = consent_get(&app, &path, Some(&fixture.browser_cookie("writer-one"))).await;
     let body = &shown.body;
-    assert_eq!(body.matches("sb-consent-shared\"").count(), 1, "{body}");
-    let row = body.find(&format!("value=\"{with_admin}\"")).unwrap();
-    assert!(body[row..].find("sb-consent-shared").unwrap() < body[row..].find("</li>").unwrap());
+    assert_eq!(body.matches("sb-consent-shared\"").count(), 0, "{body}");
+    assert!(body.contains(&format!("value=\"{with_admin}\"")), "{body}");
 }

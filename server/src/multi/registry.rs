@@ -199,6 +199,10 @@ mod tests {
             search: None,
             pages: None,
             last_pages: None,
+            source_view: None,
+            own_events: None,
+            mounts: None,
+            retired: None,
         })
     }
 

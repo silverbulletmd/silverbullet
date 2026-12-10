@@ -224,11 +224,14 @@ pub enum SpaceAccess {
     Write,
 }
 
-/// What one member may do. Absent from `members` means no access at all.
+/// What one member may do. Absent from `members` means no access at all,
+/// except for admins, who then have full access. `None` is how an admin gives
+/// that up on one space; for anyone else it means the same as absent.
 /// Every member predating roles was a writer, and an empty object still is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MemberRole {
+    None,
     Read,
     #[default]
     Write,
@@ -241,14 +244,23 @@ pub struct MemberEntry {
     pub runtime_api: bool,
     #[serde(skip)]
     pub(crate) runtime_api_explicit: bool,
+    /// Whether the space shows in this member's space list and MCP overview.
+    /// Only hides it: access is unchanged. Stored only when false.
+    #[serde(skip_serializing_if = "is_true")]
+    pub listed: bool,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 impl PartialEq for MemberEntry {
     fn eq(&self, other: &Self) -> bool {
         self.role == other.role
             && self.runtime_api == other.runtime_api
+            && self.listed == other.listed
             && self.extra == other.extra
     }
 }
@@ -259,7 +271,20 @@ impl Default for MemberEntry {
             role: MemberRole::Write,
             runtime_api: true,
             runtime_api_explicit: true,
+            listed: true,
             extra: Default::default(),
+        }
+    }
+}
+
+impl MemberEntry {
+    /// An entry with `role` and that role's Runtime API default: on for
+    /// writers, off otherwise.
+    pub fn with_role(role: MemberRole) -> Self {
+        Self {
+            role,
+            runtime_api: role == MemberRole::Write,
+            ..Self::default()
         }
     }
 }
@@ -272,16 +297,42 @@ impl<'de> Deserialize<'de> for MemberEntry {
             #[serde(default)]
             role: MemberRole,
             runtime_api: Option<bool>,
+            listed: Option<bool>,
             #[serde(flatten)]
             extra: serde_json::Map<String, serde_json::Value>,
         }
         let input = Input::deserialize(deserializer)?;
+        let defaults = Self::with_role(input.role);
         Ok(Self {
-            role: input.role,
             runtime_api_explicit: input.runtime_api.is_some(),
-            runtime_api: input.runtime_api.unwrap_or(input.role == MemberRole::Write),
+            runtime_api: input.runtime_api.unwrap_or(defaults.runtime_api),
+            listed: input.listed.unwrap_or(true),
             extra: input.extra,
+            ..defaults
         })
+    }
+}
+
+/// One folder of another space mounted into a host: `source`'s `folder`
+/// (a folder path like `Shared/`) appears in the host at the same path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MountConfig {
+    pub source: String,
+    #[serde(default)]
+    pub folder: String,
+}
+
+impl MountConfig {
+    /// `"Shared"` and `"/Shared/"` both become `"Shared/"`. A folder with
+    /// nothing in it stays empty (and is refused by validation).
+    pub(crate) fn normalize_folder(folder: &str) -> String {
+        let trimmed = folder.trim().trim_matches('/');
+        if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("{trimmed}/")
+        }
     }
 }
 
@@ -344,6 +395,9 @@ pub struct SpaceConfig {
     /// Written only by migration, never by the admin API.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub former_prefixes: Vec<String>,
+    /// Folders of other spaces mounted into this one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<MountConfig>,
     /// Fields written by newer versions, preserved verbatim.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -387,6 +441,9 @@ impl SpaceConfig {
             }
         }
         self.former_prefixes = former;
+        for mount in &mut self.mounts {
+            mount.folder = MountConfig::normalize_folder(&mount.folder);
+        }
     }
 }
 
@@ -417,6 +474,7 @@ impl SpaceConfig {
             revisions_commit: None,
             client_identity_path: None,
             former_prefixes: Vec::new(),
+            mounts: Vec::new(),
             extra: Default::default(),
         }
     }
@@ -506,6 +564,36 @@ impl MultiConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_role_none_round_trips() {
+        let entry: MemberEntry =
+            serde_json::from_value(serde_json::json!({"role": "none"})).unwrap();
+        assert_eq!(entry.role, MemberRole::None);
+        assert!(!entry.runtime_api);
+        assert_eq!(serde_json::to_value(&entry).unwrap()["role"], "none");
+    }
+
+    #[test]
+    fn member_entry_listed_defaults_to_true() {
+        let entry: MemberEntry =
+            serde_json::from_value(serde_json::json!({"role": "read"})).unwrap();
+        assert!(entry.listed);
+    }
+
+    #[test]
+    fn member_entry_listed_false_round_trips() {
+        let entry: MemberEntry =
+            serde_json::from_value(serde_json::json!({"role": "write", "listed": false})).unwrap();
+        assert!(!entry.listed);
+        assert_eq!(serde_json::to_value(&entry).unwrap()["listed"], false);
+    }
+
+    #[test]
+    fn member_entry_without_listed_serializes_without_it() {
+        let value = serde_json::to_value(MemberEntry::default()).unwrap();
+        assert!(value.get("listed").is_none(), "{value}");
+    }
 
     #[test]
     fn legacy_default_description_reads_as_empty() {

@@ -13,8 +13,9 @@ impl MultiManager {
     /// Installs `config`'s instances: keeps each existing one unless
     /// `rebuild(id, cfg, existing)` says otherwise, builds the rest (a rebuilt
     /// instance that keeps its folder inherits from its predecessor,
-    /// [`SpaceInstance::inherit_from`]), publishes the prefix roots, swaps the
-    /// routing table and hands the old table and instances to `retired`.
+    /// [`SpaceInstance::inherit_from`]), publishes the prefix roots and the
+    /// mount directory, restarts the mount relays, swaps the routing table
+    /// and hands the old table and instances to `retired`.
     pub(super) fn install_instances(
         &self,
         inner: &mut Inner,
@@ -41,6 +42,8 @@ impl MultiManager {
         }
         let primary_host = inner.server_config.primary_host();
         super::publish_prefix_roots(&instances, primary_host.as_deref());
+        self.deps.mount_directory.publish(&instances);
+        self.relays.restart(&instances);
         retired.table = Some(self.registry.swap(RoutingTable::build_for_primary(
             instances.clone(),
             primary_host.as_deref(),
@@ -70,12 +73,15 @@ impl SpaceInstance {
 }
 
 /// Stops what an instance about to be replaced runs in the background: its
-/// runtime, and its git sync.
-pub(super) fn retire_services(instance: &SpaceInstance) {
+/// runtime, its git sync, and the `/.events` streams it serves.
+pub(in crate::multi) fn retire_services(instance: &SpaceInstance) {
+    if let Some(retired) = &instance.retired {
+        retired.send_replace(());
+    }
     if let Some(runtime) = &instance.runtime {
         runtime.shutdown();
     }
     if let Some(engine) = &instance.revisions {
-        engine.quiesce_sync();
+        engine.retire_sync();
     }
 }

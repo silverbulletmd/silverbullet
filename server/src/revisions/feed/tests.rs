@@ -726,3 +726,19 @@ fn batch_limit_defaults_and_clamps() {
     assert_eq!(super::batch_limit(Some(1000)), 100);
     assert_eq!(super::batch_limit(Some(7)), 7);
 }
+
+/// A merged feed leans on this: the cursor after a batch's first `k`
+/// entries resumes exactly where a batch of `k` would have ended.
+#[test]
+fn the_cursor_after_k_entries_resumes_at_entry_k() {
+    let (_dir, store) = long_history();
+    let unpaged = all(&store);
+    for k in 1..unpaged.len() {
+        let cursor = cursor_after(&store, None, k)
+            .unwrap()
+            .expect("more after k");
+        let rest = recent_changes(&store, Some(&cursor), 100).unwrap();
+        assert_eq!(keys(&rest.entries), keys(&unpaged[k..]), "k = {k}");
+    }
+    assert_eq!(cursor_after(&store, None, unpaged.len()).unwrap(), None);
+}

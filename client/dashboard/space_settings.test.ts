@@ -1,43 +1,17 @@
 import { expect, test } from "vitest";
 import {
-  applySpacePatch,
+  invalidatesDerivedState,
   SPACE_SECTIONS,
   settingsPayload,
 } from "./space_settings.ts";
-import type { SpaceInfo } from "./types.ts";
 
-const space: SpaceInfo = {
-  name: "Work",
-  folder: "spaces/work",
-  binding: { host: "team.test", prefix: "/work" },
-  bindingWarning: "Root and prefixed bindings share team.test.",
-  access: "none",
-  members: {},
-  readOnly: false,
-  shell: { enabled: false, whitelist: [] },
-  indexPage: "index",
-  description: "",
-  status: { state: "running" },
-};
-
-test("a saved binding clears the old derived warning pending the authoritative refresh", () => {
-  const updated = applySpacePatch(space, {
-    binding: { host: "separate.test", prefix: "/work" },
-  });
-  expect(updated.bindingWarning).toBeUndefined();
-  expect(updated.binding).toEqual({ host: "separate.test", prefix: "/work" });
-  expect(updated.folder).toBe("spaces/work");
-  expect(space.bindingWarning).toBe(
-    "Root and prefixed bindings share team.test.",
-  );
-});
-
-test("saving a section without a binding retains the known derived warning", () => {
-  const updated = applySpacePatch(space, { access: "read" });
-  expect(updated.bindingWarning).toBe(
-    "Root and prefixed bindings share team.test.",
-  );
-  expect(updated.access).toBe("read");
+test("saving general or mounts invalidates the server-derived state", () => {
+  expect(invalidatesDerivedState({ binding: { prefix: "/x" } })).toBe(true);
+  expect(invalidatesDerivedState({ mounts: [] })).toBe(true);
+  expect(invalidatesDerivedState({ access: "read" })).toBe(false);
+  expect(
+    invalidatesDerivedState({ shell: { enabled: true, whitelist: [] } }),
+  ).toBe(false);
 });
 
 test("the search section saves the semantic search choice, the advanced section the shell", () => {
@@ -57,6 +31,7 @@ test("the search section saves the semantic search choice, the advanced section 
   expect(Object.keys(SPACE_SECTIONS)).toEqual([
     "general",
     "access",
+    "mounts",
     "revisions",
     "search",
     "advanced",

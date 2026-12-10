@@ -66,6 +66,7 @@ pub fn synthesize_space(settings: &SingleSpaceSettings, shell: ShellConfig) -> S
         revisions_commit: None,
         client_identity_path: None,
         former_prefixes: Vec::new(),
+        mounts: Vec::new(),
         extra: Default::default(),
     }
 }

@@ -37,6 +37,7 @@ impl McpHost for FolderHost {
             name: "Notes".into(),
             runtime: true,
             description: None,
+            listed: true,
         }]
     }
 

@@ -33,6 +33,9 @@ pub struct SpaceInfo {
     pub runtime: bool,
     /// What the space is for; `None` when it has no description.
     pub description: Option<String>,
+    /// False when the caller's grants unlist the space: `help`'s overview
+    /// leaves it out, but tools still accept it by name.
+    pub listed: bool,
 }
 
 #[derive(Debug)]

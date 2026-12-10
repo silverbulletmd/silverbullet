@@ -48,7 +48,7 @@ pub struct RenameDetails {
 }
 
 impl FsEvent {
-    fn change(name: String, last_modified: i64) -> Self {
+    pub(crate) fn change(name: String, last_modified: i64) -> Self {
         Self {
             name,
             action: FsAction::Change,

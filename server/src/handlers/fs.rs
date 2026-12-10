@@ -91,31 +91,60 @@ fn query_flag(query: Option<&str>, name: &str) -> bool {
     })
 }
 
+/// `?folders=1`'s answer: the listing, plus the mounted folders this caller
+/// can't write, when there are any.
+#[derive(serde::Serialize)]
+struct FolderListing<'a> {
+    #[serde(flatten)]
+    listing: &'a silverbullet_server_common::types::Listing,
+    #[serde(rename = "readOnlyFolders", skip_serializing_if = "Vec::is_empty")]
+    read_only_folders: Vec<String>,
+}
+
 /// The space's files: a plain array, as every client has always read it, or,
 /// for `?folders=1` on a space with folders of its own, `{ files, folders }`
-/// with every folder in it. A space without folders answers the plain array
+/// with every folder in it, plus `readOnlyFolders` naming the mounted folders
+/// this caller can't write, when there are any. A space without folders
+/// answers the plain array
 /// either way, exactly as an older server (which ignores the parameter)
 /// does, so a client tells the two apart by the response's shape.
 pub async fn handle_fs_list(
     State(state): State<Arc<ServerState>>,
+    Extension(actor): Extension<Actor>,
     RawQuery(query): RawQuery,
 ) -> impl IntoResponse {
     let with_folders = query_flag(query.as_deref(), "folders");
     let state_inner = state.clone();
     let listed = run_blocking(move || {
+        // Mounted files are writable only to who may write their source too.
+        let restrict = |files: &mut [FileMeta]| {
+            if let Some(mounts) = &state_inner.mounts {
+                mounts.restrict(files, actor.username.as_deref(), actor.level);
+            }
+        };
         if !with_folders {
-            return state_inner
-                .space
-                .fetch_file_list()
-                .map(|files| serde_json::to_string(&files));
+            return state_inner.space.fetch_file_list().map(|mut files| {
+                restrict(&mut files);
+                serde_json::to_string(&files)
+            });
         }
-        state_inner
-            .space
-            .fetch_listing()
-            .map(|listing| match listing.folders {
-                Some(_) => serde_json::to_string(&listing),
-                None => serde_json::to_string(&listing.files),
+        state_inner.space.fetch_listing().map(|mut listing| {
+            restrict(&mut listing.files);
+            if listing.folders.is_none() {
+                return serde_json::to_string(&listing.files);
+            }
+            // Mounted folders this caller can't write: new pages there
+            // would be refused
+            let read_only = state_inner
+                .mounts
+                .as_ref()
+                .map(|m| m.read_only_folders(actor.username.as_deref(), actor.level))
+                .unwrap_or_default();
+            serde_json::to_string(&FolderListing {
+                listing: &listing,
+                read_only_folders: read_only,
             })
+        })
     })
     .await;
     match listed {

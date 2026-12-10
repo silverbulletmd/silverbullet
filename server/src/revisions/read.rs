@@ -49,6 +49,9 @@ pub struct LogCommit {
     pub files: Vec<LogFile>,
     pub added: u64,
     pub removed: u64,
+    /// The name of the space this commit belongs to, on a host's merged log.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
 }
 
 impl From<RevisionEntry> for LogCommit {
@@ -62,6 +65,7 @@ impl From<RevisionEntry> for LogCommit {
             files: Vec::new(),
             added: entry.added,
             removed: entry.removed,
+            space: None,
         }
     }
 }
@@ -75,6 +79,10 @@ pub struct SpaceLog {
     /// What differs from HEAD right now, newest state on disk -- what a
     /// snapshot would capture.
     pub uncommitted: Vec<LogFile>,
+    /// Where the next page starts, while there is one: pass it as `before`.
+    /// A plain log's is its last commit's rev; a merged log's is its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 fn parse_entry(record: &str) -> Option<RevisionEntry> {
@@ -1042,15 +1050,18 @@ pub fn space_log(
             commits: Vec::new(),
             more: false,
             uncommitted: Vec::new(),
+            cursor: None,
         });
     };
 
+    let cursor = commits.last().filter(|_| more).map(|c| c.rev.clone());
     Ok(SpaceLog {
         mode,
         commits,
         more,
         // Best effort: a log that lists commits is still useful if this fails.
         uncommitted: uncommitted_files(store).unwrap_or_default(),
+        cursor,
     })
 }
 
@@ -1779,6 +1790,15 @@ mod tests {
             0
         );
         assert_eq!(space_log(&store, None, 50, None).unwrap().commits.len(), 3);
+
+        // Pages by its `cursor` (the last commit's rev) while there is more.
+        let first = space_log(&store, None, 2, None).unwrap();
+        assert!(first.more);
+        assert_eq!(first.cursor.as_deref(), Some(first.commits[1].rev.as_str()));
+        let rest = space_log(&store, first.cursor.as_deref(), 2, None).unwrap();
+        assert_eq!(rest.commits.len(), 1);
+        assert!(!rest.more);
+        assert_eq!(rest.cursor, None);
     }
 
     /// Reaching git as a bare argv token, the phrase is a flag: `git log`
