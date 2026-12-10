@@ -37,6 +37,7 @@ vi.mock("../../markdown_renderer/compose_client.ts", () => ({
 // later ("slow" never does)
 let slotViews: string[] = [];
 const unmountPageSlot = vi.fn();
+const renderPageSlot = vi.fn();
 vi.mock("../../navigator/page_slots.ts", () => ({
   pageSlotViews: async () => slotViews.map((name) => ({ name })),
 }));
@@ -48,6 +49,7 @@ vi.mock("../../navigator/ui/components/page_widget.tsx", () => ({
     _client: unknown,
     onAllSettled: () => void,
   ) => {
+    renderPageSlot(div);
     for (const { name } of views) {
       const el = document.createElement("div");
       el.dataset.h = name;
@@ -64,7 +66,9 @@ vi.mock("../../navigator/ui/components/page_widget.tsx", () => ({
 }));
 
 const { LuaWidget } = await import("./lua_widget.ts");
-const { NavPageSlotWidget } = await import("./top_bottom_panels.ts");
+const { NavPageSlotWidget, discardParkedSlot } = await import(
+  "./top_bottom_panels.ts"
+);
 const { settleWidgetHeights } = await import("./height_probe.ts");
 
 const WIDTH = 600;
@@ -87,7 +91,9 @@ beforeEach(() => {
     });
   }
   slotViews = [];
+  discardParkedSlot();
   unmountPageSlot.mockClear();
+  renderPageSlot.mockClear();
 });
 
 afterEach(() => {
@@ -111,6 +117,10 @@ function setup(width = WIDTH) {
     contentDOM: content,
     scrollDOM: scroller,
     focus: vi.fn(),
+    // What loadPage shows
+    state: EditorState.create(),
+    dispatch: vi.fn(),
+    composing: false,
   };
   const client = {
     widgetCache,
@@ -256,22 +266,60 @@ function slotState(client: any): EditorState {
   });
 }
 
-test("measures the bottom page slot's views, then unmounts them", async () => {
-  const { client, widgetCache } = setup();
+test("shows the page without waiting for the bottom slot, then measures it", async () => {
+  const { client, widgetCache, editorView } = setup();
   slotViews = ["120"];
-  await settleWidgetHeights(client, slotState(client));
-  expect(widgetCache.getCachedWidgetMeta("pageslot:bottom:P.md")).toEqual({
-    height: 120,
-    block: true,
-  });
-  expect(unmountPageSlot).toHaveBeenCalledOnce();
-  expect(client.editorView.scrollDOM.children).toHaveLength(1);
+  const state = await settleWidgetHeights(client, slotState(client));
+  expect(widgetCache.getCachedWidgetHeight("pageslot:bottom:P.md")).toBe(-1);
+  // loadPage shows it
+  editorView.state = state;
+  await vi.waitFor(() =>
+    expect(widgetCache.getCachedWidgetMeta("pageslot:bottom:P.md")).toEqual({
+      height: 120,
+      block: true,
+    }),
+  );
+  // So CodeMirror reads the new height
+  expect(editorView.dispatch).toHaveBeenCalledOnce();
+  expect(editorView.scrollDOM.children).toHaveLength(1);
+  // Kept mounted for the editor to adopt
+  expect(unmountPageSlot).not.toHaveBeenCalled();
 });
 
-test("leaves a page slot whose views don't settle in time unmeasured", async () => {
-  const { client, widgetCache } = setup();
-  slotViews = ["slow"];
-  await settleWidgetHeights(client, slotState(client), 50);
-  expect(widgetCache.getCachedWidgetHeight("pageslot:bottom:P.md")).toBe(-1);
+test("the editor adopts the measured slot instead of rendering it again", async () => {
+  const { client, editorView } = setup();
+  slotViews = ["120"];
+  editorView.state = await settleWidgetHeights(client, slotState(client));
+  await vi.waitFor(() => expect(editorView.dispatch).toHaveBeenCalled());
+  const drawn = new NavPageSlotWidget(
+    client,
+    "page-bottom",
+    "pageslot:bottom:P.md",
+    true,
+  ).toDOM();
+  expect(drawn.querySelector("[data-h]")?.getAttribute("data-h")).toBe("120");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(renderPageSlot).toHaveBeenCalledOnce();
+  expect(unmountPageSlot).not.toHaveBeenCalled();
+});
+
+test("the next page unmounts a measured slot that was never drawn", async () => {
+  const { client, editorView } = setup();
+  slotViews = ["120"];
+  editorView.state = await settleWidgetHeights(client, slotState(client));
+  await vi.waitFor(() => expect(editorView.dispatch).toHaveBeenCalled());
+  await settleWidgetHeights(client, EditorState.create({ doc: "Other" }));
   expect(unmountPageSlot).toHaveBeenCalledOnce();
+});
+
+test("leaves a drawn bottom slot to measure itself", async () => {
+  const { client, widgetCache, editorView } = setup();
+  slotViews = ["120"];
+  const drawn = document.createElement("div");
+  drawn.className = "sb-page-slot sb-page-slot-page-bottom";
+  editorView.contentDOM.append(drawn);
+  editorView.state = await settleWidgetHeights(client, slotState(client));
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  expect(widgetCache.getCachedWidgetHeight("pageslot:bottom:P.md")).toBe(-1);
+  expect(unmountPageSlot).not.toHaveBeenCalled();
 });

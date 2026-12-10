@@ -8,14 +8,18 @@ import {
   type RenderContext,
 } from "../../markdown_renderer/compose.ts";
 import { liveContextForClient } from "../../markdown_renderer/compose_client.ts";
+import { recordMeasure } from "../../lib/perf.ts";
 import { LuaWidget } from "./lua_widget.ts";
 import { beforeDeadline } from "./render_settle.ts";
-import { NavPageSlotWidget } from "./top_bottom_panels.ts";
+import { discardParkedSlot, NavPageSlotWidget } from "./top_bottom_panels.ts";
 
 /** How long opening a page may wait for its widgets' results. */
 export const SETTLE_BUDGET_MS = 400;
 // Of that, how long it may spend parsing the page
 const PARSE_BUDGET_MS = 100;
+// How long the bottom page slot's views may take to settle when measured in
+// the background, after the page shows
+const SLOT_BUDGET_MS = 5000;
 
 // Loads waiting at once: a later navigation can start while one waits, and
 // the editor stays locked until the last of them is done
@@ -31,11 +35,14 @@ type LineDeco = { classes: string[]; attributes: Record<string, string> };
  * Readies a new page's `state` for showing: parses it through, so every widget
  * on it exists, waits (up to `budgetMs`) for the results those widgets started
  * computing when they were created, then measures every widget without a
- * cached height for this width off-screen, and the page's top and bottom slots
- * (Linked Mentions and other page-docked views) with them. CodeMirror reads `estimatedHeight`
+ * cached height for this width off-screen. CodeMirror reads `estimatedHeight`
  * when it builds its height map on setState and not again for content out of
  * view, so a height known only after setState still makes the scrollbar jump
  * once the widget is scrolled to. Returns the state to show.
+ *
+ * The bottom page slot (Linked Mentions and other page-docked views) is
+ * measured after the page shows instead (see `measureBottomSlot`): its views
+ * can take long to settle, and opening the page shouldn't wait for them.
  *
  * The page shown meanwhile can't be edited: the new page is already current,
  * so a change to the old text would save under the new name.
@@ -46,26 +53,30 @@ export async function settleWidgetHeights(
   budgetMs = SETTLE_BUDGET_MS,
 ): Promise<EditorState> {
   const deadline = Date.now() + budgetMs;
+  // Phases show up as `sb:settle:*` in the DevTools Performance panel
+  const start = performance.now();
   const state = parsedThrough(initial, Math.min(budgetMs, PARSE_BUDGET_MS));
   const { widgets, slots, lines } = findWidgets(state);
-  const unmeasuredSlots = slots.filter(
-    (slot) => !client.widgetCache.getCachedWidgetMeta(slot.cacheKey),
-  );
-  if (widgets.length === 0 && unmeasuredSlots.length === 0) return state;
+  recordMeasure("sb:settle:parse", start, performance.now());
+  // The previous page's, if it never scrolled into view
+  discardParkedSlot();
+  for (const slot of slots) {
+    if (
+      slot.slot === "page-bottom" &&
+      slot.ready &&
+      !client.widgetCache.getCachedWidgetMeta(slot.cacheKey)
+    ) {
+      // Runs once loadPage has shown the state
+      setTimeout(() => void measureBottomSlot(client, slot), 0);
+    }
+  }
+  if (widgets.length === 0) return state;
   const view = client.editorView;
   if (locks++ === 0) refocus = view.hasFocus;
   view.contentDOM.inert = true;
   // A hidden editor (a document editor showing) has no width to measure at
   const probe = view.contentDOM.clientWidth > 0 ? createProbe(view) : undefined;
   try {
-    // Slots render their views, which load on their own, while results come in
-    const slotsMeasured = probe
-      ? Promise.all(
-          unmeasuredSlots.map((slot) =>
-            slot.measureDetached(probe, deadline).catch(console.error),
-          ),
-        )
-      : undefined;
     const ready = new Set<LuaWidget>();
     await beforeDeadline(
       Promise.allSettled(
@@ -75,23 +86,70 @@ export async function settleWidgetHeights(
       ),
       deadline,
     );
+    recordMeasure("sb:settle:results", start, performance.now());
     const unmeasured = widgets.filter(
       ({ widget }) =>
         ready.has(widget) &&
         !client.widgetCache.getCachedWidgetMeta(widget.cacheKey),
     );
     if (probe && unmeasured.length > 0) {
+      const measureStart = performance.now();
       await measureWidgets(client, probe, state, unmeasured, lines, deadline);
+      recordMeasure("sb:settle:measure", measureStart, performance.now());
     }
-    await slotsMeasured;
   } finally {
     probe?.remove();
+    recordMeasure("sb:settle", start, performance.now());
     if (--locks === 0) {
       view.contentDOM.inert = false;
       if (refocus) view.focus();
     }
   }
   return state;
+}
+
+/**
+ * Measures the shown page's bottom slot off-screen, unless it is drawn (then
+ * it measures itself), and has CodeMirror read its new height before the
+ * page is scrolled to its end.
+ */
+async function measureBottomSlot(
+  client: Client,
+  slot: NavPageSlotWidget,
+): Promise<void> {
+  const view = client.editorView;
+  // CodeMirror draws what's in view on its first measure pass
+  await new Promise<void>((resolve) => {
+    requestAnimationFrame(() => resolve());
+    // A background tab throttles frames
+    setTimeout(resolve, 100);
+  });
+  const shown = () =>
+    findWidgets(view.state).slots.some((s) => s.cacheKey === slot.cacheKey);
+  if (
+    !shown() ||
+    view.contentDOM.clientWidth === 0 ||
+    view.contentDOM.querySelector(".sb-page-slot-page-bottom")
+  ) {
+    return;
+  }
+  const start = performance.now();
+  const probe = createProbe(view);
+  try {
+    await slot.measureDetached(probe, Date.now() + SLOT_BUDGET_MS);
+  } finally {
+    probe.remove();
+  }
+  recordMeasure("sb:settle:slot", start, performance.now());
+  // Rebuilds the slot's decoration with its new height (see its `measured`);
+  // left to the next transaction while composing
+  if (
+    client.widgetCache.getCachedWidgetMeta(slot.cacheKey) &&
+    shown() &&
+    !view.composing
+  ) {
+    view.dispatch({});
+  }
 }
 
 /**
