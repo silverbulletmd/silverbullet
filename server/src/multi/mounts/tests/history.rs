@@ -123,7 +123,12 @@ impl Fixture {
                 "--date",
                 &date,
             ],
-            &[("GIT_COMMITTER_DATE", date.as_str())],
+            // CI runners have no git identity of their own
+            &[
+                ("GIT_COMMITTER_DATE", date.as_str()),
+                ("GIT_COMMITTER_NAME", "Alice"),
+                ("GIT_COMMITTER_EMAIL", "alice@example.com"),
+            ],
         )
         .unwrap();
         git::run(&repo, &["rev-parse", "HEAD"], &[])
