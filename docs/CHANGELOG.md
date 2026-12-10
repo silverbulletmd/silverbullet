@@ -21,6 +21,7 @@ An attempt at documenting the changes/new features introduced in each release.
 * Fix: pages with queries, other widgets, or page-docked views such as Linked Mentions no longer jump around and resize the scrollbar as you scroll through them on first open. Opening a page now waits briefly for its widgets and measures those further down before showing it. In Safari, scrolling such a page with a mouse wheel no longer throws you back hundreds of pixels, which could make its end unreachable.
 * Spaces can have a description, set in a space's **General** settings in the admin dashboard. [[Integrations/MCP]]'s `help` shows it next to each space, so an AI assistant knows which space to use for what; public spaces also use it as their page description.
 * [[Integrations/CLI]]: `sb` reads the token from the `SB_TOKEN` environment variable when `--token` is not given, so secret managers can supply it without exposing it on the command line.
+* Task items no longer show a bullet in front of their checkbox; the checkbox takes its place ([#1223](https://github.com/silverbulletmd/silverbullet/issues/1223)).
 
 ## 3.0.1
 * Fix: plugs (`.plug.js` files) now **only** load from `Library/`, following [[Reference/Internals/ADR/012 Space Lua and Style Lives in Library]], move them under `Library/`. This should have been the case before, but wasn't implemented.
