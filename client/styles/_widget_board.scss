@@ -221,6 +221,14 @@
   padding: 8px 10px;
   box-shadow: var(--ui-shadow-card);
 
+  // Title links are `a[data-ref]` without an href, which browsers give no
+  // pointer by default: set it on every card, read-only ones included
+  a.wiki-link,
+  a[data-ref],
+  a[href] {
+    cursor: pointer;
+  }
+
   &[draggable="true"] {
     cursor: grab;
 
@@ -229,9 +237,6 @@
     }
 
     // Keep natural cursors on interactive descendants inside a draggable card
-    a.wiki-link,
-    a[data-ref],
-    a[href],
     button,
     select,
     input[type="checkbox"]:not(:disabled) {
