@@ -2,7 +2,6 @@ import { expect, test } from "vitest";
 import {
   DEFAULT_STARTER,
   defaultFolder,
-  parentDir,
   spacePayload,
   validateAdmin,
   validateSpace,
@@ -30,11 +29,6 @@ const KIT_STARTER = {
 
 test("defaultFolder slugifies the name under <root>/spaces", () => {
   expect(defaultFolder("/data", "My Notes")).toBe("/data/spaces/my-notes");
-});
-
-test("parentDir bottoms out at the root rather than returning empty", () => {
-  expect(parentDir("/notes")).toBe("/");
-  expect(parentDir("/")).toBe("/");
 });
 
 test("validateAdmin accepts a complete, matching account", () => {
@@ -139,4 +133,10 @@ test("validateSpace requires a Git URL once Git is chosen", () => {
   expect(validateSpace({ ...SPACE, starter })).toEqual([
     { field: "space.gitUrl", message: "Required" },
   ]);
+});
+
+test("spacePayload drops the trailing slash a picked folder leaves", () => {
+  expect(spacePayload({ ...SPACE, folder: "/data/spaces/notes/" }).folder).toBe(
+    "/data/spaces/notes",
+  );
 });

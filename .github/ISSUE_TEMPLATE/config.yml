@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Main site
+    url: https://silverbullet.md
+    about: The main website
+  - name: Questions, help and ideas
+    url: https://community.silverbullet.md
+    about: How do I…? Is this a bug or am I holding it wrong? Rough idea you want to discuss? Ask on the community forum first.
+  - name: Documentation
+    url: https://docs.silverbullet.md
+    about: The manual, including installation and configuration.

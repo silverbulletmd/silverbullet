@@ -12,12 +12,25 @@ vi.mock("../api.ts", () => ({
   formatApiError: (e: any) => String(e?.message ?? e),
 }));
 
+import type { VisibleSpace } from "../types.ts";
+import { dashboardUrl } from "../routes.ts";
 import { SpaceList } from "./SpaceList.tsx";
 
 const spaces = [
-  { id: "garden", name: "Garden", binding: { prefix: "/garden" } },
-  { id: "recipes", name: "Recipes", binding: { prefix: "/recipes" } },
-  { id: "bikes", name: "Bikes", binding: { prefix: "/bikes" } },
+  {
+    id: "garden",
+    name: "Garden",
+    binding: { prefix: "/garden" },
+    description: "Planting plans and harvest logs",
+    listed: true,
+  },
+  {
+    id: "recipes",
+    name: "Recipes",
+    binding: { prefix: "/recipes" },
+    listed: true,
+  },
+  { id: "bikes", name: "Bikes", binding: { prefix: "/bikes" }, listed: true },
 ];
 
 const states = {
@@ -105,4 +118,127 @@ test("members never ask for the overview", async () => {
   await mount(false);
   expect(root.textContent).toContain("Garden");
   expect(api.getSearchOverview).not.toHaveBeenCalled();
+});
+
+test("rows show a space's description, and the filter matches it", async () => {
+  await mount(false);
+  const rows = () =>
+    [...root.querySelectorAll("li")].map((li) => ({
+      name: li.querySelector(".sb-management-row-main")?.textContent,
+      description:
+        li.querySelector(".sb-management-row-description")?.textContent ?? null,
+    }));
+  expect(rows()).toEqual([
+    { name: "Garden", description: "Planting plans and harvest logs" },
+    { name: "Recipes", description: null },
+    { name: "Bikes", description: null },
+  ]);
+
+  const filter = root.querySelector<HTMLInputElement>(".sb-management-filter")!;
+  await act(() => {
+    filter.value = "harvest";
+    filter.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(rows().map((r) => r.name)).toEqual(["Garden"]);
+});
+
+test("SpaceList renders canOpen=false spaces with Manage only badge and links to settings", async () => {
+  const manageOnly: VisibleSpace[] = [
+    {
+      id: "alpha",
+      name: "Alpha",
+      binding: { prefix: "/alpha" },
+      access: "none",
+      listed: true,
+      canOpen: false,
+    },
+    {
+      id: "beta",
+      name: "Beta",
+      binding: { prefix: "/beta" },
+      access: "read",
+      listed: true,
+      canOpen: true,
+    },
+  ];
+  api.api.mockResolvedValue(manageOnly);
+  api.getSearchOverview.mockResolvedValue(overview({}));
+
+  await act(() =>
+    render(h(SpaceList, { admin: true, onUnauthorized: () => {} }), root),
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  const rows = [...root.querySelectorAll("li")];
+  expect(rows).toHaveLength(2);
+
+  const alphaLink = rows[0].querySelector<HTMLAnchorElement>(".sb-space-link")!;
+  expect(rows[0].textContent).toContain("Manage only");
+  expect(alphaLink.getAttribute("href")).toBe(dashboardUrl("/alpha"));
+
+  const betaLink = rows[1].querySelector<HTMLAnchorElement>(".sb-space-link")!;
+  expect(rows[1].textContent).not.toContain("Manage only");
+  expect(betaLink.getAttribute("href")).toBe("/beta/");
+});
+
+test("unlisted spaces appear in a collapsed Unlisted group", async () => {
+  api.api.mockReset().mockResolvedValue([
+    ...spaces,
+    {
+      id: "library",
+      name: "Team Library",
+      binding: { prefix: "/library" },
+      listed: false,
+    },
+  ]);
+  api.getSearchOverview.mockResolvedValue(overview({}));
+  await mount(true);
+  const group = root.querySelector<HTMLDetailsElement>(
+    "details.sb-space-list-unlisted",
+  )!;
+  expect(group).not.toBeNull();
+  expect(group.open).toBe(false);
+  expect(group.querySelector("summary")?.textContent).toContain("Unlisted");
+  expect(group.textContent).toContain("Team Library");
+  const main = root.querySelector("#spaces-list")!;
+  expect(main.textContent).not.toContain("Team Library");
+  expect(main.textContent).toContain("Recipes");
+});
+
+test("there is no Unlisted group when every space is listed", async () => {
+  api.getSearchOverview.mockResolvedValue(overview({}));
+  await mount(true);
+  expect(root.querySelector("details.sb-space-list-unlisted")).toBeNull();
+});
+
+test("an account whose spaces are all unlisted isn't told it has no access", async () => {
+  api.api.mockReset().mockResolvedValue([]);
+  await mount(false);
+  expect(root.textContent).not.toContain("don't have access");
+  expect(root.textContent).toContain("No spaces in your list");
+});
+
+test("filtering opens the Unlisted group so its matches show", async () => {
+  api.api.mockReset().mockResolvedValue([
+    ...spaces,
+    {
+      id: "library",
+      name: "Team Library",
+      binding: { prefix: "/library" },
+      listed: false,
+    },
+  ]);
+  api.getSearchOverview.mockResolvedValue(overview({}));
+  await mount(true);
+  const filter = root.querySelector<HTMLInputElement>(".sb-management-filter")!;
+  await act(() => {
+    filter.value = "library";
+    filter.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const group = root.querySelector<HTMLDetailsElement>(
+    "details.sb-space-list-unlisted",
+  )!;
+  expect(group.open).toBe(true);
 });

@@ -157,6 +157,14 @@ export const lazyLanguages: Record<string, () => Promise<Language>> = {
     StreamLanguage.define(
       (await import("@codemirror/legacy-modes/mode/vhdl")).vhdl,
     ),
+  gas: async () =>
+    StreamLanguage.define(
+      (await import("@codemirror/legacy-modes/mode/gas")).gas,
+    ),
+  "gas-arm": async () =>
+    StreamLanguage.define(
+      (await import("@codemirror/legacy-modes/mode/gas")).gasArm,
+    ),
   dockerfile: async () =>
     StreamLanguage.define(
       (await import("@codemirror/legacy-modes/mode/dockerfile")).dockerFile,

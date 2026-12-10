@@ -1,13 +1,16 @@
 import { h } from "preact";
 import { render } from "preact-render-to-string";
 import { afterEach, expect, test, vi } from "vitest";
-import type { SpaceInfo, VisibleSpace } from "../types.ts";
 import { settingsPayload } from "../space_settings.ts";
+import type { SpaceBinding, SpaceInfo } from "../types.ts";
 import { BindingFields } from "./BindingFields.tsx";
 import { SpaceForm } from "./SpaceForm.tsx";
 
-// GitSyncPage pulls in the router, which needs a browser document at load.
+// The router reads the browser document at load, which server rendering lacks.
 vi.mock("./GitSyncPage.tsx", () => ({ GitSyncPage: () => null }));
+vi.mock("../routes.ts", () => ({
+  dashboardUrl: (path: string) => `/.dashboard${path}`,
+}));
 
 // Server rendering never runs the effects, so a pick has to be forced.
 let picked = false;
@@ -82,7 +85,7 @@ test("new spaces start with managed revisions and shell commands disabled", () =
   expect(html).toContain("New hostname");
 });
 
-const spaces: VisibleSpace[] = [
+const spaces: SpaceBinding[] = [
   {
     id: "wiki",
     name: "Wiki",
@@ -185,6 +188,7 @@ test("General renders the derived warning without including it in its saved fiel
     readOnly: false,
     shell: { enabled: false, whitelist: [] },
     indexPage: "index",
+    description: "",
     status: { state: "running" },
   };
   const html = render(
@@ -198,11 +202,16 @@ test("General renders the derived warning without including it in its saved fiel
     }),
   );
   expect(html).toContain(`sb-alert-warning">${initial.bindingWarning}</div>`);
+  // The folder field completes folder names; there's no Browse panel.
+  const folder = html.match(/<input[^>]*id="space-folder"[^>]*>/)?.[0] ?? "";
+  expect(folder).toContain('role="combobox"');
+  expect(html).not.toContain("Browse");
   expect(settingsPayload(initial, "general")).toEqual({
     name: "Work",
     folder: "spaces/work",
     binding: { host: "team.test", prefix: "/work" },
     indexPage: "index",
+    description: "",
   });
   expect(settingsPayload(initial, "general")).toEqual(
     settingsPayload({ ...initial, bindingWarning: undefined }, "general"),
@@ -220,6 +229,7 @@ test("the semantic search box waits, disabled, for the space's search info", () 
     readOnly: false,
     shell: { enabled: false, whitelist: [] },
     indexPage: "index",
+    description: "",
     status: { state: "running" },
   };
   const html = render(
@@ -257,6 +267,7 @@ test("Remove space offers to delete files, unchecked by default", () => {
         readOnly: false,
         shell: { enabled: false, whitelist: [] },
         indexPage: "index",
+        description: "",
         status: { state: "running" },
       },
       onSaved: () => {},

@@ -130,7 +130,8 @@ pub struct ServerState {
     /// `None` (non-disk backend or watcher unavailable) -> the endpoint 404s
     /// and clients fall back to polling.
     pub fs_events: Option<tokio::sync::broadcast::Sender<crate::watcher::FsEvent>>,
-    /// Fires once when the process begins shutting down. `/.events` races its
+    /// Fires once when the process begins shutting down (for a multi-space
+    /// instance, also when the instance is replaced). `/.events` races its
     /// SSE stream against this so the response body ends and graceful
     /// shutdown can drain the connection instead of waiting on it forever.
     /// `None` (the default for tests and embedders that manage their own
@@ -155,4 +156,7 @@ pub struct ServerState {
     pub search_gate: Arc<silverbullet_server_search::Gate>,
     /// The space's own pages followed for `GET /.help`.
     pub page_watch: Arc<crate::page_watch::PageWatch>,
+    /// The spaces this space mounts, when it mounts any (multi-space servers
+    /// only); `space` then already serves their files.
+    pub mounts: Option<Arc<crate::multi::mounts::HostMounts>>,
 }

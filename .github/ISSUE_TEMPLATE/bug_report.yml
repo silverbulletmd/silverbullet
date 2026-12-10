@@ -1,0 +1,104 @@
+name: Bug report
+description: Something in SilverBullet doesn't work the way it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. A report we can reproduce gets fixed much faster than one we have to guess at.
+
+        Not sure it's a bug? Ask on the [community forum](https://community.silverbullet.md) first.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you file
+      options:
+        - label: I searched [existing issues](https://github.com/silverbulletmd/silverbullet/issues?q=is%3Aissue) and this hasn't been reported yet.
+          required: true
+        - label: I can still reproduce this on the latest release (or `edge`).
+          required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: SilverBullet version
+      description: "Run the `Client: Version` command and paste the result."
+      placeholder: e.g. 3.0.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: How do you run SilverBullet?
+      options:
+        - Docker
+        - Server binary
+        - Desktop app
+        - Other (explain below)
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Browser and operating system
+      description: Where you use the client, e.g. browser, installed PWA, phone.
+      placeholder: e.g. Firefox 140 on macOS 15, or Safari PWA on iOS 19
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the bug. Screenshots or a short screen recording help a lot.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest set of steps that triggers the bug, ideally starting from an empty space. Include the page content, Lua or config needed to trigger it.
+      placeholder: |
+        1. Create a page with this content: ...
+        2. Run the command ...
+        3. See ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: impact
+    attributes:
+      label: How much does this affect you?
+      description: Be honest. This helps decide what to fix first.
+      options:
+        - Cosmetic or minor
+        - It's annoying, but I have a workaround
+        - It gets in my way regularly, and there's no good workaround
+        - It stops me from using SilverBullet, or an important part of it
+        - I lost data, or my space got corrupted
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Errors from the browser console (open the developer tools) and from the server output, if any. This is formatted as code automatically.
+      render: shell
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else?
+      description: Plugs or libraries you use, a reverse proxy or auth setup, sync, whether this used to work in an earlier version, and so on.

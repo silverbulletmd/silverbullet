@@ -86,12 +86,15 @@ export function usePanelEvents({
     // `select` is the caller's call -- see the activate tail, which selects
     // for the modal always and for a sidebar only when it's coming back with
     // a non-empty phrase already in it.
-    function focusInput(select: boolean) {
+    function focusInput(select: boolean, value?: string) {
       // Touch phones skip this so a tap-open does not leave the field
       // focused without an on-screen keyboard. Keyboard shortcuts and
       // attached keyboards still focus (see `shouldFocusModalFilter`).
       if (!shouldFocusModalFilter()) return;
       const input = refs.input.current;
+      // Activation focuses before the phrase state renders. Preact compares
+      // `value` against the DOM, so that render keeps this selection intact.
+      if (input && value !== undefined) input.value = value;
       input?.focus();
       if (select) input?.select();
       // A native view's body takes focus over from the input, now or once it mounts

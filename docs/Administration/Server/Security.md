@@ -17,7 +17,7 @@ Each space resolves to one of three [[Dashboard#Access|access levels]] for a giv
 * **`read`:** May view content, will run all scripts and queries locally. Cannot modify anything or reach any capability endpoint.
 * **`write`:** Full access to the space’s content **and** capabilities.
 
-Admins get `write` on every space, plus the `/.dashboard` management UI.
+Admins get `write` on every space by default (lowered or removed per space in its [[Dashboard#Access|access settings]]), plus the `/.dashboard` management UI, which reaches every space.
 
 # What `write` really means
 `write` is not just “can edit files” in the narrow sense — a `write` member can create content that runs, unattended, as whoever else opens that space. That includes admins.

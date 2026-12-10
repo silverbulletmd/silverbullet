@@ -5,12 +5,14 @@ use std::future::Future;
 use std::pin::Pin;
 
 use crate::config::Config;
+use crate::multi::ExtensionsFactory;
 
 pub async fn run(
     hostname: Option<String>,
     port: Option<u16>,
     folder: Option<String>,
     single: bool,
+    extensions: ExtensionsFactory,
 ) -> Result<(), String> {
     if single {
         return Err(
@@ -32,9 +34,13 @@ pub async fn run(
             .display()
     );
     match crate::boot::detect(&root, &|k| std::env::var(k).ok())? {
-        crate::boot::BootMode::Migrate => crate::boot::run_migrate_server(config, shutdown).await,
-        crate::boot::BootMode::Setup => crate::boot::run_setup_server(config, shutdown).await,
-        crate::boot::BootMode::Multi => crate::multi::run_multi(config, shutdown).await,
+        crate::boot::BootMode::Migrate => {
+            crate::boot::run_migrate_server(config, shutdown, extensions).await
+        }
+        crate::boot::BootMode::Setup => {
+            crate::boot::run_setup_server(config, shutdown, extensions).await
+        }
+        crate::boot::BootMode::Multi => crate::multi::run_multi(config, shutdown, extensions).await,
     }
 }
 
@@ -57,8 +63,13 @@ pub async fn run_publish(
 
     let shutdown = Shutdown::install();
     let source = crate::multi::StackSource::InMemory(crate::publish::publish_source(&settings));
-    let (router, _) =
-        crate::multi::build_multi_stack(&config, source, Some(shutdown.rx.clone())).await?;
+    let (router, _) = crate::multi::build_multi_stack(
+        &config,
+        source,
+        Some(shutdown.rx.clone()),
+        Box::new(crate::multi::NoExtension),
+    )
+    .await?;
     let url = match &config.unix_socket {
         Some(_) => listen_address(&config),
         None => format!("{}{}/", listen_address(&config), settings.url_prefix),

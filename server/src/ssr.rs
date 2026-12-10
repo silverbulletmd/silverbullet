@@ -4,18 +4,38 @@
 //! implementation.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use pulldown_cmark::{html, Event, Options, Parser, Tag};
 use regex::Regex;
 
-use crate::link_resolve::{encode_ref, normalize_path, resolve_path, split_ref, BasenameIndex};
+use crate::link_resolve::{
+    encode_ref, normalize_path, resolve_path, split_ref, AliasIndex, BasenameIndex,
+};
 
 /// The space's files plus the URL prefix the server is mounted under, together
 /// enough to turn a wiki link target into an href.
 pub struct SpaceLinks {
     index: BasenameIndex,
+    aliases: Aliases,
     url_prefix: String,
+}
+
+/// What a render knows of the space's page aliases.
+pub enum Aliases {
+    Known(Arc<AliasIndex>),
+    /// Not read in time (the catalog has not scanned): a link no page matches
+    /// may still be an alias link, so it renders as plain text rather than as
+    /// a link to a page that may well exist.
+    Unknown,
+}
+
+impl Aliases {
+    /// A space without aliases.
+    pub fn none() -> Self {
+        Aliases::Known(Arc::default())
+    }
 }
 
 impl SpaceLinks {
@@ -26,8 +46,15 @@ impl SpaceLinks {
     {
         Self {
             index: BasenameIndex::from_paths(paths),
+            aliases: Aliases::none(),
             url_prefix: url_prefix.to_string(),
         }
+    }
+
+    /// Lets links no page matches resolve through `aliases`.
+    pub fn with_aliases(mut self, aliases: Aliases) -> Self {
+        self.aliases = aliases;
+        self
     }
 }
 
@@ -204,7 +231,13 @@ fn rewrite_link(inner: &str, current_path: &str, links: Option<&SpaceLinks>) -> 
         Some((target, alias)) => (target, alias),
         None => (inner, inner),
     };
-    let href = resolve_href(target, current_path, links).unwrap_or_else(|| target.to_string());
+    let href = match resolve_href(target, current_path, links) {
+        Some(href) => href,
+        None if links.is_some_and(|l| matches!(l.aliases, Aliases::Unknown)) => {
+            return text.to_string()
+        }
+        None => target.to_string(),
+    };
     // Angle brackets keep destinations containing spaces parseable as links.
     format!("[{text}](<{href}>)")
 }
@@ -213,7 +246,12 @@ fn resolve_href(target: &str, current_path: &str, links: Option<&SpaceLinks>) ->
     let links = links?;
     let (ref_path, details) = split_ref(target.strip_prefix('^').unwrap_or(target))?;
     let path = normalize_path(ref_path);
-    let resolved = resolve_path(&path, current_path, &links.index);
+    let no_aliases = AliasIndex::default();
+    let aliases = match &links.aliases {
+        Aliases::Known(aliases) => aliases.as_ref(),
+        Aliases::Unknown => &no_aliases,
+    };
+    let resolved = resolve_path(&path, current_path, &links.index, aliases);
     if !resolved.exists {
         return None;
     }
@@ -222,12 +260,6 @@ fn resolve_href(target: &str, current_path: &str, links: Option<&SpaceLinks>) ->
     } else {
         &resolved.path
     };
-    const PATH: &AsciiSet = &NON_ALPHANUMERIC
-        .remove(b'-')
-        .remove(b'_')
-        .remove(b'.')
-        .remove(b'~')
-        .remove(b'/');
     const FRAGMENT: &AsciiSet = &NON_ALPHANUMERIC
         .remove(b'-')
         .remove(b'_')
@@ -240,9 +272,21 @@ fn resolve_href(target: &str, current_path: &str, links: Option<&SpaceLinks>) ->
     Some(format!(
         "{}/{}{}",
         links.url_prefix,
-        utf8_percent_encode(encode_ref(path), PATH),
+        page_href_path(path),
         fragment
     ))
+}
+
+/// A page path as it appears in a URL after the server's prefix: without its
+/// `.md` extension, percent-encoded except for `/` and unreserved characters.
+pub fn page_href_path(path: &str) -> String {
+    const PATH: &AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~')
+        .remove(b'/');
+    utf8_percent_encode(encode_ref(path), PATH).to_string()
 }
 
 fn markdown_options() -> Options {
@@ -393,6 +437,66 @@ mod tests {
         assert_eq!(
             convert_wiki_links("[[Notes]]", "Page.md", Some(&links)),
             "[Notes](</wiki/sub/Notes>)"
+        );
+    }
+
+    fn alias_links(paths: &[&str], aliases: &[(&str, &str)]) -> SpaceLinks {
+        links(paths).with_aliases(Aliases::Known(Arc::new(AliasIndex::from_entries(
+            aliases.iter().map(|(a, p)| (a.to_string(), p.to_string())),
+        ))))
+    }
+
+    #[test]
+    fn alias_link_renders_as_link_to_the_page() {
+        let links = alias_links(
+            &["Projects/Plan.md", "Page.md"],
+            &[
+                ("Old Plan.md", "Projects/Plan.md"),
+                ("429.md", "Projects/Plan.md"),
+            ],
+        );
+        assert_eq!(
+            convert_wiki_links("[[Old Plan#Goals]] and [[429]]", "Page.md", Some(&links)),
+            "[Old Plan#Goals](</Projects/Plan#Goals>) and [429](</Projects/Plan>)"
+        );
+    }
+
+    #[test]
+    fn meta_alias_link_keeps_the_authors_target() {
+        // The catalog leaves meta pages' aliases out, so the link has no alias
+        // to resolve through and keeps the author's text.
+        let links = alias_links(
+            &["Library/Custom/Slash Callout.md", "Page.md"],
+            &[("Old Plan.md", "Projects/Plan.md")],
+        );
+        assert_eq!(
+            convert_wiki_links("[[callout]]", "Page.md", Some(&links)),
+            "[callout](<callout>)"
+        );
+    }
+
+    #[test]
+    fn unresolved_links_are_plain_text_while_aliases_are_unknown() {
+        let links = links(&["Projects/Plan.md", "Page.md"]).with_aliases(Aliases::Unknown);
+        assert_eq!(
+            convert_wiki_links(
+                "[[Old Plan]], [[Old Plan|the plan]] and [[Plan]]",
+                "Page.md",
+                Some(&links)
+            ),
+            "Old Plan, the plan and [Plan](</Projects/Plan>)"
+        );
+    }
+
+    #[test]
+    fn a_page_wins_over_an_alias() {
+        let links = alias_links(
+            &["Old Plan.md", "Projects/Plan.md", "Page.md"],
+            &[("Old Plan.md", "Projects/Plan.md")],
+        );
+        assert_eq!(
+            convert_wiki_links("[[Old Plan]]", "Page.md", Some(&links)),
+            "[Old Plan](</Old%20Plan>)"
         );
     }
 

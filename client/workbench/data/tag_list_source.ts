@@ -16,11 +16,18 @@ export async function loadTagSections(
   if (!client.fullIndexCompleted || !client.clientSystem.scriptsLoaded) {
     return null;
   }
-  const records = await client.queryLuaObjects<{
-    name: string;
+  const rows = await client.queryLuaObjects<{
+    tag?: string;
+    name?: unknown;
     page?: string;
     parent?: string;
   }>("tag", {});
+  // The "tag" collection also holds any object tagged #tag (a paragraph, an
+  // item), which has no tag name of its own
+  const records = rows.filter(
+    (r): r is typeof r & { name: string } =>
+      r.tag === "tag" && typeof r.name === "string",
+  );
   const definitions = client.config.get<Record<string, any>>(["tags"], {});
   // Std's meta tags (meta/library, meta/theme, meta/template/...) are the
   // space's own building blocks, so they stay listed

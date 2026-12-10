@@ -47,6 +47,19 @@ editor.navigate("index")
 editor.awaitRender()
 ```
 
+## editor.choose
+`editor.choose(options)`
+
+Shows a dialog with a title, an optional Markdown message and one button per choice. Following a link in the message dismisses the dialog.
+
+**Parameters:**
+
+- `options` (`{ title: string; message?: string; choices: { id: string; label: string; default?: boolean; destructive?: boolean }[] }`) — The dialog title, an optional Markdown message and the buttons to offer, left to right. The default choice is focused so Enter picks it; destructive choices are styled as dangerous.
+
+**Returns:**
+
+- `string | undefined` — The id of the clicked choice, or undefined if dismissed.
+
 ## editor.chooseVersion
 `editor.chooseVersion(options)`
 

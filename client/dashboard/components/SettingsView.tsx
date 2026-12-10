@@ -1,31 +1,29 @@
-import { SETTINGS_SECTIONS, type SettingsSection } from "../routes.ts";
-import { ApisView } from "./ApisView.tsx";
-import { AuthenticationView } from "./AuthenticationView.tsx";
-import { SearchSettings } from "./SearchSettings.tsx";
+import type { ComponentChild } from "preact";
+import { useDashboardExtensions } from "../extensions.ts";
 import { SectionedPage } from "./SectionedPage.tsx";
-import { ServerSettingsView } from "./ServerSettingsView.tsx";
+import { settingsSections } from "./settings_sections.tsx";
 
 export function SettingsView({
   section,
   onUnauthorized,
 }: {
-  section: SettingsSection;
+  section: string;
   onUnauthorized: () => void;
 }) {
+  const sections = settingsSections(useDashboardExtensions());
+  const labels: Record<string, string> = {};
+  const panels: Record<string, () => ComponentChild> = {};
+  for (const { key, label, render: Render } of sections) {
+    labels[key] = label;
+    panels[key] = () => <Render onUnauthorized={onUnauthorized} />;
+  }
   return (
     <SectionedPage
       title="Settings"
       path="/settings"
-      labels={SETTINGS_SECTIONS}
+      labels={labels}
       section={section}
-      panels={{
-        server: () => <ServerSettingsView onUnauthorized={onUnauthorized} />,
-        authentication: () => (
-          <AuthenticationView onUnauthorized={onUnauthorized} />
-        ),
-        search: () => <SearchSettings onUnauthorized={onUnauthorized} />,
-        apis: () => <ApisView onUnauthorized={onUnauthorized} />,
-      }}
+      panels={panels}
     />
   );
 }

@@ -11,7 +11,7 @@ import {
   validHostAuthority,
 } from "../binding_fields.ts";
 import { InlineError } from "../space_fields.tsx";
-import type { Binding, VisibleSpace } from "../types.ts";
+import type { Binding, SpaceBinding } from "../types.ts";
 
 export function BindingFields({
   binding,
@@ -23,7 +23,7 @@ export function BindingFields({
 }: {
   binding: Binding;
   primaryUrl?: string | null;
-  spaces: VisibleSpace[];
+  spaces: SpaceBinding[];
   currentId?: string;
   onInput: (binding: Binding) => void;
   /** An error for the hostname or path, shown under the path. */

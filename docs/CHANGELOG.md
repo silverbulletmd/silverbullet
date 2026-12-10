@@ -1,6 +1,7 @@
 An attempt at documenting the changes/new features introduced in each release.
 
 ## Edge
+* Spaces can mount folders of other spaces: a mounted folder shows up at the same path and is editable from both spaces, with history and recent changes included ([[Administration/Server/Dashboard#Mounts]]).
 * New command **Revision: Recent Changes** (`Ctrl-Alt-u`, `Ctrl-Alt-h` on Mac) lists recently changed pages with the headings touched and what was added, folding edits made within an hour into one entry ([[Features/Revisions#Recent changes]]).
 * Schema support:
   * Enum values can now be styled: give each value an `icon`, `color`, `label` or `cssClass`.
@@ -15,8 +16,13 @@ An attempt at documenting the changes/new features introduced in each release.
   * Fix: `date.tomorrow()` and `date.yesterday()` gave the wrong day late in the evening around a daylight saving change.
 * Convenience APIs: [[API/dom]] helpers: `dom.trackPointer` follows a pointer drag (frame-coalesced moves, drag cursor, cancel on Escape), and `dom.onConnected` runs code once an element is on screen.
 * `view.define` takes a `priority` to order views that share a page dock: higher draws first, so a library can put its own page-bottom view above Linked Mentions ([[API/view]]).
+* Links, URLs and bookmarks to a page's `aliases` now open that page ([[Frontmatter]]), and renaming a page that read-only pages link to offers to keep the old name as an alias (new [[API/editor|editor.choose]] dialog).
 * Wiki links built with `markdown.link` now show the target's `displayName` when no alias is given.
 * Fix: `assert` now behaves as in standard Lua: it returns all its arguments (so `local n = assert(tonumber(s))` works), only `nil` and `false` fail it (no longer `0` or `""`), and it raises its message as given, or `assertion failed!`.
+* Fix: pages with queries, other widgets, or page-docked views such as Linked Mentions no longer jump around and resize the scrollbar as you scroll through them on first open. Opening a page now waits briefly for its widgets and measures those further down before showing it. In Safari, scrolling such a page with a mouse wheel no longer throws you back hundreds of pixels, which could make its end unreachable.
+* Spaces can have a description, set in a space's **General** settings in the admin dashboard. [[Integrations/MCP]]'s `help` shows it next to each space, so an AI assistant knows which space to use for what; public spaces also use it as their page description.
+* Space members can be unlisted: the space stays accessible but no longer shows in their space list or the [[Integrations/MCP]] overview, useful for shared library spaces ([[Administration/Server/Dashboard#Unlisted spaces]]).
+* Admins' access can now be lowered or removed per space in its access settings; admins keep full access by default ([[Administration/Server/Dashboard#Access]]). An admin who was a member of a space before becoming admin now gets that membership's access there (for example read-only, or no Runtime API); tick the boxes on their row to restore full access.
 * [[Integrations/CLI]]: `sb` reads the token from the `SB_TOKEN` environment variable when `--token` is not given, so secret managers can supply it without exposing it on the command line.
 
 ## 3.0.1

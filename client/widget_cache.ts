@@ -1,5 +1,8 @@
 import { throttle } from "@silverbulletmd/silverbullet/lib/async";
-import { LimitedMap } from "@silverbulletmd/silverbullet/lib/limited_map";
+import {
+  LimitedMap,
+  type LimitedMapRecord,
+} from "@silverbulletmd/silverbullet/lib/limited_map";
 import type { DataStore } from "./data/datastore.ts";
 import type { EventInterest } from "./event_interest.ts";
 import { expandRefreshTriggers } from "./navigator/refresh_triggers.ts";
@@ -22,9 +25,16 @@ type Prewarm = {
 };
 
 const MAX_PREWARMS = 1000;
+// Each width keeps its own entries: a widget wraps differently in a narrower
+// column (phone, side panel open), so one width's height is wrong at another
+const MAX_WIDGET_META = 2000;
+// Width changes smaller than this (a scrollbar appearing) share entries
+const WIDTH_STEP = 10;
 
 export class WidgetCache {
-  private widgetMetaCache = new LimitedMap<WidgetMeta>(1000);
+  private widgetMetaCache = new LimitedMap<WidgetMeta>(MAX_WIDGET_META);
+  // The editor column's width, rounded to WIDTH_STEP (see setWidth)
+  private width = 0;
   // Start widget callbacks before mounting so fast scrolling can reuse
   // in-flight or completed results. This cache lasts only for the session.
   // In least recently used order.
@@ -49,10 +59,28 @@ export class WidgetCache {
 
   async load() {
     const widgetMetaCache = await this.ds.get(["cache", "widgetMeta"]);
-    this.widgetMetaCache = new LimitedMap(1000, widgetMetaCache || {});
+    // Entries from before heights were cached per width can't be found
+    const stored: Record<
+      string,
+      LimitedMapRecord<WidgetMeta>
+    > = widgetMetaCache || {};
+    const perWidth = Object.fromEntries(
+      Object.entries(stored).filter(([key]) => /@\d+$/.test(key)),
+    );
+    this.widgetMetaCache = new LimitedMap(MAX_WIDGET_META, perWidth);
   }
 
-  setCachedWidgetMeta(key: string, meta: WidgetMeta) {
+  /** The editor content's width, which heights are cached per. */
+  setWidth(width: number) {
+    this.width = Math.round(width / WIDTH_STEP) * WIDTH_STEP;
+  }
+
+  private metaKey(key: string): string {
+    return `${key}@${this.width}`;
+  }
+
+  setCachedWidgetMeta(widgetKey: string, meta: WidgetMeta) {
+    const key = this.metaKey(widgetKey);
     const existing = this.widgetMetaCache.get(key);
     if (
       existing &&
@@ -65,16 +93,17 @@ export class WidgetCache {
     this.debouncedWidgetMetaCacheFlush();
   }
 
-  getCachedWidgetMeta(key: string): WidgetMeta | undefined {
-    return this.widgetMetaCache.get(key);
+  getCachedWidgetMeta(widgetKey: string): WidgetMeta | undefined {
+    return this.widgetMetaCache.get(this.metaKey(widgetKey));
   }
 
   // CodeMirror's WidgetType.estimatedHeight expects a plain number.
-  getCachedWidgetHeight(key: string): number {
-    return this.widgetMetaCache.get(key)?.height ?? -1;
+  getCachedWidgetHeight(widgetKey: string): number {
+    return this.getCachedWidgetMeta(widgetKey)?.height ?? -1;
   }
 
-  removeCachedWidgetMeta(key: string) {
+  removeCachedWidgetMeta(widgetKey: string) {
+    const key = this.metaKey(widgetKey);
     if (!this.widgetMetaCache.get(key)) return;
     this.widgetMetaCache.remove(key);
     this.debouncedWidgetMetaCacheFlush();

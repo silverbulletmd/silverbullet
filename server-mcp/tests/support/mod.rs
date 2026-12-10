@@ -1,5 +1,6 @@
 #![allow(dead_code)] // each test binary uses a different subset
 
+use silverbullet_server::multi::policy::{AccessExtension, NoAccessExtension};
 use silverbullet_server_common::starter_kits::PreparedStarter;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -246,21 +247,30 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new() -> Self {
-        Self::build(None, Vec::new())
+        Self::build(None, Vec::new(), Arc::new(NoAccessExtension))
+    }
+
+    /// Like `new`, with `extension` adding to every space's access rules.
+    pub fn with_access_extension(extension: Arc<dyn AccessExtension>) -> Self {
+        Self::build(None, Vec::new(), extension)
     }
 
     /// Like `new`, with a scripted runtime in every space.
     pub fn with_runtime(script: Arc<Script>) -> Self {
-        Self::build(Some(script), Vec::new())
+        Self::build(Some(script), Vec::new(), Arc::new(NoAccessExtension))
     }
 
     /// Like `with_runtime`, with `bundled` (`(path, bytes)`) as every space's
     /// read-only base layer, as a server serves `Library/Std`.
     pub fn with_runtime_and_bundled(script: Arc<Script>, bundled: Vec<(String, Vec<u8>)>) -> Self {
-        Self::build(Some(script), bundled)
+        Self::build(Some(script), bundled, Arc::new(NoAccessExtension))
     }
 
-    fn build(script: Option<Arc<Script>>, bundled: Vec<(String, Vec<u8>)>) -> Self {
+    fn build(
+        script: Option<Arc<Script>>,
+        bundled: Vec<(String, Vec<u8>)>,
+        access_extension: Arc<dyn AccessExtension>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         // Hashing the passwords is the expensive part: do it once per test
         // binary and copy the resulting `users.json` into each fixture.
@@ -326,6 +336,8 @@ impl Fixture {
             shell_disabled: true,
             shutdown: None,
             search: silverbullet_server::search::SpaceSearch::in_memory(),
+            access_extension,
+            mount_directory: Default::default(),
         };
         let manager = MultiManager::boot(
             dir.path().into(),

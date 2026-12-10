@@ -101,6 +101,8 @@ async fn writable_spaces_match_mcp_spaces() {
     let spaces = fixture.host.writable_spaces("writer-one");
     let shared = |id: &str| spaces.iter().find(|s| s.id == id).unwrap().shared;
     assert!(!shared(&solo));
+    // Admins don't make a space shared, even with their own entry: creating a
+    // space in the dashboard makes its admin an explicit member.
     assert!(!shared(&with_admin));
     assert!(shared(&open));
     assert!(shared(&pair));

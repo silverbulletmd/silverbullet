@@ -715,3 +715,31 @@ async fn code_from_before_a_sign_in_change_is_refused() {
     assert_eq!(reply.body["error"], "invalid_grant");
     assert!(fixture.grants.list_for_user("writer-one").is_empty());
 }
+
+#[tokio::test]
+async fn consent_does_not_count_member_admins_as_sharers() {
+    // `keeper` is an admin with their own write entry on "Pair"; admins never
+    // make a space shared, so neither space is marked.
+    let fixture = Fixture::new();
+    let with_admin = fixture.space(
+        "Pair",
+        "/pair",
+        "none",
+        json!({"writer-one": {"role": "write"}, "keeper": {"role": "write"}}),
+    );
+    fixture.space(
+        "Solo",
+        "/solo",
+        "none",
+        json!({"writer-one": {"role": "write"}}),
+    );
+    let env = fixture.oauth();
+    let app = fixture.app(&env);
+    let client = mcp_client(&app).await;
+    let path = authorize_path(&authorize_params(&client.client_id));
+
+    let shown = consent_get(&app, &path, Some(&fixture.browser_cookie("writer-one"))).await;
+    let body = &shown.body;
+    assert_eq!(body.matches("sb-consent-shared\"").count(), 0, "{body}");
+    assert!(body.contains(&format!("value=\"{with_admin}\"")), "{body}");
+}

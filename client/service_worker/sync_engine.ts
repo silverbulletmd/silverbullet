@@ -48,6 +48,9 @@ type SyncEngineEvents = {
   // A file was pulled from the server and is now locally present
   fileSynced: (path: string) => void | Promise<void>;
 
+  // The server refused a change to a file this user may only read
+  writeRefused: (path: string) => void | Promise<void>;
+
   // Sync progress updated
   syncProgress: (
     syncStatus: SyncStatus,
@@ -64,7 +67,7 @@ export type SyncConfig = {
  * Thin wrapper around SpaceSync, adds snapshot persistence and a few other things
  */
 export class SyncEngine extends EventEmitter<SyncEngineEvents> {
-  spaceSync!: SpaceSync;
+  private spaceSync!: SpaceSync;
 
   private syncConfig: SyncConfig = {
     syncDocuments: true,
@@ -181,9 +184,17 @@ export class SyncEngine extends EventEmitter<SyncEngineEvents> {
       fileSynced: (path) => {
         void this.emit("fileSynced", path);
       },
+      writeRefused: (path) => {
+        void this.emit("writeRefused", path);
+      },
     });
 
     void this.run();
+  }
+
+  /** The server's read-only folders (see `SpaceListing`), as of the last full sync. */
+  get readOnlyFolders(): readonly string[] {
+    return this.spaceSync.readOnlyFolders;
   }
 
   stop() {

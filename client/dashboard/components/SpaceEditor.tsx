@@ -15,7 +15,7 @@ import {
 } from "../navigation.ts";
 import { dashboardUrl } from "../routes.ts";
 import {
-  applySpacePatch,
+  invalidatesDerivedState,
   SPACE_SECTIONS,
   type SpaceSection,
 } from "../space_settings.ts";
@@ -116,8 +116,9 @@ export function SpaceEditor({
       leaving.current = false;
       if (!id) navigate(dashboardUrl(`/${encodeURIComponent(savedId)}`));
       else {
-        setSpace((value) => value && applySpacePatch(value, patch ?? {}));
-        if (patch?.binding) setRefresh((value) => value + 1);
+        setSpace((value) => value && { ...value, ...patch });
+        if (patch && invalidatesDerivedState(patch))
+          setRefresh((value) => value + 1);
       }
     },
     [id, navigate],

@@ -52,15 +52,20 @@ fn managed_marker(repo: &Path) -> bool {
     marker_state(repo).unwrap_or(false)
 }
 
-const IN_PROGRESS_MARKERS: [&str; 4] = [
+const IN_PROGRESS_MARKERS: [&str; 5] = [
     "MERGE_HEAD",
-    "REBASE_HEAD",
+    "rebase-merge",
+    "rebase-apply",
     "CHERRY_PICK_HEAD",
     "REVERT_HEAD",
 ];
 
 /// `.git` is a file rather than a directory inside a worktree or submodule,
 /// so the real git dir has to be asked for rather than assumed.
+///
+/// A rebase is detected by its state directory (`rebase-merge`/`rebase-apply`),
+/// as git itself does; a bare `REBASE_HEAD` can be left behind after the rebase
+/// is over and must not count.
 pub(crate) fn merge_in_progress(repo: &Path) -> bool {
     let Ok(git_dir) = git::run(repo, &["rev-parse", "--absolute-git-dir"], &[]) else {
         return false;
@@ -197,6 +202,14 @@ impl RevisionStore {
             Some(p) => format!("{p}/{space_path}"),
             None => space_path.to_string(),
         }
+    }
+
+    /// The commit HEAD points at, if there is one.
+    pub fn head_id(&self) -> Option<String> {
+        let repo = self.repo_root()?;
+        git::run(&repo, &["rev-parse", "--verify", "--quiet", "HEAD"], &[])
+            .ok()
+            .map(|id| id.trim().to_string())
     }
 
     pub fn head_exists(&self) -> bool {
@@ -914,6 +927,59 @@ mod tests {
 
         let log = git_out(dir.path(), &["log", "--oneline"]);
         assert!(!log.contains("should not land"));
+    }
+
+    #[test]
+    fn stale_rebase_head_alone_is_not_in_progress() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = RevisionStore::open(dir.path(), RevisionsMode::Managed).unwrap();
+        std::fs::write(dir.path().join("note.md"), "base\n").unwrap();
+        store
+            .commit_batch("A", "a@x.test", "base", &["note.md".into()])
+            .unwrap();
+
+        // A leftover REBASE_HEAD without rebase-merge/ or rebase-apply/ is
+        // not a rebase in progress for git, so it must not be for us either.
+        let head = git_out(dir.path(), &["rev-parse", "HEAD"]);
+        std::fs::write(dir.path().join(".git/REBASE_HEAD"), format!("{head}\n")).unwrap();
+        assert!(!merge_in_progress(dir.path()));
+    }
+
+    #[test]
+    fn conflicted_rebase_is_in_progress() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = RevisionStore::open(dir.path(), RevisionsMode::Managed).unwrap();
+        std::fs::write(dir.path().join("note.md"), "base\n").unwrap();
+        store
+            .commit_batch("A", "a@x.test", "base", &["note.md".into()])
+            .unwrap();
+
+        git_out(dir.path(), &["checkout", "-b", "other"]);
+        std::fs::write(dir.path().join("note.md"), "theirs\n").unwrap();
+        store
+            .commit_batch("B", "b@x.test", "theirs", &["note.md".into()])
+            .unwrap();
+        git_out(dir.path(), &["checkout", "-"]);
+        std::fs::write(dir.path().join("note.md"), "ours\n").unwrap();
+        store
+            .commit_batch("A", "a@x.test", "ours", &["note.md".into()])
+            .unwrap();
+
+        let error = git::run(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=Sample",
+                "-c",
+                "user.email=sample@example.test",
+                "rebase",
+                "other",
+            ],
+            &[],
+        )
+        .unwrap_err();
+        assert!(merge_in_progress(dir.path()), "rebase failed: {error}");
+        assert!(dir.path().join(".git/REBASE_HEAD").exists());
     }
 
     #[test]

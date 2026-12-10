@@ -43,8 +43,8 @@ export class FilteredSpacePrimitives implements SpacePrimitives {
     if (this.onFetchList) {
       await this.onFetchList();
     }
-    const { files, folders } = await this.wrapped.fetchListing();
-    return { files: files.filter(this.filterFn), folders };
+    const listing = await this.wrapped.fetchListing();
+    return { ...listing, files: listing.files.filter(this.filterFn) };
   }
 
   createFolder(path: string): Promise<void> {

@@ -3,7 +3,7 @@
 //! path: validate -> persist (atomic) -> rebuild changed instances -> swap the
 //! routing table.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -13,6 +13,7 @@ use crate::multi::config::{Binding, MultiConfig, SpaceAccess, SpaceConfig};
 use crate::multi::instance::{
     build_instance, resolve_folder, InstanceDeps, InstanceStatus, SpaceInstance,
 };
+use crate::multi::mounts::validate::introduced_mount_problems;
 use crate::multi::registry::{Registry, RoutingTable};
 use crate::multi::search_policy;
 use crate::multi::server_config::{ServerConfig, ServerConfigPatch};
@@ -24,6 +25,8 @@ use crate::multi::validate::{
 };
 
 mod install;
+#[cfg(test)]
+pub(in crate::multi) use install::retire_services;
 mod search_model;
 
 #[derive(Debug)]
@@ -47,6 +50,13 @@ pub struct VisibleSpace {
     pub name: String,
     pub binding: Binding,
     pub access: SpaceAccess,
+    /// What the space is for, as its settings say; empty when unset. Members
+    /// can see it already: the MCP and public pages show it.
+    pub description: String,
+    pub can_open: bool,
+    /// False when this account's grants unlist the space. Ordinary accounts
+    /// never receive such spaces; admins get them marked, to manage them.
+    pub listed: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -70,6 +80,9 @@ pub struct MultiManager {
     /// Usernames that `members` entries are validated against. Set at boot
     /// and refreshable via `set_known_users` as accounts are added/removed.
     known_users: RwLock<BTreeSet<String>>,
+    /// Relays mounted spaces' change events into their hosts' served events,
+    /// restarted whenever instances are installed.
+    relays: crate::multi::mounts::MountRelays,
 }
 
 struct Inner {
@@ -206,6 +219,9 @@ impl MultiManager {
             .map(|(id, cfg)| (id.clone(), Arc::new(build_instance(id, cfg, &deps))))
             .collect();
         publish_prefix_roots(&instances, primary_host.as_deref());
+        deps.mount_directory.publish(&instances);
+        let relays = crate::multi::mounts::MountRelays::default();
+        relays.restart(&instances);
         let table = RoutingTable::build_for_primary(instances.clone(), primary_host.as_deref());
         Ok(Arc::new(Self {
             root,
@@ -218,6 +234,7 @@ impl MultiManager {
             }),
             registry: Registry::new(table),
             known_users: RwLock::new(known_users),
+            relays,
         }))
     }
 
@@ -466,6 +483,13 @@ impl MultiManager {
         let mut retired = Retired::default();
         let mut inner = self.state.lock().unwrap();
         *self.known_users.write().unwrap() = new_known_users;
+        // Again under the lock, for a grant made since `forget_user`. The
+        // account is already gone, so the member sweep runs either way.
+        let forgotten = self
+            .deps
+            .access_extension
+            .forget_user(username)
+            .map_err(ApiError::Internal);
         let mut new_config = inner.config.clone();
         let mut changed = false;
         for space in new_config.spaces.values_mut() {
@@ -473,10 +497,21 @@ impl MultiManager {
                 changed = true;
             }
         }
-        if !changed {
-            return Ok(());
+        if changed {
+            self.apply_locked(&mut inner, new_config, &mut retired, None, true)?;
         }
-        self.apply_locked(&mut inner, new_config, &mut retired, None, true)
+        forgotten
+    }
+
+    /// Has the access extension drop what it holds for `username`. Run
+    /// before the account is deleted, so a failure leaves it in place and
+    /// the delete can be retried.
+    pub fn forget_user(&self, username: &str) -> Result<(), ApiError> {
+        let _inner = self.state.lock().unwrap();
+        self.deps
+            .access_extension
+            .forget_user(username)
+            .map_err(ApiError::Internal)
     }
 
     /// Validate + persist + rebuild + swap. Called with the state lock held by
@@ -539,6 +574,10 @@ impl MultiManager {
             &new_config,
             primary_host.as_deref(),
         );
+        if !errors.is_empty() {
+            return Err(ApiError::Validation(errors));
+        }
+        let errors = introduced_mount_problems(&inner.config, &new_config, root);
         if !errors.is_empty() {
             return Err(ApiError::Validation(errors));
         }
@@ -706,7 +745,16 @@ impl MultiManager {
             };
             let mut new_config = inner.config.clone();
             new_config.spaces.remove(id);
+            // A mount of the deleted space would be left dangling.
+            for space in new_config.spaces.values_mut() {
+                space.mounts.retain(|mount| mount.source != id);
+            }
             self.apply_locked(&mut inner, new_config, &mut retired, None, true)?;
+            // Ids are never reused, so a grant left behind can't come back
+            // to life; the delete has already happened and stands.
+            if let Err(e) = self.deps.access_extension.forget_space(id) {
+                tracing::warn!("space {id} deleted, but forgetting its grants failed: {e}");
+            }
             folder
             // The lock, then the retired instance (its watcher and index
             // worker), drop here, before the folder is deleted.
@@ -745,6 +793,16 @@ impl MultiManager {
         serde_json::Value::Object(out)
     }
 
+    /// Every space's id and display name.
+    pub fn space_names(&self) -> BTreeMap<String, String> {
+        let inner = self.state.lock().unwrap();
+        inner
+            .instances
+            .iter()
+            .map(|(id, inst)| (id.clone(), inst.config.name.clone()))
+            .collect()
+    }
+
     /// User-facing space list. Administrators can reach every space; ordinary
     /// accounts see public spaces and spaces that explicitly list them as a
     /// member. Computed from the live config on every request so access
@@ -752,20 +810,35 @@ impl MultiManager {
     ///
     /// Returns `VisibleSpace`, not the stored config — see that type.
     pub fn list_accessible(&self, username: &str, admin: bool) -> Vec<VisibleSpace> {
+        let mut out = self.list_openable(username, admin);
+        if !admin {
+            out.retain(|space| space.listed);
+        }
+        out
+    }
+
+    /// `list_accessible` without hiding unlisted spaces: for callers that
+    /// decide access (MCP tools, the MCP sign-in screen), not browsing.
+    pub fn list_openable(&self, username: &str, admin: bool) -> Vec<VisibleSpace> {
         let inner = self.state.lock().unwrap();
         let mut out: Vec<VisibleSpace> = inner
             .instances
             .iter()
-            .filter(|(_, inst)| {
-                admin
-                    || inst.config.access() != SpaceAccess::None
-                    || inst.config.members.contains_key(username)
-            })
-            .map(|(id, inst)| VisibleSpace {
-                id: id.clone(),
-                name: inst.config.name.clone(),
-                binding: inst.config.binding.clone(),
-                access: inst.config.access(),
+            .filter_map(|(id, inst)| {
+                let can_open =
+                    crate::auth::AccessPolicy::level_for(&*inst.access_policy, Some(username))
+                        > crate::auth::AccessLevel::None;
+                let listed =
+                    crate::auth::AccessPolicy::listed_for(&*inst.access_policy, Some(username));
+                (admin || can_open).then(|| VisibleSpace {
+                    id: id.clone(),
+                    name: inst.config.name.clone(),
+                    binding: inst.config.binding.clone(),
+                    access: inst.config.access(),
+                    description: inst.config.description.clone(),
+                    can_open,
+                    listed,
+                })
             })
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -891,7 +964,7 @@ pub(super) fn kept_folder(old: Option<&SpaceConfig>, new: Option<&SpaceConfig>) 
 
 /// The keys [`space_json`] adds to a space's config: [`MultiManager::patch`]
 /// ignores them.
-const DERIVED_KEYS: [&str; 2] = ["status", "bindingWarning"];
+const DERIVED_KEYS: [&str; 3] = ["status", "bindingWarning", "mountClashes"];
 
 fn space_json(inst: &SpaceInstance, warning: Option<&String>) -> serde_json::Value {
     let mut v = serde_json::to_value(&inst.config).unwrap_or_default();
@@ -906,20 +979,30 @@ fn space_json(inst: &SpaceInstance, warning: Option<&String>) -> serde_json::Val
     }
     // Present, `null` when it follows the default (its config omits it).
     v["semanticSearch"] = serde_json::json!(inst.config.semantic_search);
+    let clashes = inst
+        .mounts
+        .as_ref()
+        .map(|m| m.hidden_host_files())
+        .unwrap_or_default();
+    if !clashes.is_empty() {
+        v["mountClashes"] = serde_json::json!(clashes);
+    }
     v
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::multi::config::{Binding, MemberEntry, MemberRole, SpaceConfig};
     use crate::multi::instance::{AssetFactories, InstanceAuth, InstanceDeps};
     use silverbullet_server_common::space::MemorySpacePrimitives;
 
     mod in_memory;
+    mod listing;
+    mod mounts;
     mod search;
 
-    fn deps(root: &std::path::Path) -> InstanceDeps {
+    pub(crate) fn deps(root: &std::path::Path) -> InstanceDeps {
         InstanceDeps {
             root: Some(root.to_path_buf()),
             assets: AssetFactories {
@@ -945,6 +1028,8 @@ mod tests {
             shell_disabled: false,
             shutdown: None,
             search: crate::search::SpaceSearch::in_memory(),
+            access_extension: std::sync::Arc::new(crate::multi::policy::NoAccessExtension),
+            mount_directory: Default::default(),
         }
     }
 
@@ -952,7 +1037,7 @@ mod tests {
         SpaceConfig::test(name, binding)
     }
 
-    fn boot(root: &std::path::Path) -> std::sync::Arc<MultiManager> {
+    pub(crate) fn boot(root: &std::path::Path) -> std::sync::Arc<MultiManager> {
         MultiManager::boot(root.to_path_buf(), deps(root), BTreeSet::new()).unwrap()
     }
 
@@ -1784,124 +1869,5 @@ mod tests {
             !raw.contains("bindingWarning"),
             "derived key persisted: {raw}"
         );
-    }
-
-    #[tokio::test]
-    async fn visible_space_omits_sensitive_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let m = boot_with_users(dir.path(), &["bob"]);
-        let mut cfg = payload(
-            "Private",
-            Binding::Prefix {
-                prefix: "/priv".into(),
-            },
-        );
-        cfg.access = Some(SpaceAccess::None);
-        cfg.members.insert("bob".into(), Default::default());
-        m.create(cfg, PreparedStarter::None).unwrap();
-
-        let visible = m.list_accessible("bob", false);
-        assert_eq!(visible.len(), 1);
-        let json = serde_json::to_value(&visible[0]).unwrap();
-        let obj = json.as_object().unwrap();
-        let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
-        keys.sort();
-        assert_eq!(keys, vec!["access", "binding", "id", "name"]);
-        // Named explicitly so a regression names the leaked field.
-        for leaked in ["folder", "members", "shell", "runtimeApi", "logPush"] {
-            assert!(!obj.contains_key(leaked), "leaked `{leaked}`");
-        }
-    }
-
-    #[tokio::test]
-    async fn list_accessible_visibility_is_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
-        let m = boot_with_users(dir.path(), &["bob", "carol"]);
-
-        let mut public = payload(
-            "Public",
-            Binding::Prefix {
-                prefix: "/pub".into(),
-            },
-        );
-        public.access = Some(SpaceAccess::Write);
-        m.create(public, PreparedStarter::None).unwrap();
-
-        let mut bobs = payload(
-            "Bobs",
-            Binding::Prefix {
-                prefix: "/bob".into(),
-            },
-        );
-        bobs.access = Some(SpaceAccess::None);
-        bobs.members.insert("bob".into(), Default::default());
-        m.create(bobs, PreparedStarter::None).unwrap();
-
-        let mut carols = payload(
-            "Carols",
-            Binding::Prefix {
-                prefix: "/carol".into(),
-            },
-        );
-        carols.access = Some(SpaceAccess::None);
-        carols.members.insert("carol".into(), Default::default());
-        m.create(carols, PreparedStarter::None).unwrap();
-
-        let names = |v: Vec<VisibleSpace>| {
-            let mut n: Vec<String> = v.into_iter().map(|s| s.name).collect();
-            n.sort();
-            n
-        };
-        assert_eq!(names(m.list_accessible("bob", false)), ["Bobs", "Public"]);
-        assert_eq!(
-            names(m.list_accessible("carol", false)),
-            ["Carols", "Public"]
-        );
-        assert_eq!(
-            names(m.list_accessible("admin", true)),
-            ["Bobs", "Carols", "Public"]
-        );
-    }
-
-    /// One private space (member "zef" only) and one `access: read` space
-    /// open to any account. Returns the `TempDir` guard alongside the
-    /// manager: `boot` writes `spaces.json` under it and `create` seeds index
-    /// pages and starts a live fs watcher per instance, so the directory must
-    /// outlive the caller's use of the manager rather than being dropped here.
-    fn manager_with_private_and_public() -> (tempfile::TempDir, std::sync::Arc<MultiManager>) {
-        let dir = tempfile::tempdir().unwrap();
-        let m = boot_with_users(dir.path(), &["zef"]);
-
-        let mut work = payload(
-            "Work",
-            Binding::Prefix {
-                prefix: "/work".into(),
-            },
-        );
-        work.access = Some(SpaceAccess::None);
-        work.members.insert("zef".into(), Default::default());
-        m.create(work, PreparedStarter::None).unwrap();
-
-        let mut wiki = payload(
-            "Public Wiki",
-            Binding::Prefix {
-                prefix: "/wiki".into(),
-            },
-        );
-        wiki.access = Some(SpaceAccess::Read);
-        m.create(wiki, PreparedStarter::None).unwrap();
-
-        (dir, m)
-    }
-
-    #[tokio::test]
-    async fn a_read_public_space_is_listed_for_every_account() {
-        let (_dir, manager) = manager_with_private_and_public();
-        let names: Vec<_> = manager
-            .list_accessible("sam", false)
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
-        assert_eq!(names, vec!["Public Wiki".to_string()]);
     }
 }

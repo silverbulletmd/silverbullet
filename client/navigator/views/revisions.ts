@@ -365,6 +365,8 @@ type LogRow = {
   timestamp?: number;
   added?: number;
   removed?: number;
+  /** The commit's space, on a log merged from mounted spaces. */
+  space?: string;
   /** Set only on the synthetic sync-status rows this view prepends -- never
    * on a real commit or file row. */
   sync?: "header" | "path";
@@ -457,6 +459,7 @@ async function fetchSpaceLogPage(
       timestamp: c.timestamp,
       added: c.added,
       removed: c.removed,
+      space: c.space,
     });
     for (const f of c.files) {
       rows.push({
@@ -471,7 +474,12 @@ async function fetchSpaceLogPage(
       });
     }
   }
-  return { items: rows, more: log.more, cursor: log.commits.at(-1)?.rev };
+  return {
+    items: rows,
+    more: log.more,
+    // A server that predates `cursor` pages a plain log by its last rev.
+    cursor: log.cursor ?? log.commits.at(-1)?.rev,
+  };
 }
 
 const spaceLog = new Pager((phrase: string, before?: string) =>
@@ -529,6 +537,7 @@ export const spaceLogView: BuiltinView<LogRow> = {
       if (obj.message && obj.authorLabel) {
         chips.push({ text: obj.authorLabel, position: "right" });
       }
+      if (obj.space) chips.push({ text: obj.space, position: "right" });
       chips.push(...(commitDecorations(obj) ?? []));
       return chips.length > 0 ? chips : undefined;
     },

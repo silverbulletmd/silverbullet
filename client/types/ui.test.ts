@@ -27,3 +27,12 @@ test("syncMessageNotification returns null for unrelated message types", () => {
     }),
   ).toBeNull();
 });
+
+test("syncMessageNotification maps write-refused to an error notification", () => {
+  expect(
+    syncMessageNotification({ type: "write-refused", path: "Shared/Plan.md" }),
+  ).toEqual({
+    style: "error",
+    text: "You can only read Shared/Plan.md, so your change wasn't saved to the server",
+  });
+});

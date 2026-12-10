@@ -76,8 +76,9 @@
             </div>
         </div>
         <!-- Inline, not in main.css: it must show while the bundle is still
-             downloading. The delay keeps it from flashing on a fast boot. -->
-        <style>
+             downloading. The delay keeps it from flashing on a fast boot.
+             Removed with the indicator once booted (boot_indicator.ts). -->
+        <style id="sb-boot-indicator-style">
             #sb-boot-indicator {
                 position: fixed;
                 inset: 40vh 0 auto 0;

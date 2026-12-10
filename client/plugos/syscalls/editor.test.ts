@@ -212,6 +212,34 @@ test("editor.chooseVersion takes an empty Lua table of choices as none", async (
   });
 });
 
+test("editor.choose forwards to client.ui.choose", async () => {
+  const choose = vi.fn(async () => "alias");
+  const client = { ui: { choose } } as unknown as Client;
+  const system = new System();
+  system.registerSyscalls([], editorSyscalls(client));
+  const options = {
+    title: 'Rename "Old Plan"',
+    message: "* [[Notes/Foo]]",
+    choices: [
+      { id: "cancel", label: "Cancel" },
+      { id: "alias", label: "Rename, keep alias", default: true },
+    ],
+  };
+
+  await expect(system.localSyscall("editor.choose", [options])).resolves.toBe(
+    "alias",
+  );
+  expect(choose).toHaveBeenCalledWith(options);
+});
+
+test("editor.choose turns an empty Lua table of choices into []", async () => {
+  const choose = vi.fn(async () => undefined);
+  const client = { ui: { choose } } as unknown as Client;
+  const syscalls = editorSyscalls(client) as Record<string, any>;
+  await syscalls["editor.choose"].callback({}, { title: "T", choices: {} });
+  expect(choose).toHaveBeenCalledWith({ title: "T", choices: [] });
+});
+
 test("editor.pickMany forwards the options to the UI and returns its answer", async () => {
   const pickMany = vi.fn(async () => ["a"]);
   const client = { ui: { pickMany } } as unknown as Client;

@@ -255,7 +255,11 @@ export class HttpSpacePrimitives implements SpacePrimitives {
     if (Array.isArray(body)) {
       return { files: body };
     }
-    return { files: body.files, folders: body.folders };
+    return {
+      files: body.files,
+      folders: body.folders,
+      readOnlyFolders: body.readOnlyFolders,
+    };
   }
 
   async createFolder(path: string): Promise<void> {

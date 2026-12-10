@@ -289,6 +289,17 @@ describe("recentChangesView", () => {
     );
   });
 
+  it("shows a merged entry's space beside its people", async () => {
+    space.getRecentChanges.mockResolvedValueOnce({
+      entries: [entry({ space: "Team Library", people: ["Bob"] })],
+      more: false,
+    });
+    const rows = await recentChangesView.source(ctx);
+    const chips = recentChangesView.row.decorations!(rows[1])!;
+    expect(chips.map((c) => c.text)).toContain("Team Library");
+    expect(chips.map((c) => c.text).indexOf("Team Library")).toBe(2);
+  });
+
   it("throws the disabled notice on 404", async () => {
     space.getRecentChanges.mockRejectedValueOnce({ status: 404 });
     const err = await recentChangesView.source(ctx).catch((e) => e);

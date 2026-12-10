@@ -201,6 +201,11 @@ struct EngineInner {
     /// never on every tick -- a conflict persists across many ticks, and
     /// resending it each time would train users to dismiss the notification.
     sync_events: tokio::sync::broadcast::Sender<SyncState>,
+    /// Fires when the history moves on: a commit, a sweep, a pull. Backs the
+    /// `/.events` `history` SSE event, which refreshes open history views.
+    history_events: tokio::sync::broadcast::Sender<()>,
+    /// The HEAD last announced on `history_events`.
+    last_head: Mutex<Option<String>>,
     last_sync: Mutex<Option<Instant>>,
     sync_failures: AtomicU32,
     sync_paused: AtomicBool,
@@ -211,6 +216,18 @@ struct EngineInner {
 }
 
 impl EngineInner {
+    /// Announces a moved HEAD on `history_events`. Comparing HEADs rather
+    /// than hooking each commit site also catches a pull or a merge, and
+    /// says nothing for a tick that committed nothing.
+    fn publish_history(&self) {
+        let head = self.store.head_id();
+        let mut last = self.last_head.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != head {
+            *last = head;
+            let _ = self.history_events.send(());
+        }
+    }
+
     fn request_stop(&self) {
         let (lock, cv) = &self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -917,6 +934,8 @@ impl RevisionEngine {
             None
         };
         let (sync_events, _) = tokio::sync::broadcast::channel(16);
+        let (history_events, _) = tokio::sync::broadcast::channel(16);
+        let last_head = Mutex::new(store.head_id());
         let initial_sync_state = if sync.as_ref().is_some_and(|s| s.paused) {
             SyncState::Paused {
                 reason: "Sync is paused".into(),
@@ -947,6 +966,8 @@ impl RevisionEngine {
             sync_state: Mutex::new(initial_sync_state.clone()),
             last_broadcast_sync_state: Mutex::new(initial_sync_state),
             sync_events,
+            history_events,
+            last_head,
             last_sync: Mutex::new(None),
             sync_failures: AtomicU32::new(0),
             sync_running: AtomicBool::new(false),
@@ -975,6 +996,7 @@ impl RevisionEngine {
                             first_pass = false;
                             drop(guard);
                             tick_inner.ensure_initial_snapshot();
+                            tick_inner.publish_history();
                             continue;
                         }
                         let commit_due = match (guard.first_mark, guard.last_mark) {
@@ -1039,6 +1061,7 @@ impl RevisionEngine {
                         if sync_due {
                             let _ = tick_inner.sync_now(false);
                         }
+                        tick_inner.publish_history();
                     }
                 })
                 .expect("failed to spawn history thread");
@@ -1091,12 +1114,15 @@ impl RevisionEngine {
 
     pub fn commit_now(&self) {
         self.inner.commit_now();
+        self.inner.publish_history();
     }
 
     /// Commit everything outstanding right now, instead of waiting for the
     /// debounce. `Ok(false)` means there was nothing to commit.
     pub fn snapshot_now(&self) -> Result<bool, String> {
-        self.inner.snapshot_now()
+        let result = self.inner.snapshot_now();
+        self.inner.publish_history();
+        result
     }
 
     pub fn notify_file_saved(&self) {
@@ -1292,6 +1318,19 @@ impl RevisionEngine {
         });
     }
 
+    /// Stops sync for good on an engine whose space is being replaced, and
+    /// waits out a sync in flight. Unlike `quiesce_sync` it says nothing:
+    /// clients still connected to the old space would otherwise show "Sync
+    /// paused" for a pause nobody asked for.
+    pub fn retire_sync(&self) {
+        self.inner.sync_paused.store(true, Ordering::Release);
+        let _guard = self
+            .inner
+            .commit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
     pub fn set_sync_paused(&self, paused: bool) {
         if paused {
             self.quiesce_sync();
@@ -1335,6 +1374,12 @@ impl RevisionEngine {
     /// the `/.events` `sync` SSE event.
     pub fn subscribe_sync(&self) -> tokio::sync::broadcast::Receiver<SyncState> {
         self.inner.sync_events.subscribe()
+    }
+
+    /// The history moving on -- see `publish_history`. Backs the `/.events`
+    /// `history` SSE event.
+    pub fn subscribe_history(&self) -> tokio::sync::broadcast::Receiver<()> {
+        self.inner.history_events.subscribe()
     }
 
     #[cfg(test)]
@@ -1398,6 +1443,24 @@ mod tests {
 
     fn managed(dir: &tempfile::TempDir) -> RevisionStore {
         RevisionStore::open(dir.path(), RevisionsMode::Managed).unwrap()
+    }
+
+    #[test]
+    fn a_commit_announces_the_history_moved_and_an_empty_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = RevisionEngine::start(managed(&dir), None, Timing::default(), None);
+        let mut history = handle.subscribe_history();
+
+        std::fs::write(dir.path().join("a.md"), b"one").unwrap();
+        handle.mark("a.md", Attribution::LocalUser);
+        handle.commit_now();
+        assert!(history.try_recv().is_ok(), "no history event for a commit");
+
+        handle.commit_now();
+        assert!(
+            history.try_recv().is_err(),
+            "a commit of nothing was announced"
+        );
     }
 
     #[test]
@@ -1761,6 +1824,22 @@ mod tests {
         handle.commit_now();
         let authors = git_out(dir.path(), &["log", "--format=%an"]);
         assert!(authors.contains("carol"), "{authors}");
+    }
+
+    #[test]
+    fn retiring_sync_stops_it_without_telling_clients_it_paused() {
+        let (engine, _dir) = engine_with_sync_for_test();
+        let mut rx = engine.subscribe_sync();
+        engine.retire_sync();
+        assert!(engine.sync_snapshot().paused);
+        assert!(
+            rx.try_recv().is_err(),
+            "a retired engine broadcast a sync state"
+        );
+        assert!(!matches!(
+            engine.sync_snapshot().sync,
+            SyncState::Paused { .. }
+        ));
     }
 
     #[test]

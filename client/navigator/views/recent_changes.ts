@@ -97,6 +97,7 @@ function decorations(row: ChangeRow): Decoration[] | undefined {
   if (!entry) return undefined;
   const chips: Decoration[] = [timeChip(entry.timestamp * 1000)];
   if (row.peopleText) chips.push({ text: row.peopleText, position: "right" });
+  if (entry.space) chips.push({ text: entry.space, position: "right" });
   const change = changeText(entry);
   if (change) chips.push({ text: change, position: "right" });
   return chips;

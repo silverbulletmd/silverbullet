@@ -126,6 +126,12 @@ textarea,
   padding-right: 1.2em;
 }
 
+textarea.sb-input {
+  display: block;
+  line-height: 1.5;
+  resize: vertical;
+}
+
 .sb-input:focus-visible,
 .sb-select:focus-visible,
 .sb-url-input:focus-within {

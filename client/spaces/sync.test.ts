@@ -8,6 +8,7 @@ import { MemoryKvPrimitives } from "../data/memory_kv_primitives.ts";
 import { BaseStore } from "./base_store.ts";
 import { DataStoreSpacePrimitives } from "./datastore_space_primitives.ts";
 import {
+  PermissionDeniedError,
   PreconditionFailedError,
   ReconcileIneligibleError,
   type ReconcileRequest,
@@ -55,6 +56,8 @@ class ConditionalSecondaryStub {
     | "ineligible"
     | "transport-error" = null;
   reconcileHook?: () => void | Promise<void>;
+  /** Paths the server refuses every write and delete to, as for a reader. */
+  denied: (path: string) => boolean = () => false;
 
   constructor(readonly inner: DataStoreSpacePrimitives) {}
 
@@ -109,6 +112,9 @@ class ConditionalSecondaryStub {
     precondition?: WritePrecondition,
   ): Promise<{ meta: FileMeta; remoteHash?: string }> {
     this.writeCalls.push({ path, precondition });
+    if (this.denied(path)) {
+      throw new PermissionDeniedError();
+    }
     if (
       this.failNextWrite &&
       (this.failNextWritePath === undefined || this.failNextWritePath === path)
@@ -126,6 +132,9 @@ class ConditionalSecondaryStub {
 
   async deleteFileConditional(path: string, expectedHash?: string) {
     this.deleteCalls.push({ path, expectedHash });
+    if (this.denied(path)) {
+      throw new PermissionDeniedError();
+    }
     if (this.failNextDelete) {
       this.failNextDelete = false;
       throw new PreconditionFailedError(`Precondition failed for ${path}`);
@@ -2387,5 +2396,84 @@ describe("Folder sync", () => {
       new Set(["Projects"]),
     );
     expect(SyncSnapshot.fromJSON({ files: {} }).folders.size).toBe(0);
+  });
+});
+
+describe("Writes the server refuses", () => {
+  test("a refused rename restores the original, keeps the new page local and syncs the rest", async () => {
+    const { primary, secondary, snapshot, sync } = createConditionalSyncSetup();
+    const refused: string[] = [];
+    sync.on({ writeRefused: (path) => void refused.push(path) });
+    await secondary.inner.writeFile("Shared/hello 2.md", encode("two"));
+    await secondary.inner.writeFile("Other.md", encode("other"));
+    await doSync(sync, snapshot);
+    expect(decode((await primary.readFile("Shared/hello 2.md")).data)).toBe(
+      "two",
+    );
+
+    // The user lost write access to Shared/, then renamed a page there
+    secondary.denied = (path) => path.startsWith("Shared/");
+    await primary.deleteFile("Shared/hello 2.md");
+    await primary.writeFile("Shared/hello 3.md", encode("two"));
+    await primary.writeFile("Other.md", encode("other, edited"));
+    await primary.writeFile("New.md", encode("new"));
+    await doSync(sync, snapshot);
+
+    // The rest of the space still synced
+    expect(decode((await secondary.inner.readFile("Other.md")).data)).toBe(
+      "other, edited",
+    );
+    expect(decode((await secondary.inner.readFile("New.md")).data)).toBe("new");
+    // The refused delete is undone locally; the refused page stays local
+    expect(decode((await primary.readFile("Shared/hello 2.md")).data)).toBe(
+      "two",
+    );
+    expect(decode((await primary.readFile("Shared/hello 3.md")).data)).toBe(
+      "two",
+    );
+    await expect(
+      secondary.inner.getFileMeta("Shared/hello 3.md"),
+    ).rejects.toThrow();
+    expect(refused.sort()).toEqual(["Shared/hello 2.md", "Shared/hello 3.md"]);
+
+    // Not retried (or reported again) until the page changes locally
+    const writes = secondary.writeCalls.length;
+    expect(await doSync(sync, snapshot)).toBe(0);
+    expect(secondary.writeCalls.length).toBe(writes);
+    expect(refused.length).toBe(2);
+    await primary.writeFile("Shared/hello 3.md", encode("two, edited"));
+    await doSync(sync, snapshot);
+    expect(secondary.writeCalls.length).toBe(writes + 1);
+    expect(refused.length).toBe(3);
+  });
+});
+
+describe("Permission changes", () => {
+  test("a full sync brings the server's new permission into an unchanged file", async () => {
+    const { primary, secondary, snapshot, sync } = createSyncSetup();
+    await secondary.writeFile("Shared/Plan.md", encode("plan"));
+    await doSync(sync, snapshot);
+    const before = await primary.getFileMeta("Shared/Plan.md");
+    expect(before.perm).toBe("rw");
+
+    // Only the permission changes on the server (e.g. the user's role)
+    const remote = await secondary.getFileMeta("Shared/Plan.md");
+    const { data } = await secondary.readFile("Shared/Plan.md");
+    await secondary.writeFile("Shared/Plan.md", data, {
+      ...remote,
+      perm: "ro",
+    });
+    expect((await secondary.getFileMeta("Shared/Plan.md")).lastModified).toBe(
+      remote.lastModified,
+    );
+
+    expect(await doSync(sync, snapshot)).toBe(1);
+    const after = await primary.getFileMeta("Shared/Plan.md");
+    expect(after.perm).toBe("ro");
+    expect(after.lastModified).toBe(before.lastModified);
+    expect(decode((await primary.readFile("Shared/Plan.md")).data)).toBe(
+      "plan",
+    );
+    expect(await doSync(sync, snapshot)).toBe(0);
   });
 });

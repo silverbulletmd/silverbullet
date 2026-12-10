@@ -19,12 +19,16 @@ import {
 import { applySplices, type Splice, yamlRegions } from "./refactor_yaml.ts";
 import { requalifyAfterSave } from "./requalify.ts";
 
-async function indexPageForTest(name: string, text: string) {
+async function indexPageForTest(
+  name: string,
+  text: string,
+  perm: "ro" | "rw" = "rw",
+) {
   const meta: PageMeta = {
     ref: name,
     tag: "page",
     name,
-    perm: "rw",
+    perm,
     lastModified: "2026-08-18T00:00:00Z",
     created: "",
   };
@@ -725,4 +729,348 @@ test("a case-only rename on a case-insensitive space leaves no page under the ol
   } finally {
     worker.stop();
   }
+});
+
+describe("rename with read-only backlinks", () => {
+  type Seen = {
+    chooses: any[];
+    confirms: string[];
+    flashes: [string, string][];
+  };
+
+  /** A space with `Old Plan`, a read-only `Shared/Roadmap` and a writable
+   * `Notes/Foo` both linking to it. `answer` is what `editor.choose` returns;
+   * `null` makes the dialog fail the test if it is ever shown. */
+  async function setup(
+    answer: string | undefined | null,
+    confirmAnswer = true,
+  ) {
+    const mock = createMockSystem();
+    const seen: Seen = { chooses: [], confirms: [], flashes: [] };
+    mock.system.registerSyscalls([], {
+      "editor.save": () => {},
+      "editor.getCurrentPage": () => "Unrelated/Page",
+      "editor.getCurrentPath": () => "Unrelated/Page",
+      "editor.flashNotification": (
+        _ctx: unknown,
+        msg: string,
+        type = "info",
+      ) => {
+        seen.flashes.push([msg, type]);
+      },
+      "editor.showProgress": () => {},
+      "editor.hideProgress": () => {},
+      "editor.navigate": () => {},
+      "editor.confirm": (_ctx: unknown, message: string) => {
+        seen.confirms.push(message);
+        return confirmAnswer;
+      },
+      "editor.choose": (_ctx: unknown, options: any) => {
+        if (answer === null)
+          throw new Error("editor.choose must not be called");
+        seen.chooses.push(options);
+        return answer;
+      },
+    });
+    return { ...mock, seen };
+  }
+
+  async function writePage(
+    mock: ReturnType<typeof createMockSystem>,
+    name: string,
+    text: string,
+    perm: "ro" | "rw" = "rw",
+  ) {
+    if (perm === "ro") {
+      await mock.spacePrimitives.writeFile(
+        `${name}.md`,
+        new TextEncoder().encode(text),
+        { perm: "ro" } as FileMeta,
+      );
+    } else {
+      await mock.space.writePage(name, text);
+    }
+    await indexPageForTest(name, text, perm);
+  }
+
+  async function seedPlan(mock: ReturnType<typeof createMockSystem>) {
+    await writePage(mock, "Old Plan", "# Plan\n");
+    await writePage(mock, "Shared/Roadmap", "See [[Old Plan]].", "ro");
+    await writePage(mock, "Notes/Foo", "Also [[Old Plan]].");
+  }
+
+  async function aliasesOf(
+    mock: ReturnType<typeof createMockSystem>,
+    name: string,
+  ): Promise<unknown> {
+    const { text } = await mock.space.readPage(name);
+    const m = text.match(/^---\n([\s\S]*?)\n---/);
+    return m ? (YAML.load(m[1]) as any)?.aliases : undefined;
+  }
+
+  async function pageNames(): Promise<string[]> {
+    return (await (globalThis as any).syscall("space.listPages"))
+      .map((page: { name: string }) => page.name)
+      .sort();
+  }
+
+  test("no read-only backlinks: renames without asking", async () => {
+    const mock = await setup(null);
+    await writePage(mock, "Old Plan", "# Plan\n");
+    await writePage(mock, "Notes/Foo", "Also [[Old Plan]].");
+    expect(
+      await renamePageCommand({
+        oldPage: "Old Plan",
+        page: "Projects/Plan",
+        onUnwritableBacklinks: "ask",
+      }),
+    ).toBe(true);
+    expect((await mock.space.readPage("Notes/Foo")).text).toBe(
+      "Also [[Projects/Plan]].",
+    );
+    expect(mock.seen.chooses).toEqual([]);
+  });
+
+  test("ask + alias: the read-only page is untouched and the renamed page gains the old name in aliases", async () => {
+    const mock = await setup("alias");
+    await seedPlan(mock);
+    expect(
+      await renamePageCommand({
+        oldPage: "Old Plan",
+        page: "Projects/Plan",
+        onUnwritableBacklinks: "ask",
+      }),
+    ).toBe(true);
+    expect(mock.seen.chooses).toHaveLength(1);
+    expect(mock.seen.chooses[0].title).toBe('Rename "Old Plan"');
+    expect(mock.seen.chooses[0].message).toContain("* [[Shared/Roadmap]]");
+    expect((await mock.space.readPage("Shared/Roadmap")).text).toBe(
+      "See [[Old Plan]].",
+    );
+    expect((await mock.space.readPage("Notes/Foo")).text).toBe(
+      "Also [[Projects/Plan]].",
+    );
+    expect(await aliasesOf(mock, "Projects/Plan")).toEqual(["Old Plan"]);
+    expect((await mock.space.readPage("Projects/Plan")).text).toMatch(
+      /\n---\n# Plan\n$/,
+    );
+    expect(mock.seen.flashes).toEqual([
+      [
+        'Renamed Old Plan to Projects/Plan, updated 1 backlinks, kept "Old Plan" as an alias',
+        "info",
+      ],
+    ]);
+  });
+
+  test("ask + ignore: renames, leaves the read-only page, and reports no error toast", async () => {
+    const mock = await setup("ignore");
+    await seedPlan(mock);
+    expect(
+      await renamePageCommand({
+        oldPage: "Old Plan",
+        page: "Projects/Plan",
+        onUnwritableBacklinks: "ask",
+      }),
+    ).toBe(true);
+    expect((await mock.space.readPage("Shared/Roadmap")).text).toBe(
+      "See [[Old Plan]].",
+    );
+    expect(await aliasesOf(mock, "Projects/Plan")).toBeUndefined();
+    expect(mock.seen.flashes).toEqual([
+      [
+        "Renamed Old Plan to Projects/Plan, updated 1 backlinks, 1 read-only page still links to the old name",
+        "info",
+      ],
+    ]);
+  });
+
+  test("a dismissed dialog renames nothing and returns false", async () => {
+    const mock = await setup(undefined);
+    await seedPlan(mock);
+    expect(
+      await renamePageCommand({
+        oldPage: "Old Plan",
+        page: "Projects/Plan",
+        onUnwritableBacklinks: "ask",
+      }),
+    ).toBe(false);
+    expect(await pageNames()).toEqual([
+      "Notes/Foo",
+      "Old Plan",
+      "Shared/Roadmap",
+    ]);
+    expect((await mock.space.readPage("Notes/Foo")).text).toBe(
+      "Also [[Old Plan]].",
+    );
+  });
+
+  test("a scripted rename (no option) never prompts and behaves as ignore", async () => {
+    const mock = await setup(null);
+    await seedPlan(mock);
+    expect(await batchRenameFiles([["Old Plan.md", "Projects/Plan.md"]])).toBe(
+      true,
+    );
+    expect((await mock.space.readPage("Shared/Roadmap")).text).toBe(
+      "See [[Old Plan]].",
+    );
+    expect((await mock.space.readPage("Notes/Foo")).text).toBe(
+      "Also [[Projects/Plan]].",
+    );
+    expect(await aliasesOf(mock, "Projects/Plan")).toBeUndefined();
+    expect(mock.seen.flashes.filter(([, type]) => type === "error")).toEqual(
+      [],
+    );
+  });
+
+  test("onUnwritableBacklinks: cancel returns false without changes", async () => {
+    const mock = await setup(null);
+    await seedPlan(mock);
+    expect(
+      await batchRenameFiles([["Old Plan.md", "Projects/Plan.md"]], {
+        onUnwritableBacklinks: "cancel",
+      }),
+    ).toBe(false);
+    expect(await pageNames()).toEqual([
+      "Notes/Foo",
+      "Old Plan",
+      "Shared/Roadmap",
+    ]);
+    expect(mock.seen.flashes[0][0]).toContain("1 read-only page");
+  });
+
+  test("a folder move with read-only backlinks shows one dialog: the alias dialog with the move summary, and no editor.confirm", async () => {
+    const mock = await setup("alias");
+    await writePage(mock, "Proj/One", "# One\n");
+    await writePage(mock, "Shared/Roadmap", "See [[Proj/One]].", "ro");
+    expect(
+      await renameFolderCommand({
+        oldName: "Proj",
+        newName: "Archive/Proj",
+        onUnwritableBacklinks: "ask",
+      }),
+    ).toBe(true);
+    expect(mock.seen.confirms).toEqual([]);
+    expect(mock.seen.chooses).toHaveLength(1);
+    expect(mock.seen.chooses[0].message).toMatch(
+      /^Move "Proj" to "Archive\/Proj"\? This moves 1 page and updates links to them\.\n\n/,
+    );
+    expect(await aliasesOf(mock, "Archive/Proj/One")).toEqual(["Proj/One"]);
+  });
+
+  test("a folder move without read-only backlinks shows only editor.confirm", async () => {
+    const mock = await setup(null);
+    await writePage(mock, "Proj/One", "# One\n");
+    await writePage(mock, "Notes/Foo", "See [[Proj/One]].");
+    expect(
+      await renameFolderCommand({
+        oldName: "Proj",
+        newName: "Archive/Proj",
+        onUnwritableBacklinks: "ask",
+      }),
+    ).toBe(true);
+    expect(mock.seen.confirms).toEqual([
+      'Move "Proj" to "Archive/Proj"? This moves 1 page and updates links to them.',
+    ]);
+    expect(mock.seen.chooses).toEqual([]);
+  });
+
+  test("moving an empty folder still asks, and declining moves nothing", async () => {
+    const mock = await setup(null, false);
+    await mock.spacePrimitives.createFolder("Empty");
+    expect(
+      await renameFolderCommand({
+        oldName: "Empty",
+        newName: "Archive/Empty",
+        onUnwritableBacklinks: "ask",
+      }),
+    ).toBe(false);
+    expect(mock.seen.confirms).toEqual([
+      'Move "Empty" to "Archive/Empty"? This moves no files and updates links to them.',
+    ]);
+  });
+
+  test("without the alias dialog, the batch confirmation comes before any work", async () => {
+    const mock = await setup(null, false);
+    await writePage(mock, "Proj/One", "# One\n");
+    let saved = false;
+    mock.system.registerSyscalls([], {
+      "editor.save": () => {
+        saved = true;
+      },
+    });
+    expect(
+      await renameFolderCommand({ oldName: "Proj", newName: "Archive/Proj" }),
+    ).toBe(false);
+    expect(mock.seen.confirms).toHaveLength(1);
+    expect(saved).toBe(false);
+  });
+
+  test("existing aliases are kept and the old name is not duplicated", async () => {
+    const mock = await setup("alias");
+    await writePage(mock, "A", "---\naliases: [Other]\n---\nBody\n");
+    await writePage(mock, "Notes/Link A", "[[A]]", "ro");
+
+    // Re-indexes every page as the index queue would after a rename: the
+    // renamed page first, so links resolve through its new aliases.
+    const reindex = async (current: string) => {
+      await (globalThis as any).syscall(
+        "index.clearFileIndex",
+        current === "A" ? "B.md" : "A.md",
+      );
+      const pages: [string, "ro" | "rw"][] = [
+        [current, "rw"],
+        ["Notes/Link A", "ro"],
+        ["Notes/Link B", "ro"],
+      ];
+      for (const [name, perm] of pages) {
+        await (globalThis as any).syscall("index.clearFileIndex", `${name}.md`);
+        try {
+          await indexPageForTest(
+            name,
+            (await mock.space.readPage(name)).text,
+            perm,
+          );
+        } catch {
+          // Not created yet
+        }
+      }
+    };
+
+    await batchRenameFiles([["A.md", "B.md"]], {
+      onUnwritableBacklinks: "ask",
+    });
+    expect(await aliasesOf(mock, "B")).toEqual(["Other", "A"]);
+    await writePage(mock, "Notes/Link B", "[[B]]", "ro");
+    await reindex("B");
+
+    await batchRenameFiles([["B.md", "A.md"]], {
+      onUnwritableBacklinks: "ask",
+    });
+    expect(await aliasesOf(mock, "A")).toEqual(["Other", "B"]);
+    await reindex("A");
+
+    await batchRenameFiles([["A.md", "B.md"]], {
+      onUnwritableBacklinks: "ask",
+    });
+    expect(await aliasesOf(mock, "B")).toEqual(["Other", "A"]);
+    expect(mock.seen.chooses).toHaveLength(3);
+  });
+
+  test("alias links are not counted in updated backlinks", async () => {
+    const mock = await setup(null);
+    await writePage(mock, "Projects/Plan", "---\naliases: [Old Plan]\n---\n");
+    await writePage(mock, "Notes/Foo", "[[Old Plan]] and [[Projects/Plan]]");
+    expect(
+      await batchRenameFiles([["Projects/Plan.md", "Projects/Plan 2026.md"]]),
+    ).toBe(true);
+    expect((await mock.space.readPage("Notes/Foo")).text).toBe(
+      "[[Old Plan]] and [[Projects/Plan 2026]]",
+    );
+    expect(mock.seen.flashes).toEqual([
+      [
+        "Renamed Projects/Plan to Projects/Plan 2026, updated 1 backlinks",
+        "info",
+      ],
+    ]);
+  });
 });

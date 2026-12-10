@@ -8,18 +8,23 @@ import {
   Select,
   StarterGallery,
 } from "@silverbulletmd/silverbullet/ui";
-import { FolderPicker } from "../../FolderPicker.tsx";
+import {
+  FolderInput,
+  fsDirsLookup,
+  spaceFolderStatus,
+} from "../../FolderInput.tsx";
 import { splitFieldErrors } from "../../field_errors.ts";
 import { FieldErrors, InlineError } from "../../space_fields.tsx";
 import { kitPreviewUrl } from "../../starter_kits.ts";
 import type { Binding, FieldError, RevisionsMode } from "../../types.ts";
 import {
   defaultFolder,
-  parentDir,
   type SpaceValues,
   type StarterValues,
 } from "../../wizard.ts";
 import { BindingFields } from "../BindingFields.tsx";
+
+const setupFolderLookup = fsDirsLookup("/.setup/api");
 
 export function SpaceStep({
   values,
@@ -142,18 +147,24 @@ export function SpaceStep({
         error={byField.host ?? byField.prefix}
       />
       <label for="setup-folder">Folder</label>
-      <FolderPicker
+      <FolderInput
         id="setup-folder"
         value={values.folder}
         onChange={onFolderChange}
-        apiBase="/.setup/api"
+        lookup={setupFolderLookup}
+        describeStatus={(status) =>
+          spaceFolderStatus(
+            status,
+            choice.type === "kit" && values.starter.hasNotes
+              ? HAS_NOTES_WARNING
+              : undefined,
+          )
+        }
         placeholder={defaultFolder(root, values.name)}
-        browseStart={parentDir(values.folder) || "/"}
+        ariaInvalid={!!byField.folder}
+        ariaDescribedBy={byField.folder ? "setup-folder-error" : undefined}
       />
       <InlineError id="setup-folder-error" message={byField.folder} />
-      {choice.type === "kit" && values.starter.hasNotes && (
-        <Alert variant="info">{HAS_NOTES_WARNING}</Alert>
-      )}
       <label for="setup-revisions">Revisions</label>
       <Select
         id="setup-revisions"

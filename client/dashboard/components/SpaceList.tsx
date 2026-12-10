@@ -1,5 +1,6 @@
 import {
   Alert,
+  Badge,
   ButtonLink,
   Input,
   overviewPollMs,
@@ -34,10 +35,52 @@ export function SpaceList({
     // The list works without badges.
     onError: () => {},
   });
-  const filtered = spaces.filter((space) =>
-    `${space.name} ${bindingLabel(space.binding)}`
+  const matching = spaces.filter((space) =>
+    `${space.name} ${bindingLabel(space.binding)} ${space.description ?? ""}`
       .toLocaleLowerCase()
       .includes(filter.trim().toLocaleLowerCase()),
+  );
+  // Only admins receive unlisted spaces, to manage them; they sit in a
+  // collapsed group so the main list stays the spaces people work in.
+  const filtered = matching.filter((space) => space.listed);
+  const unlisted = matching.filter((space) => !space.listed);
+
+  const rowHref = (space: VisibleSpace) =>
+    space.canOpen === false
+      ? dashboardUrl(`/${encodeURIComponent(space.id)}`)
+      : spaceEntryUrl(space.binding, encryptedLogin);
+
+  const row = (space: VisibleSpace) => (
+    <>
+      <a class="sb-space-link sb-management-row-target" href={rowHref(space)}>
+        <span class="sb-management-row-main">
+          {space.name}
+          {space.canOpen === false && <Badge>Manage only</Badge>}
+          {admin && (
+            <SearchBadge
+              indexes={search.data?.spaces[space.id]?.indexes ?? []}
+            />
+          )}
+        </span>
+        <span class="sb-management-row-detail">
+          {bindingLabel(space.binding)}
+        </span>
+        {space.description && (
+          <span class="sb-management-row-description">{space.description}</span>
+        )}
+      </a>
+      {admin && (
+        <ButtonLink
+          variant="icon"
+          class="sb-space-edit"
+          href={dashboardUrl(`/${encodeURIComponent(space.id)}`)}
+          aria-label={`Settings for ${space.name}`}
+          title={`Settings for ${space.name}`}
+        >
+          <Icon name="sliders-vertical" size={16} />
+        </ButtonLink>
+      )}
+    </>
   );
 
   const handleKey = (event: KeyboardEvent) => {
@@ -70,7 +113,7 @@ export function SpaceList({
       !(event.target as HTMLElement).closest(".sb-space-edit")
     ) {
       event.preventDefault();
-      location.assign(spaceEntryUrl(filtered[target].binding, encryptedLogin));
+      location.assign(rowHref(filtered[target]));
     }
   };
 
@@ -132,10 +175,11 @@ export function SpaceList({
         <p>
           {admin
             ? "No spaces yet — create your first space."
-            : "You don't have access to any spaces yet."}
+            : // Unlisted spaces are left out, so this may not mean "no access".
+              "No spaces in your list yet."}
         </p>
       )}
-      {loaded && spaces.length > 0 && filtered.length === 0 && (
+      {loaded && spaces.length > 0 && matching.length === 0 && (
         <p>No matching spaces.</p>
       )}
       <ul id="spaces-list" class="sb-space-list sb-management-list">
@@ -148,36 +192,23 @@ export function SpaceList({
             onKeyDown={handleKey}
             data-target={target === index ? "true" : undefined}
           >
-            <a
-              class="sb-space-link sb-management-row-target"
-              href={spaceEntryUrl(space.binding, encryptedLogin)}
-            >
-              <span class="sb-management-row-main">
-                {space.name}
-                {admin && (
-                  <SearchBadge
-                    indexes={search.data?.spaces[space.id]?.indexes ?? []}
-                  />
-                )}
-              </span>
-              <span class="sb-management-row-detail">
-                {bindingLabel(space.binding)}
-              </span>
-            </a>
-            {admin && (
-              <ButtonLink
-                variant="icon"
-                class="sb-space-edit"
-                href={dashboardUrl(`/${encodeURIComponent(space.id)}`)}
-                aria-label={`Settings for ${space.name}`}
-                title={`Settings for ${space.name}`}
-              >
-                <Icon name="sliders-vertical" size={16} />
-              </ButtonLink>
-            )}
+            {row(space)}
           </li>
         ))}
       </ul>
+      {unlisted.length > 0 && (
+        // A filter opens the group, so matches in it don't stay hidden.
+        <details class="sb-space-list-unlisted" open={filter.trim() !== ""}>
+          <summary>Unlisted ({unlisted.length})</summary>
+          <ul class="sb-space-list sb-management-list">
+            {unlisted.map((space) => (
+              <li key={space.id} class="sb-management-row">
+                {row(space)}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
     </div>
   );
 }

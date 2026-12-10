@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::paths::path_to_page;
+use silverbullet_server_common::page::{body_tags, split_frontmatter};
 
 const STD_PREFIX: &str = "Library/Std/";
 const LIBRARY_PREFIX: &str = "Library/";
@@ -72,24 +73,70 @@ fn tags_of(value: &serde_yaml::Value) -> Vec<String> {
     }
 }
 
-/// What a page's frontmatter declares: its tags and its other keys.
+/// What a page's frontmatter declares: its tags, its other keys, the aliases
+/// it answers to, and whether it is a meta page (some tag is `meta` or
+/// `meta/…`), whose aliases don't take part in link resolution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageData {
     pub tags: Vec<String>,
     pub attributes: Vec<String>,
+    pub aliases: Vec<String>,
+    pub meta: bool,
 }
 
 /// `Some` when the page has frontmatter that parses as a mapping.
 pub fn page_data(markdown: &str) -> Option<PageData> {
     let meta: serde_yaml::Mapping = serde_yaml::from_str(frontmatter(markdown)?).ok()?;
-    let tags = meta.get("tags").map(tags_of).unwrap_or_default();
+    let tags: Vec<String> = meta.get("tags").map(tags_of).unwrap_or_default();
     let attributes = meta
         .keys()
         .filter_map(|k| k.as_str())
         .filter(|k| *k != "tags")
         .map(str::to_owned)
         .collect();
-    Some(PageData { tags, attributes })
+    let aliases = normalize_aliases(meta.get("aliases"));
+    // The index takes a page's tags from its frontmatter and from tag-only
+    // lines in the body (`#meta/template/slash` on its own), so meta-ness
+    // reads both, or SSR would resolve aliases the editor leaves out.
+    let is_meta = tags
+        .iter()
+        .map(String::as_str)
+        .chain(
+            body_tags(split_frontmatter(markdown).1)
+                .iter()
+                .map(String::as_str),
+        )
+        .any(|t| t == "meta" || t.starts_with("meta/"));
+    Some(PageData {
+        tags,
+        attributes,
+        aliases,
+        meta: is_meta,
+    })
+}
+
+/// A frontmatter `aliases` value as a list of alias names, the way every alias
+/// source reads it (mirrors `normalizeAliases` in `plug-api/lib/aliases.ts`):
+/// a non-list gives nothing, strings are trimmed, numbers and booleans become
+/// strings (`429` is the alias "429"), anything else is dropped, and
+/// duplicates are removed keeping the first occurrence.
+pub fn normalize_aliases(value: Option<&serde_yaml::Value>) -> Vec<String> {
+    let Some(serde_yaml::Value::Sequence(items)) = value else {
+        return Vec::new();
+    };
+    let mut aliases: Vec<String> = Vec::new();
+    for item in items {
+        let alias = match item {
+            serde_yaml::Value::String(s) => s.trim().to_owned(),
+            serde_yaml::Value::Number(n) => n.to_string(),
+            serde_yaml::Value::Bool(b) => b.to_string(),
+            _ => continue,
+        };
+        if !alias.is_empty() && !aliases.contains(&alias) {
+            aliases.push(alias);
+        }
+    }
+    aliases
 }
 
 /// `Some` when the page's frontmatter tags include `meta/skill`, or
@@ -303,6 +350,68 @@ mod tests {
             })
         );
         assert_eq!(serde_json::from_value::<Skill>(json).unwrap(), skill);
+    }
+
+    #[test]
+    fn page_data_reads_aliases() {
+        let data =
+            page_data("---\naliases: [Old Plan, 429, null, \"\", \" Old Plan \", true]\n---\n")
+                .unwrap();
+        assert_eq!(data.aliases, ["Old Plan", "429", "true"]);
+        assert!(!data.meta);
+    }
+
+    #[test]
+    fn page_data_marks_meta_pages() {
+        let data = page_data("---\ntags: meta/template/slash\naliases: [callout]\n---\n").unwrap();
+        assert!(data.meta);
+        assert_eq!(data.aliases, ["callout"]);
+        assert!(page_data("---\ntags: [project, meta]\n---\n").unwrap().meta);
+        assert!(!page_data("---\ntags: metadata\n---\n").unwrap().meta);
+    }
+
+    #[test]
+    fn page_data_counts_body_tag_lines_as_meta() {
+        // The index reads tag-only body paragraphs as page tags too.
+        let data =
+            page_data("---\naliases: [callout]\n---\n#meta/template/slash\n\nBody\n").unwrap();
+        assert!(data.meta);
+        assert!(
+            page_data("---\naliases: [x]\n---\n#project #meta\nSome text\n")
+                .unwrap()
+                .meta
+        );
+        // Not page tags: mixed with text, in a heading, list, quote or code.
+        for body in [
+            "See #meta/template here\n",
+            "#meta/template and text\n",
+            "# meta\n",
+            "- #meta\n",
+            "> #meta\n",
+            "```\n#meta\n```\n",
+            "    #meta\n",
+            "Text first\n#meta\n",
+        ] {
+            let data = page_data(&format!("---\naliases: [x]\n---\n{body}")).unwrap();
+            assert!(!data.meta, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn page_data_ignores_non_list_aliases() {
+        for yaml in [
+            "aliases: Old Plan",
+            "aliases: 429",
+            "aliases: {a: b}",
+            "aliases:",
+        ] {
+            let data = page_data(&format!("---\n{yaml}\n---\n")).unwrap();
+            assert!(data.aliases.is_empty(), "{yaml}");
+        }
+        assert!(page_data("---\ntitle: x\n---\n")
+            .unwrap()
+            .aliases
+            .is_empty());
     }
 
     #[test]

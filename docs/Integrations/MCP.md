@@ -11,7 +11,7 @@ MCP is available on SilverBullet Server and in [[Features/Desktop]]. The endpoin
 # Tools
 Every client sees the same tools on every space:
 
-* `help`: the first call. Lists the spaces you can use, whether each has a runtime, and the skills available. Tools take a space by its name or its id, the id is needed only when two of your spaces share a name.
+* `help`: the first call. Lists the spaces you can use, whether each has a runtime, each space's description, and the skills available. A space's description (set in its General settings) is where you tell an assistant what the space is for, so it picks the right one. Tools take a space by its name or its id, the id is needed only when two of your spaces share a name.
 * `read`, `write` and `edit`: read pages (a part of one, several at once, or rendered with queries evaluated and lint problems listed), write whole pages, or make targeted edits. Writing a page with Space Lua or Space Style reloads it and reports any load errors.
 * `search`: full-text (and, where enabled, semantic) [[Features/Search]] over a space.
 * `lua`: run [[Reference/Space Lua]] in the live space, with the result and console output. Needs the [[Integrations/Runtime API]].

@@ -182,12 +182,27 @@ mod tests {
             space_prefixes: Default::default(),
             status: InstanceStatus::Running,
             router: None,
+            access_policy: Arc::new(crate::multi::policy::SpaceAccessPolicy::new(
+                id.into(),
+                &SpaceConfig::test(
+                    id,
+                    Binding::Prefix {
+                        prefix: String::new(),
+                    },
+                ),
+                crate::multi::users::UserStore::empty_in_memory(),
+                Arc::new(crate::multi::policy::NoAccessExtension),
+            )),
             revisions: None,
             runtime: None,
             runtime_authorizer: None,
             search: None,
             pages: None,
             last_pages: None,
+            source_view: None,
+            own_events: None,
+            mounts: None,
+            retired: None,
         })
     }
 

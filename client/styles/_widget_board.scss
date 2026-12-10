@@ -221,6 +221,14 @@
   padding: 8px 10px;
   box-shadow: var(--ui-shadow-card);
 
+  // Title links are `a[data-ref]` without an href, which browsers give no
+  // pointer by default: set it on every card, read-only ones included
+  a.wiki-link,
+  a[data-ref],
+  a[href] {
+    cursor: pointer;
+  }
+
   &[draggable="true"] {
     cursor: grab;
 
@@ -229,9 +237,6 @@
     }
 
     // Keep natural cursors on interactive descendants inside a draggable card
-    a.wiki-link,
-    a[data-ref],
-    a[href],
     button,
     select,
     input[type="checkbox"]:not(:disabled) {
@@ -288,6 +293,35 @@
   justify-content: space-between;
   gap: 6px;
   margin-bottom: 3px;
+}
+
+// Without a subtitle the top row would hold only the ⋯/grip menu, costing a
+// whole line for an icon that shows on hover: float it over the top-right
+// corner instead. The masking background sits on the icon itself, so it is
+// only there while the icon is revealed and never hides title text otherwise
+.sb-board-card-top:not(:has(.sb-board-card-subtitle)) {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  z-index: 2;
+  margin: 0;
+
+  .sb-data-card-menu .sb-in-more {
+    margin-top: 0;
+    background-color: var(--root-background-color);
+    box-shadow: 0 0 4px 2px var(--root-background-color);
+
+    &:hover {
+      background-color: color-mix(in srgb, var(--root-color) 10%, var(--root-background-color));
+    }
+  }
+}
+
+// Touch screens show the icon always: keep the title clear of it
+@media (hover: none) {
+  .sb-board-card:has(> .sb-board-card-top:not(:has(.sb-board-card-subtitle))) .sb-board-card-title {
+    padding-right: 18px;
+  }
 }
 
 .sb-board-card-subtitle {

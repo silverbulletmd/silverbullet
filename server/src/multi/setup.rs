@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use silverbullet_server_common::starter_kits::{apply_prepared, prepare, Starter, DEFAULT_KIT};
 
-use crate::multi::config::{Binding, MultiConfig, SpaceAccess, SpaceConfig};
+use crate::multi::config::{Binding, MemberEntry, MultiConfig, SpaceAccess, SpaceConfig};
 use crate::multi::instance::resolve_folder;
 use crate::multi::server_config::ServerConfig;
 use crate::multi::users::{Profile, UserEntry, UsersConfig, USERS_FILE};
@@ -230,9 +230,12 @@ pub fn run_setup(root: &Path, req: &SetupRequest) -> Result<(), Vec<FieldError>>
         .map_err(|e| err("", format!("internal error building space config: {e}")))?;
         cfg.folder = folder_field;
         cfg.revisions = first.revisions;
+        // The admin is a member in their own right, so the space stays theirs
+        // where admins are not implicitly granted every space.
+        cfg.members
+            .insert(username.to_string(), MemberEntry::default());
         cfg.normalize();
         debug_assert!(cfg.access() == SpaceAccess::None);
-        debug_assert!(cfg.members.is_empty());
 
         pending_starter = Some((
             prepared,
@@ -347,7 +350,7 @@ mod tests {
         assert_eq!(space.name, "Notes");
         assert!(matches!(&space.binding, Binding::Prefix { prefix } if prefix.is_empty()));
         assert_eq!(space.access(), SpaceAccess::None);
-        assert!(space.members.is_empty());
+        assert_eq!(space.members.keys().collect::<Vec<_>>(), vec!["ada"]);
         assert!(!space.shell.enabled);
         assert_eq!(
             space.revisions,
@@ -721,5 +724,28 @@ mod tests {
         UserStore::create_empty(dir.path()).unwrap();
         let errs = run_setup(dir.path(), &req(None)).unwrap_err();
         assert!(errs.iter().any(|e| e.field.is_empty()), "{errs:?}");
+    }
+
+    #[test]
+    fn setup_makes_admin_a_write_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = req(Some(FirstSpace {
+            name: "Notes".into(),
+            host: None,
+            prefix: "/".into(),
+            folder: String::new(),
+            revisions: silverbullet_server_common::RevisionsMode::Managed,
+            starter: None,
+        }));
+        run_setup(dir.path(), &request).unwrap();
+
+        let cfg = MultiConfig::load(&dir.path().join(SPACES_FILE)).unwrap();
+        assert_eq!(cfg.spaces.len(), 1);
+        let space = cfg.spaces.values().next().unwrap();
+        let entry = space
+            .members
+            .get("ada")
+            .expect("admin should be added as a member");
+        assert_eq!(entry.role, crate::multi::config::MemberRole::Write);
     }
 }

@@ -6,6 +6,7 @@ import {
 import * as TagConstants from "../../../plugs/index/constants.ts";
 import { bakeSectionsInText } from "../../baked_sections/bake.ts";
 import type { Client } from "../../client.ts";
+import { aliasIndex } from "../../lib/page_meta.ts";
 import { wikiLink } from "../../lib/wiki_link.ts";
 import { parse } from "../../markdown_parser/parse_tree.ts";
 import { buildExtendedMarkdownLanguage } from "../../markdown_parser/parser.ts";
@@ -138,6 +139,7 @@ export function markdownSyscalls(client: Client): SysCallMapping {
           {
             page: options.sourcePage ?? client.currentName(),
             files: client.clientSystem.allKnownFiles,
+            aliases: aliasIndex(client.ui.viewState.allPages),
             language: markdownLanguageWithUserExtensions(client),
           },
           options.maxChars === undefined || !Number.isFinite(options.maxChars)

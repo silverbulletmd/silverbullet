@@ -543,7 +543,16 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
     }
     // Answers like the server does: the plain array unless folders were
     // asked for and are supported
-    return new Response(JSON.stringify(folders ? { files, folders } : files), {
+    // ... with the server's read-only folders, as of the last sync
+    let listing: unknown = files;
+    if (folders) {
+      const readOnlyFolders = [...this.syncEngine.readOnlyFolders];
+      listing =
+        readOnlyFolders.length > 0
+          ? { files, folders, readOnlyFolders }
+          : { files, folders };
+    }
+    return new Response(JSON.stringify(listing), {
       headers: {
         "Content-Type": "application/json",
       },
