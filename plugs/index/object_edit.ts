@@ -7,6 +7,9 @@ import type {
 import YAML from "js-yaml";
 import {
   type YamlSourceNode,
+  unwrap,
+  yamlEntries,
+  yamlSource,
   yamlTopLevelEntries,
 } from "../../plug-api/lib/yaml_source.ts";
 
@@ -306,6 +309,15 @@ export function patchYaml(
   remove: string[],
   order?: string[],
 ): string {
+  const root = yamlSource(yaml).map(unwrap)[0];
+  if (root?.kind === "mapping" && yaml[root.from] === "{") {
+    if (order) {
+      throw new ObjectEditError("flow mappings must be reordered in source");
+    }
+    return validYaml(
+      applyEdits(yaml, flowMappingEdits(yaml, root, patch, remove)),
+    );
+  }
   const blocks = new Map(keyBlocks(yaml).map((block) => [block.key, block]));
   const edits: TextEdit[] = [];
   const added: string[] = [];
@@ -346,15 +358,107 @@ export function patchYaml(
     });
   }
   const patched = applyEdits(yaml, edits);
-  const out = order ? reorderKeys(patched, order) : patched;
+  return validYaml(order ? reorderKeys(patched, order) : patched);
+}
+
+function validYaml(yaml: string): string {
   try {
-    YAML.load(out);
+    YAML.load(yaml);
   } catch (e: any) {
     throw new ObjectEditError(
       `this change would leave invalid YAML (${e.message})`,
     );
   }
-  return out;
+  return yaml;
+}
+
+/** A value as flow-style YAML, which can stand inside `{...}` or `[...]`. */
+function flowYaml(value: unknown, quote: Quote): string {
+  // Plain strings may hold `,` or `}`, which end a value in flow context
+  const scalar = scalarYaml(value, quote === "single" ? "single" : "double");
+  if (scalar !== null) return scalar;
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => flowYaml(v, quote)).join(", ")}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>).map(
+    ([k, v]) => `${JSON.stringify(k)}: ${flowYaml(v, quote)}`,
+  );
+  return `{${entries.join(", ")}}`;
+}
+
+/**
+ * Edits for a flow mapping (`{"a": 1, "b": 2}`, as in JSON front matter).
+ * Only value spans and the separators between entries change, so the
+ * mapping keeps its layout, quoting and commas.
+ */
+function flowMappingEdits(
+  yaml: string,
+  mapping: YamlSourceNode,
+  patch: Record<string, unknown>,
+  remove: string[],
+): TextEdit[] {
+  const entries = yamlEntries(yaml, mapping);
+  const edits: TextEdit[] = [];
+  const added: string[] = [];
+  for (const [key, value] of Object.entries(patch)) {
+    if (remove.includes(key)) continue;
+    const entry = entries.find((e) => e.key === key);
+    if (entry) {
+      const { from, to } = entry.valueNode;
+      const quote = quoteOf(yaml.slice(from, to));
+      edits.push({ from, to, insert: flowYaml(value, quote) });
+    } else {
+      // A new key is quoted like the last one, plain only if that is safe
+      const plain =
+        entries.length > 0 &&
+        quoteOf(entries.at(-1)!.keyText) === "plain" &&
+        /^[A-Za-z_][\w-]*$/.test(key);
+      added.push(
+        `${plain ? key : JSON.stringify(key)}: ${flowYaml(value, "double")}`,
+      );
+    }
+  }
+  const removed = entries.map((e) => remove.includes(e.key));
+  const firstKept = removed.indexOf(false);
+  for (let i = 0; i < entries.length; i++) {
+    if (!removed[i]) continue;
+    if (firstKept === -1 || i < firstKept) {
+      // Leading entries go up to the first kept key, with their commas
+      if (i === 0) {
+        edits.push({
+          from: entries[0].keyNode.from,
+          to:
+            firstKept === -1
+              ? entries.at(-1)!.valueNode.to
+              : entries[firstKept].keyNode.from,
+          insert: "",
+        });
+      }
+      continue;
+    }
+    // Others go with the comma after the entry before them
+    edits.push({
+      from: entries[i - 1].valueNode.to,
+      to: entries[i].valueNode.to,
+      insert: "",
+    });
+  }
+  if (added.length > 0) {
+    // Separate new entries like the first one is from the `{`
+    const sep =
+      entries.length > 0
+        ? yaml.slice(mapping.from + 1, entries[0].keyNode.from) || " "
+        : "";
+    const at =
+      entries.length > 0 ? entries.at(-1)!.valueNode.to : mapping.from + 1;
+    edits.push({
+      from: at,
+      to: at,
+      insert:
+        (firstKept === -1 ? "" : `,${sep}`) + added.join(`,${sep || " "}`),
+    });
+  }
+  return edits;
 }
 
 export function kindOf(o: {
