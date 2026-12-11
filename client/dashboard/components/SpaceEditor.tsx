@@ -8,18 +8,18 @@ import {
 } from "preact/hooks";
 import { adminApi, formatApiError } from "../api.ts";
 import { spaceUrl } from "../bindings.ts";
-import {
-  returnToList,
-  setNavigationGuard,
-  useNavigate,
-} from "../navigation.ts";
+import { setNavigationGuard, useNavigate } from "../navigation.ts";
+import { useDashboardExtensions } from "../extensions.ts";
 import { dashboardUrl } from "../routes.ts";
 import {
   invalidatesDerivedState,
-  SPACE_SECTIONS,
+  isCoreSection,
   type SpaceSection,
+  type SpaceSectionId,
+  spaceSectionItems,
 } from "../space_settings.ts";
 import type { SpaceInfo } from "../types.ts";
+import { ExtensionSection } from "./ExtensionSection.tsx";
 import { GitSyncPage } from "./GitSyncPage.tsx";
 import { SpaceForm } from "./SpaceForm.tsx";
 
@@ -29,10 +29,11 @@ export function SpaceEditor({
   onUnauthorized,
 }: {
   id?: string;
-  section?: SpaceSection;
+  section?: SpaceSectionId;
   onUnauthorized: () => void;
 }) {
   const navigate = useNavigate();
+  const extensions = useDashboardExtensions();
   const leaving = useRef(false);
   const [space, setSpace] = useState<SpaceInfo>();
   const [loaded, setLoaded] = useState(!id);
@@ -41,6 +42,19 @@ export function SpaceEditor({
   const [refresh, setRefresh] = useState(0);
   const [dirty, setDirty] = useState<SpaceSection[]>([]);
   const [gitDirty, setGitDirty] = useState(false);
+  // The extension sections with unsaved changes; each saves on its own.
+  const [dirtyExtensions, setDirtyExtensions] = useState<ReadonlySet<string>>(
+    new Set(),
+  );
+  const extensionDirty = useCallback((extId: string, changed: boolean) => {
+    setDirtyExtensions((previous) => {
+      if (previous.has(extId) === changed) return previous;
+      const next = new Set(previous);
+      if (changed) next.add(extId);
+      else next.delete(extId);
+      return next;
+    });
+  }, []);
   const [gitEditing, setGitEditing] = useState(false);
   const gitDraftChanged = useCallback((open: boolean, changed: boolean) => {
     setGitEditing(open);
@@ -48,11 +62,13 @@ export function SpaceEditor({
   }, []);
   const [visitedGit, setVisitedGit] = useState(section === "revisions");
   const base = dashboardUrl(`/${encodeURIComponent(id ?? "")}`);
-  const sectionUrl = (value: SpaceSection) =>
-    value === "general" ? base : `${base}?section=${value}`;
-  const isDirty = (value: SpaceSection) =>
-    dirty.includes(value) || (value === "revisions" && gitDirty);
-  const pending = dirty.length > 0 || gitDirty;
+  const sectionUrl = (value: SpaceSectionId) =>
+    value === "general" ? base : `${base}?section=${encodeURIComponent(value)}`;
+  const isDirty = (value: SpaceSectionId) =>
+    isCoreSection(value)
+      ? dirty.includes(value) || (value === "revisions" && gitDirty)
+      : dirtyExtensions.has(value);
+  const pending = dirty.length > 0 || gitDirty || dirtyExtensions.size > 0;
 
   useEffect(() => {
     if (section === "revisions") setVisitedGit(true);
@@ -110,10 +126,7 @@ export function SpaceEditor({
   }, [id, refresh]);
   const saved = useCallback(
     (savedId: string, patch?: Partial<SpaceInfo>) => {
-      // Entered from the spaces list: back to it, past the unsaved-changes guard
-      leaving.current = true;
-      if (returnToList(dashboardUrl("/"))) return;
-      leaving.current = false;
+      // A new space opens on its own page; a saved one stays where it is.
       if (!id) navigate(dashboardUrl(`/${encodeURIComponent(savedId)}`));
       else {
         setSpace((value) => value && { ...value, ...patch });
@@ -143,7 +156,8 @@ export function SpaceEditor({
     <SpaceForm
       id={id}
       initial={space}
-      section={section}
+      // Hidden on an extension's section, which has a form of its own.
+      section={isCoreSection(section) ? section : undefined}
       onSaved={saved}
       onDirtyChange={setDirty}
       connectionDraft={gitEditing}
@@ -152,6 +166,7 @@ export function SpaceEditor({
         leaving.current = true;
         setDirty([]);
         setGitDirty(false);
+        setDirtyExtensions(new Set());
         location.assign(dashboardUrl("/"));
       }}
       onUnauthorized={onUnauthorized}
@@ -178,17 +193,28 @@ export function SpaceEditor({
           horizontal
           label="Space settings"
           active={section}
-          items={Object.entries(SPACE_SECTIONS).map(([id, label]) => ({
+          items={spaceSectionItems(extensions).map(({ id, label }) => ({
             id,
             label,
-            href: sectionUrl(id as SpaceSection),
-            dirty: isDirty(id as SpaceSection),
+            href: sectionUrl(id),
+            dirty: isDirty(id),
           }))}
-          onSelect={(id) => navigate(sectionUrl(id as SpaceSection))}
+          onSelect={(id) => navigate(sectionUrl(id))}
         />
         <div class="sb-settings-content">
           {error && <Alert variant="error">{error}</Alert>}
-          {form}
+          <div hidden={!isCoreSection(section)}>{form}</div>
+          {(extensions.spaceSections ?? []).map((ext) => (
+            <ExtensionSection
+              key={ext.id}
+              ext={ext}
+              spaceId={id}
+              visible={section === ext.id}
+              onDirty={extensionDirty}
+              onSaved={(savedId) => saved(savedId)}
+              onUnauthorized={onUnauthorized}
+            />
+          ))}
           {visitedGit && (
             <div hidden={section !== "revisions"}>
               <GitSyncPage

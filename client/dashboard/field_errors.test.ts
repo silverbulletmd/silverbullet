@@ -1,9 +1,5 @@
 import { expect, test } from "vitest";
-import {
-  describeFieldError,
-  splitFieldErrors,
-  splitMountErrors,
-} from "./field_errors.ts";
+import { describeFieldError, splitFieldErrors } from "./field_errors.ts";
 
 test("names the field the way the form labels it, never by its API key", () => {
   expect(
@@ -54,20 +50,15 @@ test("splits errors into the form's own fields and the rest", () => {
   ]);
 });
 
-test("a mount row's errors go to that row, section-wide ones stay above", () => {
+test("a mount row's errors are labelled by row, never as the space's folder", () => {
   const errors = [
     { field: "garden.mounts.1.folder", message: "overlaps Shared/" },
     { field: "mounts.0.source", message: "unknown space" },
     { field: "garden.mounts", message: "two spaces can't mount each other" },
   ];
-  const { byRow, other } = splitMountErrors(errors);
-  expect(byRow).toEqual({
-    0: { source: "Unknown space" },
-    1: { folder: "Overlaps Shared/" },
-  });
-  expect(other.map(describeFieldError)).toEqual([
+  expect(describeFieldError(errors[2])).toBe(
     "Mounts: Two spaces can't mount each other",
-  ]);
+  );
   // A row's folder is never taken for the space's own folder field.
   expect(splitFieldErrors(errors, ["folder"]).byField).toEqual({});
   expect(describeFieldError(errors[0])).toBe(

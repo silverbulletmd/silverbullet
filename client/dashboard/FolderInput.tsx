@@ -5,9 +5,8 @@ import { Input } from "@silverbulletmd/silverbullet/ui";
 /**
  * A folder text input that completes folder names (an ARIA combobox with a
  * listbox popup), plus a status line. Used for a space's folder (dashboard
- * space form and setup wizard, over `fs/dirs`) and for a mounted folder
- * (over `spaces/{id}/folders`). Both endpoints speak one protocol: `?path=`
- * answers `{ status, writable?, suggestions }`, where the suggestions are the
+ * space form and setup wizard, over `fs/dirs`), and by any lookup that
+ * speaks the same protocol: `?path=` answers `{ status, writable?, suggestions }`, where the suggestions are the
  * subfolders of the typed path's parent whose names start with its last
  * segment, or of the path itself when it ends in `/`. Picking a suggestion
  * fills `folder/`, which then lists that folder's own subfolders.

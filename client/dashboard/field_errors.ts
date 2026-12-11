@@ -42,7 +42,7 @@ export function mountRowField(
   return match ? { index: Number(match[1]), name: match[2] } : undefined;
 }
 
-function sentence(message: string): string {
+export function sentence(message: string): string {
   return message.charAt(0).toUpperCase() + message.slice(1);
 }
 
@@ -79,29 +79,4 @@ export function splitFieldErrors(
     }
   }
   return { byField, other };
-}
-
-/**
- * Errors for mount rows, keyed by row index and then field (`source`,
- * `folder`), and the rest, which the form shows above the section.
- */
-export function splitMountErrors(errors: FieldError[]): {
-  byRow: Record<number, Record<string, string>>;
-  other: FieldError[];
-} {
-  const byRow: Record<number, Record<string, string>> = {};
-  const other: FieldError[] = [];
-  for (const error of errors) {
-    const row = mountRowField(error.field);
-    if (row && (row.name === "source" || row.name === "folder")) {
-      const fields = (byRow[row.index] ??= {});
-      const message = sentence(error.message);
-      fields[row.name] = fields[row.name]
-        ? `${fields[row.name]}; ${message}`
-        : message;
-    } else {
-      other.push(error);
-    }
-  }
-  return { byRow, other };
 }

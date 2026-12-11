@@ -9,10 +9,8 @@ import type {
   McpAvailability,
   RuntimeAvailability,
 } from "./runtime_availability.ts";
-import type { FolderStatus } from "./FolderInput.tsx";
 import type {
   AuthenticationStatus,
-  FieldError,
   GitStatus,
   GitDraft,
   ProfileInfo,
@@ -120,20 +118,6 @@ export function getSpaceSearch(id: string): Promise<SpaceSearchInfo> {
 
 export function rebuildSpaceSearch(id: string): Promise<SpaceSearchInfo> {
   return adminApi("POST", `spaces/${encodeURIComponent(id)}/search/rebuild`);
-}
-
-/**
- * The folders of space `id` a host can mount, completing `path` (relative to
- * the space's root): the protocol of `fs/dirs`, see `FolderInput`.
- */
-export function listSpaceFolders(
-  id: string,
-  path: string,
-): Promise<FolderStatus> {
-  return adminApi(
-    "GET",
-    `spaces/${encodeURIComponent(id)}/folders?path=${encodeURIComponent(path)}`,
-  );
 }
 
 export async function listSpaceBindings(): Promise<SpaceBinding[]> {

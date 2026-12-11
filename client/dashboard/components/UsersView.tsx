@@ -26,10 +26,12 @@ import {
   setUserProfile,
   signOutEverywhere,
 } from "../api.ts";
-import { returnToList, useNavigate } from "../navigation.ts";
+import { useDashboardExtensions, type UserFormSlot } from "../extensions.ts";
+import { useNavigate } from "../navigation.ts";
 import { SaveConfirmation, useNotification } from "../notifications.tsx";
 import { dashboardUrl } from "../routes.ts";
 import type { AuthenticationStatus, UserInfo } from "../types.ts";
+import { useSlot } from "../use_slot.ts";
 
 export function suggestUsernameFromEmail(email: string): string {
   const parts = email.trim().split("@");
@@ -145,6 +147,8 @@ export function UserList({
 export function NewUser({ onUnauthorized }: { onUnauthorized: () => void }) {
   const notify = useNotification("users");
   const navigate = useNavigate();
+  const accessSlot = useDashboardExtensions().userAccessSlot;
+  const access = useSlot(accessSlot, undefined, onUnauthorized);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [admin, setAdmin] = useState(false);
@@ -206,13 +210,25 @@ export function NewUser({ onUnauthorized }: { onUnauthorized: () => void }) {
           provider?.providerId,
           loginMethod === "sso" ? email : "",
         )
-          .then(() => {
-            notify("User created.");
-            // Entered from the users list: back to it; otherwise to the user
-            if (returnToList(dashboardUrl("/users"))) return;
-            navigate(
-              dashboardUrl(`/users/${encodeURIComponent(username.trim())}`),
+          .then(async () => {
+            const created = dashboardUrl(
+              `/users/${encodeURIComponent(username.trim())}`,
             );
+            if (access.dirty) {
+              try {
+                await access.save(username.trim());
+              } catch (cause: any) {
+                if (cause?.unauthorized) return onUnauthorized();
+                notify(
+                  `User created, but its extra access settings were not saved: ${formatApiError(cause)}`,
+                  "error",
+                );
+                navigate(`${created}?section=account`);
+                return;
+              }
+            }
+            notify("User created.");
+            navigate(created);
           })
           .catch((error: any) => {
             if (error.unauthorized) onUnauthorized();
@@ -276,6 +292,13 @@ export function NewUser({ onUnauthorized }: { onUnauthorized: () => void }) {
         />{" "}
         Admin
       </label>
+      {accessSlot && access.state && (
+        <accessSlot.render
+          value={access.state.value}
+          onChange={access.setValue}
+        />
+      )}
+      {access.loadError && <Alert variant="error">{access.loadError}</Alert>}
       <label for="new-user-full-name">Full name</label>
       <Input
         id="new-user-full-name"
@@ -332,6 +355,7 @@ export function UserDetail({
   const sectionUrl = (value: string) =>
     value === "profile" ? base : `${base}?section=${value}`;
   const isSelf = username === currentUsername;
+  const accessSlot = useDashboardExtensions().userAccessSlot;
 
   async function reload(replaceProfile = false) {
     const updated = await getUser(username);
@@ -490,6 +514,16 @@ export function UserDetail({
                 Administrator
               </label>
             </section>
+            {accessSlot && (
+              <section hidden={section !== "account"}>
+                <UserAccess
+                  slot={accessSlot}
+                  username={username}
+                  onUnauthorized={onUnauthorized}
+                  save={(action) => run(action, "Access updated.")}
+                />
+              </section>
+            )}
             <section hidden={section !== "profile"}>
               <form
                 onSubmit={(event) => {
@@ -497,10 +531,7 @@ export function UserDetail({
                   void run(async () => {
                     await setUserProfile(username, fullName, email);
                     await reload(true);
-                  }, "Profile saved.").then((ok) => {
-                    // Entered from the users list: back to it
-                    if (ok) returnToList(dashboardUrl("/users"));
-                  });
+                  }, "Profile saved.");
                 }}
               >
                 <label for="user-detail-full-name">Full name</label>
@@ -673,6 +704,39 @@ export function UserDetail({
         </div>
       </div>
     </main>
+  );
+}
+
+/** An extension's access settings for `username`, each change saved at once. */
+function UserAccess({
+  slot,
+  username,
+  onUnauthorized,
+  save,
+}: {
+  slot: UserFormSlot<unknown>;
+  username: string;
+  onUnauthorized: () => void;
+  save(action: () => Promise<void>): Promise<boolean>;
+}) {
+  const access = useSlot(slot, username, onUnauthorized);
+  if (access.loadError)
+    return <Alert variant="error">{access.loadError}</Alert>;
+  if (!access.state) return null;
+  const shown = access.state.value;
+  return (
+    <slot.render
+      value={shown}
+      onChange={(value) => {
+        // Shown at once; put back if the save fails or doesn't run.
+        access.setValue(value);
+        void save(async () => {
+          await access.save(username, value);
+        }).then((saved) => {
+          if (!saved) access.setValue(shown);
+        });
+      }}
+    />
   );
 }
 

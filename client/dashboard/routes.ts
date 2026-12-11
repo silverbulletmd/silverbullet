@@ -1,6 +1,6 @@
 import { settingsSections } from "./components/settings_sections.tsx";
 import type { DashboardExtensions } from "./extensions.ts";
-import { SPACE_SECTIONS, type SpaceSection } from "./space_settings.ts";
+import { isKnownSection, type SpaceSectionId } from "./space_settings.ts";
 export const DASHBOARD_BASE = new URL(document.baseURI).pathname.replace(
   /\/+$/,
   "",
@@ -18,7 +18,7 @@ export type DashboardRoute =
   | { screen: "login"; next?: string }
   | { screen: "spaces" }
   | { screen: "space-new" }
-  | { screen: "space"; id: string; section?: SpaceSection }
+  | { screen: "space"; id: string; section?: SpaceSectionId }
   | { screen: "space-git"; id: string }
   | { screen: "users" }
   | { screen: "user-new" }
@@ -197,7 +197,11 @@ export function parseDashboardRoute(
   if (segments.length === 1) {
     const id = decoded(segments[0]);
     if (id) {
-      const section = pickSection(SPACE_SECTIONS);
+      const requested = new URLSearchParams(location.search).get("section");
+      const section =
+        requested !== null && isKnownSection(requested, extensions)
+          ? requested
+          : undefined;
       return section
         ? { screen: "space", id, section }
         : { screen: "space", id };
