@@ -10,6 +10,8 @@ import { reloadConfig } from "./reload.ts";
 import { applySchemaChanges, type SchemaChanges } from "./schema_block.ts";
 
 export const CONFIG_PAGE = CONFIG_PAGE_NAME;
+/** The config page's file. */
+export const CONFIG_PATH = `${CONFIG_PAGE}.md`;
 
 const CONFIG_TEMPLATE = `This page holds configuration for your SilverBullet space. See [[^Library/Std/Config]] for all options and defaults.
 

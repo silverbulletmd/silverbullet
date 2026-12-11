@@ -93,7 +93,7 @@ function OptionRow(props: {
   const { path, schema } = props.field;
   const label = schema.ui?.label || path;
   const modified = model.isModified(path);
-  const writable = !!model.source?.writable;
+  const writable = !!model.source?.access.writable;
   const actions: Action<FieldDeps>[] = [
     ...(modified && writable
       ? [

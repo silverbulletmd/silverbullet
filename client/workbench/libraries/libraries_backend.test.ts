@@ -251,11 +251,32 @@ describe("updateAllRepositories", () => {
         T: { ok: true, result: false },
       };
     };
-    expect(await updateAllRepositories()).toEqual({
+    expect(await updateAllRepositories(() => true)).toEqual({
       updated: ["R"],
       errors: ["S: boom"],
     });
     expect(expressions).toEqual(['share.shareMany({"R", "S", "T"})']);
+  });
+
+  test("skips the repositories `include` turns down", async () => {
+    handlers["index.queryLuaObjects"] = (tag: string) =>
+      tag === "meta/repository"
+        ? ["R", "S"].map((name) => ({
+            name,
+            share: { uri: `https://e/${name}.md`, mode: "pull" },
+          }))
+        : [];
+    handlers["space.listPlugs"] = () => [];
+    const expressions: string[] = [];
+    handlers["lua.evalExpression"] = (expr: string) => {
+      expressions.push(expr);
+      return { R: { ok: true, result: true } };
+    };
+    expect(await updateAllRepositories((name) => name !== "S")).toEqual({
+      updated: ["R"],
+      errors: [],
+    });
+    expect(expressions).toEqual(['share.shareMany({"R"})']);
   });
 });
 

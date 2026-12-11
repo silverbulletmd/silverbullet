@@ -121,6 +121,7 @@ import type {
 } from "./types/ui.ts";
 import { syncMessageNotification } from "./types/ui.ts";
 import { WidgetCache } from "./widget_cache.ts";
+import type { WriteAccess } from "./workbench/shared/write_access.ts";
 
 // Fetch the file list ever so often, this will implicitly kick off a snapshot comparison resulting in the indexing of changed pages
 const fetchFileListInterval = 10000;
@@ -212,6 +213,7 @@ export class Client {
   clientSystem!: ClientSystem;
   eventedSpacePrimitives!: EventedSpacePrimitives;
   httpSpacePrimitives!: HttpSpacePrimitives;
+  private checkedSpacePrimitives!: CheckedSpacePrimitives;
   realtimeEvents?: RealtimeEvents;
   private realtimeHealthyUntil = 0;
   private lastFileListPoll = 0;
@@ -539,6 +541,8 @@ export class Client {
     });
 
     this.updatePageListCache().catch(console.error);
+    // Off the boot path: `writeAccess` answers from these folders
+    void this.refreshWriteAccess();
   }
 
   private registerUnsavedChangesWarning() {
@@ -586,11 +590,12 @@ export class Client {
         : undefined,
     );
 
+    this.checkedSpacePrimitives = new CheckedSpacePrimitives(
+      this.httpSpacePrimitives,
+      this.bootConfig.readOnly,
+    );
     this.eventedSpacePrimitives = new EventedSpacePrimitives(
-      new CheckedSpacePrimitives(
-        this.httpSpacePrimitives,
-        this.bootConfig.readOnly,
-      ),
+      this.checkedSpacePrimitives,
       this.eventHook,
       this.ds,
     );
@@ -774,8 +779,15 @@ export class Client {
           .localSyscall("sync.performSpaceSync", [])
           .catch((e) => console.warn("[realtime] sync nudge failed", e)),
       retryFailedSave: () => this.contentManager.retryFailedSave(),
+      // A resync or reconnect may follow a folder rule change. The file
+      // list doesn't carry the read-only folders, so they take a listing of
+      // their own: two fetches, but only on a resync, while the frequent
+      // idle poll stays on the smaller file list.
       refreshFileList: () =>
-        this.eventedSpacePrimitives.fetchFileListWhenIdle(),
+        Promise.all([
+          this.eventedSpacePrimitives.fetchFileListWhenIdle(),
+          this.refreshWriteAccess(),
+        ]),
       serviceWorkerActive: () =>
         !!globalThis.navigator?.serviceWorker?.controller,
       notifyStatus: (connected) => {
@@ -1333,6 +1345,41 @@ export class Client {
     };
   }
 
+  /**
+   * Whether this user may write `path`, from what the client already knows:
+   * the whole space's mode and the read-only folders of the last listing.
+   * Those are refreshed at boot, on a resync or reconnect, and by
+   * `refreshWriteAccess`; until the boot refresh lands, the answer is writable.
+   * `folder` names the read-only folder that is the reason, when one is (not
+   * for a whole read-only space). A file's own `perm` isn't consulted here;
+   * writes check it as they go.
+   */
+  writeAccess(path: string): WriteAccess {
+    if (this.bootConfig.readOnly) {
+      return { writable: false };
+    }
+    const folder = this.checkedSpacePrimitives.readOnlyFolderFor(path);
+    if (folder === undefined) {
+      return { writable: true };
+    }
+    return folder === "" ? { writable: false } : { writable: false, folder };
+  }
+
+  /**
+   * Brings `writeAccess` up to date with the server's read-only folders. A
+   * tool that gates on `writeAccess` calls this when it opens. Never rejects.
+   */
+  async refreshWriteAccess(): Promise<void> {
+    if (this.bootConfig.readOnly) {
+      return;
+    }
+    try {
+      await this.checkedSpacePrimitives.refreshReadOnlyFolders();
+    } catch (e: any) {
+      console.warn("Could not refresh read-only folders", e.message);
+    }
+  }
+
   isReadOnlyMode(): boolean {
     return this.bootConfig.readOnly || this.currentPageMeta()?.perm === "ro";
   }
@@ -1639,6 +1686,9 @@ export class Client {
         this.fullSyncCompleted = true;
         // fullSyncCompleted supersedes per-path tracking
         this.syncedPaths.clear();
+        // The sync knows the server's read-only folders now (an unsynced
+        // service worker doesn't), and a rule may have changed since
+        void this.refreshWriteAccess();
         // Only trigger a version-bump reindex once we've also confirmed the
         // server is on the same publicVersion as this client — otherwise the
         // reindex could run against stale plug code that's about to be

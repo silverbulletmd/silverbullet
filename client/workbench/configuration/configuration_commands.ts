@@ -2,6 +2,7 @@ import { editor } from "@silverbulletmd/silverbullet/syscalls";
 import { isMacLike } from "../../../plug-api/lib/shortcut.ts";
 import type { Client } from "../../client.ts";
 import {
+  CONFIG_PATH,
   readConfigPage,
   saveManagedChanges,
 } from "../../config_management/config_page.ts";
@@ -22,14 +23,18 @@ export function configurationModel(client: Client): ConfigurationModel {
       for (const [name, { key, mac, hide }] of all) {
         commands[name] = { name, key, mac, hide };
       }
+      const [configText] = await Promise.all([
+        readConfigPage(),
+        client.refreshWriteAccess(),
+      ]);
       return {
         schemas: client.config.schemas,
         values: client.config.values,
         categories: client.config.categories,
         commands,
-        configText: await readConfigPage(),
+        configText,
         isMac: isMacLike,
-        writable: !client.bootConfig.readOnly,
+        access: client.writeAccess(CONFIG_PATH),
       };
     },
     save: saveManagedChanges,

@@ -43,7 +43,7 @@ function source(configText: string, writable = true): ConfigurationSource {
     },
     configText,
     isMac: false,
-    writable,
+    access: { writable },
   };
 }
 

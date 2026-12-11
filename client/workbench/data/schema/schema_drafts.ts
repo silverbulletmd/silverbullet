@@ -20,6 +20,7 @@ import {
 import type { JsonSchema } from "../../../config_management/schema_lua.ts";
 import { validateSchema } from "../../../plugos/syscalls/jsonschema.ts";
 import { ReloadingStore } from "../../shared/reloading_store.ts";
+import type { WriteAccess } from "../../shared/write_access.ts";
 import { readTypeChoice } from "./schema_type.ts";
 import { schemaSources, type TagSource } from "./tag_sources.ts";
 
@@ -50,7 +51,8 @@ export type SchemaDraftSource = {
   configText: string;
   definitions: Record<string, any>;
   scripts: { ref: string; page: string; script: string }[];
-  writable: boolean;
+  /** The config page's write access */
+  access: WriteAccess;
 };
 
 export type SchemaDraftDeps = {
@@ -119,8 +121,13 @@ export class SchemaDrafts extends ReloadingStore<SchemaDraftSource> {
     return this.baseline !== undefined;
   }
 
+  /** The config page's write access; unset until loaded */
+  get access(): WriteAccess | undefined {
+    return this.baseline?.access;
+  }
+
   get writable(): boolean {
-    return this.baseline?.writable ?? false;
+    return this.baseline?.access.writable ?? false;
   }
 
   get blockError(): string | undefined {

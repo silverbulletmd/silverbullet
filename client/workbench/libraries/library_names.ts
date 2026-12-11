@@ -1,5 +1,7 @@
 // Pure naming helpers for libraries and repositories
 
+/** Where libraries install: the folder the tab's toolbar checks for access */
+export const LIBRARY_ROOT = "Library/";
 export const REPOSITORY_PAGE_PREFIX = "Library/Repository/";
 
 /** The page a repository named `name` is installed to. */
