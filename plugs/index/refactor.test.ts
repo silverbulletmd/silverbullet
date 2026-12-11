@@ -5,6 +5,7 @@ import type {
 import YAML from "js-yaml";
 import { describe, expect, test } from "vitest";
 import { parseMarkdown } from "../../client/markdown_parser/parser.ts";
+import { CheckedSpacePrimitives } from "../../client/spaces/checked_space_primitives.ts";
 import type {
   SpaceListing,
   SpacePrimitives,
@@ -13,8 +14,10 @@ import { createMockSystem } from "../../plug-api/system_mock.ts";
 import { indexPage } from "./indexer.ts";
 import {
   batchRenameFiles,
+  renameDocumentCommand,
   renameFolderCommand,
   renamePageCommand,
+  renamePrefixCommand,
 } from "./refactor.ts";
 import { applySplices, type Splice, yamlRegions } from "./refactor_yaml.ts";
 import { requalifyAfterSave } from "./requalify.ts";
@@ -1073,4 +1076,152 @@ describe("rename with read-only backlinks", () => {
       ],
     ]);
   });
+});
+
+/**
+ * A mock system whose space locks `Library/` for this user, as the server
+ * reports it: the listing names the folder read-only and the files in it
+ * carry `perm: "ro"`. Writes and deletes that reach the space are recorded.
+ */
+async function lockedLibrarySystem(
+  pages: Record<string, string>,
+  documents: string[] = [],
+) {
+  const mock = createMockSystem();
+  const { space, system } = mock;
+  const flashes: string[] = [];
+  const confirms: string[] = [];
+  system.registerSyscalls([], {
+    "editor.save": () => {},
+    "editor.getCurrentPage": () => "Unrelated/Page",
+    "editor.getCurrentPath": () => "Unrelated/Page",
+    "editor.flashNotification": (_ctx: unknown, msg: string) => {
+      flashes.push(msg);
+    },
+    "editor.confirm": (_ctx: unknown, msg: string) => {
+      confirms.push(msg);
+      return true;
+    },
+    "editor.navigate": () => {},
+  });
+  for (const [name, text] of Object.entries(pages)) {
+    await space.writePage(name, text);
+    await indexPageForTest(
+      name,
+      text,
+      name.startsWith("Library/") ? "ro" : "rw",
+    );
+  }
+
+  for (const name of documents) {
+    await space.writeDocument(name, new Uint8Array([1, 2, 3]));
+  }
+
+  const evented = mock.spacePrimitives as any;
+  const inner: SpacePrimitives = evented.wrapped;
+  const writes: string[] = [];
+  const metaLookups: string[] = [];
+  const markLocked = (files: FileMeta[]): FileMeta[] =>
+    files.map((file) =>
+      file.name.startsWith("Library/") ? { ...file, perm: "ro" } : file,
+    );
+  const locked = new Proxy(inner, {
+    get(target: any, prop) {
+      if (prop === "fetchListing") {
+        return async () => {
+          const listing: SpaceListing = await target.fetchListing();
+          return {
+            ...listing,
+            files: markLocked(listing.files),
+            readOnlyFolders: ["Library"],
+          };
+        };
+      }
+      if (prop === "fetchFileList") {
+        return async () => markLocked(await target.fetchFileList());
+      }
+      if (prop === "getFileMeta") {
+        return (path: string, ...rest: unknown[]) => {
+          metaLookups.push(path);
+          return target.getFileMeta(path, ...rest);
+        };
+      }
+      if (prop === "writeFile" || prop === "deleteFile") {
+        return (path: string, ...rest: unknown[]) => {
+          writes.push(`${String(prop)} ${path}`);
+          return target[prop](path, ...rest);
+        };
+      }
+      const value = target[prop];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as SpacePrimitives;
+  const checked = new CheckedSpacePrimitives(locked, false);
+  await checked.fetchListing();
+  evented.wrapped = checked;
+  return { space, flashes, confirms, writes, metaLookups };
+}
+
+test("rename_into_locked_folder_writes_nothing", async () => {
+  const { space, writes } = await lockedLibrarySystem({
+    "Journal/Note": "A note",
+    Index: "See [[Journal/Note]]",
+  });
+
+  expect(
+    await renamePageCommand({ oldPage: "Journal/Note", page: "Library/Note" }),
+  ).toBe(false);
+  expect(writes).toEqual([]);
+  expect((await space.readPage("Journal/Note")).text).toBe("A note");
+  // Its links still point where the page still is
+  expect((await space.readPage("Index")).text).toBe("See [[Journal/Note]]");
+});
+
+test("rename_out_of_locked_folder_writes_nothing", async () => {
+  const { space, flashes, confirms, writes, metaLookups } =
+    await lockedLibrarySystem(
+      {
+        "Library/Guide": "A guide",
+        "Library/Guide/Part": "A part",
+        Index: "See [[Library/Guide]]",
+      },
+      ["Library/x.pdf"],
+    );
+
+  expect(
+    await renamePageCommand({
+      oldPage: "Library/Guide",
+      page: "Journal/Guide",
+    }),
+  ).toBe(false);
+  expect(flashes).toEqual([
+    "You can only read Library/Guide, so it can't be renamed",
+  ]);
+
+  expect(
+    await renameFolderCommand({ oldName: "Library", newName: "Archive" }),
+  ).toBe(false);
+  // Refused before the user is asked to confirm a move that can't happen
+  expect(confirms).toEqual([]);
+
+  expect(
+    await renamePrefixCommand({ oldPrefix: "Library/", newPrefix: "Archive/" }),
+  ).toBe(false);
+  expect(flashes.at(-1)).toMatch(/^You can only read Library\//);
+
+  await renameDocumentCommand({
+    oldDocument: "Library/x.pdf",
+    document: "Journal/x.pdf",
+  });
+  expect(flashes.at(-1)).toBe(
+    "You can only read Library/x.pdf, so it can't be renamed",
+  );
+
+  // Refused before the user is asked to confirm a move that can't happen
+  expect(confirms).toEqual([]);
+  expect(writes).toEqual([]);
+  // The listing carries each file's permission: no file is probed for it
+  expect(metaLookups.filter((path) => path.startsWith("Library/"))).toEqual([]);
+  expect((await space.readPage("Library/Guide")).text).toBe("A guide");
+  expect((await space.readPage("Index")).text).toBe("See [[Library/Guide]]");
 });

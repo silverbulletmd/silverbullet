@@ -208,12 +208,20 @@ export async function batchRenameFiles(
   // Only the "ask" dialog can carry the batch's confirmation, and it needs the
   // plan first. Every other mode asks before any work, so a cancel costs nothing.
   const foldConfirmation = onUnwritableBacklinks === "ask";
-  if (
-    confirmSummary !== undefined &&
-    !foldConfirmation &&
-    !(await editor.confirm(confirmSummary, { destructive: true }))
-  ) {
-    return false;
+  if (confirmSummary !== undefined && !foldConfirmation) {
+    // Never ask about a move that can't happen: prepareRename refuses it too,
+    // but only after the question
+    try {
+      if (await refuseReadOnlySources(fileList, await listFilePerms())) {
+        return false;
+      }
+    } catch (e: any) {
+      await editor.flashNotification(e.message, "error");
+      return false;
+    }
+    if (!(await editor.confirm(confirmSummary, { destructive: true }))) {
+      return false;
+    }
   }
 
   const prepared = await prepareRename(fileList);
@@ -280,10 +288,56 @@ export async function batchRenameFiles(
   return result.failures.length === 0;
 }
 
+type FilePerm = "ro" | "rw";
+
+/**
+ * Every existing file's path (pages with their `.md`) with its permission, as
+ * the listing reports it: `"ro"` for a file in a read-only folder, say.
+ */
+async function listFilePerms(): Promise<Map<string, FilePerm>> {
+  return new Map([
+    ...(await space.listDocuments()).map(
+      (doc) => [doc.name, doc.perm] as const,
+    ),
+    ...(await space.listPages()).map(
+      (page) => [`${page.name}.md`, page.perm] as const,
+    ),
+  ]);
+}
+
+/**
+ * Refuses a batch that would move a file the user can only read (one in a
+ * read-only folder, say) before anything is written: the copy would land but
+ * the original couldn't be deleted, leaving two. Moving *into* a read-only
+ * folder needs no check here, as writing the copy fails first. Sources missing
+ * from `perms` don't exist, and the batch skips them.
+ * @returns true when the batch was refused (the user is told why)
+ */
+async function refuseReadOnlySources(
+  fileList: [string, string][],
+  perms: Map<string, FilePerm>,
+): Promise<boolean> {
+  const readOnly = fileList.find(
+    ([oldPath, newPath]) =>
+      oldPath.trim() !== newPath.trim() && perms.get(oldPath) === "ro",
+  );
+  if (readOnly === undefined) {
+    return false;
+  }
+  const [oldPath] = readOnly;
+  const name = isPagePath(oldPath) ? pageNameOf(oldPath) : oldPath;
+  await editor.flashNotification(
+    `You can only read ${name}, so it can't be renamed`,
+    "error",
+  );
+  return true;
+}
+
 /**
  * Validates a batch and plans it from one index snapshot, with the linking
  * pages it can't rewrite. Files whose name doesn't change or that don't exist
  * are dropped, so the plan may move nothing.
+ * A batch moving a file the user can only read is refused whole.
  * @returns undefined when the batch is invalid (the user is told why)
  */
 async function prepareRename(
@@ -304,16 +358,14 @@ async function prepareRename(
     return { plan: emptyPlan(), check: noUnwritable(), indexCaughtUp: true };
   }
 
-  let existingPaths: string[];
+  let perms: Map<string, FilePerm>;
   let indexCaughtUp: boolean;
   try {
     // Compares against the file list rather than probing with getFileMeta: on
     // a case-insensitive filesystem a probe for `oldname.md` resolves the
     // existing `OldName.md`, which made every case-only rename impossible.
-    existingPaths = [
-      ...(await space.listDocuments()).map((doc) => doc.name),
-      ...(await space.listPages()).map((page) => `${page.name}.md`),
-    ];
+    perms = await listFilePerms();
+    const existingPaths = [...perms.keys()];
     // Backlinks come from the index. Listing just queued any files changed
     // outside the editor (a sync, a git pull) for reindexing; until that is
     // done the index still holds their old links, and the rename would skip
@@ -341,7 +393,7 @@ async function prepareRename(
     return undefined;
   }
 
-  const existing = new Set(existingPaths);
+  const existing = new Set(perms.keys());
   fileList = fileList.filter(([oldName]) => {
     if (existing.has(oldName)) return true;
     console.log(`${oldName} does not exist, skipping`);
@@ -349,6 +401,10 @@ async function prepareRename(
   });
   if (fileList.length === 0) {
     return { plan: emptyPlan(), check: noUnwritable(), indexCaughtUp };
+  }
+
+  if (await refuseReadOnlySources(fileList, perms)) {
+    return undefined;
   }
 
   const plan = await planRenames(fileList, existing);
@@ -448,10 +504,27 @@ async function executeRenamePlan(
       await step();
     }
 
+    // Links to a file that couldn't move keep pointing where it still is
+    const failed = new Set(result.failures.map(({ path }) => path));
+    const linkPlan: RenamePlan =
+      failed.size === 0
+        ? plan
+        : {
+            ...plan,
+            renames: new Map(
+              [...renames].filter(([oldPath]) => !failed.has(oldPath)),
+            ),
+          };
     for (const page of linkingPages) {
       try {
         const original = await space.readPage(page);
-        const text = await rewrittenText(plan, page, page, result, original);
+        const text = await rewrittenText(
+          linkPlan,
+          page,
+          page,
+          result,
+          original,
+        );
         // Nothing changed (every splice was a no-op): don't churn the file's
         // mtime with a byte-identical write.
         if (text !== original) {
