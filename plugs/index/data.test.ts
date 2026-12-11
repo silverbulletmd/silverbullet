@@ -283,6 +283,44 @@ describe("reserved keys in data blocks", () => {
     });
   });
 
+  test("tags: in a data block creates a tag object per tag", async () => {
+    createMockSystem();
+    for (const header of ["#person", "data"]) {
+      const objs = await indexDataForTest(
+        `\`\`\`${header}\nname: Pete\nage: 55\ntags: one, two\n\`\`\``,
+      );
+      const tagObjs = objs.filter(
+        (o) => o.tag === "tag" && ["one", "two"].includes(o.name),
+      );
+      expect(tagObjs.map((o) => [o.name, o.parent, o.page])).toEqual([
+        ["one", "data", "Page"],
+        ["two", "data", "Page"],
+      ]);
+    }
+  });
+
+  test("a tag listed only in a commented data block is marked as commented", async () => {
+    createMockSystem();
+    const md = [
+      "```data",
+      "tags: live",
+      "```",
+      "",
+      "<!--",
+      "",
+      "```data",
+      "tags: live, ghost",
+      "```",
+      "",
+      "-->",
+    ].join("\n");
+    const results = await indexDataForTest(md);
+    const tagOf = (name: string) =>
+      results.find((o) => o.tag === "tag" && o.name === name)!;
+    expect(tagOf("live").range).toBeUndefined();
+    expect(tagOf("ghost").range).toBeTruthy();
+  });
+
   test("a block named after a built-in tag is not indexed", async () => {
     createMockSystem();
     expect(await indexDataForTest("```#task\nname: Pete\n```")).toEqual([]);

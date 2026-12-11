@@ -132,6 +132,22 @@ export function indexData(
           };
           updateITags(dataObj, frontmatter);
           dataObjects.push(dataObj);
+          // Tags listed in `tags:` are tag objects too, as for page frontmatter
+          const tagsRange = commentedRange(t);
+          for (const tagName of tags) {
+            const key = `${tagName}:data`;
+            const seen = tagObjects.get(key);
+            if (!seen || (seen.range && !tagsRange)) {
+              tagObjects.set(key, {
+                ref: key,
+                tag: "tag",
+                name: tagName,
+                page: pageMeta.name,
+                parent: "data",
+                ...(tagsRange ? { range: tagsRange } : {}),
+              });
+            }
+          }
         }
         // A ```data block uses the built-in root tag; only ```#name defines one
         if (dataType === "data") return;
