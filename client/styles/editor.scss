@@ -863,6 +863,13 @@ $comment-border: 1px;
   // misses. Use inline-block/top for block directives to keep its height map
   // aligned with layout, and full width so wide tables scroll within the editor.
   // Inline directives must stay inline.
+  //
+  // Stop the inherited negative text-indent on list-item lines from pulling
+  // the widget's first row left, where it is clipped (#1860).
+  .sb-lua-wrapper {
+    text-indent: 0;
+  }
+
   .sb-lua-wrapper:has(.sb-lua-directive-block) {
     display: inline-block;
     vertical-align: top;
