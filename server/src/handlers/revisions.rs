@@ -161,8 +161,12 @@ pub async fn handle_resolve_conflict(
     let Some(engine) = state.revisions.clone() else {
         return disabled();
     };
-    let result =
-        tokio::task::spawn_blocking(move || engine.resolve_conflict(&id, &request, &actor)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        let read_only = state.read_only_folders_for(&actor);
+        let may_write = |path: &str| !read_only.covers(path);
+        engine.resolve_conflict(&id, &request, &actor, &may_write)
+    })
+    .await;
     let (status, error) = match result {
         Ok(Ok(conflicts)) => return axum::Json(conflicts).into_response(),
         Ok(Err(ResolveError::Stale)) => (StatusCode::CONFLICT, "StaleConflict"),
@@ -172,6 +176,7 @@ pub async fn handle_resolve_conflict(
         Ok(Err(ResolveError::Unsupported)) => {
             (StatusCode::UNPROCESSABLE_ENTITY, "UnsupportedResolution")
         }
+        Ok(Err(ResolveError::ReadOnly)) => return StatusCode::FORBIDDEN.into_response(),
         _ => (StatusCode::SERVICE_UNAVAILABLE, "ResolutionFailed"),
     };
     (status, axum::Json(serde_json::json!({"error":error}))).into_response()

@@ -182,6 +182,9 @@ pub struct SpaceInstance {
     /// before any mount overlay) as other spaces mount them. `None` when
     /// errored.
     pub source_view: Option<Arc<crate::multi::mounts::SourceView>>,
+    /// Everything the space serves: its own files, what it mounts and the
+    /// bundled fallback, as its clients list them. `None` when errored.
+    pub space: Option<Arc<dyn SpacePrimitives>>,
     /// The space's own change events: its watcher, or its write events when
     /// unwatched; never what it mounts. `None` when errored.
     pub own_events: Option<tokio::sync::broadcast::Sender<crate::watcher::FsEvent>>,
@@ -270,6 +273,7 @@ pub fn build_instance(id: &str, config: &SpaceConfig, deps: &InstanceDeps) -> Sp
                 pages: Some(pages),
                 last_pages: None,
                 source_view: Some(source_view),
+                space: Some(state.space.clone()),
                 own_events: Some(own_events),
                 mounts: state.mounts.clone(),
                 retired: Some(retired),
@@ -293,6 +297,7 @@ pub fn build_instance(id: &str, config: &SpaceConfig, deps: &InstanceDeps) -> Sp
                 pages: None,
                 last_pages: None,
                 source_view: None,
+                space: None,
                 own_events: None,
                 mounts: None,
                 retired: None,
@@ -726,7 +731,7 @@ mod tests {
             shell_disabled: false,
             shutdown: None,
             search: crate::search::SpaceSearch::in_memory(),
-            access_extension: std::sync::Arc::new(crate::multi::policy::NoAccessExtension),
+            access_extension: std::sync::Arc::new(crate::multi::policy::MountsOn),
             mount_directory: Default::default(),
         }
     }
@@ -1973,5 +1978,143 @@ mod tests {
             .map(|e| e["username"].as_str().unwrap())
             .collect();
         assert_eq!(names, vec!["carol"], "body was {v}");
+    }
+
+    #[tokio::test]
+    async fn read_only_folders_from_extension_refuse_writes() {
+        use crate::multi::policy::AccessExtension;
+        use tower::ServiceExt;
+
+        /// `carol` may write space `c`, except in `Library`.
+        struct CarolLibraryLocked;
+        impl AccessExtension for CarolLibraryLocked {
+            fn grants(&self, space_id: &str, username: &str) -> Vec<MemberEntry> {
+                if space_id == "c" && username == "carol" {
+                    vec![MemberEntry::default()]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn read_only_folders(&self, space_id: &str, username: Option<&str>) -> Vec<String> {
+                if space_id == "c" && username == Some("carol") {
+                    vec!["Library".to_string()]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut deps = test_deps(dir.path());
+        let store = crate::multi::users::UserStore::create_empty(dir.path()).unwrap();
+        store
+            .create_user("alice", "alicepw12345", true, Profile::default())
+            .unwrap();
+        store
+            .create_user("carol", "carolpw12345", false, Profile::default())
+            .unwrap();
+        let alice_token = store.create_token("alice", "t").unwrap();
+        let carol_token = store.create_token("carol", "t").unwrap();
+        let authenticator = Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into()));
+        deps.auth = InstanceAuth::Accounts {
+            users: store,
+            authenticator,
+            session: SessionPolicy::default(),
+        };
+        deps.access_extension = Arc::new(CarolLibraryLocked);
+
+        let folder = dir.path().join("custom");
+        std::fs::create_dir_all(&folder).unwrap();
+        let cfg = space_users_model(
+            Binding::Prefix {
+                prefix: "/c".into(),
+            },
+            SpaceAccess::None,
+            std::collections::BTreeMap::new(),
+            folder.to_str().unwrap(),
+        );
+        let inst = build_instance("c", &cfg, &deps);
+        let router = inst.router.unwrap();
+        let send = |method: &str, uri: &str, token: &str, body: &'static str| {
+            let router = router.clone();
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {token}"))
+                .header("X-Sync-Mode", "true")
+                .body(Body::from(body))
+                .unwrap();
+            async move { router.oneshot(request).await.unwrap() }
+        };
+
+        // alice (no rules) writes the file carol will find locked.
+        let resp = send("PUT", "/.fs/Library/a.md", &alice_token, "hi").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = send("PUT", "/.fs/Library/a.md", &carol_token, "changed").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let resp = send("PUT", "/.fs/Journal/a.md", &carol_token, "hi").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = send("DELETE", "/.fs/Library/", &carol_token, "").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let resp = send("PUT", "/.fs/Library/New/", &carol_token, "").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let resp = send("DELETE", "/.fs/Library/a.md", &carol_token, "").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        // On a case-insensitive disk `library/` is `Library/`, and a write
+        // there would re-case the locked folder out from under its rule.
+        let resp = send("PUT", "/.fs/library/b.md", &carol_token, "hi").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let resp = send("PUT", "/.fs/LIBRARY/a.md", &carol_token, "changed").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let resp = send("DELETE", "/.fs/library/", &carol_token, "").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let on_disk: Vec<String> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(on_disk.contains(&"Library".to_string()), "{on_disk:?}");
+        assert!(!on_disk.contains(&"library".to_string()), "{on_disk:?}");
+
+        let resp = send("GET", "/.fs/Library/a.md", &carol_token, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["X-Permission"], "ro");
+        let resp = send("HEAD", "/.fs/Library/a.md", &carol_token, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["X-Permission"], "ro");
+        let resp = send("GET", "/.fs/Journal/a.md", &carol_token, "").await;
+        assert_eq!(resp.headers()["X-Permission"], "rw");
+
+        let resp = send("GET", "/.fs?folders=1", &carol_token, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let perm_of = |name: &str| {
+            v["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["name"] == name)
+                .map(|f| f["perm"].clone())
+        };
+        assert_eq!(
+            perm_of("Library/a.md"),
+            Some(serde_json::json!("ro")),
+            "{v}"
+        );
+        assert_eq!(
+            perm_of("Journal/a.md"),
+            Some(serde_json::json!("rw")),
+            "{v}"
+        );
+        assert!(
+            v["readOnlyFolders"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("Library")),
+            "{v}"
+        );
     }
 }

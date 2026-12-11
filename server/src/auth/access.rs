@@ -25,6 +25,12 @@ pub trait AccessPolicy: Send + Sync {
     fn listed_for(&self, _username: Option<&str>) -> bool {
         true
     }
+
+    /// Folders this user can't write, on top of their level: no trailing
+    /// slash, `""` for the whole space.
+    fn read_only_folders(&self, _username: Option<&str>) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Reaching the policy at all means the authorizer already said yes, which on

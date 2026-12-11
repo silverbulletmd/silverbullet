@@ -69,6 +69,8 @@ pub enum Resolution {
 #[derive(Debug)]
 pub enum ResolveError {
     Stale,
+    /// The conflicted file is in a folder the resolver can't write.
+    ReadOnly,
     PreconditionRequired,
     Unsupported,
     Git(SyncError),

@@ -1286,7 +1286,6 @@ fn admin_api_routes() -> Router<Arc<AdminState>> {
         )
         .merge(super::git_connection::routes())
         .merge(super::search_admin::routes())
-        .merge(super::mounts::folders::routes())
         .route("/mcp/grants", get(handle_list_mcp_grants))
         .route(
             "/mcp/grants/{id}",
@@ -1404,7 +1403,7 @@ pub(crate) mod tests {
             shell_disabled: false,
             shutdown: None,
             search: SpaceSearch::in_memory(),
-            access_extension: std::sync::Arc::new(crate::multi::policy::NoAccessExtension),
+            access_extension: std::sync::Arc::new(crate::multi::policy::MountsOn),
             mount_directory: Default::default(),
         }
     }

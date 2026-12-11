@@ -200,6 +200,7 @@ mod tests {
             pages: None,
             last_pages: None,
             source_view: None,
+            space: None,
             own_events: None,
             mounts: None,
             retired: None,

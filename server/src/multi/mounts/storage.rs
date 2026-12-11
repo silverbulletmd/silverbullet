@@ -170,12 +170,14 @@ impl MountedSpacePrimitives {
                     .filter(|f| mine(&format!("{f}/")))
                     .collect()
             }),
+            ..Default::default()
         })
     }
 
     /// The host's own listing minus what lies under mounted folders, plus
     /// each mount's files and (when the host lists folders) folders.
     fn overlay(&self, host: Listing) -> Listing {
+        let read_only_folders = host.read_only_folders;
         let mut files = host.files;
         files.retain(|f| self.mounts.owner(&f.name) == Owner::Host);
         let mut folders: Option<BTreeSet<String>> = host.folders.map(|host_folders| {
@@ -202,7 +204,11 @@ impl MountedSpacePrimitives {
             }
             folders.into_iter().collect()
         });
-        Listing { files, folders }
+        Listing {
+            files,
+            folders,
+            read_only_folders,
+        }
     }
 }
 
@@ -211,6 +217,7 @@ impl SpacePrimitives for MountedSpacePrimitives {
         let host = Listing {
             files: self.host().fetch_file_list()?,
             folders: None,
+            ..Default::default()
         };
         Ok(self.overlay(host).files)
     }

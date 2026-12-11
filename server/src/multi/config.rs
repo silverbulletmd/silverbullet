@@ -326,7 +326,7 @@ pub struct MountConfig {
 impl MountConfig {
     /// `"Shared"` and `"/Shared/"` both become `"Shared/"`. A folder with
     /// nothing in it stays empty (and is refused by validation).
-    pub(crate) fn normalize_folder(folder: &str) -> String {
+    pub fn normalize_folder(folder: &str) -> String {
         let trimmed = folder.trim().trim_matches('/');
         if trimmed.is_empty() {
             String::new()
@@ -487,6 +487,14 @@ pub struct MultiConfig {
 }
 
 impl MultiConfig {
+    /// The spaces, other than `id` itself, that mount a folder of `id`.
+    pub fn hosts_mounting<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a String> + 'a {
+        self.spaces
+            .iter()
+            .filter(move |(host, space)| *host != id && space.mounts.iter().any(|m| m.source == id))
+            .map(|(host, _)| host)
+    }
+
     pub fn from_json(src: &str) -> Result<Self, String> {
         let mut spaces: HashMap<String, SpaceConfig> =
             serde_json::from_str(src).map_err(|e| format!("invalid spaces.json: {e}"))?;

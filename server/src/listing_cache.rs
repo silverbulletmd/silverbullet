@@ -245,6 +245,7 @@ impl Files {
         Listing {
             files,
             folders: Some(self.folders.iter().cloned().collect()),
+            ..Default::default()
         }
     }
 }
@@ -395,6 +396,7 @@ mod tests {
             Ok(Listing {
                 files: self.files.lock().unwrap().values().cloned().collect(),
                 folders: Some(vec![]),
+                ..Default::default()
             })
         }
     }

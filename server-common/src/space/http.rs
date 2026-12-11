@@ -546,6 +546,7 @@ impl SpacePrimitives for HttpSpacePrimitives {
             return Ok(Listing {
                 files: serde_json::from_value(body).map_err(parse_error)?,
                 folders: None,
+                ..Default::default()
             });
         }
         let listing: Listing = serde_json::from_value(body).map_err(parse_error)?;
@@ -813,6 +814,17 @@ mod tests {
         assert_eq!(listing.folders.unwrap(), ["Empty", "Notes"]);
         assert_eq!(listing.files[0].name, "Notes/a.md");
         assert!(request.join().unwrap().starts_with("GET /?folders=1 "));
+    }
+
+    #[test]
+    fn listing_reads_read_only_folders() {
+        let body = r#"{"files":[],"folders":["Shared"],"readOnlyFolders":["Shared"]}"#;
+        let (base_url, request) = serve_once(response("200 OK", body));
+        let listing = HttpSpacePrimitives::new(&base_url, None)
+            .fetch_listing()
+            .unwrap();
+        assert_eq!(listing.read_only_folders, vec!["Shared".to_string()]);
+        request.join().unwrap();
     }
 
     #[test]

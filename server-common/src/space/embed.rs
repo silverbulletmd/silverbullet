@@ -330,7 +330,11 @@ impl SpacePrimitives for FallthroughSpacePrimitives {
     /// primary with folders of its own also lists the folders those fallback
     /// files imply; one without keeps `None`.
     fn fetch_listing(&self) -> Result<Listing, SpaceError> {
-        let Listing { mut files, folders } = self.primary.fetch_listing()?;
+        let Listing {
+            mut files,
+            folders,
+            read_only_folders,
+        } = self.primary.fetch_listing()?;
         let existing: std::collections::HashSet<String> =
             files.iter().map(|f| f.name.clone()).collect();
         let fallback_files: Vec<FileMeta> = self
@@ -347,7 +351,11 @@ impl SpacePrimitives for FallthroughSpacePrimitives {
             all.into_iter().collect()
         });
         files.extend(fallback_files);
-        Ok(Listing { files, folders })
+        Ok(Listing {
+            files,
+            folders,
+            read_only_folders,
+        })
     }
 
     fn create_folder(&self, path: &str) -> Result<(), SpaceError> {

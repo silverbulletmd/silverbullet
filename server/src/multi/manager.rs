@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use silverbullet_server_common::starter_kits::{self, PreparedStarter, StarterResult};
 
-use crate::multi::config::{Binding, MultiConfig, SpaceAccess, SpaceConfig};
+use crate::multi::config::{Binding, MountConfig, MultiConfig, SpaceAccess, SpaceConfig};
 use crate::multi::instance::{
     build_instance, resolve_folder, InstanceDeps, InstanceStatus, SpaceInstance,
 };
@@ -240,7 +240,7 @@ impl MultiManager {
 
     /// The data folder every configuration change is saved in; an in-memory
     /// server refuses the change.
-    pub(super) fn data_root(&self) -> Result<&Path, ApiError> {
+    pub fn data_root(&self) -> Result<&Path, ApiError> {
         self.root.as_deref().ok_or_else(|| {
             ApiError::Conflict("this server's configuration is fixed when it starts".into())
         })
@@ -444,6 +444,36 @@ impl MultiManager {
         self.state.lock().unwrap().instances.get(id).cloned()
     }
 
+    /// Tells clients of `space_id`, and of every running host that mounts
+    /// it, that who may write where changed: each is sent one resync, after
+    /// which clients re-fetch their listings. Nothing is rebuilt.
+    ///
+    /// Cost: on a watched space `own_events` is the raw watcher channel, so
+    /// the resync also has the revision engine and search rescan the space,
+    /// and a host may get it twice (relayed from its source, and sent here).
+    /// Rule edits are rare admin actions, so that is accepted.
+    pub fn announce_permission_change(&self, space_id: &str) {
+        let inner = self.state.lock().unwrap();
+        let announce = |instance: &SpaceInstance| {
+            let events = match &instance.mounts {
+                Some(mounts) => Some(mounts.served_events()),
+                None => instance.own_events.as_ref(),
+            };
+            if let Some(events) = events {
+                // No receivers is fine: nobody is connected.
+                let _ = events.send(crate::watcher::FsEvent::resync());
+            }
+        };
+        if let Some(instance) = inner.instances.get(space_id) {
+            announce(instance);
+        }
+        for host in inner.config.hosts_mounting(space_id) {
+            if let Some(instance) = inner.instances.get(host) {
+                announce(instance);
+            }
+        }
+    }
+
     /// Replace the set of usernames `members` entries are validated against.
     pub fn set_known_users(&self, users: BTreeSet<String>) {
         *self.known_users.write().unwrap() = users;
@@ -514,6 +544,37 @@ impl MultiManager {
             .map_err(ApiError::Internal)
     }
 
+    /// The access extension's refusals for each space whose mounts go from
+    /// what `current` has (none for a new space) to something else. A mount
+    /// whose source `proposed` no longer has went with that space's delete,
+    /// which the extension can't refuse, so it doesn't count as a change.
+    fn extension_mount_problems(
+        &self,
+        current: &MultiConfig,
+        proposed: &MultiConfig,
+    ) -> Vec<crate::multi::validate::FieldError> {
+        let mut ids: Vec<&String> = proposed.spaces.keys().collect();
+        ids.sort();
+        ids.into_iter()
+            .flat_map(|id| {
+                let had: Vec<MountConfig> = current
+                    .spaces
+                    .get(id)
+                    .map(|s| &s.mounts[..])
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|m| proposed.spaces.contains_key(&m.source))
+                    .cloned()
+                    .collect();
+                let mounts = &proposed.spaces[id].mounts;
+                if had == *mounts {
+                    return Vec::new();
+                }
+                self.deps.access_extension.check_mounts(id, &had, mounts)
+            })
+            .collect()
+    }
+
     /// Validate + persist + rebuild + swap. Called with the state lock held by
     /// the CRUD methods (single mutation path). On validation or persist
     /// failure, `inner` is left completely untouched.
@@ -574,6 +635,10 @@ impl MultiManager {
             &new_config,
             primary_host.as_deref(),
         );
+        if !errors.is_empty() {
+            return Err(ApiError::Validation(errors));
+        }
+        let errors = self.extension_mount_problems(&inner.config, &new_config);
         if !errors.is_empty() {
             return Err(ApiError::Validation(errors));
         }
@@ -1028,7 +1093,7 @@ pub(crate) mod tests {
             shell_disabled: false,
             shutdown: None,
             search: crate::search::SpaceSearch::in_memory(),
-            access_extension: std::sync::Arc::new(crate::multi::policy::NoAccessExtension),
+            access_extension: std::sync::Arc::new(crate::multi::policy::MountsOn),
             mount_directory: Default::default(),
         }
     }

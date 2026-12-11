@@ -529,6 +529,7 @@ impl SpacePrimitives for DiskSpacePrimitives {
         Ok(Listing {
             files,
             folders: Some(folders),
+            ..Default::default()
         })
     }
 

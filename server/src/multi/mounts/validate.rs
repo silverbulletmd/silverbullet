@@ -100,7 +100,7 @@ fn files_under(root: &Path, folder: &str) -> Vec<String> {
 /// Dot folders never count, and neither does a folder the source mounts from
 /// elsewhere (or one inside it), even when its disk has one: mounts don't
 /// chain.
-pub(crate) fn source_has_folder(root: &Path, id: &str, source: &SpaceConfig, folder: &str) -> bool {
+pub fn source_has_folder(root: &Path, id: &str, source: &SpaceConfig, folder: &str) -> bool {
     if folder_problem(folder).is_some() || MountTable::new(source).owner(folder) != Owner::Host {
         return false;
     }

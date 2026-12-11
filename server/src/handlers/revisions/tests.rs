@@ -123,6 +123,67 @@ async fn conflict_endpoints_enforce_preconditions_and_download_exact_stage_bytes
     );
 }
 
+/// Writes everywhere except `Library`, for every caller.
+struct LibraryLocked;
+impl crate::auth::AccessPolicy for LibraryLocked {
+    fn level_for(&self, _username: Option<&str>) -> crate::auth::AccessLevel {
+        crate::auth::AccessLevel::Write
+    }
+    fn read_only_folders(&self, _username: Option<&str>) -> Vec<String> {
+        vec!["Library".to_string()]
+    }
+}
+
+#[tokio::test]
+async fn resolving_a_conflict_in_a_locked_folder_is_refused() {
+    let (_remote, _seed, work) = crate::revisions::sync::tests::conflict_fixture(
+        "Library/a.md",
+        Some(b"base\n"),
+        b"local\n",
+        b"remote\n",
+    );
+    let before = std::fs::read(work.path().join("Library/a.md")).unwrap();
+    let mut state = test_state();
+    state.access_policy = Arc::new(LibraryLocked);
+    let store = crate::revisions::RevisionStore::open(work.path(), RevisionsMode::Managed).unwrap();
+    state.revisions = Some(crate::revisions::RevisionEngine::start(
+        store,
+        None,
+        crate::revisions::Timing::default(),
+        None,
+    ));
+    let router = crate::build_router(Arc::new(state));
+    let (status, listing) = get_json(router.clone(), "/.revisions/_conflicts").await;
+    assert_eq!(status, StatusCode::OK);
+    let conflict = &listing["conflicts"][0];
+    assert_eq!(conflict["path"], "Library/a.md");
+    let id = conflict["id"].as_str().unwrap();
+    let body = serde_json::json!({
+        "generation": listing["generation"],
+        "action": "remote",
+        "contentRevision": conflict["contentRevision"],
+    });
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/.revisions/_conflicts/{id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        std::fs::read(work.path().join("Library/a.md")).unwrap(),
+        before
+    );
+    let (_, after) = get_json(router, "/.revisions/_conflicts").await;
+    assert_eq!(after["conflicts"][0]["id"], conflict["id"]);
+}
+
 #[tokio::test]
 async fn file_history_and_old_content_round_trip() {
     let dir = tempfile::tempdir().unwrap();

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
@@ -19,7 +19,35 @@ use crate::multi::config::{Binding, MemberEntry, MemberRole, SpaceAccess, SpaceC
 use crate::multi::dispatch::build_main_router;
 use crate::multi::instance::InstanceAuth;
 use crate::multi::manager::{tests::deps, MultiManager};
+use crate::multi::policy::AccessExtension;
 use crate::multi::users::UserStore;
+
+/// Read-only folders per (space id, user), filled in once the spaces exist.
+#[derive(Default)]
+struct FolderRules(Mutex<Vec<(String, String, Vec<String>)>>);
+
+impl AccessExtension for FolderRules {
+    fn mounts_enabled(&self) -> bool {
+        true
+    }
+    fn check_mounts(
+        &self,
+        _: &str,
+        _: &[crate::multi::config::MountConfig],
+        _: &[crate::multi::config::MountConfig],
+    ) -> Vec<crate::multi::validate::FieldError> {
+        Vec::new()
+    }
+    fn read_only_folders(&self, space_id: &str, username: Option<&str>) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(space, user, _)| space == space_id && Some(user.as_str()) == username)
+            .flat_map(|(_, _, folders)| folders.clone())
+            .collect()
+    }
+}
 
 /// How the two spaces are set up: `lib` (bob write, carol read) and "Design"
 /// (bob and carol write), which mounts `lib`'s `Shared/`. `root` is an admin
@@ -43,6 +71,7 @@ struct Fixture {
     router: axum::Router,
     lib: String,
     host: String,
+    rules: Arc<FolderRules>,
 }
 
 fn space(name: &str, prefix: &str, setup: &Setup, members: &[(&str, MemberRole)]) -> SpaceConfig {
@@ -65,7 +94,9 @@ fn space(name: &str, prefix: &str, setup: &Setup, members: &[(&str, MemberRole)]
 impl Fixture {
     fn new(setup: Setup) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let deps = deps(dir.path());
+        let mut deps = deps(dir.path());
+        let rules = Arc::new(FolderRules::default());
+        deps.access_extension = rules.clone();
         let InstanceAuth::Accounts { users, .. } = &deps.auth;
         let users = users.clone();
         for name in ["bob", "carol", "root"] {
@@ -112,7 +143,24 @@ impl Fixture {
             router,
             lib,
             host,
+            rules,
         }
+    }
+
+    /// Makes `folders` of space `space` read-only for `user`.
+    fn lock(&self, space: &str, user: &str, folders: &[&str]) {
+        self.rules.0.lock().unwrap().push((
+            space.to_string(),
+            user.to_string(),
+            folders.iter().map(|f| f.to_string()).collect(),
+        ));
+    }
+
+    /// `user`'s `?folders=1` listing of the host.
+    async fn folder_listing(&self, user: &str) -> serde_json::Value {
+        let (status, _, body) = self.send(Some(user), "GET", "?folders=1", "").await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice(&body).unwrap()
     }
 
     fn folder(&self, id: &str) -> PathBuf {
@@ -467,10 +515,14 @@ async fn the_mounted_folder_itself_is_not_deleted_through_the_host() {
     let f = Fixture::new(MEMBERS);
     f.write(&f.lib, "Shared/Plan.md", "plan");
 
-    for uri in ["/Shared/?recursive=1", "/Shared/", "/Shared//?recursive=1"] {
+    for uri in ["/Shared/?recursive=1", "/Shared/"] {
         let (status, _, _) = f.send(Some("bob"), "DELETE", uri, "").await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
     }
+    let (status, _, _) = f
+        .send(Some("bob"), "DELETE", "/Shared//?recursive=1", "")
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(f.lib_has("Shared/Plan.md").as_deref(), Some("plan"));
 }
 
@@ -602,4 +654,129 @@ async fn the_folder_listing_names_read_only_mounted_folders() {
     assert!(carol["folders"].is_array(), "{carol}");
     let bob = listing("bob").await;
     assert!(bob.get("readOnlyFolders").is_none(), "{bob}");
+}
+
+/// A source's folder rules reach its mounted files in the host: listing,
+/// read-only folders and the permission header.
+#[tokio::test]
+async fn source_rules_mark_mounted_files_read_only() {
+    let f = Fixture::new(MEMBERS);
+    f.lock(&f.lib, "bob", &["Shared/Locked"]);
+    f.write(&f.lib, "Shared/Locked/a.md", "a");
+    f.write(&f.lib, "Shared/b.md", "b");
+
+    assert_eq!(
+        f.listed_perm("bob", "Shared/Locked/a.md").await.as_deref(),
+        Some("ro")
+    );
+    assert_eq!(
+        f.listed_perm("bob", "Shared/b.md").await.as_deref(),
+        Some("rw")
+    );
+    let listing = f.folder_listing("bob").await;
+    assert_eq!(
+        listing["readOnlyFolders"],
+        serde_json::json!(["Shared/Locked"]),
+        "{listing}"
+    );
+    let (status, headers, _) = f.send(Some("bob"), "GET", "/Shared/Locked/a.md", "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["X-Permission"], "ro");
+    let (_, headers, _) = f.send(Some("bob"), "HEAD", "/Shared/Locked/a.md", "").await;
+    assert_eq!(headers["X-Permission"], "ro");
+    let (_, headers, _) = f.send(Some("bob"), "GET", "/Shared/b.md", "").await;
+    assert_eq!(headers["X-Permission"], "rw");
+}
+
+/// A source rule wider than the mount is cut at the mount's folder.
+#[tokio::test]
+async fn source_rule_above_mount_is_clipped() {
+    let f = Fixture::new(MEMBERS);
+    // carol may write the library here, so only the rule makes it read-only.
+    let mut lib_cfg = f.m.instance(&f.lib).unwrap().config.clone();
+    lib_cfg
+        .members
+        .insert("carol".into(), MemberEntry::with_role(MemberRole::Write));
+    f.m.update(&f.lib, lib_cfg).unwrap();
+    f.lock(&f.lib, "carol", &[""]);
+    f.write(&f.lib, "Shared/b.md", "b");
+
+    let listing = f.folder_listing("carol").await;
+    assert_eq!(
+        listing["readOnlyFolders"],
+        serde_json::json!(["Shared"]),
+        "{listing}"
+    );
+    assert_eq!(
+        f.listed_perm("carol", "Shared/b.md").await.as_deref(),
+        Some("ro")
+    );
+    let (status, _, _) = f.send(Some("carol"), "PUT", "/Shared/b.md", "x").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(f.lib_has("Shared/b.md").as_deref(), Some("b"));
+}
+
+/// A host's rules cover only the host's own files, never mounted ones.
+#[tokio::test]
+async fn host_rules_skip_mounted_paths() {
+    let f = Fixture::new(MEMBERS);
+    f.lock(&f.host, "bob", &["Shared"]);
+
+    let (status, _, body) = f.send(Some("bob"), "PUT", "/Shared/b.md", "b").await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(f.lib_has("Shared/b.md").as_deref(), Some("b"));
+    assert_eq!(
+        f.listed_perm("bob", "Shared/b.md").await.as_deref(),
+        Some("rw")
+    );
+    let (_, headers, _) = f.send(Some("bob"), "GET", "/Shared/b.md", "").await;
+    assert_eq!(headers["X-Permission"], "rw");
+}
+
+/// A write forwarded into the source meets the source's own rules.
+#[tokio::test]
+async fn forwarded_write_to_source_locked_path_is_refused() {
+    let f = Fixture::new(MEMBERS);
+    f.lock(&f.lib, "bob", &["Shared/Locked"]);
+    f.write(&f.lib, "Shared/Locked/a.md", "a");
+
+    let (status, _, _) = f
+        .send(Some("bob"), "PUT", "/Shared/Locked/a.md", "changed")
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = f
+        .send(Some("bob"), "PUT", "/Shared/Locked/new.md", "new")
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = f
+        .send(Some("bob"), "DELETE", "/Shared/Locked/a.md", "")
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(f.lib_has("Shared/Locked/a.md").as_deref(), Some("a"));
+    assert!(f.lib_has("Shared/Locked/new.md").is_none());
+}
+
+/// Paths with empty segments (`Notes//Locked`) or backslashes are refused
+/// before any rule or mount check, so they can't slip past a nested rule.
+#[tokio::test]
+async fn non_canonical_paths_cannot_bypass_a_nested_rule() {
+    let f = Fixture::new(MEMBERS);
+    f.lock(&f.host, "carol", &["Notes/Locked"]);
+    f.write(&f.host, "Notes/Locked/a.md", "orig");
+    f.lock(&f.lib, "bob", &["Shared/Locked"]);
+    f.write(&f.lib, "Shared/Locked/a.md", "orig");
+
+    for (user, folder) in [("carol", "Notes"), ("bob", "Shared")] {
+        for sep in ["//", "%2F%2F", "/%2F", "%5C", "/%5C"] {
+            let file = format!("/{folder}{sep}Locked/a.md");
+            let dir = format!("/{folder}{sep}Locked/?recursive=1");
+            for (method, uri) in [("PUT", &file), ("DELETE", &file), ("DELETE", &dir)] {
+                let (status, _, _) = f.send(Some(user), method, uri, "HACKED").await;
+                assert!(!status.is_success(), "{user} {method} {uri}: {status}");
+            }
+        }
+    }
+    let host_file = f.folder(&f.host).join("Notes/Locked/a.md");
+    assert_eq!(std::fs::read_to_string(host_file).unwrap(), "orig");
+    assert_eq!(f.lib_has("Shared/Locked/a.md").as_deref(), Some("orig"));
 }

@@ -261,6 +261,23 @@ async fn refuse_hidden_fs_paths(
     next.run(req).await
 }
 
+/// Refuses `/.fs` paths that aren't canonical: an empty segment (`a//b`,
+/// a leading `/`) or a backslash. Rule and mount checks compare raw path
+/// prefixes, while the disk collapses `//`, so such a path would reach a
+/// ruled or mounted file without matching its rule. Only a single trailing
+/// `/` (a folder) is allowed. Answers 404, like hidden paths.
+async fn refuse_non_canonical_fs_paths(
+    axum::extract::Path(path): axum::extract::Path<String>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let trimmed = path.strip_suffix('/').unwrap_or(&path);
+    if path.contains('\\') || trimmed.split('/').any(str::is_empty) {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
+    next.run(req).await
+}
+
 async fn default_no_store(req: Request, next: Next) -> Response {
     let mut response = next.run(req).await;
     response
@@ -296,12 +313,20 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             post(fs::handle_fs_reconcile).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
         .route_layer(middleware::from_fn(refuse_hidden_fs_paths))
+        // Inner to `mount_layer`, which forwards mounted paths' writes to
+        // their source (whose own rules then apply).
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::path_rules::path_rules_layer,
+        ))
         // Inner to `require_authorization` (merged under it below), so it
         // sees the caller's `Actor`.
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             crate::multi::mounts::mount_layer,
-        ));
+        ))
+        // Outermost, so neither rules nor mounts ever see a non-canonical path.
+        .route_layer(middleware::from_fn(refuse_non_canonical_fs_paths));
     let protected = Router::new()
         .route("/.config", get(control::handle_config))
         .route(
@@ -637,6 +662,60 @@ mod auth_tests {
                 .unwrap();
             assert_eq!(&body[..], b"visible");
         }
+    }
+
+    #[tokio::test]
+    async fn fs_refuses_non_canonical_paths_but_serves_canonical_ones() {
+        let state = test_state();
+        state
+            .space
+            .write_file("My Notes/a.md", b"kept", None)
+            .unwrap();
+        let router = crate::build_router(Arc::new(state));
+        let send = |method: Method, uri: String| {
+            let router = router.clone();
+            async move {
+                router
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(uri)
+                            .body(Body::from("x"))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        for path in [
+            "My%20Notes//a.md",
+            "My%20Notes%2F%2Fa.md",
+            "/My%20Notes/a.md",
+            "My%20Notes%5Ca.md",
+            "My%20Notes//",
+            "My%20Notes/a.md//",
+        ] {
+            for method in [Method::GET, Method::PUT, Method::DELETE] {
+                assert_eq!(
+                    send(method.clone(), format!("/.fs/{path}")).await,
+                    StatusCode::NOT_FOUND,
+                    "{method} {path}"
+                );
+            }
+        }
+        assert_eq!(
+            send(Method::GET, "/.fs/My%20Notes/a.md".into()).await,
+            StatusCode::OK
+        );
+        assert_eq!(send(Method::GET, "/.fs/".into()).await, StatusCode::OK);
+        assert_eq!(
+            send(Method::PUT, "/.fs/My%20Notes/b.md".into()).await,
+            StatusCode::OK
+        );
+        assert!(send(Method::DELETE, "/.fs/My%20Notes/?recursive=1".into())
+            .await
+            .is_success());
     }
 
     #[tokio::test]

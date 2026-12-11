@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::auth::{AccessLevel, AccessPolicy};
-use crate::multi::config::{MemberEntry, MemberRole, SpaceAccess, SpaceConfig};
+use crate::multi::config::{MemberEntry, MemberRole, MountConfig, SpaceAccess, SpaceConfig};
 use crate::multi::users::UserStore;
+use crate::multi::validate::FieldError;
 
 /// What a host binary may add to the standard access rules. Every method is
 /// read on each check, so a host's own state (a license, a group edit) takes
@@ -17,6 +18,12 @@ pub trait AccessExtension: Send + Sync {
     fn grantees(&self, _space_id: &str) -> BTreeSet<String> {
         BTreeSet::new()
     }
+    /// Folders of `space_id` that `username` can't write, whatever their
+    /// access level: no trailing slash, `""` for the whole space. Never
+    /// grants anything.
+    fn read_only_folders(&self, _space_id: &str, _username: Option<&str>) -> Vec<String> {
+        Vec::new()
+    }
     /// Called under the manager's lock when an account is deleted, so a
     /// recreated account of the same name inherits nothing: once before the
     /// account goes (a failure keeps it) and once after. Must be idempotent.
@@ -27,12 +34,52 @@ pub trait AccessExtension: Send + Sync {
     fn forget_space(&self, _space_id: &str) -> Result<(), String> {
         Ok(())
     }
+    /// Whether spaces serve the folders they mount from other spaces. Off in
+    /// the standalone Server: a space's `mounts` stay in its config but are
+    /// not overlaid, and [`Self::check_mounts`] refuses new ones.
+    fn mounts_enabled(&self) -> bool {
+        false
+    }
+    /// What's wrong with `space_id` going from the mounts `current` (none
+    /// for a new space) to `proposed`. Called under the manager's lock,
+    /// before anything is saved, for every space whose mounts a change
+    /// alters, whatever the request; any error refuses the whole change.
+    /// By default, any mount `current` doesn't have is refused: mounts a
+    /// space already has are kept.
+    fn check_mounts(
+        &self,
+        space_id: &str,
+        current: &[MountConfig],
+        proposed: &[MountConfig],
+    ) -> Vec<FieldError> {
+        if proposed.iter().all(|mount| current.contains(mount)) {
+            return Vec::new();
+        }
+        vec![FieldError {
+            field: format!("{space_id}.mounts"),
+            message: "Mounts aren't available on this server.".into(),
+        }]
+    }
 }
 
 /// The standalone Server's rules: nothing is added.
 pub struct NoAccessExtension;
 
 impl AccessExtension for NoAccessExtension {}
+
+/// The standalone Server's rules with mounts on, for tests of mounts.
+#[cfg(test)]
+pub(crate) struct MountsOn;
+
+#[cfg(test)]
+impl AccessExtension for MountsOn {
+    fn mounts_enabled(&self) -> bool {
+        true
+    }
+    fn check_mounts(&self, _: &str, _: &[MountConfig], _: &[MountConfig]) -> Vec<FieldError> {
+        Vec::new()
+    }
+}
 
 /// Resolves the effective access level for one space: the maximum of what the
 /// public gets and what each of this account's entries (its member role and
@@ -151,6 +198,10 @@ impl AccessPolicy for SpaceAccessPolicy {
         };
         let entries = self.entries(username);
         entries.is_empty() || entries.iter().any(|entry| entry.listed)
+    }
+
+    fn read_only_folders(&self, username: Option<&str>) -> Vec<String> {
+        self.extension.read_only_folders(&self.space_id, username)
     }
 
     fn level_for(&self, username: Option<&str>) -> AccessLevel {

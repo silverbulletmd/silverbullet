@@ -1,5 +1,4 @@
 mod config;
-mod folders;
 mod forward;
 mod history;
 mod relay;

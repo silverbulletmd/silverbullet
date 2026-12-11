@@ -91,23 +91,12 @@ fn query_flag(query: Option<&str>, name: &str) -> bool {
     })
 }
 
-/// `?folders=1`'s answer: the listing, plus the mounted folders this caller
-/// can't write, when there are any.
-#[derive(serde::Serialize)]
-struct FolderListing<'a> {
-    #[serde(flatten)]
-    listing: &'a silverbullet_server_common::types::Listing,
-    #[serde(rename = "readOnlyFolders", skip_serializing_if = "Vec::is_empty")]
-    read_only_folders: Vec<String>,
-}
-
 /// The space's files: a plain array, as every client has always read it, or,
 /// for `?folders=1` on a space with folders of its own, `{ files, folders }`
-/// with every folder in it, plus `readOnlyFolders` naming the mounted folders
-/// this caller can't write, when there are any. A space without folders
-/// answers the plain array
-/// either way, exactly as an older server (which ignores the parameter)
-/// does, so a client tells the two apart by the response's shape.
+/// with every folder in it, plus `readOnlyFolders` naming the folders this
+/// caller can't write (the space's own, and the mounted ones), when there are
+/// any. A space without folders answers the plain array either way, exactly
+/// as an older server (which ignores the parameter) does, so a client tells the two apart by the response's shape.
 pub async fn handle_fs_list(
     State(state): State<Arc<ServerState>>,
     Extension(actor): Extension<Actor>,
@@ -116,12 +105,9 @@ pub async fn handle_fs_list(
     let with_folders = query_flag(query.as_deref(), "folders");
     let state_inner = state.clone();
     let listed = run_blocking(move || {
-        // Mounted files are writable only to who may write their source too.
-        let restrict = |files: &mut [FileMeta]| {
-            if let Some(mounts) = &state_inner.mounts {
-                mounts.restrict(files, actor.username.as_deref(), actor.level);
-            }
-        };
+        // Mounted files carry their source's permissions.
+        let read_only = state_inner.read_only_folders_for(&actor);
+        let restrict = |files: &mut [FileMeta]| read_only.mark(files);
         if !with_folders {
             return state_inner.space.fetch_file_list().map(|mut files| {
                 restrict(&mut files);
@@ -133,17 +119,11 @@ pub async fn handle_fs_list(
             if listing.folders.is_none() {
                 return serde_json::to_string(&listing.files);
             }
-            // Mounted folders this caller can't write: new pages there
-            // would be refused
-            let read_only = state_inner
-                .mounts
-                .as_ref()
-                .map(|m| m.read_only_folders(actor.username.as_deref(), actor.level))
-                .unwrap_or_default();
-            serde_json::to_string(&FolderListing {
-                listing: &listing,
-                read_only_folders: read_only,
-            })
+            // New pages there would be refused.
+            listing
+                .read_only_folders
+                .extend(read_only.all().map(str::to_string));
+            serde_json::to_string(&listing)
         })
     })
     .await;
@@ -1632,6 +1612,66 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let files: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(files.as_array().unwrap().len(), 1);
+    }
+
+    /// The caller's folder listing, as `actor` sees it.
+    async fn listing_for(
+        state: &Arc<crate::state::ServerState>,
+        level: crate::auth::AccessLevel,
+    ) -> serde_json::Value {
+        let actor = crate::auth::Actor {
+            level,
+            ..Default::default()
+        };
+        let resp = axum::response::IntoResponse::into_response(
+            super::handle_fs_list(
+                axum::extract::State(state.clone()),
+                axum::Extension(actor),
+                axum::extract::RawQuery(Some("folders=1".into())),
+            )
+            .await,
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_caller_who_cannot_write_the_space_sees_it_all_read_only() {
+        let state = test_state();
+        state
+            .space
+            .write_file("Notes/a.md", b"hello", None)
+            .unwrap();
+        let state = Arc::new(state);
+
+        let reader = listing_for(&state, crate::auth::AccessLevel::Read).await;
+        assert_eq!(
+            reader["readOnlyFolders"],
+            serde_json::json!([""]),
+            "{reader}"
+        );
+        // Files keep their own permissions: the whole space is said once.
+        assert_eq!(reader["files"][0]["perm"], "rw", "{reader}");
+
+        let writer = listing_for(&state, crate::auth::AccessLevel::Write).await;
+        assert!(writer.get("readOnlyFolders").is_none(), "{writer}");
+        assert_eq!(writer["files"][0]["perm"], "rw", "{writer}");
+
+        let mut frozen = test_state();
+        frozen.boot_config.read_only = true;
+        frozen
+            .space
+            .write_file("Notes/a.md", b"hello", None)
+            .unwrap();
+        let frozen = Arc::new(frozen);
+        let writer = listing_for(&frozen, crate::auth::AccessLevel::Write).await;
+        assert_eq!(
+            writer["readOnlyFolders"],
+            serde_json::json!([""]),
+            "{writer}"
+        );
     }
 
     #[tokio::test]

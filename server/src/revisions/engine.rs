@@ -1211,11 +1211,14 @@ impl RevisionEngine {
         super::conflicts::list(&repo)
     }
 
+    /// Resolves conflict `id`, unless `may_write` refuses its path (space
+    /// relative; repo relative when outside the space folder).
     pub fn resolve_conflict(
         &self,
         id: &str,
         request: &super::conflicts::ResolveRequest,
         actor: &crate::auth::Actor,
+        may_write: &dyn Fn(&str) -> bool,
     ) -> Result<super::conflicts::ConflictList, super::conflicts::ResolveError> {
         let result = {
             let _guard = self
@@ -1236,6 +1239,16 @@ impl RevisionEngine {
                 .iter()
                 .find(|c| c.id == id)
                 .map(|c| c.path.clone());
+            if let Some(path) = &path {
+                let in_space = self
+                    .store()
+                    .space_prefix()
+                    .and_then(|prefix| path.strip_prefix(&prefix))
+                    .unwrap_or(path);
+                if !may_write(in_space) {
+                    return Err(super::conflicts::ResolveError::ReadOnly);
+                }
+            }
             let attribution = attribution_for(Some(&EventOrigin {
                 kind: EventOriginKind::User,
                 display_name: actor.full_name.clone().or_else(|| actor.username.clone()),

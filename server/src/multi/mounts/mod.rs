@@ -1,7 +1,6 @@
 //! Space mounts: a host space shows folders of other spaces at the same paths.
 
 pub mod directory;
-pub(crate) mod folders;
 pub mod forward;
 pub mod history;
 pub mod relay;
@@ -19,6 +18,7 @@ pub use forward::mount_layer;
 pub use relay::MountRelays;
 pub use storage::{MountedSpacePrimitives, SourceView};
 pub use table::{MountTable, Owner};
+pub use validate::source_has_folder;
 
 use crate::multi::config::SpaceConfig;
 use crate::multi::instance::SpaceInstance;
@@ -99,13 +99,23 @@ impl HostMounts {
 }
 
 /// A space's served storage: `own_files` as is, or with its mounts overlaid
-/// when `config.mounts` is non-empty (then also its [`HostMounts`]).
+/// when `config.mounts` is non-empty and the access extension enables mounts
+/// (then also its
+/// [`HostMounts`]). With mounts disabled, a space's mounts are ignored, with
+/// a warning each time it is built.
 pub(crate) fn overlay(
     config: &SpaceConfig,
     deps: &crate::multi::instance::InstanceDeps,
     own_files: Arc<dyn SpacePrimitives>,
 ) -> (Arc<dyn SpacePrimitives>, Option<Arc<HostMounts>>) {
     if config.mounts.is_empty() {
+        return (own_files, None);
+    }
+    if !deps.access_extension.mounts_enabled() {
+        tracing::warn!(
+            "Space {:?} has mounts, which this server doesn't serve: ignoring them",
+            config.name
+        );
         return (own_files, None);
     }
     let mounts = Arc::new(HostMounts::new(

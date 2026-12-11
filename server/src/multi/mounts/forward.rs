@@ -1,19 +1,20 @@
 //! Writes in a mounted folder go to its source space, as the same user,
-//! and only when that user may write in both spaces. Reads of mounted paths
-//! say whether this user may write them.
+//! and only when that user may write in both spaces (the source's own folder
+//! rules then apply there). Whether reads say a mounted path is writable is
+//! `path_rules_layer`'s, through [`HostMounts::read_only_folders`].
 
 use std::sync::Arc;
 
 use axum::extract::{Path, Request, State};
-use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::http::{header, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use silverbullet_server_common::types::FileMeta;
 use tower::ServiceExt;
 
 use super::{HostMounts, Owner};
 use crate::auth::authorizer::Forwarded;
 use crate::auth::{AccessLevel, AccessPolicy, Actor};
+use crate::path_rules::folders_overlap;
 use crate::state::ServerState;
 
 impl HostMounts {
@@ -36,36 +37,39 @@ impl HostMounts {
     }
 
     /// The mounted folders `username` can't write, in mount order: where a
-    /// client must not create pages.
+    /// client must not create pages. That is each mount folder `username`
+    /// can't write at all, and otherwise its source's read-only folders cut
+    /// at the mount: one inside the mount folder as it is, one holding it as
+    /// the mount folder.
     pub fn read_only_folders(
         &self,
         username: Option<&str>,
         host_level: AccessLevel,
     ) -> Vec<String> {
-        (0..self.table.count())
-            .filter(|&mount| !self.can_write(mount, username, host_level))
-            .map(|mount| self.table.folder(mount).to_string())
-            .collect()
-    }
-
-    /// Downgrades mounted files' perm to "ro" where `can_write` is false.
-    pub fn restrict(
-        &self,
-        files: &mut [FileMeta],
-        username: Option<&str>,
-        host_level: AccessLevel,
-    ) {
-        let mut writable: Vec<Option<bool>> = vec![None; self.table.count()];
-        for file in files {
-            let Owner::Source(mount) = self.owner(&file.name) else {
+        let mut folders = Vec::new();
+        for mount in 0..self.table.count() {
+            let mount_folder = self.table.folder(mount);
+            if !self.can_write(mount, username, host_level) {
+                folders.push(mount_folder.to_string());
+                continue;
+            }
+            let Some(source) = self.source(mount) else {
                 continue;
             };
-            let can =
-                *writable[mount].get_or_insert_with(|| self.can_write(mount, username, host_level));
-            if !can {
-                file.perm = "ro".to_string();
+            for folder in source.access_policy.read_only_folders(username) {
+                let folder = folder.trim_end_matches('/');
+                if !folders_overlap(folder, mount_folder) {
+                    continue;
+                }
+                if folder.len() <= mount_folder.trim_end_matches('/').len() {
+                    // Holds the mount folder (or is it): the whole mount.
+                    folders.push(mount_folder.to_string());
+                    break;
+                }
+                folders.push(folder.to_string());
             }
         }
+        folders
     }
 }
 
@@ -124,20 +128,6 @@ pub async fn mount_layer(
                 Ok(response) => response,
                 Err(never) => match never {},
             }
-        }
-        Method::GET | Method::HEAD => {
-            let mut response = next.run(req).await;
-            // Whatever carries a permission (a 200, or a 304 whose headers
-            // the browser copies into its cached copy) must carry this
-            // caller's.
-            if response.headers().contains_key("X-Permission")
-                && !mounts.can_write(mount, username, actor.level)
-            {
-                response
-                    .headers_mut()
-                    .insert("X-Permission", HeaderValue::from_static("ro"));
-            }
-            response
         }
         _ => next.run(req).await,
     }
