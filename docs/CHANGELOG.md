@@ -1,7 +1,6 @@
 An attempt at documenting the changes/new features introduced in each release.
 
 ## Edge
-* Spaces can mount folders of other spaces: a mounted folder shows up at the same path and is editable from both spaces, with history and recent changes included ([[Administration/Server/Dashboard#Mounts]]).
 * New command **Revision: Recent Changes** (`Ctrl-Alt-u`, `Ctrl-Alt-h` on Mac) lists recently changed pages with the headings touched and what was added, folding edits made within an hour into one entry ([[Features/Revisions#Recent changes]]).
 * Schema support:
   * Enum values can now be styled: give each value an `icon`, `color`, `label` or `cssClass`.
