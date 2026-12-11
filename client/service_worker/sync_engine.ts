@@ -48,8 +48,9 @@ type SyncEngineEvents = {
   // A file was pulled from the server and is now locally present
   fileSynced: (path: string) => void | Promise<void>;
 
-  // The server refused a change to a file this user may only read
-  writeRefused: (path: string) => void | Promise<void>;
+  // The server refused a change to a file this user may only read;
+  // `undone`: the server's state was put back locally
+  writeRefused: (path: string, undone: boolean) => void | Promise<void>;
 
   // Sync progress updated
   syncProgress: (
@@ -184,17 +185,21 @@ export class SyncEngine extends EventEmitter<SyncEngineEvents> {
       fileSynced: (path) => {
         void this.emit("fileSynced", path);
       },
-      writeRefused: (path) => {
-        void this.emit("writeRefused", path);
+      writeRefused: (path, undone) => {
+        void this.emit("writeRefused", path, undone);
       },
     });
 
     void this.run();
   }
 
-  /** The server's read-only folders (see `SpaceListing`), as of the last full sync. */
-  get readOnlyFolders(): readonly string[] {
-    return this.spaceSync.readOnlyFolders;
+  /**
+   * The server's read-only folders (see `SpaceListing`), as of the last full
+   * sync, persisted with the snapshot so a restarted service worker knows
+   * them right away; undefined until a full sync has ever listed the server.
+   */
+  get readOnlyFolders(): readonly string[] | undefined {
+    return this.snapshot?.readOnlyFolders;
   }
 
   stop() {

@@ -10,6 +10,7 @@ import mime from "mime";
 import { EventEmitter } from "../plugos/event.ts";
 import type { BaseStore } from "./base_store.ts";
 import { isStdLibFile } from "./constants.ts";
+import { inReadOnlyFolder } from "./read_only_folders.ts";
 import { RefusedWrites } from "./refused_writes.ts";
 import { syncFolders } from "./folder_sync.ts";
 import {
@@ -54,6 +55,14 @@ type SyncHash = number;
 export type SyncStatusItem = [SyncHash, SyncHash];
 
 export class SyncSnapshot {
+  /**
+   * The secondary's read-only folders (see `SpaceListing`) as of the last
+   * full sync; undefined (unknown) until one has listed the secondary.
+   * Persisted so a restarted sync engine knows them before its first full
+   * sync.
+   */
+  public readOnlyFolders?: string[];
+
   constructor(
     public files: Map<string, SyncStatusItem> = new Map(),
     public nonSyncedFiles: Map<string, FileMeta> = new Map(),
@@ -81,17 +90,22 @@ export class SyncSnapshot {
       remoteHashes: Object.fromEntries(this.remoteHashes),
       baseHashes: Object.fromEntries(this.baseHashes),
       folders: [...this.folders],
+      ...(this.readOnlyFolders && { readOnlyFolders: this.readOnlyFolders }),
     };
   }
 
   static fromJSON(json: any | undefined): SyncSnapshot {
-    return new SyncSnapshot(
+    const snapshot = new SyncSnapshot(
       new Map(Object.entries(json?.files || {})),
       new Map(Object.entries(json?.nonSyncedFiles || {})),
       new Map(Object.entries(json?.remoteHashes || {})),
       new Map(Object.entries(json?.baseHashes || {})),
       new Set(json?.folders || []),
     );
+    if (Array.isArray(json?.readOnlyFolders)) {
+      snapshot.readOnlyFolders = json.readOnlyFolders;
+    }
+    return snapshot;
   }
 }
 
@@ -311,8 +325,9 @@ export type SyncEvents = {
   // current.
   fileSynced?: (path: string) => void | Promise<void>;
   // The server refused to write or delete `path` (the user may only read
-  // it). A refused delete is undone locally; a refused change stays local.
-  writeRefused?: (path: string) => void | Promise<void>;
+  // it). `undone`: the server's state was put back locally; otherwise the
+  // change stays local.
+  writeRefused?: (path: string, undone: boolean) => void | Promise<void>;
 };
 
 // Implementation of this algorithm: https://unterwaditzer.net/2016/sync-algorithm.html
@@ -322,12 +337,6 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
   // remembered as unsupported for the lifetime of this instance.
   private reconcileUnsupported = false;
   private refused = new RefusedWrites();
-  private secondaryReadOnlyFolders: string[] = [];
-
-  /** The secondary's read-only folders, as of the last full sync. */
-  get readOnlyFolders(): readonly string[] {
-    return this.secondaryReadOnlyFolders;
-  }
 
   constructor(
     private primary: SpacePrimitives,
@@ -357,7 +366,7 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
     try {
       const primaryListing = await this.primary.fetchListing();
       const secondaryListing = await this.secondary.fetchListing();
-      this.secondaryReadOnlyFolders = secondaryListing.readOnlyFolders ?? [];
+      snapshot.readOnlyFolders = secondaryListing.readOnlyFolders ?? [];
       const primaryAllPages = primaryListing.files;
       const secondaryAllPages = secondaryListing.files;
 
@@ -599,18 +608,59 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
     secondaryMeta: FileMeta | undefined,
     snapshot: SyncSnapshot,
   ): Promise<number> {
+    const knownReadOnly =
+      secondaryMeta?.perm === "ro" ||
+      inReadOnlyFolder(path, snapshot.readOnlyFolders ?? []);
+    if (knownReadOnly) {
+      void this.emit("writeRefused", path, true);
+      return await this.undoRefusedChange(
+        path,
+        primaryMeta,
+        secondaryMeta,
+        snapshot,
+      );
+    }
     console.warn(
       "[sync]",
       "The server refused a change, keeping it local",
       path,
     );
-    void this.emit("writeRefused", path);
     if (this.refused.refuse(path, primaryMeta, secondaryMeta) === "restore") {
+      void this.emit("writeRefused", path, true);
       return (await this.pullAndRecord(path, snapshot, { type: "absent" }))
         ? 1
         : 0;
     }
+    void this.emit("writeRefused", path, false);
     return 0;
+  }
+
+  /**
+   * The server refused a change to something it marks read-only: put the
+   * server's state back locally. Its version replaces the local copy; a new
+   * file it doesn't have is removed.
+   */
+  private async undoRefusedChange(
+    path: string,
+    primaryMeta: FileMeta | undefined,
+    secondaryMeta: FileMeta | undefined,
+    snapshot: SyncSnapshot,
+  ): Promise<number> {
+    console.warn("[sync]", "The server refused a change, undoing it", path);
+    if (secondaryMeta) {
+      const expected: ExpectedLocal = primaryMeta
+        ? { type: "unchanged", lastModified: primaryMeta.lastModified }
+        : { type: "absent" };
+      return (await this.pullAndRecord(path, snapshot, expected)) ? 1 : 0;
+    }
+    if (primaryMeta) {
+      await this.primary.deleteFile(path);
+    }
+    snapshot.files.delete(path);
+    snapshot.remoteHashes.delete(path);
+    snapshot.baseHashes.delete(path);
+    snapshot.nonSyncedFiles.delete(path);
+    return primaryMeta ? 1 : 0;
   }
 
   /**

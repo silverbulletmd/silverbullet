@@ -13,8 +13,11 @@ import type {
 export type SpaceListing = {
   files: FileMeta[];
   folders?: string[];
-  // Folders this user can't write (folders other spaces mount), where new
-  // pages would be refused. Only a server reports them.
+  // Folders this user can't write (folder rules, mounted folders), where new
+  // pages would be refused. Only a server reports them. Undefined when
+  // unknown (a service worker before its first full sync): keep the last
+  // known ones. On the wire, `null` is unknown, and a server leaves the key
+  // out when there are none.
   readOnlyFolders?: string[];
 };
 

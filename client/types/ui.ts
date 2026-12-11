@@ -327,9 +327,11 @@ export type ServiceWorkerSourceMessage =
       path: string;
     }
   | {
-      // The server refused a change to a file this user may only read
+      // The server refused a change to a file this user may only read;
+      // `undone`: the server's state was put back locally
       type: "write-refused";
       path: string;
+      undone: boolean;
     }
   | {
       type: "space-sync-complete";
@@ -402,7 +404,9 @@ export function syncMessageNotification(
     case "write-refused":
       return {
         style: "error",
-        text: `You can only read ${msg.path}, so your change wasn't saved to the server`,
+        text: msg.undone
+          ? `You can only read ${msg.path}, so your change was undone`
+          : `You can only read ${msg.path}, so your change wasn't saved to the server`,
       };
     default:
       return null;

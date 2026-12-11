@@ -11,7 +11,7 @@ import { EventEmitter } from "../plugos/event.ts";
 import { fsEndpoint } from "../spaces/constants.ts";
 import type { SpacePrimitives } from "../spaces/space_primitives.ts";
 import { buildLocalFileResponse } from "./byte_range.ts";
-import type { SyncEngine } from "./sync_engine.ts";
+import type { SyncConfig, SyncEngine } from "./sync_engine.ts";
 import { buildToolingPayload } from "./tooling_payload.ts";
 
 // The server surfaces every space carries under its own base path. This worker
@@ -191,6 +191,17 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
       this.basePathName,
       spacePrefixes,
     );
+  }
+
+  /**
+   * A page attached to this already-configured worker. The worker may have
+   * kept running while none of its pages were open (another space was), so
+   * the server may have changed since its last cycle: sync the whole space
+   * now rather than at the next timed cycle.
+   */
+  pageAttached(syncConfig: SyncConfig) {
+    this.syncEngine!.setSyncConfig(syncConfig);
+    this.syncEngine!.requestSpaceSync();
   }
 
   /**
@@ -542,15 +553,17 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
       }
     }
     // Answers like the server does: the plain array unless folders were
-    // asked for and are supported
-    // ... with the server's read-only folders, as of the last sync
+    // asked for and are supported, then with the server's read-only folders
+    // as of the last sync (see `SpaceListing.readOnlyFolders`)
     let listing: unknown = files;
     if (folders) {
-      const readOnlyFolders = [...this.syncEngine.readOnlyFolders];
-      listing =
-        readOnlyFolders.length > 0
-          ? { files, folders, readOnlyFolders }
-          : { files, folders };
+      const readOnlyFolders = this.syncEngine.readOnlyFolders;
+      listing = {
+        files,
+        folders,
+        readOnlyFolders:
+          readOnlyFolders === undefined ? null : [...readOnlyFolders],
+      };
     }
     return new Response(JSON.stringify(listing), {
       headers: {

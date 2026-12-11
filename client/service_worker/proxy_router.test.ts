@@ -54,6 +54,24 @@ test("reset releases storage and sync references without deleting local files", 
   ).toBe("Saved draft");
 });
 
+test("a page attaching to a running worker updates the sync config and syncs the whole space", () => {
+  // The worker kept running while its pages were away (another space was
+  // open), so the server may have moved on: waiting for the next timed cycle
+  // would leave the returning page stale for up to a minute.
+  const router = new ProxyRouter("", "http://localhost/", {});
+  const calls: string[] = [];
+  router.syncEngine = {
+    setSyncConfig(config: { syncDocuments: boolean }) {
+      calls.push(`config:${config.syncDocuments}`);
+    },
+    requestSpaceSync() {
+      calls.push("spaceSync");
+    },
+  } as any;
+  router.pageAttached({ syncDocuments: true, syncIgnore: "" });
+  expect(calls).toEqual(["config:true", "spaceSync"]);
+});
+
 test.each([
   "/notes/.client/auth.js",
   "/notes/.client/client.js",
@@ -661,13 +679,14 @@ test("a chunk from the previous build is served from the previous generation's c
   }
 });
 
-function routerWithFolders(readOnlyFolders: string[] = []) {
+function routerWithFolders(readOnlyFolders: string[] | "unknown" = []) {
   const router = new ProxyRouter("", "http://localhost/", {});
   const local = new DataStoreSpacePrimitives(new MemoryKvPrimitives());
   let spaceSyncs = 0;
   router.localSpacePrimitives = local;
   router.syncEngine = {
-    readOnlyFolders,
+    readOnlyFolders:
+      readOnlyFolders === "unknown" ? undefined : readOnlyFolders,
     snapshot: { nonSyncedFiles: new Map() },
     requestSpaceSync: () => spaceSyncs++,
   } as any;
@@ -711,8 +730,13 @@ test("the folder listing passes on the server's read-only folders", async () => 
   expect(listing.readOnlyFolders).toEqual(["Shared"]);
   const { request: plain } = routerWithFolders();
   expect(
-    await (await plain("GET", "/.fs?folders=1")).json(),
-  ).not.toHaveProperty("readOnlyFolders");
+    (await (await plain("GET", "/.fs?folders=1")).json()).readOnlyFolders,
+  ).toEqual([]);
+  // Before its first full sync the worker doesn't know them
+  const { request: unsynced } = routerWithFolders("unknown");
+  expect(
+    (await (await unsynced("GET", "/.fs?folders=1")).json()).readOnlyFolders,
+  ).toBeNull();
 });
 
 test("file listing skips non-synced entries without meta", async () => {

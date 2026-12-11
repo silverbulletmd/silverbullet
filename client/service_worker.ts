@@ -314,9 +314,9 @@ self.addEventListener("message", async (event: any) => {
       proxyRouter.setSpacePrefixes(config.spacePrefixes ?? []);
       if (isConfigured()) {
         console.info(
-          "Service worker already configured, just updating configs",
+          "Service worker already configured: updating configs and syncing",
         );
-        proxyRouter.syncEngine!.setSyncConfig({
+        proxyRouter.pageAttached({
           syncDocuments: config.syncDocuments,
           syncIgnore: config.syncIgnore,
         });
@@ -454,10 +454,11 @@ self.addEventListener("message", async (event: any) => {
               path,
             });
           },
-          writeRefused: (path) => {
+          writeRefused: (path, undone) => {
             broadcastMessage({
               type: "write-refused",
               path,
+              undone,
             });
           },
           spaceSyncComplete: (operations) => {

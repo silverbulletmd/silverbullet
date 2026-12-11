@@ -2,8 +2,9 @@ import type { FileMeta } from "@silverbulletmd/silverbullet/type/index";
 
 /**
  * Changes the server refused (the user may only read the file), by path, with
- * the local lastModified each was refused at. A refused change stays local
- * and isn't retried or reported again until the local file changes.
+ * the local lastModified each was refused at. Only refusals not explained by
+ * a known read-only path land here (those the sync undoes instead): such a
+ * change stays local and isn't retried or reported again until the local file changes.
  */
 export class RefusedWrites {
   private refused = new Map<string, number>();
