@@ -989,6 +989,28 @@ describe("ContentManager read-only missing pages", () => {
     expect(client.editorView.state.sliceDoc()).toBe("# Existing page");
   });
 
+  test("in a read-only space, whose listing marks the whole space read-only, it still shows Page not found", async () => {
+    const client = makeClientStub({
+      initialDoc: "Previous page",
+      readPage: async () => {
+        throw notFoundError;
+      },
+    });
+    Object.assign(client, {
+      bootConfig: { readOnly: true, folders: true },
+      getIndexRef: () => ({ path: "index.md" }),
+    });
+    client.space.spacePrimitives.fetchListing = async () => ({
+      files: [],
+      folders: [],
+      readOnlyFolders: [""],
+    });
+    client.isReadOnlyMode = () => true;
+    const cm = new ContentManager(client as unknown as Client);
+    await cm.loadPage({ path: "Missing.md" }, false);
+    expect(client.editorView.state.sliceDoc()).toContain("# Page not found");
+  });
+
   test("preserves content supplied by a virtual-page handler", async () => {
     const client = makeClientStub({
       initialDoc: "",

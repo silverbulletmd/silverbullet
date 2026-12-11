@@ -993,11 +993,13 @@ export class ContentManager {
 
       if (
         results.length === 0 &&
+        // A read-only space lists itself as read-only too; it gets the
+        // "Page not found" page below instead
+        !this.client.bootConfig.readOnly &&
         this.client.bootConfig.folders &&
         (await inListedReadOnlyFolder(this.client.space.spacePrimitives, path))
       ) {
-        // A folder another space mounts, where this user may only read: no
-        // page can be created here
+        // A folder this user may only read: no page can be created here
         this.client.ui.flashNotification(
           "You can only read this folder, so new pages can't be created here",
           "error",
