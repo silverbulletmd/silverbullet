@@ -52,11 +52,12 @@ The `schema` table builds JSON Schema values; a plain table such as `{type = "st
 | `schema.nullable(t)`, `schema.nullableArray(t)` | The type (or list of it) or null |
 | `schema.enum({"a", "b"})` | One of the listed strings |
 | `schema.date()` | A date string |
+| `schema.dateTime(opts?)` | An RFC 3339 date-time string (e.g. `"2026-12-02T14:30:00+01:00"`); pass `{ allowDate = true }` to also allow plain `YYYY-MM-DD` dates, plus extra keys such as `description` |
 | `schema.ref("series")` | One quoted wiki link, such as `"[[Series/Dune]]"`, to an object with that tag (tag optional) |
 | `schema.tags(extra)`, `schema.identities(extra)` | Tag names or `@names`, as a list or one space-separated string; `extra` adds keys such as `description` |
 | `schema.object()`, `schema.func()`, `schema.schema()` | Markers for any object, a function, a schema |
 
-Use `type = "object"` with `properties` at the top, as above. The same helpers describe settings in `config.define(key, schema)`.
+Use `type = "object"` with `properties` at the top, as above. The same helpers describe settings in `config.define(key, schema)`. Date-time values use RFC 3339 timestamps with the author's local UTC offset (for example `"2026-12-02T14:30:00+01:00"`), and forms and widgets display and edit them in the viewer's local timezone.
 
 # Check the result
 After saving `Library/Config`, check that the definition took effect and what it does:

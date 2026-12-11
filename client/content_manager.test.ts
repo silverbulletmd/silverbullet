@@ -1,3 +1,4 @@
+import { hashSHA256 } from "@silverbulletmd/silverbullet/lib/crypto";
 import { language } from "@codemirror/language";
 import {
   Compartment,
@@ -13,11 +14,12 @@ import type {
   DocumentMeta,
   PageMeta,
 } from "@silverbulletmd/silverbullet/type/index";
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import type { Client } from "./client.ts";
 import type { EditorMode } from "./codemirror/editor_state.ts";
 import { loadLanguageFor } from "./languages.ts";
 import type { MediaCapabilities } from "./media.ts";
+import type { PageReconcileResult } from "./space.ts";
 import { MediaDocumentViewer } from "./media_document_viewer.ts";
 import { MediaTestElement, mediaTestDocument } from "./test_media_dom.ts";
 
@@ -116,7 +118,12 @@ const editorParent = {
 // genuine -- just no DOM rendering.
 function makeEditorViewStub(initialDoc: string) {
   let state = EditorState.create({ doc: initialDoc });
-  const scrollDOM = { scrollTop: 0, scrollLeft: 0, clientHeight: 100 };
+  const scrollDOM = Object.assign(new EventTarget(), {
+    scrollTop: 0,
+    scrollLeft: 0,
+    clientHeight: 100,
+    style: { visibility: "" },
+  });
   const dispatched: TransactionSpec[] = [];
   return {
     get state() {
@@ -153,6 +160,11 @@ function makeClientStub(opts: {
   getDocumentMeta?: (path: string) => Promise<DocumentMeta>;
   writeDocument?: (path: string, data: Uint8Array) => Promise<DocumentMeta>;
   writePage?: (name: string, text: string) => Promise<PageMeta>;
+  reconcilePage?: (
+    name: string,
+    baseText: string,
+    text: string,
+  ) => Promise<PageReconcileResult | null>;
   hasFullIndexCompleted?: () => Promise<boolean>;
   getObjectByRef?: () => Promise<PageMeta | undefined>;
   flashNotification?: (message: string, type?: string) => void;
@@ -236,8 +248,16 @@ function makeClientStub(opts: {
         opts.writeDocument ?? (async (path: string) => documentMeta(path)),
       writePage:
         opts.writePage ?? (async () => pageMeta("2026-01-01T00:00:00.000")),
+      reconcilePage: opts.reconcilePage ?? (async () => null),
       unwatchFile: (path: string) => unwatchedFiles.push(path),
       watchFile: (path: string) => watchedFiles.push(path),
+      spacePrimitives: {
+        fetchListing: async () => ({
+          files: [],
+          folders: ["Shared"],
+          readOnlyFolders: ["Shared"],
+        }),
+      },
     },
     objectIndex: {
       hasFullIndexCompleted: opts.hasFullIndexCompleted ?? (async () => false),
@@ -265,6 +285,7 @@ function makeClientStub(opts: {
       },
     },
     canDeferExternalUpdate: () => true,
+    recentOriginLabel: () => "Bob",
     isReadOnlyMode: () => false,
     currentPageMeta: () => viewState.current?.meta,
     dispatchAppEvent: async () => [],
@@ -968,6 +989,28 @@ describe("ContentManager read-only missing pages", () => {
     expect(client.editorView.state.sliceDoc()).toBe("# Existing page");
   });
 
+  test("in a read-only space, whose listing marks the whole space read-only, it still shows Page not found", async () => {
+    const client = makeClientStub({
+      initialDoc: "Previous page",
+      readPage: async () => {
+        throw notFoundError;
+      },
+    });
+    Object.assign(client, {
+      bootConfig: { readOnly: true, folders: true },
+      getIndexRef: () => ({ path: "index.md" }),
+    });
+    client.space.spacePrimitives.fetchListing = async () => ({
+      files: [],
+      folders: [],
+      readOnlyFolders: [""],
+    });
+    client.isReadOnlyMode = () => true;
+    const cm = new ContentManager(client as unknown as Client);
+    await cm.loadPage({ path: "Missing.md" }, false);
+    expect(client.editorView.state.sliceDoc()).toContain("# Page not found");
+  });
+
   test("preserves content supplied by a virtual-page handler", async () => {
     const client = makeClientStub({
       initialDoc: "",
@@ -985,6 +1028,293 @@ describe("ContentManager read-only missing pages", () => {
     await cm.loadPage({ path: "Virtual.md" }, false);
     expect(client.editorView.state.sliceDoc()).toBe("# Virtual content");
     expect(client.editorView.state.readOnly).toBe(true);
+  });
+});
+
+describe("ContentManager missing pages in read-only folders", () => {
+  function setup(current?: string) {
+    const notices: string[] = [];
+    const client = makeClientStub({
+      initialDoc: "Current page\n",
+      readPage: async () => {
+        throw notFoundError;
+      },
+      flashNotification: (message) => notices.push(message),
+    });
+    if (current) {
+      client.currentPathValue = current;
+      client.viewState.current = {
+        path: current,
+        meta: pageMeta("2026-01-01T00:00:00.000"),
+      };
+    }
+    const navigate = vi.fn(async () => {});
+    const open = vi.fn(async () => {});
+    Object.assign(client, {
+      navigate,
+      open,
+      getIndexRef: () => ({ path: "Home.md" }),
+      bootConfig: { readOnly: false, folders: true },
+    });
+    const cm = new ContentManager(client as unknown as Client);
+    return { client, cm, notices, navigate, open };
+  }
+
+  test("a new page in a folder the user may only read goes back to the page it came from", async () => {
+    const { client, cm, notices, navigate, open } = setup("Notes.md");
+    await cm.loadPage({ path: "Shared/hello 3.md" }, false);
+    expect(notices).toEqual([
+      "You can only read this folder, so new pages can't be created here",
+    ]);
+    // Replacing the new page's history entry
+    expect(open).toHaveBeenCalledWith({ path: "Notes.md" }, true);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(
+      client.viewDispatched.filter((a) => a.type === "page-loaded"),
+    ).toEqual([]);
+    expect(client.editorView.state.sliceDoc()).toBe("Current page\n");
+  });
+
+  test("opened directly, it goes to the index page instead", async () => {
+    const { cm, navigate, open } = setup();
+    await cm.loadPage({ path: "Shared/hello 3.md" }, false);
+    expect(navigate).toHaveBeenCalledWith({ path: "Home.md" }, true);
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  test("a new page elsewhere still opens", async () => {
+    const { client, cm, open, navigate } = setup("Notes.md");
+    await cm.loadPage({ path: "Elsewhere.md" }, false);
+    expect(open).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(client.viewDispatched).toContainEqual(
+      expect.objectContaining({ type: "page-loaded", path: "Elsewhere.md" }),
+    );
+  });
+});
+
+describe("ContentManager permission changes", () => {
+  test("the open page switches between read-only and editable in place", async () => {
+    const writePage = vi.fn(async () => pageMeta("2026-01-02T00:00:00.000"));
+    const client = makeClientStub({
+      initialDoc: "",
+      readPage: async () => ({
+        text: "# Plan\n",
+        meta: { ...pageMeta("2026-01-01T00:00:00.000"), name: "Shared/Plan" },
+      }),
+      writePage,
+    });
+    // As the real client decides it: from the open page's perm
+    client.isReadOnlyMode = () => client.viewState.current?.meta?.perm === "ro";
+    const cm = new ContentManager(client as unknown as Client);
+    client.contentManager = cm;
+    await cm.loadPage({ path: "Shared/Plan.md" }, false);
+    // As in the real UI, the view state only updates on the next render
+    const dispatch = client.ui.viewDispatch;
+    const pending: (() => void)[] = [];
+    client.ui.viewDispatch = (action) => {
+      pending.push(() => dispatch(action));
+    };
+    const render = () => {
+      for (const apply of pending.splice(0)) apply();
+    };
+    expect(client.editorView.state.readOnly).toBe(false);
+
+    cm.applyPermission("Other.md", "ro");
+    expect(client.editorView.state.readOnly).toBe(false);
+
+    cm.applyPermission("Shared/Plan.md", "ro");
+    expect(client.editorView.state.readOnly).toBe(true);
+    render();
+    expect(client.viewState.current?.meta?.perm).toBe("ro");
+    expect(client.editorView.state.readOnly).toBe(true);
+    expect(client.editorView.state.sliceDoc()).toBe("# Plan\n");
+
+    cm.applyPermission("Shared/Plan.md", "rw");
+    expect(client.editorView.state.readOnly).toBe(false);
+    render();
+    expect(client.viewState.current?.meta?.perm).toBe("rw");
+    expect(client.editorView.state.readOnly).toBe(false);
+  });
+});
+
+describe("ContentManager missing pages that are aliases", () => {
+  function aliasPage(name: string, aliases: string[]): PageMeta {
+    return { ...pageMeta(""), ref: name, name, aliases };
+  }
+
+  function setup(
+    allPages: PageMeta[],
+    opts: { current?: string; pick?: string } = {},
+  ) {
+    const client = makeClientStub({
+      initialDoc: "Current page\n",
+      readPage: async () => {
+        throw notFoundError;
+      },
+    });
+    if (opts.current) {
+      client.currentPathValue = opts.current;
+      client.viewState.current = {
+        path: opts.current,
+        meta: pageMeta("2026-01-01T00:00:00.000"),
+      };
+    }
+    const dispatchAppEvent = vi.fn(async () => []);
+    const navigate = vi.fn(async () => {});
+    const open = vi.fn(async () => {});
+    const filterBox = vi.fn(
+      async (_label: string, options: { path?: string }[]) =>
+        options.find((o) => o.path === opts.pick),
+    );
+    Object.assign(client, {
+      dispatchAppEvent,
+      navigate,
+      open,
+      getIndexRef: () => ({ path: "Home.md" }),
+    });
+    Object.assign(client.ui, { filterBox });
+    Object.assign(client.viewState, { allPages });
+    const cm = new ContentManager(client as unknown as Client);
+    return { client, cm, dispatchAppEvent, navigate, open, filterBox };
+  }
+
+  function expectNoPageCreated(
+    client: ReturnType<typeof setup>["client"],
+    dispatchAppEvent: ReturnType<typeof setup>["dispatchAppEvent"],
+    cm: ReturnType<typeof setup>["cm"],
+  ) {
+    expect(dispatchAppEvent).not.toHaveBeenCalled();
+    expect(
+      client.viewDispatched.filter((a) => a.type === "page-loaded"),
+    ).toEqual([]);
+    expect(cm.hostEditorMode).not.toEqual(
+      expect.objectContaining({ kind: "page", pageName: "Old Plan" }),
+    );
+  }
+
+  test("loading a missing page that is an alias redirects with replaceState", async () => {
+    const { client, cm, dispatchAppEvent, navigate, filterBox } = setup([
+      aliasPage("Projects/Plan", ["Old Plan"]),
+    ]);
+
+    await cm.loadPage(
+      { path: "Old Plan.md", details: { type: "header", header: "Goals" } },
+      false,
+    );
+
+    expect(navigate).toHaveBeenCalledWith(
+      {
+        path: "Projects/Plan.md",
+        details: { type: "header", header: "Goals" },
+      },
+      true,
+    );
+    expect(filterBox).not.toHaveBeenCalled();
+    expectNoPageCreated(client, dispatchAppEvent, cm);
+  });
+
+  test("on a fresh load, before the page list is filled, the index's aliases redirect", async () => {
+    const { client, cm, dispatchAppEvent, navigate } = setup([]);
+    const queryLuaObjects = vi.fn(async (tag: string) =>
+      tag === "page-alias"
+        ? [{ tag: "page-alias", page: "Projects/Plan", name: "Old Plan" }]
+        : [],
+    );
+    Object.assign(client, { queryLuaObjects });
+
+    await cm.loadPage({ path: "Old Plan.md" }, false);
+
+    expect(queryLuaObjects).toHaveBeenCalledWith("page-alias", {});
+    expect(navigate).toHaveBeenCalledWith({ path: "Projects/Plan.md" }, true);
+    expectNoPageCreated(client, dispatchAppEvent, cm);
+  });
+
+  test("an ambiguous alias asks which page, then redirects to the pick", async () => {
+    const { client, cm, dispatchAppEvent, navigate, filterBox } = setup(
+      [
+        aliasPage("Projects/Plan", ["Old Plan"]),
+        aliasPage("Notes/Foo", ["Old Plan"]),
+      ],
+      { current: "Notes/Bar.md", pick: "Notes/Foo.md" },
+    );
+
+    await cm.loadPage({ path: "Old Plan.md" }, false);
+
+    expect(filterBox).toHaveBeenCalledOnce();
+    const [label, options] = filterBox.mock.calls[0];
+    expect(label).toBe("Which page?");
+    expect(options.map((o) => o.path).sort()).toEqual([
+      "Notes/Foo.md",
+      "Projects/Plan.md",
+    ]);
+    expect(navigate).toHaveBeenCalledWith({ path: "Notes/Foo.md" }, true);
+    expectNoPageCreated(client, dispatchAppEvent, cm);
+  });
+
+  test("dismissing the picker stays on the current page", async () => {
+    const { client, cm, dispatchAppEvent, navigate, open } = setup(
+      [
+        aliasPage("Projects/Plan", ["Old Plan"]),
+        aliasPage("Notes/Foo", ["Old Plan"]),
+      ],
+      { current: "Notes/Bar.md" },
+    );
+
+    await cm.loadPage({ path: "Old Plan.md" }, false);
+
+    // The alias's history entry is replaced by the current page's ref.
+    expect(open).toHaveBeenCalledWith({ path: "Notes/Bar.md" }, true);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(client.editorView.state.sliceDoc()).toBe("Current page\n");
+    expectNoPageCreated(client, dispatchAppEvent, cm);
+  });
+
+  test("dismissing the picker on a fresh load opens the index page", async () => {
+    const { client, cm, dispatchAppEvent, navigate, open } = setup([
+      aliasPage("Projects/Plan", ["Old Plan"]),
+      aliasPage("Notes/Foo", ["Old Plan"]),
+    ]);
+
+    await cm.loadPage({ path: "Old Plan.md" }, false);
+
+    expect(navigate).toHaveBeenCalledWith({ path: "Home.md" }, true);
+    expect(open).not.toHaveBeenCalled();
+    expectNoPageCreated(client, dispatchAppEvent, cm);
+  });
+
+  test("dismissing the picker while on the missing page itself opens the index page", async () => {
+    // Reloading an unsaved "Old Plan" mock page: reopening it would hit
+    // not-found again and show the picker in a loop.
+    const { client, cm, dispatchAppEvent, navigate, open } = setup(
+      [
+        aliasPage("Projects/Plan", ["Old Plan"]),
+        aliasPage("Notes/Foo", ["Old Plan"]),
+      ],
+      { current: "Old Plan.md" },
+    );
+
+    await cm.loadPage({ path: "Old Plan.md" }, false);
+
+    expect(navigate).toHaveBeenCalledWith({ path: "Home.md" }, true);
+    expect(open).not.toHaveBeenCalled();
+    expectNoPageCreated(client, dispatchAppEvent, cm);
+  });
+
+  test("a missing name with no alias creates the page as today", async () => {
+    const { client, cm, dispatchAppEvent, navigate, filterBox } = setup([
+      aliasPage("Projects/Plan", ["Old Plan"]),
+    ]);
+
+    await cm.loadPage({ path: "Nothing.md" }, false);
+
+    expect(navigate).not.toHaveBeenCalled();
+    expect(filterBox).not.toHaveBeenCalled();
+    expect(dispatchAppEvent).toHaveBeenCalledWith("editor:pageCreating", {
+      name: "Nothing",
+    });
+    expect(cm.hostEditorMode).toEqual({ kind: "page", pageName: "Nothing" });
+    expect(client.editorView.state.sliceDoc()).toBe("");
   });
 });
 
@@ -1631,5 +1961,413 @@ describe("ContentManager.saveOverDiskChanges (system.reboot after an external ed
     await flush();
 
     expect(written).toEqual(["new page"]);
+  });
+});
+
+describe("ContentManager save without a service worker (regression: concurrent saves overwrote each other)", () => {
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const BASE = "Line1\nLine2\nLine3\n";
+  const LOCAL = "Line1\nLine2\nLine3 alice\n";
+  // What the server's merge makes of LOCAL after Bob saved "Line1 bob"
+  const MERGED = "Line1 bob\nLine2\nLine3 alice\n";
+
+  async function setUp(
+    reconcilePage: (
+      name: string,
+      baseText: string,
+      text: string,
+    ) => Promise<PageReconcileResult | null>,
+  ) {
+    const written: string[] = [];
+    const client = makeClientStub({
+      initialDoc: "",
+      readPage: async () => ({
+        text: BASE,
+        meta: pageMeta("2026-01-01T00:00:00.000"),
+      }),
+      writePage: async (_name, text) => {
+        written.push(text);
+        return pageMeta("2026-01-01T00:00:10.000");
+      },
+      reconcilePage,
+    });
+    client.canDeferExternalUpdate = () => false;
+    client.currentPathValue = "index.md";
+    const cm = new ContentManager(client as unknown as Client);
+    await cm.loadPage({ path: "index.md" }, false);
+    const typeAtEnd = (insert: string, line = 3) => {
+      const at = client.editorView.state.doc.line(line).to;
+      client.editorView.dispatch({ changes: { from: at, insert } });
+      client.viewState.unsavedChanges = true;
+    };
+    return { client, cm, written, typeAtEnd };
+  }
+
+  const merged = (text: string, modified: string): PageReconcileResult => ({
+    status: "merged",
+    text,
+    meta: pageMeta(modified),
+  });
+
+  test("merges against the loaded text and brings the other edit into the buffer", async () => {
+    const calls: { baseText: string; text: string }[] = [];
+    const { client, cm, written, typeAtEnd } = await setUp(
+      async (_name, baseText, text) => {
+        calls.push({ baseText, text });
+        return merged(MERGED, "2026-01-01T00:00:10.000");
+      },
+    );
+    typeAtEnd(" alice");
+
+    await cm.save(true);
+    await flush();
+
+    expect(calls).toEqual([{ baseText: BASE, text: LOCAL }]);
+    expect(written).toEqual([]);
+    expect(client.editorView.state.sliceDoc()).toBe(MERGED);
+  });
+
+  test("typing during the merge survives, and the next save builds on the merged buffer", async () => {
+    const calls: { baseText: string; text: string }[] = [];
+    let release!: () => void;
+    const firstHeld = new Promise<void>((r) => (release = r));
+    const { client, cm, typeAtEnd } = await setUp(
+      async (_name, baseText, text) => {
+        calls.push({ baseText, text });
+        if (calls.length === 1) {
+          await firstHeld;
+          return merged(MERGED, "2026-01-01T00:00:10.000");
+        }
+        return {
+          status: "applied",
+          text,
+          meta: pageMeta("2026-01-01T00:00:20.000"),
+        };
+      },
+    );
+    typeAtEnd(" alice");
+    const first = cm.save(true);
+    await flush();
+    typeAtEnd(" again");
+    const second = cm.save(true);
+    await flush();
+    release();
+    await first;
+    await second;
+    await flush();
+
+    const expected = "Line1 bob\nLine2\nLine3 alice again\n";
+    expect(client.editorView.state.sliceDoc()).toBe(expected);
+    // Bob's line is in the base and in what the second save proposes: it
+    // must not read as something this editor deleted.
+    expect(calls[1]).toEqual({ baseText: MERGED, text: expected });
+  });
+
+  test("falls back to a plain write when the storage can't merge", async () => {
+    const { client, cm, written, typeAtEnd } = await setUp(async () => null);
+    typeAtEnd(" alice");
+
+    await cm.save(true);
+    await flush();
+
+    expect(written).toEqual([LOCAL]);
+    expect(client.editorView.state.sliceDoc()).toBe(LOCAL);
+  });
+});
+
+describe("ContentManager scroll restoration", () => {
+  test("re-applies on late widget height growth and yields to user scroll gestures", async () => {
+    vi.useFakeTimers();
+    const prevMutationObserver = globalThis.MutationObserver;
+    const prevRaf = globalThis.requestAnimationFrame;
+
+    const observerState: { cb: MutationCallback | null } = { cb: null };
+    class FakeMutationObserver {
+      constructor(cb: MutationCallback) {
+        observerState.cb = cb;
+      }
+      observe() {}
+      disconnect() {
+        observerState.cb = null;
+      }
+      takeRecords() {
+        return [];
+      }
+    }
+    globalThis.MutationObserver =
+      FakeMutationObserver as unknown as typeof MutationObserver;
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      cb(0);
+      return 0;
+    }) as typeof requestAnimationFrame;
+
+    try {
+      const client = makeClientStub({
+        initialDoc: "Initial\n",
+        readPage: async () => ({
+          text: "Home\n",
+          meta: pageMeta("2026-01-01T00:00:00.000"),
+        }),
+      });
+      // Clamp scrollTop to the current layout's max scroll, like a browser.
+      const scrollDOM = client.editorView.scrollDOM;
+      let rawScrollTop = 0;
+      let maxScroll = 200;
+      Object.defineProperty(scrollDOM, "scrollTop", {
+        get: () => rawScrollTop,
+        set: (v: number) => {
+          rawScrollTop = Math.max(0, Math.min(maxScroll, v));
+        },
+      });
+
+      const cm = new ContentManager(client as unknown as Client);
+      await cm.loadPage({ path: "index.md", scrollTop: 700 }, true);
+
+      // Initially clamped because widgets haven't expanded height yet
+      expect(client.editorView.scrollDOM.scrollTop).toBe(200);
+
+      // First late widget mounts at 150ms, well after the first frame
+      await vi.advanceTimersByTimeAsync(150);
+      maxScroll = 500;
+      observerState.cb?.([], {} as MutationObserver);
+      expect(client.editorView.scrollDOM.scrollTop).toBe(500);
+
+      // Second late widget mounts at 350ms -> reaches target 700
+      await vi.advanceTimersByTimeAsync(200);
+      maxScroll = 1200;
+      observerState.cb?.([], {} as MutationObserver);
+      expect(client.editorView.scrollDOM.scrollTop).toBe(700);
+
+      // A user scroll gesture must cancel restoration so late DOM shifts don't
+      // yank the view back
+      scrollDOM.dispatchEvent(new Event("wheel"));
+      rawScrollTop = 320;
+      await vi.advanceTimersByTimeAsync(100);
+      maxScroll = 1600;
+      observerState.cb?.([], {} as MutationObserver);
+      expect(client.editorView.scrollDOM.scrollTop).toBe(320);
+    } finally {
+      globalThis.MutationObserver = prevMutationObserver;
+      globalThis.requestAnimationFrame = prevRaf;
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("ContentManager: the open page removed elsewhere", () => {
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  function setup(pages: Record<string, string>) {
+    const notices: { message: string; actions?: any[] }[] = [];
+    const writes: { name: string; text: string }[] = [];
+    const client = makeClientStub({
+      initialDoc: "",
+      readPage: (async (name: string) => {
+        if (!(name in pages)) throw new Error("Not found");
+        return { text: pages[name], meta: pageMeta("2026-01-01T00:00:00.000") };
+      }) as any,
+      writePage: async (name: string, text: string) => {
+        writes.push({ name, text });
+        pages[name] = text;
+        return pageMeta("2026-01-01T00:00:09.000");
+      },
+    });
+    const anyClient = client as any;
+    anyClient.ui.flashNotification = (
+      message: string,
+      _type?: string,
+      options?: { actions?: any[] },
+    ) => {
+      notices.push({ message, actions: options?.actions });
+      return notices.length;
+    };
+    anyClient.ui.dismissNotification = () => {};
+    anyClient.canDeferExternalUpdate = () => false;
+    const cm = new ContentManager(client as unknown as Client);
+    client.contentManager = cm;
+    anyClient.navigate = async (ref: { path: string }) => {
+      await cm.loadPage({ path: ref.path as any }, false);
+    };
+    return { client, cm, notices, writes };
+  }
+
+  function typeInto(client: ReturnType<typeof makeClientStub>, text: string) {
+    client.editorView.dispatch({
+      changes: { from: client.editorView.state.doc.length, insert: text },
+    });
+    client.viewState.unsavedChanges = true;
+  }
+
+  test("a deleted page stops saving and offers to restore it", async () => {
+    const pages: Record<string, string> = { Notes: "one\n" };
+    const { client, cm, notices, writes } = setup(pages);
+    client.currentPathValue = "Notes.md";
+    await cm.loadPage({ path: "Notes.md" as any }, false);
+    delete pages.Notes;
+
+    cm.remoteDeleted("Notes.md", "Bob");
+    vi.useFakeTimers();
+    const removed = cm.onOpenPageRemoved("Notes.md" as any);
+    // No rename announcement follows within the grace period
+    await vi.advanceTimersByTimeAsync(3000);
+    await removed;
+    vi.useRealTimers();
+    typeInto(client, "two\n");
+    await cm.save(true);
+    expect(writes).toEqual([]);
+    expect(notices.at(-1)?.message).toContain("Bob deleted this page");
+
+    notices.at(-1)!.actions![0].run();
+    await flush();
+    expect(writes).toEqual([{ name: "Notes", text: "one\ntwo\n" }]);
+  });
+
+  test("a renamed page is followed, merging local edits with the renamer's", async () => {
+    const original = "one\n[[Notes]]\n";
+    const pages: Record<string, string> = { Notes: original };
+    const sourceHash = await hashSHA256(original);
+    const { client, cm, notices } = setup(pages);
+    client.currentPathValue = "Notes.md";
+    await cm.loadPage({ path: "Notes.md" as any }, false);
+    typeInto(client, "mine\n");
+    // The rename copied the original and rewrote its link to the new name
+    delete pages.Notes;
+    pages.Renamed = "one\n[[Renamed]]\n";
+    // Typing right after "mine"
+    client.editorView.dispatch({ selection: { anchor: original.length + 4 } });
+
+    // The deletion arrives first; the announcement follows it
+    const removed = cm.onOpenPageRemoved("Notes.md" as any);
+    cm.remoteRenamed("Notes.md" as any, {
+      to: "Renamed.md",
+      sourceHash,
+      label: "Bob",
+    });
+    await removed;
+    expect(client.currentPath()).toBe("Renamed.md");
+    expect(client.editorView.state.sliceDoc()).toBe("one\n[[Renamed]]\nmine\n");
+    // The cursor stays after "mine", shifted by the rewritten link
+    expect(client.editorView.state.selection.main.head).toBe(
+      "one\n[[Renamed]]\nmine".length,
+    );
+    expect(notices.at(-1)?.message).toBe("Bob renamed this page to Renamed");
+  });
+
+  // Their copy may lack text this editor saw (they renamed before receiving
+  // it), so with no shared version to merge against, nothing is dropped.
+  test("without a known base, the buffer is carried over whole", async () => {
+    const pages: Record<string, string> = { Notes: "one\ntwo\n" };
+    const { client, cm } = setup(pages);
+    client.currentPathValue = "Notes.md";
+    await cm.loadPage({ path: "Notes.md" as any }, false);
+    delete pages.Notes;
+    pages.Renamed = "one\n";
+
+    const removed = cm.onOpenPageRemoved("Notes.md" as any);
+    cm.remoteRenamed("Notes.md" as any, {
+      to: "Renamed.md",
+      sourceHash: "0".repeat(64),
+      label: "Bob",
+    });
+    await removed;
+    expect(client.currentPath()).toBe("Renamed.md");
+    expect(client.editorView.state.sliceDoc()).toBe("one\ntwo\n");
+  });
+
+  test("an announcement ahead of the deletion is followed at once", async () => {
+    const pages: Record<string, string> = { Notes: "one\n" };
+    const { client, cm, notices } = setup(pages);
+    client.currentPathValue = "Notes.md";
+    await cm.loadPage({ path: "Notes.md" as any }, false);
+    delete pages.Notes;
+    pages.Renamed = "one\n";
+
+    cm.remoteRenamed("Notes.md" as any, { to: "Renamed.md", label: "Bob" });
+    await vi.waitFor(() => expect(client.currentPath()).toBe("Renamed.md"));
+    expect(notices.at(-1)?.message).toBe("Bob renamed this page to Renamed");
+    // The deletion noticed afterwards no longer concerns the open page
+    await cm.onOpenPageRemoved("Notes.md" as any);
+    expect(client.currentPath()).toBe("Renamed.md");
+  });
+});
+
+describe("ContentManager autosave during continuous typing", () => {
+  afterEach(() => vi.useRealTimers());
+
+  test("saves within a few seconds even when every keystroke postpones it", async () => {
+    const writes: string[] = [];
+    const client = makeClientStub({
+      initialDoc: "",
+      readPage: async () => ({
+        text: "",
+        meta: pageMeta("2026-01-01T00:00:00.000"),
+      }),
+      writePage: async (_name: string, text: string) => {
+        writes.push(text);
+        return pageMeta("2026-01-01T00:00:01.000");
+      },
+    });
+    client.currentPathValue = "index.md";
+    const cm = new ContentManager(client as unknown as Client);
+    await cm.loadPage({ path: "index.md" as any }, false);
+
+    vi.useFakeTimers();
+    // A keystroke every 400ms, each rescheduling the 1s autosave
+    for (let i = 0; i < 10; i++) {
+      client.editorView.dispatch({
+        changes: { from: client.editorView.state.doc.length, insert: "x" },
+      });
+      client.viewState.unsavedChanges = true;
+      void cm.save();
+      await vi.advanceTimersByTimeAsync(400);
+    }
+    expect(writes.length).toBeGreaterThan(0);
+    expect(writes[0].length).toBeLessThanOrEqual(8);
+  });
+});
+
+describe("ContentManager retrying a failed save", () => {
+  afterEach(() => vi.useRealTimers());
+
+  test("retries at once when asked instead of after the retry delay", async () => {
+    const writes: string[] = [];
+    let offline = true;
+    const client = makeClientStub({
+      initialDoc: "",
+      readPage: async () => ({
+        text: "",
+        meta: pageMeta("2026-01-01T00:00:00.000"),
+      }),
+      writePage: async (_name: string, text: string) => {
+        if (offline) throw new Error("Offline");
+        writes.push(text);
+        return pageMeta("2026-01-01T00:00:01.000");
+      },
+    });
+    client.currentPathValue = "index.md";
+    const cm = new ContentManager(client as unknown as Client);
+    await cm.loadPage({ path: "index.md" as any }, false);
+
+    vi.useFakeTimers();
+    client.editorView.dispatch({
+      changes: { from: 0, insert: "typed offline" },
+    });
+    client.viewState.unsavedChanges = true;
+    const failed = cm.save(true).catch(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    await failed;
+    expect(writes).toEqual([]);
+
+    offline = false;
+    const retried = cm.retryFailedSave();
+    await vi.advanceTimersByTimeAsync(0);
+    await retried;
+    expect(writes).toEqual(["typed offline"]);
+    // Nothing failed since: nothing to retry
+    client.viewState.unsavedChanges = true;
+    const again = cm.retryFailedSave();
+    await vi.advanceTimersByTimeAsync(0);
+    await again;
+    expect(writes).toEqual(["typed offline"]);
   });
 });

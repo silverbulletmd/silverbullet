@@ -4,6 +4,7 @@ import type {
 } from "@silverbulletmd/silverbullet/type/search_admin";
 import {
   Alert,
+  HAS_NOTES_WARNING,
   Button,
   Checkbox,
   CheckboxField,
@@ -17,11 +18,18 @@ import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import {
   adminApi,
+  formatApiError,
   getServerInfo,
   listSpaceBindings,
   listUsers,
 } from "../api.ts";
-import { FolderPicker } from "../FolderPicker.tsx";
+import { useDashboardExtensions } from "../extensions.ts";
+import {
+  FolderInput,
+  fsDirsLookup,
+  spaceFolderStatus,
+  trimFolderSlashes,
+} from "../FolderInput.tsx";
 import { removeSpace, removeSpacePrompt } from "../remove_space.ts";
 import { formatDuration } from "../git_sync_copy.ts";
 import { createPayload } from "../new_space.ts";
@@ -30,8 +38,9 @@ import {
   type RuntimeAvailability,
   runtimeApiUnavailableReason,
 } from "../runtime_availability.ts";
-import { changeMemberAccess } from "../runtime_permissions.ts";
 import { splitFieldErrors } from "../field_errors.ts";
+import { useNavigate } from "../navigation.ts";
+import { dashboardUrl } from "../routes.ts";
 import { FieldErrors, InlineError, useSlugDefaults } from "../space_fields.tsx";
 import {
   SPACE_SECTIONS,
@@ -47,8 +56,9 @@ import type {
   SpaceAccess,
   SpaceInfo,
   UserInfo,
-  VisibleSpace,
+  SpaceBinding,
 } from "../types.ts";
+import { useSlot } from "../use_slot.ts";
 import { AccessGrid } from "./AccessGrid.tsx";
 import { BindingFields } from "./BindingFields.tsx";
 import { GitSyncPage } from "./GitSyncPage.tsx";
@@ -73,6 +83,8 @@ const COMMIT_PRESETS = [
   },
 ];
 
+const adminFolderLookup = fsDirsLookup("api/admin");
+
 export function SpaceForm({
   id,
   initial,
@@ -94,18 +106,20 @@ export function SpaceForm({
   onDeleted: () => void;
   onUnauthorized: () => void;
 }) {
+  const extensions = useDashboardExtensions();
+  const navigate = useNavigate();
   const [name, setName] = useState(initial?.name ?? "");
   // The folder and prefix track a sanitized version of the name until the
   // user edits them by hand. Hostnames never derive from the name, so they
   // get their own plain state below rather than living in this hook.
-  const { folder, folderTouched, prefix, onNameChange, setFolder, setPrefix } =
+  const { folder, prefix, onNameChange, setFolder, setPrefix } =
     useSlugDefaults((slug) => `spaces/${slug}`);
   const [hostBinding, setHostBinding] = useState<Binding | null>(
     initial?.binding.host !== undefined ? initial.binding : null,
   );
   const binding = hostBinding ?? { prefix };
   const [primaryUrl, setPrimaryUrl] = useState<string | null>(null);
-  const [spaces, setSpaces] = useState<VisibleSpace[]>([]);
+  const [spaces, setSpaces] = useState<SpaceBinding[]>([]);
 
   // Initialize through the setters to mark stored folder/prefix values as
   // touched, protecting them from later name edits.
@@ -121,6 +135,9 @@ export function SpaceForm({
   const [members, setMembers] = useState<Record<string, MemberEntry>>(
     initial?.members ?? {},
   );
+  // The extension's addition to the Access section.
+  const accessSlot = useSlot(extensions.spaceAccessSlot, id, onUnauthorized);
+  const AccessSlot = extensions.spaceAccessSlot?.render;
   const [users, setUsers] = useState<Record<string, UserInfo>>({});
   const [usersError, setUsersError] = useState(false);
   const [readOnly, setReadOnly] = useState(initial?.readOnly ?? false);
@@ -154,6 +171,7 @@ export function SpaceForm({
   const [runtimeAvailability, setRuntimeAvailability] =
     useState<RuntimeAvailability | null>(null);
   const [indexPage, setIndexPage] = useState(initial?.indexPage ?? "index");
+  const [description, setDescription] = useState(initial?.description ?? "");
   const [errors, setErrors] = useState<FieldError[]>([]);
   const [saveState, setSaveState] = useState<"idle" | "saving">("idle");
   const [deleteFiles, setDeleteFiles] = useState(false);
@@ -195,7 +213,7 @@ export function SpaceForm({
 
   const values: Partial<SpaceInfo> = {
     name,
-    folder,
+    folder: trimFolderSlashes(folder),
     binding,
     access,
     members,
@@ -208,6 +226,7 @@ export function SpaceForm({
     revisionsCommit,
     semanticSearch,
     indexPage,
+    description,
   };
   const [savedValues, setSavedValues] = useState<Partial<SpaceInfo>>(() => ({
     ...values,
@@ -216,8 +235,9 @@ export function SpaceForm({
   }));
   const dirtySections = (Object.keys(SPACE_SECTIONS) as SpaceSection[]).filter(
     (key) =>
+      (key === "access" && accessSlot.dirty) ||
       JSON.stringify(settingsPayload(values, key)) !==
-      JSON.stringify(settingsPayload(savedValues, key)),
+        JSON.stringify(settingsPayload(savedValues, key)),
   );
   const dirtyKey = dirtySections.join(",");
   useEffect(() => {
@@ -300,10 +320,30 @@ export function SpaceForm({
               payload,
             );
             setSavedValues((previous) => ({ ...previous, ...payload }));
+            if (section === "access" && accessSlot.dirty) {
+              await accessSlot.save(id);
+            }
             notify("Space settings saved.");
             onSaved(id, payload);
           } else {
             const result = await adminApi("POST", "spaces", payload);
+            if (accessSlot.dirty) {
+              try {
+                await accessSlot.save(result.id);
+              } catch (cause) {
+                if ((cause as any)?.unauthorized) return onUnauthorized();
+                notify(
+                  `Space created, but its extra access settings were not saved: ${formatApiError(cause)}`,
+                  "error",
+                );
+                navigate(
+                  dashboardUrl(
+                    `/${encodeURIComponent(result.id)}?section=access`,
+                  ),
+                );
+                return;
+              }
+            }
             notify(starterNotice(result) ?? "Space created.");
             if (starter.choice?.type === "git" && starter.gitMode === "sync")
               setConnectId(result.id);
@@ -326,7 +366,6 @@ export function SpaceForm({
       {!id && (
         <StarterFields
           starter={starter}
-          hasNotes={starter.hasNotes}
           gitUrlError={inline.gitUrl}
           starterError={inline.starter}
           gitOptions={<GitModeOptions starter={starter} />}
@@ -370,12 +409,20 @@ export function SpaceForm({
             <Alert variant="warning">{initial.bindingWarning}</Alert>
           )}
           <label for="space-folder">Folder</label>
-          <FolderPicker
+          <FolderInput
             id="space-folder"
             value={folder}
             onChange={setFolder}
-            apiBase="api/admin"
-            browseStart={folderTouched ? undefined : "spaces"}
+            lookup={adminFolderLookup}
+            describeStatus={(status) =>
+              spaceFolderStatus(
+                status,
+                !id && starter.hasNotes ? HAS_NOTES_WARNING : undefined,
+              )
+            }
+            placeholder="spaces/notes"
+            ariaInvalid={!!inline.folder}
+            ariaDescribedBy={inline.folder ? "space-folder-error" : undefined}
           />
           <InlineError id="space-folder-error" message={inline.folder} />
           <label for="space-index-page">Index page</label>
@@ -383,6 +430,15 @@ export function SpaceForm({
             id="space-index-page"
             value={indexPage}
             onInput={(e) => setIndexPage(e.currentTarget.value)}
+          />
+          <label for="space-description">Description</label>
+          <textarea
+            id="space-description"
+            class="sb-input"
+            value={description}
+            maxLength={500}
+            rows={3}
+            onInput={(e) => setDescription(e.currentTarget.value)}
           />
         </div>
         <div hidden={!visible("access")}>
@@ -437,26 +493,38 @@ export function SpaceForm({
               <p>No other users yet — create some under Users.</p>
             )}
             <AccessGrid
-              users={users}
+              heading="User"
+              rows={Object.entries(users)
+                .sort(([a], [b]) => a.localeCompare(b))
+                .map(([username, user]) => ({
+                  id: username,
+                  label: username,
+                  badge: user.admin ? "Admin" : undefined,
+                  implicitFull: user.admin,
+                }))}
               members={members}
               frozen={readOnly}
               runtimeAvailable={runtimeApiUnavailable === null}
-              onRuntimeChange={(username, enabled) =>
-                setMembers((previous) => ({
-                  ...previous,
-                  [username]: { ...previous[username], runtimeApi: enabled },
-                }))
-              }
-              onChange={(username, role) =>
+              onChange={(username, entry) =>
                 setMembers((previous) => {
                   const next = { ...previous };
-                  const member = changeMemberAccess(previous[username], role);
-                  if (member) next[username] = member;
+                  if (entry) next[username] = entry;
                   else delete next[username];
                   return next;
                 })
               }
             />
+            {accessSlot.loadError && (
+              <Alert variant="error">{accessSlot.loadError}</Alert>
+            )}
+            {AccessSlot && accessSlot.state && (
+              <AccessSlot
+                value={accessSlot.state.value}
+                onChange={accessSlot.setValue}
+                frozen={readOnly}
+                runtimeAvailable={runtimeApiUnavailable === null}
+              />
+            )}
             {runtimeApiUnavailable && (
               <p class="sb-help-text">{runtimeApiUnavailable}</p>
             )}

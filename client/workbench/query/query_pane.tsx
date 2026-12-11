@@ -169,7 +169,9 @@ function NarrowSelect({
 }) {
   if (source.by === "tag" && source.tag !== null) {
     const tag = source.tag;
-    const roots = entries.find((e) => e.name === tag)?.roots ?? [];
+    const entry = entries.find((e) => e.name === tag);
+    // A tag data blocks define can be narrowed to those blocks' objects
+    const roots = [...(entry?.roots ?? []), ...(entry?.data ? ["data"] : [])];
     if (!roots.length) return null;
     return (
       <label className="sb-wbq-narrow">

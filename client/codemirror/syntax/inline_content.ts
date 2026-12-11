@@ -12,6 +12,7 @@ import {
   resolveTransclusionUrl,
 } from "@silverbulletmd/silverbullet/lib/transclusion";
 import type { Client } from "../../client.ts";
+import { aliasIndex } from "../../lib/page_meta.ts";
 import { parse } from "../../markdown_parser/parse_tree.ts";
 import { buildExtendedMarkdownLanguage } from "../../markdown_parser/parser.ts";
 import { renderMarkdown } from "../../markdown_renderer/compose.ts";
@@ -59,6 +60,7 @@ export function inlineContentPlugin(client: Client) {
             transclusion,
             client.currentPath(),
             client.clientSystem.allKnownFiles,
+            aliasIndex(client.ui.viewState.allPages),
           );
 
           const renderingSyntax =
@@ -85,7 +87,12 @@ export function inlineContentPlugin(client: Client) {
             Decoration.widget({
               widget: new LuaWidget({
                 client,
-                cacheKey: keys.key(`widget:${client.currentPath()}:${text}`),
+                // The resolved target is part of the key: on a cold load the
+                // file list arrives after the first render, and a key that only
+                // names the source text would keep the unresolved widget
+                cacheKey: keys.key(
+                  `widget:${client.currentPath()}:${transclusion.url}:${text}`,
+                ),
                 expressionText: text,
                 host: {
                   kind: "transclusion",

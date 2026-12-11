@@ -1,15 +1,11 @@
 import { notFoundError } from "@silverbulletmd/silverbullet/constants";
 import { race, sleep } from "@silverbulletmd/silverbullet/lib/async";
+import { hashSHA256 } from "@silverbulletmd/silverbullet/lib/crypto";
 import {
   linkWriteFormat,
   writtenLinkText,
 } from "@silverbulletmd/silverbullet/lib/link_write";
-import {
-  isValidPath,
-  type Path,
-  parseToRef,
-} from "@silverbulletmd/silverbullet/lib/ref";
-import { fileName, folderName } from "@silverbulletmd/silverbullet/lib/resolve";
+import { isValidPath, parseToRef } from "@silverbulletmd/silverbullet/lib/ref";
 import { BasenameIndex } from "@silverbulletmd/silverbullet/lib/resolve_path";
 import type { ParseTree } from "@silverbulletmd/silverbullet/lib/tree";
 import {
@@ -21,8 +17,6 @@ import {
 import {
   editor,
   events,
-  index,
-  lua,
   markdown,
   mq,
   space,
@@ -32,14 +26,28 @@ import { spliceReference } from "./refactor_splice.ts";
 import { applySplices, type Splice, yamlRegions } from "./refactor_yaml.ts";
 import {
   getTextualBackRelations,
-  getTextualBackRelationsToAny,
   isWikiLinkAt,
   type RelationObject,
 } from "./relation.ts";
+import {
+  type BacklinkCheck,
+  checkUnwritableBacklinks,
+  decideUnwritable,
+  keepOldNames,
+  noUnwritable,
+  type UnwritableBacklinksMode,
+  unwritableOutcome,
+  unwritablePages,
+} from "./rename_backlinks.ts";
+import {
+  emptyPlan,
+  isPagePath,
+  pageNameOf,
+  planRenames,
+  type RenamePlan,
+  renamedTarget,
+} from "./rename_plan.ts";
 import { requalifyCollisions } from "./requalify.ts";
-
-/** A relation known to span page text, which is what a rewrite needs. */
-type RangedRelation = RelationObject & { range: [number, number] };
 
 /**
  * Renames a single page.
@@ -48,6 +56,8 @@ type RangedRelation = RelationObject & { range: [number, number] };
  *   the current page selected in the editor.
  * @param cmdDef.page The name to rename the page to. If not provided the
  *   user will be prompted to enter a new name.
+ * @param cmdDef.onUnwritableBacklinks What to do about linking pages that
+ *   can't be rewritten; defaults to "ignore". Interactive callers pass "ask".
  * @returns True if the rename succeeded; otherwise, false.
  */
 export async function renamePageCommand(cmdDef: any) {
@@ -66,11 +76,14 @@ export async function renamePageCommand(cmdDef: any) {
     return false;
   }
   const pageList: [string, string][] = [[`${oldName}.md`, `${newName}.md`]];
-  await batchRenameFiles(pageList);
-  return true;
+  return await batchRenameFiles(pageList, {
+    onUnwritableBacklinks: cmdDef.onUnwritableBacklinks,
+  });
 }
 
-export async function renamePageLinkCommand() {
+export async function renamePageLinkCommand(cmdDef?: {
+  onUnwritableBacklinks?: UnwritableBacklinksMode;
+}) {
   const mdTree = await markdown.parseMarkdown(await editor.getText());
   const link = nodeAtPos(mdTree, await editor.getCursor());
   if (!link) {
@@ -106,7 +119,9 @@ export async function renamePageLinkCommand() {
     return false;
   }
   const pageList: [string, string][] = [[`${oldName}.md`, `${newName}.md`]];
-  await batchRenameFiles(pageList);
+  await batchRenameFiles(pageList, {
+    onUnwritableBacklinks: cmdDef?.onUnwritableBacklinks,
+  });
 }
 
 /**
@@ -115,6 +130,8 @@ export async function renamePageLinkCommand() {
  * @param cmdDef.oldDocument The current name of the document to rename.
  * @param cmdDef.document The name to rename the document to. If not provided the
  *   user will be prompted to enter a new name.
+ * @param cmdDef.onUnwritableBacklinks What to do about linking pages that
+ *   can't be rewritten; defaults to "ignore".
  * @returns True if the rename succeeded; otherwise, false.
  */
 export async function renameDocumentCommand(cmdDef: any) {
@@ -133,20 +150,14 @@ export async function renameDocumentCommand(cmdDef: any) {
     return false;
   }
   const pageList: [string, string][] = [[oldName, newName]];
-  await batchRenameFiles(pageList);
+  await batchRenameFiles(pageList, {
+    onUnwritableBacklinks: cmdDef.onUnwritableBacklinks,
+  });
   return true;
 }
 
 /** How long a rename waits for the index to catch up before going ahead. */
 const indexCatchUpTimeoutMs = 10_000;
-
-function isPagePath(path: string): boolean {
-  return path.endsWith(".md");
-}
-
-function pageNameOf(path: string): string {
-  return path.slice(0, -3);
-}
 
 /** Old page names of the batch running now, and the names they move to. */
 const pagesLeaving = new Set<string>();
@@ -169,14 +180,14 @@ export function isArrivingByRename(pageName: string): boolean {
   return pagesArriving.has(pageName);
 }
 
-/** What a rename writes for one file: its new path and the relations to splice. */
-type RenamePlan = {
-  /** Old path → new path, in the order the files are moved. */
-  renames: Map<string, string>;
-  /** Page holding the relations → those relations (ranges in its current text). */
-  relationsByPage: Map<string, RangedRelation[]>;
-  /** Renamed target → the link text a wiki link to it gets. */
-  wikiNames: Map<string, string>;
+export type BatchRenameOptions = {
+  /** What to do about linking pages the rename can't rewrite. Defaults to
+   * "ignore", so scripted renames never prompt. */
+  onUnwritableBacklinks?: UnwritableBacklinksMode;
+  /** Asks the user to confirm the batch with this text first. When there are
+   * unwritable linking pages and the mode is "ask", the rename dialog shows
+   * it instead, so the user answers exactly one dialog. */
+  confirmSummary?: string;
 };
 
 /**
@@ -192,75 +203,56 @@ type RenamePlan = {
  */
 export async function batchRenameFiles(
   fileList: [string, string][],
+  { onUnwritableBacklinks = "ignore", confirmSummary }: BatchRenameOptions = {},
 ): Promise<boolean> {
-  await editor.save();
-
-  fileList = fileList.filter(([oldName, newName]) => {
-    if (oldName.trim() === newName.trim()) {
-      console.log(`${oldName}'s name unchanged, skipping`);
+  // Only the "ask" dialog can carry the batch's confirmation, and it needs the
+  // plan first. Every other mode asks before any work, so a cancel costs nothing.
+  const foldConfirmation = onUnwritableBacklinks === "ask";
+  if (confirmSummary !== undefined && !foldConfirmation) {
+    // Never ask about a move that can't happen: prepareRename refuses it too,
+    // but only after the question
+    try {
+      if (await refuseReadOnlySources(fileList, await listFilePerms())) {
+        return false;
+      }
+    } catch (e: any) {
+      await editor.flashNotification(e.message, "error");
       return false;
     }
-    return true;
-  });
-  if (fileList.length === 0) {
-    return true;
+    if (!(await editor.confirm(confirmSummary, { destructive: true }))) {
+      return false;
+    }
   }
 
-  let existingPaths: string[];
-  try {
-    // Compares against the file list rather than probing with getFileMeta: on
-    // a case-insensitive filesystem a probe for `oldname.md` resolves the
-    // existing `OldName.md`, which made every case-only rename impossible.
-    existingPaths = [
-      ...(await space.listDocuments()).map((doc) => doc.name),
-      ...(await space.listPages()).map((page) => `${page.name}.md`),
-    ];
-    // Backlinks come from the index. Listing just queued any files changed
-    // outside the editor (a sync, a git pull) for reindexing; until that is
-    // done the index still holds their old links, and the rename would skip
-    // them silently.
-    if (!(await awaitIndexCatchUp())) {
-      await editor.flashNotification(
-        "Indexing is still catching up: links in recently changed pages may not be updated",
-        "error",
-      );
-    }
-
-    for (const [oldName, newName] of fileList) {
-      // It's a FILEname not a PAGEname.
-      if (!isValidPath(newName)) {
-        throw new Error(`Name invalid: ${newName}`);
-      }
-      const conflict = findRenameConflict(existingPaths, oldName, newName);
-      if (conflict === newName) {
-        throw new Error(
-          `${newName} already exists, cannot rename to existing file.`,
-        );
-      } else if (conflict !== undefined) {
-        throw new Error(
-          `${newName} differs only in casing from ${conflict}, cannot rename.`,
-        );
-      }
-    }
-  } catch (e: any) {
-    await editor.flashNotification(e.message, "error");
+  const prepared = await prepareRename(fileList);
+  if (prepared === undefined) {
     return false;
   }
-
-  const existing = new Set(existingPaths);
-  fileList = fileList.filter(([oldName]) => {
-    if (existing.has(oldName)) return true;
-    console.log(`${oldName} does not exist, skipping`);
+  const { plan, check } = prepared;
+  const decision = await decideUnwritable(
+    check,
+    onUnwritableBacklinks,
+    foldConfirmation ? confirmSummary : undefined,
+  );
+  if (decision === undefined) {
     return false;
-  });
-  if (fileList.length === 0) {
+  }
+  if (plan.renames.size === 0) {
     return true;
   }
+  if (!prepared.indexCaughtUp) {
+    // Told once the user has decided, so it never stands in for the question
+    await editor.flashNotification(
+      "Indexing is still catching up: links in recently changed pages may not be updated",
+      "error",
+    );
+  }
 
-  const plan = await planRenames(fileList, existing);
   const currentPage = await editor.getCurrentPage();
   const currentPath = await editor.getCurrentPath();
-  const result = await executeRenamePlan(plan);
+  const result = await executeRenamePlan(plan, unwritablePages(check));
+  const keptAliases =
+    decision === "alias" ? await keepOldNames(result, check) : [];
 
   if (result.renamed.length > 0) {
     // Listeners (the space tree's saved order, say) follow these file paths.
@@ -288,8 +280,139 @@ export async function batchRenameFiles(
     );
   }
 
-  await reportRenames(plan, result);
+  await reportRenames(
+    plan,
+    result,
+    unwritableOutcome(check, decision, keptAliases),
+  );
   return result.failures.length === 0;
+}
+
+type FilePerm = "ro" | "rw";
+
+/**
+ * Every existing file's path (pages with their `.md`) with its permission, as
+ * the listing reports it: `"ro"` for a file in a read-only folder, say.
+ */
+async function listFilePerms(): Promise<Map<string, FilePerm>> {
+  return new Map([
+    ...(await space.listDocuments()).map(
+      (doc) => [doc.name, doc.perm] as const,
+    ),
+    ...(await space.listPages()).map(
+      (page) => [`${page.name}.md`, page.perm] as const,
+    ),
+  ]);
+}
+
+/**
+ * Refuses a batch that would move a file the user can only read (one in a
+ * read-only folder, say) before anything is written: the copy would land but
+ * the original couldn't be deleted, leaving two. Moving *into* a read-only
+ * folder needs no check here, as writing the copy fails first. Sources missing
+ * from `perms` don't exist, and the batch skips them.
+ * @returns true when the batch was refused (the user is told why)
+ */
+async function refuseReadOnlySources(
+  fileList: [string, string][],
+  perms: Map<string, FilePerm>,
+): Promise<boolean> {
+  const readOnly = fileList.find(
+    ([oldPath, newPath]) =>
+      oldPath.trim() !== newPath.trim() && perms.get(oldPath) === "ro",
+  );
+  if (readOnly === undefined) {
+    return false;
+  }
+  const [oldPath] = readOnly;
+  const name = isPagePath(oldPath) ? pageNameOf(oldPath) : oldPath;
+  await editor.flashNotification(
+    `You can only read ${name}, so it can't be renamed`,
+    "error",
+  );
+  return true;
+}
+
+/**
+ * Validates a batch and plans it from one index snapshot, with the linking
+ * pages it can't rewrite. Files whose name doesn't change or that don't exist
+ * are dropped, so the plan may move nothing.
+ * A batch moving a file the user can only read is refused whole.
+ * @returns undefined when the batch is invalid (the user is told why)
+ */
+async function prepareRename(
+  fileList: [string, string][],
+): Promise<
+  { plan: RenamePlan; check: BacklinkCheck; indexCaughtUp: boolean } | undefined
+> {
+  await editor.save();
+
+  fileList = fileList.filter(([oldName, newName]) => {
+    if (oldName.trim() === newName.trim()) {
+      console.log(`${oldName}'s name unchanged, skipping`);
+      return false;
+    }
+    return true;
+  });
+  if (fileList.length === 0) {
+    return { plan: emptyPlan(), check: noUnwritable(), indexCaughtUp: true };
+  }
+
+  let perms: Map<string, FilePerm>;
+  let indexCaughtUp: boolean;
+  try {
+    // Compares against the file list rather than probing with getFileMeta: on
+    // a case-insensitive filesystem a probe for `oldname.md` resolves the
+    // existing `OldName.md`, which made every case-only rename impossible.
+    perms = await listFilePerms();
+    const existingPaths = [...perms.keys()];
+    // Backlinks come from the index. Listing just queued any files changed
+    // outside the editor (a sync, a git pull) for reindexing; until that is
+    // done the index still holds their old links, and the rename would skip
+    // them silently.
+    indexCaughtUp = await awaitIndexCatchUp();
+
+    for (const [oldName, newName] of fileList) {
+      // It's a FILEname not a PAGEname.
+      if (!isValidPath(newName)) {
+        throw new Error(`Name invalid: ${newName}`);
+      }
+      const conflict = findRenameConflict(existingPaths, oldName, newName);
+      if (conflict === newName) {
+        throw new Error(
+          `${newName} already exists, cannot rename to existing file.`,
+        );
+      } else if (conflict !== undefined) {
+        throw new Error(
+          `${newName} differs only in casing from ${conflict}, cannot rename.`,
+        );
+      }
+    }
+  } catch (e: any) {
+    await editor.flashNotification(e.message, "error");
+    return undefined;
+  }
+
+  const existing = new Set(perms.keys());
+  fileList = fileList.filter(([oldName]) => {
+    if (existing.has(oldName)) return true;
+    console.log(`${oldName} does not exist, skipping`);
+    return false;
+  });
+  if (fileList.length === 0) {
+    return { plan: emptyPlan(), check: noUnwritable(), indexCaughtUp };
+  }
+
+  if (await refuseReadOnlySources(fileList, perms)) {
+    return undefined;
+  }
+
+  const plan = await planRenames(fileList, existing);
+  return {
+    plan,
+    check: await checkUnwritableBacklinks(plan, existing),
+    indexCaughtUp,
+  };
 }
 
 /** Waits for the index queue to drain, for at most `indexCatchUpTimeoutMs`. */
@@ -300,156 +423,24 @@ function awaitIndexCatchUp(): Promise<boolean> {
   ]);
 }
 
-/** Collects every file a batch moves and every relation it rewrites. */
-async function planRenames(
-  fileList: [string, string][],
-  existing: Set<string>,
-): Promise<RenamePlan> {
-  const renames = new Map<string, string>(fileList);
-
-  // Pages whose folder changes: their relative links need recomputing, and
-  // documents only they link to move along with them.
-  const folderMovers = new Map<string, string>();
-  for (const [oldPath, newPath] of fileList) {
-    if (
-      isPagePath(oldPath) &&
-      isPagePath(newPath) &&
-      folderName(oldPath) !== folderName(newPath)
-    ) {
-      folderMovers.set(pageNameOf(oldPath), pageNameOf(newPath));
-    }
-  }
-
-  const movers: Record<string, true> = {};
-  for (const name of folderMovers.keys()) movers[name] = true;
-  const ownRelations =
-    folderMovers.size === 0
-      ? []
-      : await index.queryLuaObjects<RangedRelation>(
-          "relation",
-          {
-            objectVariable: "_",
-            where: await lua.parseExpression(
-              `movers[_.page] and _.toTag == "document" and _.range ~= nil`,
-            ),
-          },
-          { movers },
-        );
-  const documentCandidates = new Map<string, string>();
-  for (const rel of ownRelations) {
-    const oldFolder = folderName(rel.page);
-    if (
-      folderName(rel.to) !== oldFolder ||
-      renames.has(rel.to) ||
-      !existing.has(rel.to)
-    ) {
-      continue;
-    }
-    const newFolder = folderName(folderMovers.get(rel.page)!);
-    documentCandidates.set(
-      rel.to,
-      oldFolder.length === 0
-        ? `${newFolder}/${rel.to}`
-        : `${newFolder}${rel.to.slice(oldFolder.length)}`.replace(/^\//, ""),
-    );
-  }
-  if (documentCandidates.size > 0) {
-    const linkingPages = new Map<string, Set<string>>();
-    for (const rel of await getTextualBackRelationsToAny(
-      documentCandidates.keys(),
-    )) {
-      if (!linkingPages.has(rel.to)) linkingPages.set(rel.to, new Set());
-      linkingPages.get(rel.to)!.add(rel.page);
-    }
-    for (const [document, newDocument] of documentCandidates) {
-      const pages = linkingPages.get(document);
-      if (pages?.size === 1 && !existing.has(newDocument)) {
-        renames.set(document, newDocument);
-      }
-    }
-  }
-
-  const targets: Record<string, true> = {};
-  for (const oldPath of renames.keys()) {
-    targets[isPagePath(oldPath) ? pageNameOf(oldPath) : oldPath] = true;
-  }
-  // at-mentions are excluded: their range covers literal `@nickname` text,
-  // which the rename never rewrites.
-  const relations = await index.queryLuaObjects<RangedRelation>(
-    "relation",
-    {
-      objectVariable: "_",
-      where: await lua.parseExpression(
-        `(targets[_.to] or movers[_.page]) and _.range ~= nil and _.kind ~= "co-mention" and _.kind ~= "at-mention" and _.toTag ~= "url" and _.toTag ~= "identity"`,
-      ),
-    },
-    { targets, movers },
-  );
-  const relationsByPage = new Map<string, RangedRelation[]>();
-  for (const rel of relations) {
-    const isTarget = renamedTarget(renames, rel.to) !== undefined;
-    if (!isTarget && !folderMovers.has(rel.page)) continue;
-    if (!relationsByPage.has(rel.page)) relationsByPage.set(rel.page, []);
-    relationsByPage.get(rel.page)!.push(rel);
-  }
-
-  return {
-    renames,
-    relationsByPage,
-    wikiNames: await plannedWikiNames(renames),
-  };
-}
-
-/** The name a relation target `to` (a page name or document path) moves to. */
-function renamedTarget(
-  renames: Map<string, string>,
-  to: string,
-): string | undefined {
-  const asPage = renames.get(`${to}.md`);
-  if (asPage !== undefined) {
-    return isPagePath(asPage) ? pageNameOf(asPage) : asPage;
-  }
-  return renames.get(to);
-}
-
-/**
- * The link text a wiki link to each renamed file gets, worked out against the
- * space as it will be once the whole batch is done.
- */
-async function plannedWikiNames(
-  renames: Map<string, string>,
-): Promise<Map<string, string>> {
-  const writeFormat = await linkWriteFormat();
-  const newPaths = [...renames.values()];
-  const lookups = await space.lookupPaths(newPaths);
-  const wikiNames = new Map<string, string>();
-  for (const [oldPath, newPath] of renames) {
-    const basenames = new BasenameIndex();
-    basenames.rebuild([
-      ...(lookups[newPath]?.candidates ?? []),
-      ...newPaths.filter((path) => fileName(path) === fileName(newPath)),
-    ]);
-    for (const leaving of renames.keys()) {
-      basenames.delete(leaving);
-    }
-    basenames.add(newPath);
-    wikiNames.set(
-      oldPath,
-      writtenLinkText(newPath as Path, writeFormat, basenames),
-    );
-  }
-  return wikiNames;
-}
-
 type RenameResult = {
-  renamed: { from: string; to: string }[];
+  /**
+   * `sourceHash` is the sha256 of the page text the rename copied, which lets
+   * another editor with the old page open find the version it shares with
+   * the new one.
+   */
+  renamed: { from: string; to: string; sourceHash?: string }[];
   failures: { path: string; error: string }[];
   linksUpdated: number;
   pagesUpdated: number;
 };
 
 /** Moves each file and rewrites each linking page once, collecting failures. */
-async function executeRenamePlan(plan: RenamePlan): Promise<RenameResult> {
+async function executeRenamePlan(
+  plan: RenamePlan,
+  /** Linking pages to leave alone, because the rename can't write them. */
+  skip: Set<string>,
+): Promise<RenameResult> {
   const { renames, relationsByPage } = plan;
   const result: RenameResult = {
     renamed: [],
@@ -458,7 +449,7 @@ async function executeRenamePlan(plan: RenamePlan): Promise<RenameResult> {
     pagesUpdated: 0,
   };
   const linkingPages = [...relationsByPage.keys()].filter(
-    (page) => !renames.has(`${page}.md`),
+    (page) => !renames.has(`${page}.md`) && !skip.has(page),
   );
   const total = renames.size + linkingPages.length;
   const showProgress = renames.size > 1;
@@ -478,11 +469,20 @@ async function executeRenamePlan(plan: RenamePlan): Promise<RenameResult> {
   }
   try {
     for (const [oldPath, newPath] of renames) {
+      let sourceHash: string | undefined;
       try {
         if (isPagePath(oldPath) && isPagePath(newPath)) {
           const oldName = pageNameOf(oldPath);
           const newName = pageNameOf(newPath);
-          const text = await rewrittenText(plan, oldName, newName, result);
+          const original = await space.readPage(oldName);
+          sourceHash = await hashSHA256(original);
+          const text = await rewrittenText(
+            plan,
+            oldName,
+            newName,
+            result,
+            original,
+          );
           await space.writePage(newName, text);
         } else {
           await space.writeDocument(newPath, await space.readDocument(oldPath));
@@ -494,7 +494,7 @@ async function executeRenamePlan(plan: RenamePlan): Promise<RenameResult> {
       }
       try {
         await deleteRenamedFrom(oldPath, newPath);
-        result.renamed.push({ from: oldPath, to: newPath });
+        result.renamed.push({ from: oldPath, to: newPath, sourceHash });
       } catch (e: any) {
         result.failures.push({
           path: oldPath,
@@ -504,10 +504,27 @@ async function executeRenamePlan(plan: RenamePlan): Promise<RenameResult> {
       await step();
     }
 
+    // Links to a file that couldn't move keep pointing where it still is
+    const failed = new Set(result.failures.map(({ path }) => path));
+    const linkPlan: RenamePlan =
+      failed.size === 0
+        ? plan
+        : {
+            ...plan,
+            renames: new Map(
+              [...renames].filter(([oldPath]) => !failed.has(oldPath)),
+            ),
+          };
     for (const page of linkingPages) {
       try {
         const original = await space.readPage(page);
-        const text = await rewrittenText(plan, page, page, result, original);
+        const text = await rewrittenText(
+          linkPlan,
+          page,
+          page,
+          result,
+          original,
+        );
         // Nothing changed (every splice was a no-op): don't churn the file's
         // mtime with a byte-identical write.
         if (text !== original) {
@@ -559,6 +576,8 @@ async function rewrittenText(
   const relations = plan.relationsByPage.get(page) ?? [];
   const splices: Splice[] = [];
   for (const rel of relations) {
+    // A link that reached the page through one of its aliases still does
+    if (rel.toAlias !== undefined) continue;
     const target = renamedTarget(plan.renames, rel.to);
     // Wiki links are absolute, so only a renamed target changes them; a
     // relative Markdown link also changes when the page holding it moves.
@@ -607,6 +626,16 @@ async function deleteRenamedFrom(oldPath: string, newPath: string) {
   if (!shouldDeleteOldPath(oldPath, newPath, existsExact)) {
     return;
   }
+  if (existsExact) {
+    // A re-cased file still answers to its old casing on a case-insensitive
+    // file system, so deleting it by page or document name (which first
+    // looks it up) would register the old casing as a new file and index it
+    // again, a page no later listing removes. Deleting the path drops it from
+    // the client's file list and index without that lookup; the server
+    // ignores a delete addressed to a stale casing.
+    await space.deleteFile(oldPath);
+    return;
+  }
   if (isPagePath(oldPath)) {
     await space.deletePage(pageNameOf(oldPath));
   } else {
@@ -615,7 +644,12 @@ async function deleteRenamedFrom(oldPath: string, newPath: string) {
 }
 
 /** One notification for the batch, plus one listing whatever failed. */
-async function reportRenames(plan: RenamePlan, result: RenameResult) {
+async function reportRenames(
+  plan: RenamePlan,
+  result: RenameResult,
+  /** Appended to the success message, e.g. which old names were kept. */
+  outcome: string,
+) {
   const display = (path: string) =>
     isPagePath(path) ? pageNameOf(path) : path;
   if (result.renamed.length === 1 && plan.renames.size === 1) {
@@ -624,13 +658,13 @@ async function reportRenames(plan: RenamePlan, result: RenameResult) {
     if (result.linksUpdated > 0) {
       message = `${message}, updated ${result.linksUpdated} backlinks`;
     }
-    await editor.flashNotification(message, "info");
+    await editor.flashNotification(`${message}${outcome}`, "info");
   } else if (result.renamed.length > 0) {
     let message = `Moved ${result.renamed.length} files`;
     if (result.linksUpdated > 0) {
       message = `${message}, updated ${result.linksUpdated} links in ${result.pagesUpdated} pages`;
     }
-    await editor.flashNotification(message, "info");
+    await editor.flashNotification(`${message}${outcome}`, "info");
   }
   if (result.failures.length > 0) {
     const shown = result.failures
@@ -675,11 +709,8 @@ async function filesUnderPrefix(
     .map((path) => [path, newPrefix + path.slice(prefix.length)]);
 }
 
-/** Asks once before a batch, naming what moves where. */
-function confirmBatch(
-  summary: string,
-  fileList: [string, string][],
-): Promise<boolean> {
+/** The confirmation asked once before a batch, naming what moves where. */
+function batchSummary(summary: string, fileList: [string, string][]): string {
   const pages = fileList.filter(([path]) => isPagePath(path)).length;
   const documents = fileList.length - pages;
   const counts = [
@@ -690,10 +721,7 @@ function confirmBatch(
   ]
     .filter(Boolean)
     .join(" and ");
-  return editor.confirm(
-    `${summary} This moves ${counts || "no files"} and updates links to them.`,
-    { destructive: true },
-  );
+  return `${summary} This moves ${counts || "no files"} and updates links to them.`;
 }
 
 /**
@@ -705,7 +733,10 @@ function confirmBatch(
  *   value. If not provided the user will be prompted to enter a new prefix.
  * @param cmdDef.disableConfirmation If false, the user will be prompted
  *   to confirm the rename action; Otherwise no confirmation dialog will
- *   be shown before renaming. Defaults to false.
+ *   be shown before renaming. Defaults to false. It never skips the
+ *   question about linking pages that can't be updated.
+ * @param cmdDef.onUnwritableBacklinks What to do about linking pages that
+ *   can't be rewritten; defaults to "ignore".
  * @returns True if the rename succeeded; otherwise, false.
  */
 export async function renamePrefixCommand(cmdDef: any) {
@@ -728,16 +759,16 @@ export async function renamePrefixCommand(cmdDef: any) {
   }
 
   const fileList = await filesUnderPrefix(oldPrefix, newPrefix);
-  if (
-    cmdDef.disableConfirmation !== true &&
-    !(await confirmBatch(
-      `Rename prefix "${oldPrefix}" to "${newPrefix}"?`,
-      fileList,
-    ))
-  ) {
-    return false;
-  }
-  return await batchRenameFiles(fileList);
+  return await batchRenameFiles(fileList, {
+    onUnwritableBacklinks: cmdDef.onUnwritableBacklinks,
+    confirmSummary:
+      cmdDef.disableConfirmation === true
+        ? undefined
+        : batchSummary(
+            `Rename prefix "${oldPrefix}" to "${newPrefix}"?`,
+            fileList,
+          ),
+  });
 }
 
 /**
@@ -746,22 +777,28 @@ export async function renamePrefixCommand(cmdDef: any) {
  * @param cmdDef.oldName The folder to move.
  * @param cmdDef.newName Where to move it.
  * @param cmdDef.withPage Whether the page named like the folder moves too.
+ * @param cmdDef.onUnwritableBacklinks What to do about linking pages that
+ *   can't be rewritten; defaults to "ignore".
  * @returns True if every file was moved; otherwise, false.
  */
 export async function renameFolderCommand(cmdDef: {
   oldName: string;
   newName: string;
   withPage?: boolean;
+  onUnwritableBacklinks?: UnwritableBacklinksMode;
 }) {
   const { oldName, newName } = cmdDef;
   const fileList = await filesUnderPrefix(`${oldName}/`, `${newName}/`);
   if (cmdDef.withPage) {
     fileList.unshift([`${oldName}.md`, `${newName}.md`]);
   }
-  if (!(await confirmBatch(`Move "${oldName}" to "${newName}"?`, fileList))) {
-    return false;
-  }
-  const moved = await batchRenameFiles(fileList);
+  const moved = await batchRenameFiles(fileList, {
+    onUnwritableBacklinks: cmdDef.onUnwritableBacklinks,
+    confirmSummary: batchSummary(
+      `Move "${oldName}" to "${newName}"?`,
+      fileList,
+    ),
+  });
   if (moved) await moveFolders(oldName, newName);
   return moved;
 }

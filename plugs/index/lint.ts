@@ -1,31 +1,51 @@
 import { FONT_VARIABLES } from "@silverbulletmd/silverbullet/lib/fonts";
 import {
-  getNameFromPath,
-  parseToRef,
-} from "@silverbulletmd/silverbullet/lib/ref";
-import { normalizeTagList } from "@silverbulletmd/silverbullet/lib/tags";
-import { THEME_TAG } from "@silverbulletmd/silverbullet/lib/themes";
-import {
   findFrontmatter,
   findToolBlocks,
   isLibraryPage,
 } from "@silverbulletmd/silverbullet/lib/library_pages";
+import {
+  getNameFromPath,
+  type Path,
+  parseToRef,
+} from "@silverbulletmd/silverbullet/lib/ref";
+import {
+  lookupIndex,
+  resolvePath,
+} from "@silverbulletmd/silverbullet/lib/resolve_path";
+import {
+  isMetaTag,
+  normalizeTagList,
+} from "@silverbulletmd/silverbullet/lib/tags";
+import { THEME_TAG } from "@silverbulletmd/silverbullet/lib/themes";
 import {
   findNodeOfType,
   renderToText,
   traverseTree,
   traverseTreeAsync,
 } from "@silverbulletmd/silverbullet/lib/tree";
-import { config, index, lua } from "@silverbulletmd/silverbullet/syscalls";
+import {
+  config,
+  index,
+  lua,
+  space,
+} from "@silverbulletmd/silverbullet/syscalls";
 import type {
   LintDiagnostic,
   LintEvent,
 } from "@silverbulletmd/silverbullet/type/client";
 import YAML from "js-yaml";
 import {
+  isInvalidAliasesValue,
+  normalizeAliases,
+} from "../../plug-api/lib/aliases.ts";
+import {
+  unwrap,
   type YamlSourceEntry,
+  type YamlSourceNode,
   yamlTopLevelEntries,
 } from "../../plug-api/lib/yaml_source.ts";
+import { loadAliasIndex } from "./alias_index.ts";
 import { isValidAnchorName } from "./anchor.ts";
 import { type ResolveAnchorResult, resolveAnchor } from "./api.ts";
 import { shadowsBuiltinTag, splitYamlDocuments } from "./data.ts";
@@ -384,7 +404,10 @@ export async function lintAnchors({
 
   type AnchorLinkRef = {
     name: string;
+    /** The page part as written */
     page?: string;
+    /** The page the link opens, which anchors are looked up on */
+    lookupPage?: string;
     from: number;
     to: number;
   };
@@ -401,6 +424,7 @@ export async function lintAnchors({
         anchorLinks.push({
           name: ref.details.name,
           page: linkedPage || undefined,
+          lookupPage: linkedPage || undefined,
           from: node.from!,
           to: node.to!,
         });
@@ -422,10 +446,41 @@ export async function lintAnchors({
     }
   }
 
+  // The page part of `[[Old Name$x]]` resolves like any link target, aliases
+  // included, so the anchor is looked up on the page the link opens.
+  const linkedPages = [
+    ...new Set(anchorLinks.flatMap((l) => (l.page ? [l.page] : []))),
+  ];
+  if (linkedPages.length > 0) {
+    const paths = linkedPages.map((p) => `${p}.md` as Path);
+    const pathIndex = lookupIndex(await space.lookupPaths(paths));
+    const aliases = await loadAliasIndex();
+    const fromPage = `${pageName}.md` as Path;
+    const resolvedPage = new Map<string, string>();
+    for (const page of linkedPages) {
+      const resolution = resolvePath(
+        `${page}.md` as Path,
+        fromPage,
+        pathIndex,
+        aliases,
+      );
+      if (resolution.exists && !resolution.ambiguous) {
+        resolvedPage.set(page, getNameFromPath(resolution.path));
+      }
+    }
+    for (const link of anchorLinks) {
+      if (link.page) {
+        link.lookupPage = resolvedPage.get(link.page) ?? link.page;
+      }
+    }
+  }
+
   for (const link of anchorLinks) {
-    const key: LookupKey = link.page ? `${link.page}\0${link.name}` : link.name;
+    const key: LookupKey = link.lookupPage
+      ? `${link.lookupPage}\0${link.name}`
+      : link.name;
     if (!toResolve.has(key)) {
-      toResolve.set(key, { name: link.name, page: link.page });
+      toResolve.set(key, { name: link.name, page: link.lookupPage });
     }
   }
 
@@ -472,7 +527,9 @@ export async function lintAnchors({
   }
 
   for (const link of anchorLinks) {
-    const key: LookupKey = link.page ? `${link.page}\0${link.name}` : link.name;
+    const key: LookupKey = link.lookupPage
+      ? `${link.lookupPage}\0${link.name}`
+      : link.name;
     const result = resolved.get(key);
     if (!result || result.ok) {
       continue; // resolved fine — no diagnostic
@@ -497,6 +554,123 @@ export async function lintAnchors({
   }
 
   return withSource("anchors", diagnostics);
+}
+
+/**
+ * Warn about frontmatter `aliases` that can't work as link targets: a
+ * non-list value (ignored by the indexer), an alias some page already answers
+ * to by path or basename/suffix (it can never be reached, since aliases rank
+ * below page names), and an alias another page also declares (links to it
+ * are ambiguous). Meta pages are skipped: their aliases don't resolve links.
+ */
+export async function lintAliases({
+  tree,
+  name,
+  pageMeta: meta,
+}: LintEvent): Promise<LintDiagnostic[]> {
+  const fmNode = findNodeOfType(tree, "FrontMatterCode");
+  if (!fmNode) {
+    return [];
+  }
+  const yamlText = renderToText(fmNode);
+  let entries: YamlSourceEntry[];
+  try {
+    entries = yamlTopLevelEntries(yamlText);
+  } catch {
+    return []; // lintYAML reports the syntax error
+  }
+  const tagsEntry = entries.find((e) => e.key === "tags");
+  const tags = [
+    ...normalizeTagList(tagsEntry?.valueNode.value),
+    ...normalizeTagList(meta?.tags),
+  ];
+  if (tags.some(isMetaTag)) {
+    return [];
+  }
+  const aliasesEntry = entries.find((e) => e.key === "aliases");
+  if (!aliasesEntry) {
+    return [];
+  }
+  const valueNode = unwrap(aliasesEntry.valueNode);
+  const fmFrom = fmNode.from!;
+  const rangeOf = (node: YamlSourceNode) =>
+    node.to > node.from
+      ? { from: fmFrom + node.from, to: fmFrom + node.to }
+      : { from: fmFrom, to: fmNode.to! };
+
+  if (isInvalidAliasesValue(valueNode.value)) {
+    return withSource("aliases", [
+      {
+        ...rangeOf(valueNode),
+        severity: "warning",
+        message: "aliases must be a list, so these are ignored",
+      },
+    ]);
+  }
+  if (!Array.isArray(valueNode.value)) {
+    return [];
+  }
+
+  // Each normalized alias with the source node it came from (first occurrence)
+  const located = new Map<string, YamlSourceNode | undefined>();
+  const children =
+    valueNode.kind === "sequence" ? valueNode.children.map(unwrap) : [];
+  for (const child of children) {
+    const [alias] = normalizeAliases([child.value]);
+    if (alias !== undefined && !located.has(alias)) {
+      located.set(alias, child);
+    }
+  }
+  for (const alias of normalizeAliases(valueNode.value)) {
+    if (!located.has(alias)) {
+      located.set(alias, undefined);
+    }
+  }
+
+  const aliasPaths = new Map<string, Path>();
+  for (const alias of located.keys()) {
+    const path = parseToRef(alias)?.path;
+    if (path) {
+      aliasPaths.set(alias, path);
+    }
+  }
+  if (aliasPaths.size === 0) {
+    return [];
+  }
+
+  const pagePath = `${name}.md` as Path;
+  const pathIndex = lookupIndex(
+    await space.lookupPaths([...new Set(aliasPaths.values())]),
+  );
+  const aliasIndex = await loadAliasIndex();
+
+  const diagnostics: LintDiagnostic[] = [];
+  for (const [alias, path] of aliasPaths) {
+    const node = located.get(alias);
+    const range = node ? rangeOf(node) : { from: fmFrom, to: fmNode.to! };
+    // Page steps only: an alias never wins over a page name.
+    const shadow = resolvePath(path, pagePath, pathIndex);
+    if (shadow.exists && shadow.path !== pagePath) {
+      diagnostics.push({
+        ...range,
+        severity: "warning",
+        message: `Alias "${alias}" can't be reached: [[${alias}]] opens ${getNameFromPath(shadow.path)}`,
+      });
+      continue;
+    }
+    const others = aliasIndex
+      .targets(path)
+      .filter((p) => p !== pagePath)
+      .map(getNameFromPath);
+    if (others.length > 0) {
+      diagnostics.push({
+        ...range,
+        severity: "warning",
+        message: `Alias "${alias}" is also declared by ${others.join(", ")}, so [[${alias}]] is ambiguous`,
+      });
+    }
+  }
+  return withSource("aliases", diagnostics);
 }
 
 type RefSlot = { tag?: string; list: boolean };

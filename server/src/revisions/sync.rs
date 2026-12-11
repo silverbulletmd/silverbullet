@@ -503,6 +503,9 @@ pub(crate) mod tests {
     ) -> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir) {
         let remote = bare_remote();
         let seed = seeded_clone(remote.path());
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            std::fs::create_dir_all(seed.path().join(parent)).unwrap();
+        }
         if let Some(base) = base {
             std::fs::write(seed.path().join(path), base).unwrap();
             git::run(seed.path(), &["add", "-A"], &[]).unwrap();
@@ -510,6 +513,9 @@ pub(crate) mod tests {
             git::run(seed.path(), &["push", "-q"], &[]).unwrap();
         }
         let work = plain_clone(remote.path());
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            std::fs::create_dir_all(work.path().join(parent)).unwrap();
+        }
         for (repo, bytes) in [(seed.path(), incoming), (work.path(), local)] {
             std::fs::write(repo.join(path), bytes).unwrap();
             git::run(repo, &["add", "-A"], &[]).unwrap();

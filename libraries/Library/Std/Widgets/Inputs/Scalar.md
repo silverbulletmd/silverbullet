@@ -14,6 +14,7 @@ local filterOptions = widgets.inputCompletion.filterOptions
 local linkOptionsFetcher = widgets.inputCompletion.linkOptionsFetcher
 
 local dropdown = widgets.inputMenus.dropdown
+local onOutsideClick = widgets.inputMenus.onOutsideClick
 
 local function plain(text)
   return dom.span { class = "sb-in-plain", dom.text(text or "") }
@@ -279,11 +280,6 @@ function widgets.booleanInput(opts)
   }
 end
 
-local function isLeapYear(y)
-  return y % 4 == 0 and (y % 100 ~= 0 or y % 400 == 0)
-end
-local monthDays = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 }
-
 -- Why `text` isn't a YYYY-MM-DD calendar date, or nil when it is
 local function isoDateProblem(text)
   text = tostring(text or "")
@@ -291,15 +287,92 @@ local function isoDateProblem(text)
   if not y then return "Use YYYY-MM-DD" end
   y, m, d = tonumber(y), tonumber(m), tonumber(d)
   if m < 1 or m > 12 then return "There is no month " .. m end
-  local days = monthDays[m]
-  if m == 2 and isLeapYear(y) then days = 29 end
-  if d < 1 or d > days then
+  if d < 1 or d > date.daysInMonth(y, m) then
     return "There is no day " .. d .. " in " .. text:sub(1, 7)
   end
   return nil
 end
 
-local calendarIcon = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>'
+local function timeProblem(text)
+  text = tostring(text or "")
+  local hStr, mStr = text:match("^(%d%d):(%d%d)$")
+  if not hStr then return "Use HH:MM", nil, nil end
+  local h, m = tonumber(hStr), tonumber(mStr)
+  if h > 23 then return "There is no hour " .. h, nil, nil end
+  if m > 59 then return "There is no minute " .. m, nil, nil end
+  return nil, h, m
+end
+
+-- Shared text input + invisible native picker over a trigger icon (iOS/desktop)
+local function pickerPair(cfg)
+  local text, picker
+  local pickerDirty = false
+  local function normalizePicked(raw)
+    if type(raw) ~= "string" or raw == "" then return "" end
+    if cfg.pickerType == "time" and #raw > 5 then
+      return raw:sub(1, 5)
+    end
+    return raw
+  end
+  text = dom.input {
+    type = "text",
+    class = cfg.textClass,
+    value = cfg.value,
+    ["data-sb-committed"] = cfg.value,
+    placeholder = cfg.placeholder,
+    spellcheck = "false",
+    autocomplete = "off",
+    autocapitalize = "off",
+    autocorrect = "off",
+    onchange = function(e) cfg.onCommit(e.target.value) end,
+    onkeydown = function(e)
+      if e.key == "Enter" then
+        e.preventDefault()
+        cfg.onCommit(text.value)
+      end
+    end,
+  }
+  -- A real, transparent native input over the icon: a tap lands on it, so iOS
+  -- opens its wheel itself; elsewhere a click asks for the picker (a direct
+  -- user gesture, as showPicker needs)
+  picker = dom.input {
+    type = cfg.pickerType,
+    class = cfg.pickerClass,
+    tabindex = "-1",
+    title = cfg.label,
+    ["aria-label"] = cfg.label,
+    value = cfg.pickerValue,
+    onclick = function()
+      if picker.showPicker then pcall(function() picker.showPicker() end) end
+    end,
+    oninput = function(e)
+      local picked = normalizePicked(e.target.value)
+      if picked == "" then return end
+      text.value = picked
+      pickerDirty = true
+    end,
+    onchange = function(e)
+      local picked = normalizePicked(e.target.value)
+      if picked == "" then return end
+      pickerDirty = false
+      text.value = picked
+      cfg.onCommit(picked)
+    end,
+    onblur = function()
+      if not pickerDirty then return end
+      pickerDirty = false
+      if text.value ~= "" then
+        cfg.onCommit(text.value)
+      end
+    end,
+  }
+  local button = dom.span {
+    class = cfg.buttonClass,
+    widget.icon(cfg.icon),
+    picker,
+  }
+  return text, picker, button
+end
 
 -- A text field holding the ISO date, so dates never show in the browser's
 -- locale format, plus a button opening the native picker
@@ -315,7 +388,7 @@ function widgets.dateInput(opts)
   value = type(value) == "string" and value:sub(1, 10) or ""
   if opts.readOnly then return plain(value) end
   local last = value
-  local text, picker
+  local text, picker, button
   local function commit(typed)
     typed = typed:match("^%s*(.-)%s*$")
     local problem = typed ~= "" and isoDateProblem(typed) or nil
@@ -329,74 +402,386 @@ function widgets.dateInput(opts)
     if typed == "" then return opts.onChange(nil) end
     opts.onChange(typed)
   end
-  text = dom.input {
-    type = "text",
-    class = "sb-in-date",
+  text, picker, button = pickerPair {
+    textClass = "sb-in-date",
+    pickerType = "date",
+    pickerClass = "sb-in-date-picker",
+    buttonClass = "sb-in-date-button",
+    icon = "calendar",
+    label = "Pick a date",
     value = value,
-    ["data-sb-committed"] = value,
+    pickerValue = isoDateProblem(value) == nil and value or "",
     placeholder = opts.placeholder,
-    spellcheck = "false",
-    autocomplete = "off",
-    autocapitalize = "off",
-    autocorrect = "off",
-    onchange = function(e) commit(e.target.value) end,
-  }
-  -- A real, transparent date input over the calendar icon: a tap lands on
-  -- it, so iOS opens its date wheel itself; elsewhere a click asks for the
-  -- picker (a direct user gesture, as showPicker needs)
-  picker = dom.input {
-    type = "date",
-    class = "sb-in-date-picker",
-    tabindex = "-1",
-    title = "Pick a date",
-    ["aria-label"] = "Pick a date",
-    value = isoDateProblem(value) == nil and value or "",
-    onclick = function()
-      if picker.showPicker then pcall(function() picker.showPicker() end) end
-    end,
-    onchange = function(e)
-      local picked = e.target.value
-      if picked == "" then return end
-      text.value = picked
-      commit(picked)
-    end,
-  }
-  local button = dom.span {
-    class = "sb-in-date-button",
-    widget.html(calendarIcon),
-    picker,
+    onCommit = commit,
   }
   return dom.span { class = "sb-in-date-field", text, button }
 end
 
---- A dropdown over a list of values; `onChange` receives the picked value, or nil for the empty choice.
---- @param opts table { options: table, value?: any, onChange: function(value), readOnly?: boolean }
+--- A date-time field holding local `YYYY-MM-DD` and `HH:MM` with calendar and clock pickers; `onChange` receives an RFC 3339 string with the target date's local offset (or `YYYY-MM-DD` when `allowDate = true` and time is empty), or nil when cleared.
+--- @param opts table { value?: string, onChange: function(value), readOnly?: boolean, allowDate?: boolean, placeholder?: string }
+--- @return table an inline widget
+--- @see API/widgets
+function widgets.dateTimeInput(opts)
+  if opts.readOnly then return plain(date.format(opts.value)) end
+  local allowDate = opts.allowDate == true
+  local parsed = date.parse(opts.value)
+  local initDate, initTime, preservedSec = "", "", 0
+  if parsed then
+    initDate = parsed.date
+    if parsed.kind == "datetime" then
+      initTime = string.format("%02d:%02d", parsed.hour, parsed.min)
+      preservedSec = parsed.sec
+    end
+  elseif type(opts.value) == "string" then
+    initDate = opts.value:match("^%s*(.-)%s*$")
+  end
+
+  local lastDate, lastTime = initDate, initTime
+  local dateText, datePicker, dateButton
+  local timeText, timePicker, timeButton
+
+  local function setInvalid(el, problem)
+    el.classList.toggle("sb-in-invalid", problem ~= nil)
+    el.title = problem or ""
+  end
+
+  local function commit()
+    local dTyped = dateText.value:match("^%s*(.-)%s*$")
+    local tTyped = timeText.value:match("^%s*(.-)%s*$")
+
+    local dProblem = dTyped ~= "" and isoDateProblem(dTyped) or nil
+    local tProblem, hour, min = nil, nil, nil
+    if tTyped ~= "" then
+      tProblem, hour, min = timeProblem(tTyped)
+    end
+
+    if dTyped == "" and tTyped ~= "" then
+      dProblem = "Use YYYY-MM-DD"
+    elseif dTyped ~= "" and tTyped == "" and not allowDate then
+      tProblem = "Use HH:MM"
+    end
+
+    setInvalid(dateText, dProblem)
+    setInvalid(timeText, tProblem)
+    datePicker.value = (not dProblem and dTyped ~= "") and dTyped or ""
+    timePicker.value = (not tProblem and tTyped ~= "") and tTyped or ""
+
+    if dProblem or tProblem then return end
+    if dTyped == lastDate and tTyped == lastTime then return end
+
+    -- Keep original seconds when only the date changes; minute edits reset seconds to 0
+    if tTyped ~= lastTime then preservedSec = 0 end
+    lastDate, lastTime = dTyped, tTyped
+    dateText.setAttribute("data-sb-committed", dTyped)
+    timeText.setAttribute("data-sb-committed", tTyped)
+
+    if dTyped == "" and tTyped == "" then
+      return opts.onChange(nil)
+    elseif tTyped == "" then
+      return opts.onChange(dTyped)
+    end
+    local p = date.parse(dTyped)
+    opts.onChange(date.fromParts { year = p.year, month = p.month, day = p.day, hour = hour, min = min, sec = preservedSec })
+  end
+
+  dateText, datePicker, dateButton = pickerPair {
+    textClass = "sb-in-date",
+    pickerType = "date",
+    pickerClass = "sb-in-date-picker",
+    buttonClass = "sb-in-date-button",
+    icon = "calendar",
+    label = "Pick a date",
+    value = initDate,
+    pickerValue = isoDateProblem(initDate) == nil and initDate or "",
+    placeholder = opts.placeholder,
+    onCommit = function() commit() end,
+  }
+  timeText, timePicker, timeButton = pickerPair {
+    textClass = "sb-in-time",
+    pickerType = "time",
+    pickerClass = "sb-in-time-picker",
+    buttonClass = "sb-in-time-button",
+    icon = "clock",
+    label = "Pick a time",
+    value = initTime,
+    pickerValue = initTime,
+    placeholder = "HH:MM",
+    onCommit = function() commit() end,
+  }
+
+  return dom.span {
+    class = "sb-in-datetime-field",
+    dateText, dateButton,
+    timeText, timeButton,
+  }
+end
+
+-- Keep these rules in step with the Workbench's chip (client/workbench/data/schema/enum_values.ts);
+-- both are checked against the same cases
+local function validCssColor(value)
+  if type(value) ~= "string" then return nil end
+  value = value:match("^%s*(.-)%s*$")
+  if value == "" or value:find("[;{}<>]") or value:find("\\", 1, true) then
+    return nil
+  end
+  local css = js.window and js.window.CSS
+  if not css or not css.supports then return nil end
+  local ok, supported = pcall(function() return css.supports("color", value) end)
+  if ok and supported == true then return value end
+  return nil
+end
+
+local function appendSafeClasses(classes, cssClass)
+  local items = type(cssClass) == "string" and { cssClass }
+    or type(cssClass) == "table" and cssClass
+    or {}
+  for _, item in ipairs(items) do
+    if type(item) == "string" then
+      for tok in item:gmatch("[^%s,]+") do
+        if tok:match("^[A-Za-z0-9_%-]+$") then table.insert(classes, tok) end
+      end
+    end
+  end
+end
+
+local function enumChipNode(value, meta, opts)
+  local raw = value ~= nil and tostring(value) or ""
+  meta = type(meta) == "table" and meta or {}
+  opts = type(opts) == "table" and opts or {}
+
+  local classes = { "sb-in-enum-chip" }
+  local style
+  local color = validCssColor(meta.color)
+  if color then
+    style = {
+      ["--sb-enum-color"] = color,
+      ["--sb-enum-color-soft"] = "color-mix(in srgb, " .. color .. " 16%, transparent)",
+    }
+  end
+  appendSafeClasses(classes, meta.cssClass)
+
+  local iconContent = (type(opts.iconSvg) == "string" and opts.iconSvg ~= "")
+    and widget.html(opts.iconSvg)
+    or widget.icon(meta.icon)
+  local iconNode = iconContent and dom.span {
+    class = "sb-in-enum-icon",
+    ["aria-hidden"] = "true",
+    iconContent,
+  } or nil
+
+  local onClick = type(opts.onClick) == "function" and opts.onClick or nil
+  local label = (type(meta.label) == "string" and meta.label:find("%S")) and meta.label or raw
+
+  return dom.span {
+    class = classes,
+    style = style,
+    ["data-enum-value"] = raw,
+    title = opts.title,
+    role = onClick and "button" or nil,
+    tabindex = onClick and "0" or nil,
+    onclick = onClick and function(e)
+      e.stopPropagation()
+      onClick(e)
+    end or nil,
+    onkeydown = onClick and function(e)
+      if e.key == "Enter" or e.key == " " then
+        e.preventDefault()
+        e.stopPropagation()
+        onClick(e)
+      end
+    end or nil,
+    iconNode,
+    dom.span { class = "sb-in-enum-label", dom.text(label) },
+  }
+end
+
+--- Renders an enum value as an inline chip with optional icon, color, label, CSS classes, and click handler.
+--- @param value string|nil the raw enum value
+--- @param meta? table optional presentation metadata `{ icon?, color?, cssClass?, label? }`
+--- @param opts? table optional `{ onClick?: function(event), title?: string, iconSvg?: string }`
+--- @return table an inline widget
+--- @see API/widgets
+function widgets.enumChip(value, meta, opts)
+  return widget.html(enumChipNode(value, meta, opts))
+end
+
+local function hasPresentationMeta(meta)
+  if type(meta) ~= "table" then return false end
+  if type(meta.icon) == "string" and meta.icon ~= "" then return true end
+  if type(meta.color) == "string" and meta.color ~= "" then return true end
+  if type(meta.label) == "string" and meta.label ~= "" then return true end
+  if type(meta.cssClass) == "string" and meta.cssClass ~= "" then return true end
+  if type(meta.cssClass) == "table" and #meta.cssClass > 0 then return true end
+  return false
+end
+
+local function metaFor(valueMeta, v)
+  if type(valueMeta) ~= "table" or v == nil then return nil end
+  return valueMeta[v] or valueMeta[tostring(v)]
+end
+
+local function isStyledEnum(options, value, valueMeta)
+  if type(valueMeta) ~= "table" then return false end
+  for _, v in ipairs(options) do
+    if hasPresentationMeta(metaFor(valueMeta, v)) then return true end
+  end
+  if value ~= nil and value ~= "" and hasPresentationMeta(metaFor(valueMeta, value)) then
+    return true
+  end
+  return false
+end
+
+--- A dropdown over a list of values; `onChange` receives the picked value, or nil for the empty choice. Uses styled chips when `opts.values` carries presentation metadata.
+--- @param opts table { options: table, values?: table, value?: any, onChange: function(value), readOnly?: boolean }
 --- @return table an inline widget
 --- @see API/widgets
 function widgets.selectInput(opts)
   local values = opts.options or {}
+  local valueMeta = opts.values
+  if not isStyledEnum(values, opts.value, valueMeta) then
+    if opts.readOnly then
+      return plain(opts.value ~= nil and tostring(opts.value) or "")
+    end
+    local options = { dom.option { value = "", dom.text("—") } }
+    for _, v in ipairs(values) do
+      table.insert(options, dom.option {
+        value = tostring(v),
+        selected = (opts.value ~= nil and tostring(v) == tostring(opts.value)) and "selected" or nil,
+        dom.text(tostring(v)),
+      })
+    end
+    return dom.select {
+      class = "sb-in-select",
+      onchange = function(e)
+        local text = e.target.value
+        for _, v in ipairs(values) do
+          if tostring(v) == text then return opts.onChange(v) end
+        end
+        opts.onChange(nil)
+      end,
+      options,
+    }
+  end
+
   if opts.readOnly then
-    return plain(opts.value ~= nil and tostring(opts.value) or "")
+    if opts.value == nil or opts.value == "" then return plain("") end
+    return enumChipNode(opts.value, metaFor(valueMeta, opts.value))
   end
-  local options = { dom.option { value = "", dom.text("—") } }
-  for _, v in ipairs(values) do
-    table.insert(options, dom.option {
-      value = tostring(v),
-      selected = (opts.value ~= nil and tostring(v) == tostring(opts.value)) and "selected" or nil,
-      dom.text(tostring(v)),
-    })
+
+  local current = opts.value
+  local wrapper, trigger, list
+  local stopOutside = nil
+  -- Rendering the options can wait on icon lookups; a close() meanwhile
+  -- (another click on the trigger) clears this, and the list stays shut
+  local opening = false
+  local valueSlot = dom.span { class = "sb-in-select-value" }
+
+  local function renderCurrent()
+    if current ~= nil and current ~= "" then
+      valueSlot.replaceChildren(enumChipNode(current, metaFor(valueMeta, current)))
+    else
+      valueSlot.replaceChildren(dom.span { class = "sb-in-select-empty", dom.text("—") })
+    end
   end
-  return dom.select {
-    class = "sb-in-select",
-    onchange = function(e)
-      local text = e.target.value
-      for _, v in ipairs(values) do
-        if tostring(v) == text then return opts.onChange(v) end
+
+  local function close()
+    opening = false
+    if stopOutside then
+      stopOutside()
+      stopOutside = nil
+    end
+    if list.open then list.hide() end
+    trigger.setAttribute("aria-expanded", "false")
+    -- Lets the block widget show the list past its edge (see editor.scss)
+    wrapper.classList.remove("sb-in-menu-open")
+  end
+
+  local function pick(item)
+    local nextVal = nil
+    if not item.clear then nextVal = item.value end
+    current = nextVal
+    renderCurrent()
+    close()
+    if opts.onChange then opts.onChange(nextVal) end
+  end
+
+  local function open()
+    if list.open or opening then return end
+    opening = true
+    local items = {
+      {
+        clear = true,
+        render = function()
+          return dom.span { class = "sb-in-select-empty", dom.text("—") }
+        end,
+      },
+    }
+    local hasCurrent = current ~= nil and current ~= ""
+    local selectedIndex = hasCurrent and 0 or 1
+    for i, v in ipairs(values) do
+      if hasCurrent and tostring(v) == tostring(current) then
+        selectedIndex = i + 1
       end
-      opts.onChange(nil)
+      table.insert(items, {
+        value = v,
+        render = function()
+          return enumChipNode(v, metaFor(valueMeta, v))
+        end,
+      })
+    end
+    list.show(items, selectedIndex)
+    if not opening then
+      list.hide()
+      return
+    end
+    opening = false
+    trigger.setAttribute("aria-expanded", "true")
+    wrapper.classList.add("sb-in-menu-open")
+    stopOutside = onOutsideClick(wrapper, close)
+  end
+
+  list = dropdown(pick)
+  trigger = dom.button {
+    type = "button",
+    class = "sb-in-select-trigger",
+    ["aria-haspopup"] = "listbox",
+    ["aria-expanded"] = "false",
+    onclick = function(e)
+      e.preventDefault()
+      if list.open or opening then close() else open() end
     end,
-    options,
+    onkeydown = function(e)
+      local key = e.key
+      if list.open then
+        if key == "ArrowDown" or key == "ArrowUp" then
+          e.preventDefault()
+          list.move(key == "ArrowDown" and 1 or -1)
+        elseif key == "Enter" or key == " " then
+          e.preventDefault()
+          local item = list.selected()
+          if item then pick(item) end
+        elseif key == "Escape" then
+          e.preventDefault()
+          e.stopPropagation()
+          close()
+        elseif key == "Tab" then
+          close()
+        end
+      elseif key == "ArrowDown" or key == "Enter" or key == " " then
+        e.preventDefault()
+        open()
+      end
+    end,
+    valueSlot,
+    dom.span {
+      class = "sb-in-select-chevron",
+      ["aria-hidden"] = "true",
+      widget.icon("chevron-down"),
+    },
   }
+  renderCurrent()
+  wrapper = dom.span { class = "sb-in-select-styled", trigger, list.node }
+  return wrapper
 end
 
 

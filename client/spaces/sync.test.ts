@@ -7,7 +7,9 @@ import { describe, expect, test } from "vitest";
 import { MemoryKvPrimitives } from "../data/memory_kv_primitives.ts";
 import { BaseStore } from "./base_store.ts";
 import { DataStoreSpacePrimitives } from "./datastore_space_primitives.ts";
+import { inReadOnlyFolder } from "./read_only_folders.ts";
 import {
+  PermissionDeniedError,
   PreconditionFailedError,
   ReconcileIneligibleError,
   type ReconcileRequest,
@@ -55,6 +57,10 @@ class ConditionalSecondaryStub {
     | "ineligible"
     | "transport-error" = null;
   reconcileHook?: () => void | Promise<void>;
+  /** Paths the server refuses every write and delete to, as for a reader. */
+  denied: (path: string) => boolean = () => false;
+  /** Folders the server lists as read-only; files in them are listed `ro`. */
+  readOnlyFolders: string[] = [];
 
   constructor(readonly inner: DataStoreSpacePrimitives) {}
 
@@ -62,8 +68,20 @@ class ConditionalSecondaryStub {
     return this.inner.fetchFileList();
   }
 
-  fetchListing() {
-    return this.inner.fetchListing();
+  async fetchListing() {
+    const listing = await this.inner.fetchListing();
+    if (this.readOnlyFolders.length === 0) {
+      return listing;
+    }
+    return {
+      ...listing,
+      readOnlyFolders: this.readOnlyFolders,
+      files: listing.files.map((f) =>
+        inReadOnlyFolder(f.name, this.readOnlyFolders)
+          ? { ...f, perm: "ro" as const }
+          : f,
+      ),
+    };
   }
 
   createFolder(path: string) {
@@ -109,6 +127,9 @@ class ConditionalSecondaryStub {
     precondition?: WritePrecondition,
   ): Promise<{ meta: FileMeta; remoteHash?: string }> {
     this.writeCalls.push({ path, precondition });
+    if (this.denied(path)) {
+      throw new PermissionDeniedError();
+    }
     if (
       this.failNextWrite &&
       (this.failNextWritePath === undefined || this.failNextWritePath === path)
@@ -126,6 +147,9 @@ class ConditionalSecondaryStub {
 
   async deleteFileConditional(path: string, expectedHash?: string) {
     this.deleteCalls.push({ path, expectedHash });
+    if (this.denied(path)) {
+      throw new PermissionDeniedError();
+    }
     if (this.failNextDelete) {
       this.failNextDelete = false;
       throw new PreconditionFailedError(`Precondition failed for ${path}`);
@@ -2387,5 +2411,199 @@ describe("Folder sync", () => {
       new Set(["Projects"]),
     );
     expect(SyncSnapshot.fromJSON({ files: {} }).folders.size).toBe(0);
+  });
+});
+
+describe("Writes the server refuses", () => {
+  test("read-only folders are unknown until a full sync lists them, and are kept in the snapshot", async () => {
+    const { secondary, snapshot, sync } = createConditionalSyncSetup();
+    expect(snapshot.readOnlyFolders).toBeUndefined();
+    await doSync(sync, snapshot);
+    expect(snapshot.readOnlyFolders).toEqual([]);
+    secondary.readOnlyFolders = ["Shared"];
+    await doSync(sync, snapshot);
+    expect(snapshot.readOnlyFolders).toEqual(["Shared"]);
+    // A restarted service worker knows them before its first full sync
+    const restored = SyncSnapshot.fromJSON(
+      JSON.parse(JSON.stringify(snapshot.toJSON())),
+    );
+    expect(restored.readOnlyFolders).toEqual(["Shared"]);
+    // Snapshots persisted by older versions: unknown
+    expect(
+      SyncSnapshot.fromJSON({ files: {} }).readOnlyFolders,
+    ).toBeUndefined();
+  });
+
+  test("a refused change to a read-only page is undone", async () => {
+    const { primary, secondary, snapshot, sync } = createConditionalSyncSetup();
+    const refused: string[] = [];
+    const undone: boolean[] = [];
+    sync.on({
+      writeRefused: (path, wasUndone) => {
+        refused.push(path);
+        undone.push(wasUndone);
+      },
+    });
+    await secondary.inner.writeFile("Shared/hello 2.md", encode("two"));
+    await secondary.inner.writeFile("Other.md", encode("other"));
+    await doSync(sync, snapshot);
+
+    // The user lost write access to Shared/, then renamed a page there
+    secondary.readOnlyFolders = ["Shared"];
+    secondary.denied = (path) => path.startsWith("Shared/");
+    await doSync(sync, snapshot);
+    await primary.deleteFile("Shared/hello 2.md");
+    await primary.writeFile("Shared/hello 3.md", encode("two"));
+    await primary.writeFile("Other.md", encode("other, edited"));
+    await primary.writeFile("New.md", encode("new"));
+    await doSync(sync, snapshot);
+
+    // The rest of the space still synced
+    expect(decode((await secondary.inner.readFile("Other.md")).data)).toBe(
+      "other, edited",
+    );
+    expect(decode((await secondary.inner.readFile("New.md")).data)).toBe("new");
+    // The old page is back, the refused new one is gone
+    expect(decode((await primary.readFile("Shared/hello 2.md")).data)).toBe(
+      "two",
+    );
+    await expect(primary.getFileMeta("Shared/hello 3.md")).rejects.toThrow();
+    await expect(
+      secondary.inner.getFileMeta("Shared/hello 3.md"),
+    ).rejects.toThrow();
+    expect(refused.sort()).toEqual(["Shared/hello 2.md", "Shared/hello 3.md"]);
+    expect(undone).toEqual([true, true]);
+    expect(snapshot.files.has("Shared/hello 3.md")).toBe(false);
+
+    // Nothing left to retry (the restored page may take the server's
+    // permission once, which writes nothing to the server)
+    const writes = secondary.writeCalls.length;
+    await doSync(sync, snapshot);
+    expect(await doSync(sync, snapshot)).toBe(0);
+    expect(secondary.writeCalls.length).toBe(writes);
+  });
+
+  test("a refused edit to a read-only page gets the server's version", async () => {
+    const { primary, secondary, snapshot, sync } = createConditionalSyncSetup();
+    const refused: string[] = [];
+    const undone: boolean[] = [];
+    sync.on({
+      writeRefused: (path, wasUndone) => {
+        refused.push(path);
+        undone.push(wasUndone);
+      },
+    });
+    await secondary.inner.writeFile("Shared/hello 2.md", encode("two"));
+    await doSync(sync, snapshot);
+
+    secondary.readOnlyFolders = ["Shared"];
+    secondary.denied = (path) => path.startsWith("Shared/");
+    await doSync(sync, snapshot);
+    await primary.writeFile("Shared/hello 2.md", encode("two, edited"));
+    await doSync(sync, snapshot);
+
+    expect(decode((await primary.readFile("Shared/hello 2.md")).data)).toBe(
+      "two",
+    );
+    expect(
+      decode((await secondary.inner.readFile("Shared/hello 2.md")).data),
+    ).toBe("two");
+    expect(refused).toEqual(["Shared/hello 2.md"]);
+    expect(undone).toEqual([true]);
+  });
+
+  test("a refused new page in a read-only space is removed", async () => {
+    const { primary, secondary, snapshot, sync } = createConditionalSyncSetup();
+    const refused: string[] = [];
+    const undone: boolean[] = [];
+    sync.on({
+      writeRefused: (path, wasUndone) => {
+        refused.push(path);
+        undone.push(wasUndone);
+      },
+    });
+    await secondary.inner.writeFile("index.md", encode("home"));
+    await doSync(sync, snapshot);
+
+    // The whole space is read-only: the root ("") stands for every path
+    secondary.readOnlyFolders = [""];
+    secondary.denied = () => true;
+    await doSync(sync, snapshot);
+    await primary.writeFile("Garden Plan.md", encode("tomatoes"));
+    await doSync(sync, snapshot);
+
+    await expect(primary.getFileMeta("Garden Plan.md")).rejects.toThrow();
+    await expect(
+      secondary.inner.getFileMeta("Garden Plan.md"),
+    ).rejects.toThrow();
+    expect(refused).toEqual(["Garden Plan.md"]);
+    expect(undone).toEqual([true]);
+  });
+
+  test("an unexplained refusal keeps the change local", async () => {
+    const { primary, secondary, snapshot, sync } = createConditionalSyncSetup();
+    const refused: string[] = [];
+    const undone: boolean[] = [];
+    sync.on({
+      writeRefused: (path, wasUndone) => {
+        refused.push(path);
+        undone.push(wasUndone);
+      },
+    });
+    await secondary.inner.writeFile("Other.md", encode("other"));
+    await doSync(sync, snapshot);
+
+    secondary.denied = (path) => path.startsWith("Misc/");
+    await primary.writeFile("Misc/x.md", encode("mine"));
+    await primary.writeFile("Other.md", encode("other, edited"));
+    await doSync(sync, snapshot);
+
+    expect(decode((await primary.readFile("Misc/x.md")).data)).toBe("mine");
+    await expect(secondary.inner.getFileMeta("Misc/x.md")).rejects.toThrow();
+    expect(decode((await secondary.inner.readFile("Other.md")).data)).toBe(
+      "other, edited",
+    );
+    expect(refused).toEqual(["Misc/x.md"]);
+    expect(undone).toEqual([false]);
+
+    // Not retried (or reported again) until the page changes locally
+    const writes = secondary.writeCalls.length;
+    expect(await doSync(sync, snapshot)).toBe(0);
+    expect(secondary.writeCalls.length).toBe(writes);
+    expect(refused.length).toBe(1);
+    await primary.writeFile("Misc/x.md", encode("mine, edited"));
+    await doSync(sync, snapshot);
+    expect(secondary.writeCalls.length).toBe(writes + 1);
+    expect(refused.length).toBe(2);
+  });
+});
+
+describe("Permission changes", () => {
+  test("a full sync brings the server's new permission into an unchanged file", async () => {
+    const { primary, secondary, snapshot, sync } = createSyncSetup();
+    await secondary.writeFile("Shared/Plan.md", encode("plan"));
+    await doSync(sync, snapshot);
+    const before = await primary.getFileMeta("Shared/Plan.md");
+    expect(before.perm).toBe("rw");
+
+    // Only the permission changes on the server (e.g. the user's role)
+    const remote = await secondary.getFileMeta("Shared/Plan.md");
+    const { data } = await secondary.readFile("Shared/Plan.md");
+    await secondary.writeFile("Shared/Plan.md", data, {
+      ...remote,
+      perm: "ro",
+    });
+    expect((await secondary.getFileMeta("Shared/Plan.md")).lastModified).toBe(
+      remote.lastModified,
+    );
+
+    expect(await doSync(sync, snapshot)).toBe(1);
+    const after = await primary.getFileMeta("Shared/Plan.md");
+    expect(after.perm).toBe("ro");
+    expect(after.lastModified).toBe(before.lastModified);
+    expect(decode((await primary.readFile("Shared/Plan.md")).data)).toBe(
+      "plan",
+    );
+    expect(await doSync(sync, snapshot)).toBe(0);
   });
 });

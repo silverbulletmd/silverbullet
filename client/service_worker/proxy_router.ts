@@ -11,7 +11,7 @@ import { EventEmitter } from "../plugos/event.ts";
 import { fsEndpoint } from "../spaces/constants.ts";
 import type { SpacePrimitives } from "../spaces/space_primitives.ts";
 import { buildLocalFileResponse } from "./byte_range.ts";
-import type { SyncEngine } from "./sync_engine.ts";
+import type { SyncConfig, SyncEngine } from "./sync_engine.ts";
 import { buildToolingPayload } from "./tooling_payload.ts";
 
 // The server surfaces every space carries under its own base path. This worker
@@ -34,6 +34,10 @@ const spaceSurfaces = [
   "/.tooling",
 ];
 const locallyServed = ["/.client", "/.fs", "/.tooling"];
+
+// How long a file read on a cold, offline worker waits for the page to send
+// the configuration before giving up
+const configurationWaitMs = 5000;
 
 // Always straight to the server: the space surfaces we have no local answer
 // for, plus the server-wide ones, which only ever exist at the origin root.
@@ -167,6 +171,9 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
 
   private siblingPrefixes: string[] = [];
 
+  // Requests that wait for configure(), see waitForConfiguration()
+  private configurationWaiters: (() => void)[] = [];
+
   constructor(
     private basePathName: string,
     private baseURI: string,
@@ -184,6 +191,17 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
       this.basePathName,
       spacePrefixes,
     );
+  }
+
+  /**
+   * A page attached to this already-configured worker. The worker may have
+   * kept running while none of its pages were open (another space was), so
+   * the server may have changed since its last cycle: sync the whole space
+   * now rather than at the next timed cycle.
+   */
+  pageAttached(syncConfig: SyncConfig) {
+    this.syncEngine!.setSyncConfig(syncConfig);
+    this.syncEngine!.requestSpaceSync();
   }
 
   /**
@@ -215,6 +233,30 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
           );
         }
       },
+    });
+
+    for (const notify of this.configurationWaiters.splice(0)) {
+      notify();
+    }
+  }
+
+  /**
+   * Resolves true once configured, or false after `timeoutMs` without.
+   */
+  private waitForConfiguration(timeoutMs: number): Promise<boolean> {
+    if (this.localSpacePrimitives) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const notify = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      const timer = setTimeout(() => {
+        this.configurationWaiters = this.configurationWaiters.filter(
+          (waiter) => waiter !== notify,
+        );
+        resolve(false);
+      }, timeoutMs);
+      this.configurationWaiters.push(notify);
     });
   }
 
@@ -332,9 +374,32 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
           }
 
           // Not yet configured (no sync engine / local storage) — must proxy.
-          // No local data exists to fall back to.
+          // A navigation still has the precached shell to fall back to: a
+          // cold worker only gets its configuration from the page this
+          // navigation loads, so launching an installed app offline lands
+          // here.
           if (!this.localSpacePrimitives || !this.syncEngine) {
-            return await fetch(request);
+            if (request.mode === "navigate") {
+              return await this.navigateOrShell(request);
+            }
+            if (
+              !pathname.startsWith(fsEndpoint) ||
+              (request.method !== "GET" && request.method !== "HEAD")
+            ) {
+              return await fetch(request);
+            }
+            // The page that just loaded is about to send that configuration,
+            // and its first file reads race it. With the server unreachable,
+            // wait for it and answer from the local copy below.
+            try {
+              return await fetch(request);
+            } catch (e: any) {
+              if (e.message !== "Offline" && !isNetworkError(e)) throw e;
+              this.online = false;
+              if (!(await this.waitForConfiguration(configurationWaitMs))) {
+                throw e;
+              }
+            }
           }
 
           if (!this.fullSyncConfirmed && this.online) {
@@ -352,13 +417,13 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
               try {
                 if (request.headers.has("x-get-meta")) {
                   const meta =
-                    await this.localSpacePrimitives.getFileMeta(path);
+                    await this.localSpacePrimitives!.getFileMeta(path);
                   return new Response(null, {
                     headers: fileMetaToHeaders(meta),
                   });
                 }
                 const { meta, data } =
-                  await this.localSpacePrimitives.readFile(path);
+                  await this.localSpacePrimitives!.readFile(path);
                 return buildLocalFileResponse(meta, data, request);
               } catch {
                 // Not synced yet (or unreadable) — proxy as before.
@@ -391,24 +456,11 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
             return this.handleRequest(pathname, request);
           } else if (pathname === "/.tooling" && request.method === "GET") {
             return await this.handleTooling();
+          } else if (request.mode === "navigate") {
+            return await this.navigateOrShell(request);
           } else {
-            if (request.mode === "navigate" && this.online) {
-              try {
-                return await fetch(request);
-              } catch (e: any) {
-                if (e.message !== "Offline" && !isNetworkError(e)) {
-                  throw e;
-                }
-                this.online = false;
-              }
-            }
             // Only a navigation may be answered with the app shell.
-            if (request.mode !== "navigate") {
-              return await fetch(request);
-            }
-            return (
-              (await caches.match(this.precacheFiles["/"])) || fetch(request)
-            );
+            return await fetch(request);
           }
         } catch (e: any) {
           console.warn("Fetch failed for", request.url, "error:", e.message);
@@ -419,6 +471,24 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
         }
       })(),
     );
+  }
+
+  /**
+   * A navigation goes to the network while online, since the server templates
+   * the shell per request, and falls back to the precached shell offline.
+   */
+  private async navigateOrShell(request: Request): Promise<Response> {
+    if (this.online) {
+      try {
+        return await fetch(request);
+      } catch (e: any) {
+        if (e.message !== "Offline" && !isNetworkError(e)) {
+          throw e;
+        }
+        this.online = false;
+      }
+    }
+    return (await caches.match(this.precacheFiles["/"])) || fetch(request);
   }
 
   async handleTooling(): Promise<Response> {
@@ -483,8 +553,19 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
       }
     }
     // Answers like the server does: the plain array unless folders were
-    // asked for and are supported
-    return new Response(JSON.stringify(folders ? { files, folders } : files), {
+    // asked for and are supported, then with the server's read-only folders
+    // as of the last sync (see `SpaceListing.readOnlyFolders`)
+    let listing: unknown = files;
+    if (folders) {
+      const readOnlyFolders = this.syncEngine.readOnlyFolders;
+      listing = {
+        files,
+        folders,
+        readOnlyFolders:
+          readOnlyFolders === undefined ? null : [...readOnlyFolders],
+      };
+    }
+    return new Response(JSON.stringify(listing), {
       headers: {
         "Content-Type": "application/json",
       },
@@ -617,6 +698,10 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
         return fetch(request);
       }
       await this.localSpacePrimitives.deleteFile(path);
+      // Push it now, like a write: left to the next full sync, a deletion
+      // waits up to a minute, and an edit landing elsewhere in that gap
+      // silently wins over it.
+      this.syncEngine.requestFileSync(path, { type: "local" });
       return new Response("OK", {
         status: 200,
       });

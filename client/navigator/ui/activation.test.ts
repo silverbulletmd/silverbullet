@@ -271,6 +271,30 @@ test("typing during a slow modal activation survives its completion", async () =
   expect(set.setPhrase).not.toHaveBeenCalled();
 });
 
+test("a modal takes focus before its rows load, so early typing lands in the filter", async () => {
+  const { activate, engine, focusInput, state } = makeHarness(
+    undefined,
+    undefined,
+    false,
+    "modal",
+  );
+  let finish!: () => void;
+  engine.activate.mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        finish = () => resolve(state);
+      }),
+  );
+  const pending = activate({ view: "inbox", token: 1 });
+  expect(focusInput).toHaveBeenCalledTimes(1);
+  expect(focusInput).toHaveBeenCalledWith(true, "");
+  finish();
+  await pending;
+  // A second grab at the tail would select what was typed meanwhile, and the
+  // next keystroke would replace it.
+  expect(focusInput).toHaveBeenCalledTimes(1);
+});
+
 test("a modal open without a phrase restores the remembered one, selected", async () => {
   const { activate, engine, set, focusInput } = makeHarness(
     undefined,
@@ -285,7 +309,7 @@ test("a modal open without a phrase restores the remembered one, selected", asyn
   expect(engine.rememberedPhrase).toHaveBeenCalledWith("inbox");
   expect(set.setPhrase).toHaveBeenCalledWith("fern fronds");
   expect(set.setPhrase).not.toHaveBeenCalledWith("");
-  expect(focusInput).toHaveBeenCalledWith(true);
+  expect(focusInput).toHaveBeenCalledWith(true, expect.anything());
 });
 
 test("a modal open without anything remembered starts empty", async () => {
@@ -299,7 +323,7 @@ test("a modal open without anything remembered starts empty", async () => {
   await activate({ view: "inbox", token: 1 });
   await settled();
   expect(set.setPhrase).toHaveBeenCalledWith("");
-  expect(focusInput).toHaveBeenCalledWith(true);
+  expect(focusInput).toHaveBeenCalledWith(true, expect.anything());
 });
 
 test("a carried phrase replaces the remembered one and keeps the remembered mode", async () => {
@@ -315,6 +339,6 @@ test("a carried phrase replaces the remembered one and keeps the remembered mode
   await settled();
   expect(set.setPhrase).toHaveBeenCalledWith("basil");
   expect(set.setPhrase).not.toHaveBeenCalledWith("fern fronds");
-  expect(focusInput).toHaveBeenCalledWith(false);
+  expect(focusInput).toHaveBeenCalledWith(false, "basil");
   expect(setDropdownValue).toHaveBeenLastCalledWith("People/Pete");
 });

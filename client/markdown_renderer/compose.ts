@@ -10,6 +10,7 @@ import {
   type WidgetObject,
 } from "../codemirror/widgets/widget_body.ts";
 import { renderLiteralMarkdown } from "../codemirror/widgets/widget_markdown.ts";
+import { DELEGATED_CLICK_TARGETS } from "../codemirror/widgets/widget_util.ts";
 import { parseHtmlString } from "../lib/dom.ts";
 import { parse } from "../markdown_parser/parse_tree.ts";
 import { buildExtendedMarkdownLanguage } from "../markdown_parser/parser.ts";
@@ -96,6 +97,9 @@ export type RenderContext = {
   budgetReported: { value: boolean };
   limiter: ConcurrencyLimiter;
   usedNodes: WeakSet<Node>;
+  // Clone every element result, used or not: the render is never mounted
+  // (measured off-screen), so it must not take an element its widget shows
+  cloneElements?: boolean;
   // "page" when the rendered text is `sourcePage`'s own source; nested
   // (Lua-generated) values are "transcluded"
   taskRefs: TaskRefs;
@@ -190,6 +194,7 @@ export function createRenderContext(
     sourcePage?: string;
     taskRefs?: TaskRefs;
     track?: Tracker;
+    cloneElements?: boolean;
   },
 ): RenderContext {
   return {
@@ -208,6 +213,7 @@ export function createRenderContext(
     usedNodes: new WeakSet(),
     taskRefs: opts.taskRefs ?? "transcluded",
     track: opts.track,
+    cloneElements: opts.cloneElements,
   };
 }
 
@@ -378,12 +384,21 @@ export function disposeRendered(root: Element): void {
   }
 }
 
+const DELEGATED_WIDGET_TARGET = Object.values(DELEGATED_CLICK_TARGETS).join(
+  ", ",
+);
+
 // Keeps clicks on a nested interactive widget from reaching host handlers
-// (table click-to-edit, CodeMirror selection).
+// (table click-to-edit, CodeMirror selection), while still letting delegated
+// links/mentions/commands/tasks reach attachWidgetEventHandlers so wiki links
+// navigate in-app instead of triggering a native full-page reload.
 function isolateEvents(el: HTMLElement) {
-  for (const type of ["mousedown", "click"]) {
-    el.addEventListener(type, (e) => e.stopPropagation());
-  }
+  el.addEventListener("mousedown", (e) => e.stopPropagation());
+  el.addEventListener("click", (e) => {
+    const delegated =
+      e.target instanceof Element && e.target.closest(DELEGATED_WIDGET_TARGET);
+    if (!delegated) e.stopPropagation();
+  });
 }
 
 async function hydrate(
@@ -741,9 +756,10 @@ export async function renderValue(
       if (typeof plan.html === "string") {
         node = parseHtmlString(plan.html);
       } else {
-        node = ctx.usedNodes.has(plan.html)
-          ? (plan.html.cloneNode(true) as HTMLElement)
-          : plan.html;
+        node =
+          ctx.cloneElements || ctx.usedNodes.has(plan.html)
+            ? (plan.html.cloneNode(true) as HTMLElement)
+            : plan.html;
         ctx.usedNodes.add(node);
       }
       out = {

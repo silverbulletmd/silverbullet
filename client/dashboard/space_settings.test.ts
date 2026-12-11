@@ -1,42 +1,20 @@
 import { expect, test } from "vitest";
+import type { SpaceSectionExtension, SpaceSectionSlot } from "./extensions.ts";
 import {
-  applySpacePatch,
+  invalidatesDerivedState,
+  isKnownSection,
   SPACE_SECTIONS,
   settingsPayload,
+  spaceSectionItems,
 } from "./space_settings.ts";
-import type { SpaceInfo } from "./types.ts";
 
-const space: SpaceInfo = {
-  name: "Work",
-  folder: "spaces/work",
-  binding: { host: "team.test", prefix: "/work" },
-  bindingWarning: "Root and prefixed bindings share team.test.",
-  access: "none",
-  members: {},
-  readOnly: false,
-  shell: { enabled: false, whitelist: [] },
-  indexPage: "index",
-  status: { state: "running" },
-};
-
-test("a saved binding clears the old derived warning pending the authoritative refresh", () => {
-  const updated = applySpacePatch(space, {
-    binding: { host: "separate.test", prefix: "/work" },
-  });
-  expect(updated.bindingWarning).toBeUndefined();
-  expect(updated.binding).toEqual({ host: "separate.test", prefix: "/work" });
-  expect(updated.folder).toBe("spaces/work");
-  expect(space.bindingWarning).toBe(
-    "Root and prefixed bindings share team.test.",
-  );
-});
-
-test("saving a section without a binding retains the known derived warning", () => {
-  const updated = applySpacePatch(space, { access: "read" });
-  expect(updated.bindingWarning).toBe(
-    "Root and prefixed bindings share team.test.",
-  );
-  expect(updated.access).toBe("read");
+test("saving general invalidates the server-derived state; mounts are no longer a core section", () => {
+  expect(invalidatesDerivedState({ binding: { prefix: "/x" } })).toBe(true);
+  expect(invalidatesDerivedState({ mounts: [] })).toBe(false);
+  expect(invalidatesDerivedState({ access: "read" })).toBe(false);
+  expect(
+    invalidatesDerivedState({ shell: { enabled: true, whitelist: [] } }),
+  ).toBe(false);
 });
 
 test("the search section saves the semantic search choice, the advanced section the shell", () => {
@@ -60,4 +38,70 @@ test("the search section saves the semantic search choice, the advanced section 
     "search",
     "advanced",
   ]);
+});
+
+test("the general section saves the description, cleared as an empty string", () => {
+  const values = {
+    name: "Kitchen",
+    binding: { prefix: "/kitchen" },
+    folder: "spaces/k",
+    indexPage: "index",
+    description: "",
+  };
+  expect(settingsPayload(values, "general")).toEqual(values);
+});
+
+const slot = {} as SpaceSectionSlot<unknown>;
+const fileSystem: SpaceSectionExtension = {
+  id: "fileSystem",
+  label: "File system",
+  before: "revisions",
+  slot,
+};
+
+test("extension sections sit before the core section they name", () => {
+  expect(spaceSectionItems({})).toEqual([
+    { id: "general", label: "General" },
+    { id: "access", label: "Access" },
+    { id: "revisions", label: "Revisions" },
+    { id: "search", label: "Search" },
+    { id: "advanced", label: "Advanced" },
+  ]);
+  const library: SpaceSectionExtension = {
+    id: "library",
+    label: "Library",
+    before: "revisions",
+    slot,
+  };
+  const first: SpaceSectionExtension = {
+    id: "first",
+    label: "First",
+    before: "general",
+    slot,
+  };
+  expect(
+    spaceSectionItems({ spaceSections: [fileSystem, library, first] }).map(
+      (item) => item.id,
+    ),
+  ).toEqual([
+    "first",
+    "general",
+    "access",
+    "fileSystem",
+    "library",
+    "revisions",
+    "search",
+    "advanced",
+  ]);
+});
+
+test("a section is known when core or an extension adds it", () => {
+  expect(isKnownSection("access", {})).toBe(true);
+  expect(isKnownSection("mounts", {})).toBe(false);
+  expect(isKnownSection("fileSystem", {})).toBe(false);
+  expect(isKnownSection("fileSystem", { spaceSections: [fileSystem] })).toBe(
+    true,
+  );
+  // Inherited object keys are not sections.
+  expect(isKnownSection("toString", {})).toBe(false);
 });

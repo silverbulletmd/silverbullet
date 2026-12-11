@@ -3,6 +3,7 @@ import { normalizeDescription } from "../../plug-api/ui/description.ts";
 import { openTracker, type Tracker } from "../space_lua/dependencies.ts";
 import {
   type ILuaFunction,
+  jsToLuaValue,
   type LuaEnv,
   LuaStackFrame,
   luaValueToJS,
@@ -11,6 +12,7 @@ import type { DropdownOption, NavigatorHook } from "./types.ts";
 
 import {
   field,
+  hierarchy,
   luaType,
   or,
   present,
@@ -102,6 +104,11 @@ async function buildRows(
   const columns = tableColumns(spec);
   const definitions = sequence(field(field(spec, "presentation"), "columns"));
   const isTable = presentationMode(spec) === "table";
+  // A tree nests by `name` unless told otherwise (see `rowPath`), so only
+  // another field needs to travel with the row
+  const treeField =
+    presentationMode(spec) === "tree" ? hierarchy(spec).field : "name";
+  const pathField = treeField === "name" ? undefined : treeField;
   const rows: any[] = [];
   // A Lua table with no array part converts to an object, which is what `ipairs` walks zero times.
   for (const obj of Array.isArray(objs) ? objs : []) {
@@ -118,8 +125,10 @@ async function buildRows(
         )
       : undefined;
     const summary = await resolveField(sf, field(row, "summary"), obj);
+    const path = pathField === undefined ? undefined : obj?.[pathField];
     rows.push({
       obj,
+      ...(present(path) ? { path: String(path) } : {}),
       ...(cells ? { cells } : {}),
       primary:
         (await resolveField(sf, field(row, "primary"), obj)) ??
@@ -209,8 +218,8 @@ async function rowState(
 
 /**
  * One batch per load, like rowState: the options are re-evaluated here (not
- * at define time, so a dynamic set stays fresh), and every row is masked
- * against every option's value, failing predicates closed.
+ * at define time, so a dynamic set stays fresh) from the loaded rows, and
+ * every row is masked against every option's value, failing predicates closed.
  */
 async function dropdownState(
   sf: LuaStackFrame,
@@ -224,7 +233,11 @@ async function dropdownState(
   if (!truthy(dropdown)) return undefined;
   const listed =
     luaType(field(dropdown, "options")) === "function"
-      ? await callLua(sf, field(dropdown, "options") as ILuaFunction)
+      ? await callLua(
+          sf,
+          field(dropdown, "options") as ILuaFunction,
+          jsToLuaValue(args.objs ?? []),
+        )
       : field(dropdown, "options");
   const options: DropdownOption[] = [];
   for (const entry of sequence(listed)) {

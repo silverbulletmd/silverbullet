@@ -32,13 +32,27 @@ pub struct FsEvent {
     /// Best-effort attribution, when known. Never load-bearing (constraint 3).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<EventOrigin>,
+    /// Only on `Rename`, where `name` is the old path.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub rename: Option<RenameDetails>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameDetails {
+    pub to: String,
+    /// sha256 of the text the rename copied, which tells an editor holding
+    /// the old page which of its versions the new page grew from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_hash: Option<String>,
 }
 
 impl FsEvent {
-    fn change(name: String, last_modified: i64) -> Self {
+    pub(crate) fn change(name: String, last_modified: i64) -> Self {
         Self {
             name,
             action: FsAction::Change,
+            rename: None,
             last_modified,
             revision: None,
             origin: None,
@@ -52,6 +66,21 @@ impl FsEvent {
             last_modified: 0,
             revision: None,
             origin: None,
+            rename: None,
+        }
+    }
+
+    /// A rename a client announced once both halves were on disk, so editors
+    /// with the old path open can follow it instead of taking the delete
+    /// that precedes it for the end of the page.
+    pub fn rename(from: String, details: RenameDetails, origin: EventOrigin) -> Self {
+        Self {
+            name: from,
+            action: FsAction::Rename,
+            last_modified: 0,
+            revision: None,
+            origin: Some(origin),
+            rename: Some(details),
         }
     }
 
@@ -65,6 +94,7 @@ impl FsEvent {
             last_modified: 0,
             revision: None,
             origin: None,
+            rename: None,
         }
     }
 }
@@ -135,7 +165,7 @@ fn enrich_event(
                 event.origin = Some(origin_for(Some(expected)));
             }
         }
-        FsAction::Resync => {}
+        FsAction::Resync | FsAction::Rename => {}
     }
     event
 }
@@ -168,6 +198,9 @@ pub enum FsAction {
     /// should run a full file-list refresh instead of per-file handling.
     /// Sent with an empty `name` and `last_modified: 0`.
     Resync,
+    /// `name` became `to`. Announced by the renaming client, never observed
+    /// by the watcher, which reports the two halves as a change and a delete.
+    Rename,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1098,6 +1131,7 @@ mod tests {
         let ev = FsEvent {
             name: "a.md".into(),
             action: FsAction::Change,
+            rename: None,
             last_modified: 42,
             revision: None,
             origin: None,
@@ -1113,6 +1147,7 @@ mod tests {
         let ev = FsEvent {
             name: "a.md".into(),
             action: FsAction::Change,
+            rename: None,
             last_modified: 42,
             revision: Some(EventRevision {
                 algorithm: "sha256".into(),

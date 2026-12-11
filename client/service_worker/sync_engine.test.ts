@@ -18,7 +18,7 @@ function setup() {
     local,
     remote as unknown as HttpSpacePrimitives,
   );
-  return { engine, local, remote };
+  return { engine, kv, local, remote };
 }
 
 function waitForEvent(
@@ -52,6 +52,30 @@ describe("SyncEngine dirty queue", () => {
     await done;
     const { data } = await remote.readFile("note.md");
     expect(new TextDecoder().decode(data)).toBe("hello");
+    engine.stop();
+  });
+
+  test("requestFileSync pushes a local deletion", async () => {
+    const { engine, local, remote } = setup();
+    await local.writeFile("note.md", encode("hello"));
+    await engine.start();
+    // Start's own full sync may get there first, leaving nothing to do here
+    const pushed = waitForEvent(
+      engine,
+      (p, ops) => p === "note.md" && ops >= 0,
+    );
+    engine.requestFileSync("note.md", { type: "local" });
+    await pushed;
+    await remote.getFileMeta("note.md");
+
+    await local.deleteFile("note.md");
+    const deleted = waitForEvent(
+      engine,
+      (p, ops) => p === "note.md" && ops > 0,
+    );
+    engine.requestFileSync("note.md", { type: "local" });
+    await deleted;
+    await expect(remote.getFileMeta("note.md")).rejects.toThrow();
     engine.stop();
   });
 
@@ -153,6 +177,35 @@ describe("SyncEngine dirty queue", () => {
     await done;
     const { data } = await remote.readFile("a.md");
     expect(new TextDecoder().decode(data)).toBe("a");
+    engine.stop();
+  });
+});
+
+describe("SyncEngine read-only folders", () => {
+  test("a restarted engine reports the last known read-only folders before its first full sync", async () => {
+    const { engine, kv, local, remote } = setup();
+    const snapshot = new SyncSnapshot();
+    snapshot.readOnlyFolders = ["Shared"];
+    await engine.saveSnapshot(snapshot);
+
+    // Offline: the first full sync never lists the server
+    vi.spyOn(remote, "fetchListing").mockReturnValue(new Promise(() => {}));
+    vi.spyOn(remote, "fetchFileList").mockReturnValue(new Promise(() => {}));
+    const restarted = new SyncEngine(
+      kv,
+      local,
+      remote as unknown as HttpSpacePrimitives,
+    );
+    await restarted.start();
+    expect(restarted.readOnlyFolders).toEqual(["Shared"]);
+    restarted.stop();
+  });
+
+  test("a fresh engine does not know the read-only folders", async () => {
+    const { engine, remote } = setup();
+    vi.spyOn(remote, "fetchListing").mockReturnValue(new Promise(() => {}));
+    await engine.start();
+    expect(engine.readOnlyFolders).toBeUndefined();
     engine.stop();
   });
 });

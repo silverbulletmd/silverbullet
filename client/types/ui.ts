@@ -10,6 +10,7 @@ import type {
   PageMeta,
 } from "@silverbulletmd/silverbullet/type/index";
 import type {
+  ChooseOptions,
   ChooseVersionOptions,
   PickManyOptions,
 } from "../../plug-api/syscalls/editor.ts";
@@ -78,6 +79,13 @@ export type AppViewState = {
 
   /** The device code of a sign-in in progress (see MainUI.showDeviceCode) */
   deviceCode?: { id: number; code: DeviceCode; onCancel: () => void };
+
+  /** The open editor.choose dialog, if any */
+  choose?: {
+    id: number;
+    options: ChooseOptions;
+    callback: (choice: string | undefined) => void;
+  };
 
   /** The open editor.chooseVersion dialog, if any */
   chooseVersion?: {
@@ -187,6 +195,13 @@ export type Action =
       onCancel: () => void;
     }
   | { type: "hide-device-code"; id: number }
+  | {
+      type: "show-choose";
+      id: number;
+      options: ChooseOptions;
+      callback: (choice: string | undefined) => void;
+    }
+  | { type: "hide-choose"; id: number }
   | {
       type: "show-choose-version";
       id: number;
@@ -312,6 +327,13 @@ export type ServiceWorkerSourceMessage =
       path: string;
     }
   | {
+      // The server refused a change to a file this user may only read;
+      // `undone`: the server's state was put back locally
+      type: "write-refused";
+      path: string;
+      undone: boolean;
+    }
+  | {
       type: "space-sync-complete";
       operations: number;
     }
@@ -378,6 +400,13 @@ export function syncMessageNotification(
       return {
         style: "info",
         text: `Deletion of ${msg.path} was suppressed — it was edited elsewhere`,
+      };
+    case "write-refused":
+      return {
+        style: "error",
+        text: msg.undone
+          ? `You can only read ${msg.path}, so your change was undone`
+          : `You can only read ${msg.path}, so your change wasn't saved to the server`,
       };
     default:
       return null;

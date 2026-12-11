@@ -8,7 +8,10 @@ import {
   invalidManagedBlockMessage,
   SCHEMAS_BLOCK,
 } from "../../../config_management/config_block.ts";
-import { CONFIG_PAGE } from "../../../config_management/config_page.ts";
+import {
+  CONFIG_PAGE,
+  CONFIG_PATH,
+} from "../../../config_management/config_page.ts";
 import {
   defineStatement,
   type JsonSchema,
@@ -19,6 +22,7 @@ import { objectVar } from "../../query/query_model.ts";
 import { loadAttributes, SAMPLE_LIMIT } from "../../query/query_source.ts";
 import { copyText, openRef } from "../../shared/action.ts";
 import { BlockNote } from "../../shared/block_ui.tsx";
+import { readOnlyNote } from "../../shared/write_access.ts";
 import type { DataModel } from "../data_model.ts";
 import { IconPicker } from "../icon_picker.tsx";
 import { sourceForEntry } from "../sources.ts";
@@ -27,6 +31,7 @@ import { AddAttributeRow, AttributeRowView } from "./attribute_row.tsx";
 import { defaultTemplateName, pageTemplateText } from "./page_template.ts";
 import type { SchemaDrafts } from "./schema_drafts.ts";
 import { objectsFilter, type SchemaLink } from "./schema_links.ts";
+import type { TagSource } from "./tag_sources.ts";
 import {
   buildRows,
   type DraftRow,
@@ -111,6 +116,16 @@ export function SchemaView({
   }, [loaded, invalid]);
 
   const ownership = schemas.ownership(tag);
+  // The block's config.set replaces the whole property, hiding later library changes
+  const libraryOverrides =
+    ownership === "external"
+      ? schemas.libraryOverrides(tag)
+      : new Map<string, TagSource>();
+  const overrides = rows.flatMap((row) => {
+    const name = row.renamedFrom ?? row.name;
+    const source = libraryOverrides.get(name);
+    return source && !row.reset ? [{ name, source }] : [];
+  });
   const creating = ownership === "none" && !entry?.builtIn;
   const draft = schemas.draft(tag);
   const conflict = schemas.conflict(tag);
@@ -153,6 +168,18 @@ export function SchemaView({
       if (await space.pageExists(name)) {
         await editor.flashNotification(
           `${name} already exists; pick another name`,
+          "error",
+        );
+        suggested = name;
+        continue;
+      }
+      const note = readOnlyNote(
+        client.writeAccess(`${name}.md`),
+        "This space is read-only.",
+      );
+      if (note) {
+        await editor.flashNotification(
+          `Couldn't create ${name}: ${note}`,
           "error",
         );
         suggested = name;
@@ -201,7 +228,16 @@ export function SchemaView({
                     </Fragment>
                   ))
                 : "a script"}
-              ; your changes are kept separately in Library/Config
+              ; your changes are kept separately in{" "}
+              <a
+                href="#"
+                onClick={(e) => {
+                  e.preventDefault();
+                  void openRef(client, { path: CONFIG_PATH });
+                }}
+              >
+                {CONFIG_PAGE}
+              </a>
             </>
           ) : (
             "No schema yet"
@@ -235,7 +271,9 @@ export function SchemaView({
         ) : null}
       </div>
       {!schemas.writable && schemas.ready ? (
-        <BlockNote>{READ_ONLY_NOTE}</BlockNote>
+        <BlockNote>
+          {readOnlyNote(schemas.access ?? { writable: false }, READ_ONLY_NOTE)}
+        </BlockNote>
       ) : null}
       {schemas.loadError ? (
         <div className="sb-wb-cfg-error">{schemas.loadError}</div>
@@ -247,7 +285,7 @@ export function SchemaView({
             href="#"
             onClick={(e) => {
               e.preventDefault();
-              void openRef(client, { path: `${CONFIG_PAGE}.md` });
+              void openRef(client, { path: CONFIG_PATH });
             }}
           >
             Open {CONFIG_PAGE}
@@ -290,6 +328,32 @@ export function SchemaView({
           that part doesn't take effect.
         </BlockNote>
       ) : null}
+      {overrides.map(({ name, source }) => (
+        <BlockNote key={name}>
+          <code>{name}</code> overrides the definition from{" "}
+          <a
+            href="#"
+            title="Open the definition"
+            onClick={(e) => {
+              e.preventDefault();
+              const ref = parseToRef(source.ref);
+              if (ref) void openRef(client, ref);
+            }}
+          >
+            {source.page}
+          </a>
+          ; later library changes to this property won't apply.{" "}
+          {writable ? (
+            <button
+              type="button"
+              className="sb-wbq-link"
+              onClick={() => schemas.reset(tag, name)}
+            >
+              Reset to library
+            </button>
+          ) : null}
+        </BlockNote>
+      ))}
       {creating && !draft ? (
         <BlockNote>
           Found in this tag's objects. Pick the attributes to declare, then
@@ -353,7 +417,7 @@ export function SchemaView({
             href="#"
             onClick={(e) => {
               e.preventDefault();
-              void openRef(client, { path: `${CONFIG_PAGE}.md` });
+              void openRef(client, { path: CONFIG_PATH });
             }}
           >
             {CONFIG_PAGE}

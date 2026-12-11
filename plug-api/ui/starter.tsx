@@ -76,8 +76,9 @@ export function StarterFields({
   gitOptions,
 }: {
   starter: StarterChoice;
-  /** Shows the warning that no starter content will be added. */
-  hasNotes: boolean;
+  /** Shows the warning that no starter content will be added. Leave unset
+   * when the folder field shows it itself. */
+  hasNotes?: boolean;
   gitUrlError?: string;
   starterError?: string;
   /** Rendered under the Git URL when the Git starter is chosen. */

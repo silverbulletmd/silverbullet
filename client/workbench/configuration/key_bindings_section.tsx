@@ -89,7 +89,7 @@ export function KeyBindingsSection(props: {
   if (names.length === 0) {
     return <BlockNote>No commands match.</BlockNote>;
   }
-  const writable = !!model.source?.writable;
+  const writable = !!model.source?.access.writable;
   return (
     <div className="sb-wb-cfg-bindings" ref={container}>
       {names.map((name) => (

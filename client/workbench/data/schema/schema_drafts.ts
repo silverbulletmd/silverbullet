@@ -4,6 +4,7 @@
  * right away; a draft stays only while a save is running or when it can't
  * be saved (invalid edits, an invalid block, a failed write).
  */
+import { libraryProperties, replacedProperties } from "./library_properties.ts";
 import { deepEqual } from "@silverbulletmd/silverbullet/lib/json";
 import { CONFIG_UNSET } from "../../../config.ts";
 import {
@@ -19,6 +20,7 @@ import {
 import type { JsonSchema } from "../../../config_management/schema_lua.ts";
 import { validateSchema } from "../../../plugos/syscalls/jsonschema.ts";
 import { ReloadingStore } from "../../shared/reloading_store.ts";
+import type { WriteAccess } from "../../shared/write_access.ts";
 import { readTypeChoice } from "./schema_type.ts";
 import { schemaSources, type TagSource } from "./tag_sources.ts";
 
@@ -49,7 +51,8 @@ export type SchemaDraftSource = {
   configText: string;
   definitions: Record<string, any>;
   scripts: { ref: string; page: string; script: string }[];
-  writable: boolean;
+  /** The config page's write access */
+  access: WriteAccess;
 };
 
 export type SchemaDraftDeps = {
@@ -118,8 +121,13 @@ export class SchemaDrafts extends ReloadingStore<SchemaDraftSource> {
     return this.baseline !== undefined;
   }
 
+  /** The config page's write access; unset until loaded */
+  get access(): WriteAccess | undefined {
+    return this.baseline?.access;
+  }
+
   get writable(): boolean {
-    return this.baseline?.writable ?? false;
+    return this.baseline?.access.writable ?? false;
   }
 
   get blockError(): string | undefined {
@@ -191,6 +199,21 @@ export class SchemaDrafts extends ReloadingStore<SchemaDraftSource> {
   /** The scripts outside the schemas block that give a tag its schema */
   definitions(tag: string): TagSource[] {
     return this.baseline?.sources[tag] ?? [];
+  }
+
+  /**
+   * The properties of `tag` a library defines that this block replaces whole,
+   * so later library changes to them don't apply, with the defining script
+   */
+  libraryOverrides(tag: string): Map<string, TagSource> {
+    const b = this.baseline;
+    const overrides = new Map<string, TagSource>();
+    if (!b) return overrides;
+    const replaced = replacedProperties(b.configText, tag);
+    for (const [name, source] of libraryProperties(b.scripts, tag)) {
+      if (replaced.has(name)) overrides.set(name, source);
+    }
+    return overrides;
   }
 
   /** Other scripts that also give a tag this block owns a schema */

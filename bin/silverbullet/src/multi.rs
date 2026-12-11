@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use axum::Router;
 use silverbullet_server::auth::mcp::cimd::CimdFetcher;
 use silverbullet_server::auth::mcp::clients::ClientRegistry;
 use silverbullet_server::auth::mcp::grants::GrantStore;
@@ -25,12 +26,13 @@ use silverbullet_server::multi::instance::{
     AssetFactories, InstanceAuth, InstanceDeps, RuntimeFactory, RuntimeRequest,
 };
 use silverbullet_server::multi::manager::MultiManager;
+use silverbullet_server::multi::policy::{AccessExtension, NoAccessExtension};
 use silverbullet_server::multi::server_config::ServerConfig;
 use silverbullet_server::multi::session_renewal::{with_session_renewal, SessionRenewal};
 use silverbullet_server::multi::users::UserStore;
 use silverbullet_server::runtime::RuntimeAvailability;
 use silverbullet_server::update_check::UpdateCheck;
-use silverbullet_server_common::space::BUNDLED_COPY_ON_WRITE;
+use silverbullet_server_common::space::{FallthroughSpacePrimitives, BUNDLED_COPY_ON_WRITE};
 use silverbullet_server_common::SpacePrimitives;
 use silverbullet_server_mcp::{MultiHost, Tools};
 
@@ -76,6 +78,48 @@ pub struct InMemoryStack {
     pub server: ServerConfig,
 }
 
+/// What an extension's admin routes may reach once the stack has booted.
+pub struct MultiStackContext {
+    pub users: Arc<UserStore>,
+    pub manager: Arc<MultiManager>,
+}
+
+/// The extension points a host binary (such as a commercial build) uses to
+/// add to the standalone multi-space server. Every method has a default that
+/// adds nothing, so the standalone Server is `NoExtension`.
+pub trait MultiStackExtension: Send + Sync {
+    /// Additions to the access rules of every space.
+    fn access(&self) -> Arc<dyn AccessExtension> {
+        Arc::new(NoAccessExtension)
+    }
+    /// Admin API routes, mounted under `/.dashboard/api/admin/` behind the
+    /// same admin check as the built-in ones.
+    fn admin_routes(&self, _ctx: &MultiStackContext) -> Router {
+        Router::new()
+    }
+    /// Files served in front of the bundled dashboard assets, e.g. a
+    /// replacement dashboard bundle.
+    fn dashboard_overlay(&self) -> Option<Box<dyn SpacePrimitives>> {
+        None
+    }
+}
+
+/// The standalone Server: no additions.
+pub struct NoExtension;
+
+impl MultiStackExtension for NoExtension {}
+
+/// Builds the extension for a data root. Called once each time the
+/// multi-space stack is built from disk: at boot, or after setup or
+/// migration completes.
+pub type ExtensionsFactory =
+    Arc<dyn Fn(&Path) -> Result<Box<dyn MultiStackExtension>, String> + Send + Sync>;
+
+/// The factory for the standalone Server.
+pub fn no_extensions() -> ExtensionsFactory {
+    Arc::new(|_| Ok(Box::new(NoExtension)))
+}
+
 /// Build the full multi-space serving stack from `source`.
 /// `shutdown_rx` is cloned into every space's `ServerState::shutdown`; `None`
 /// (e.g. from a test) means those spaces' `/.events` streams never see a
@@ -84,6 +128,7 @@ pub async fn build_multi_stack(
     config: &Config,
     source: StackSource,
     shutdown_rx: Option<tokio::sync::watch::Receiver<()>>,
+    extension: Box<dyn MultiStackExtension>,
 ) -> Result<(axum::Router, String), String> {
     let root = match &source {
         StackSource::DataRoot(root) => {
@@ -167,6 +212,8 @@ pub async fn build_multi_stack(
             ),
             None => silverbullet_server::search::SpaceSearch::in_memory(),
         },
+        access_extension: extension.access(),
+        mount_directory: Default::default(),
     };
 
     let known_users = store.usernames();
@@ -316,12 +363,23 @@ pub async fn build_multi_stack(
         .with_primary_url(Arc::new(move || primary_manager.primary_url()))
         .with_server_name(Arc::new(move || name_manager.server_name())),
     );
+    let extra_admin = extension.admin_routes(&MultiStackContext {
+        users: store.clone(),
+        manager: manager.clone(),
+    });
+    let dashboard_bundle: Box<dyn SpacePrimitives> = match extension.dashboard_overlay() {
+        Some(overlay) => Box::new(FallthroughSpacePrimitives::new(
+            overlay,
+            Box::new(EmbeddedSpace::<ClientAssets>::new()),
+        )),
+        None => Box::new(EmbeddedSpace::<ClientAssets>::new()),
+    };
     let mut dashboard_state = DashboardState::new(
         manager.clone(),
         store,
         authenticator.clone(),
         session,
-        Box::new(EmbeddedSpace::<ClientAssets>::new()),
+        dashboard_bundle,
     );
     if let Some((_, grants)) = &mcp_stores {
         dashboard_state = dashboard_state.with_mcp_grants(grants.clone());
@@ -330,7 +388,10 @@ pub async fn build_multi_stack(
     let dashboard = if accountless {
         build_accountless_dashboard_router(dashboard_state)
     } else {
-        build_dashboard_router(dashboard_state, build_admin_api_router(admin_state))
+        build_dashboard_router(
+            dashboard_state,
+            build_admin_api_router(admin_state, extra_admin),
+        )
     };
     let mcp_stores_loaded = mcp_stores.is_some();
     let gate = manager.clone();
@@ -519,9 +580,13 @@ fn spawn_client_gc(clients: Arc<ClientRegistry>, grants: Arc<GrantStore>) {
 pub(crate) async fn run_multi(
     config: Config,
     shutdown: crate::server::Shutdown,
+    extensions: ExtensionsFactory,
 ) -> Result<(), String> {
-    let source = StackSource::DataRoot(PathBuf::from(&config.data_folder));
-    let (router, log) = build_multi_stack(&config, source, Some(shutdown.rx.clone())).await?;
+    let root = PathBuf::from(&config.data_folder);
+    let extension = extensions(&root)?;
+    let source = StackSource::DataRoot(root);
+    let (router, log) =
+        build_multi_stack(&config, source, Some(shutdown.rx.clone()), extension).await?;
     tracing::info!("{log}");
     crate::server::serve(&config, router, shutdown).await
 }

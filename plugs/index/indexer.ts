@@ -42,6 +42,7 @@ const NON_ANCHORABLE_TAGS = new Set([
   "tag",
   "aspiring-page",
   "ambiguous-link",
+  "page-alias",
   "identity",
   "space-lua",
   "space-style",

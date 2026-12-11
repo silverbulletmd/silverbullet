@@ -47,6 +47,14 @@
       }
     }
 
+    // A long message scrolls inside the modal; the buttons stay below it
+    .sb-choose-message {
+      max-height: 50vh;
+      overflow-y: auto;
+      margin: 10px 0 0;
+      overflow-wrap: anywhere;
+    }
+
     // A long list scrolls inside the modal; the buttons stay below it
     .sb-pick-many-list {
       max-height: 50vh;

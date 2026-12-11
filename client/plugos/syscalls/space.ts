@@ -20,6 +20,7 @@ import type {
   GitConflictAction,
   GitConflicts,
   GitSyncSnapshot,
+  RecentChanges,
   SpaceActivity,
   SpaceLog,
 } from "@silverbulletmd/silverbullet/type/revisions";
@@ -31,6 +32,15 @@ import { fsEndpoint } from "../../spaces/constants.ts";
 import { ServerError, serverJson } from "../../spaces/server_api.ts";
 import type { SysCallMapping } from "../system.ts";
 
+/**
+ * A file path under `/.revisions/`. The server's own endpoints there start
+ * with `_` (`_feed`, `_conflicts/…`), so a file whose path does too has that
+ * `_` escaped to reach its history instead.
+ */
+function historyPath(path: string): string {
+  return encodePageURI(path).replace(/^_/, "%5F");
+}
+
 function revisionsUrl(client: Client, suffix: string): string {
   return `${client.httpSpacePrimitives.url.slice(0, -fsEndpoint.length)}/.revisions/${suffix}`;
 }
@@ -40,6 +50,73 @@ type MergeTextResult = {
   status: "clean" | "conflicted";
   text: string;
 };
+
+export type NextNumberedPageNameOptions = {
+  pad?: number;
+  start?: number;
+};
+
+function optionInt(
+  options: NextNumberedPageNameOptions,
+  key: keyof NextNumberedPageNameOptions,
+  min: number,
+  fallback: number,
+): number {
+  const v = options[key];
+  if (v === undefined || v === null) return fallback;
+  if (typeof v !== "number" || !Number.isInteger(v) || v < min) {
+    throw new Error(`Option ${key} must be an integer >= ${min}`);
+  }
+  return v;
+}
+
+/**
+ * Computes `prefix` + (highest existing numeric suffix + 1, or `start`). Not
+ * atomic with page creation: callers creating the page must handle a
+ * collision.
+ */
+export function nextNumberedPageName(
+  existingNames: Iterable<string>,
+  prefix: string,
+  options: NextNumberedPageNameOptions = {},
+): string {
+  if (typeof prefix !== "string") {
+    throw new Error("Prefix must be a string");
+  }
+  const start = optionInt(options, "start", 0, 1);
+  const pad = optionInt(options, "pad", 0, 0);
+  let maxNum = start - 1;
+  for (const name of existingNames) {
+    if (name.length > prefix.length && name.startsWith(prefix)) {
+      const rest = name.slice(prefix.length);
+      if (/^\d+$/.test(rest)) {
+        const n = Number.parseInt(rest, 10);
+        if (Number.isSafeInteger(n) && n > maxNum) {
+          maxNum = n;
+        }
+      }
+    }
+  }
+  return `${prefix}${String(maxNum + 1).padStart(pad, "0")}`;
+}
+
+/** A diff from the revisions API, as text. */
+async function fetchRevisionsDiff(
+  client: Client,
+  suffix: string,
+  what: string,
+): Promise<string> {
+  const resp = await client.httpSpacePrimitives.authenticatedFetch(
+    revisionsUrl(client, suffix),
+    { method: "GET" },
+  );
+  if (!resp.ok) {
+    throw Object.assign(new Error(`Could not load ${what}: ${resp.status}`), {
+      status: resp.status,
+    });
+  }
+  return resp.text();
+}
 
 async function fetchRevisionsJson(
   client: Client,
@@ -218,6 +295,46 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
       description: "Checks whether a page exists in the space.",
       signatures: ["space.pageExists(name)"],
     },
+    "space.nextNumberedPageName": {
+      dependsOn: () => ["index"],
+      callback: async (
+        _ctx,
+        prefix: string,
+        options?: NextNumberedPageNameOptions,
+      ): Promise<string> => {
+        const pages = await client.space.fetchPageList();
+        return nextNumberedPageName(
+          pages.map((p) => p.name),
+          prefix,
+          options ?? {},
+        );
+      },
+      description:
+        "Suggests the next numbered page name with the given prefix (highest existing numeric suffix + 1, or `start`, default 1). Pass `{ pad = N }` to zero-pad the number to at least N digits. The name is computed from the current page list and is not reserved: if you create a page with it, handle a collision (e.g. re-check `space.pageExists` before writing).",
+      parameters: [
+        {
+          name: "prefix",
+          type: "string",
+          description: 'Page-name prefix, e.g. `"ADR/ADR-"`.',
+        },
+        {
+          name: "options",
+          type: "table",
+          description:
+            "Optional `{ pad?: number, start?: number }`: non-negative integers (defaults: no padding, start at 1). Other values raise an error.",
+          optional: true,
+        },
+      ],
+      returns: [
+        {
+          type: "string",
+          description: "Suggested page name; not reserved.",
+        },
+      ],
+      examples: [
+        { code: 'space.nextNumberedPageName("ADR/ADR-", { pad = 4 })' },
+      ],
+    },
     "space.getPageMeta": {
       dependsOn: (name: string) => [fileChangedEvent(`${name}.md`)],
       callback: (_ctx, name: string): Promise<PageMeta> =>
@@ -388,7 +505,7 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
       callback: (_ctx, path: string, before?: string): Promise<FileRevisions> =>
         fetchRevisionsJson(
           client,
-          `${encodePageURI(path)}${before ? `?before=${before}` : ""}`,
+          `${historyPath(path)}${before ? `?before=${before}` : ""}`,
         ),
       description: "Lists the revision history of a file.",
       signatures: ["space.listRevisions(path, before?)"],
@@ -403,7 +520,7 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
         const resp = await client.httpSpacePrimitives.authenticatedFetch(
           revisionsUrl(
             client,
-            `${encodePageURI(path)}?rev=${rev}${parent ? "&parent=1" : ""}`,
+            `${historyPath(path)}?rev=${rev}${parent ? "&parent=1" : ""}`,
           ),
           { method: "GET" },
         );
@@ -420,22 +537,12 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
       signatures: ["space.getRevision(path, rev, parent?)"],
     },
     "space.getRevisionDiff": {
-      callback: async (_ctx, path: string, rev?: string): Promise<string> => {
-        const resp = await client.httpSpacePrimitives.authenticatedFetch(
-          revisionsUrl(
-            client,
-            `${encodePageURI(path)}?${rev ? `rev=${rev}&` : ""}format=diff`,
-          ),
-          { method: "GET" },
-        );
-        if (!resp.ok) {
-          throw Object.assign(
-            new Error(`Could not load revision diff: ${resp.status}`),
-            { status: resp.status },
-          );
-        }
-        return resp.text();
-      },
+      callback: (_ctx, path: string, rev?: string): Promise<string> =>
+        fetchRevisionsDiff(
+          client,
+          `${historyPath(path)}?${rev ? `rev=${rev}&` : ""}format=diff`,
+          "revision diff",
+        ),
       description:
         "Reads a unified diff of a revision's own change (vs its parent), or of the uncommitted change when no revision is given.",
       signatures: ["space.getRevisionDiff(path, rev?)"],
@@ -443,7 +550,7 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
     "space.getSpaceLog": {
       callback: (_ctx, before?: string, q?: string): Promise<SpaceLog> => {
         const params: string[] = [];
-        if (before) params.push(`before=${before}`);
+        if (before) params.push(`before=${encodeURIComponent(before)}`);
         if (q) params.push(`q=${encodeURIComponent(q)}`);
         return fetchRevisionsJson(
           client,
@@ -451,8 +558,39 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
         );
       },
       description:
-        "Lists the space-wide commit log. Each commit's `files` — and the `uncommitted` list — are tables of `{path, status}`, where `status` is `added`, `modified`, `deleted` or `renamed`.",
+        "Lists the space-wide commit log. Each commit's `files` — and the `uncommitted` list — are tables of `{path, status}`, where `status` is `added`, `modified`, `deleted` or `renamed`. When `more` is true, pass the result's `cursor` as `before` to load older commits. On a space that mounts folders of others, the log includes their commits to those folders, each labeled with its `space`.",
       signatures: ["space.getSpaceLog(before?, q?)"],
+    },
+    "space.getRecentChanges": {
+      callback: (_ctx, cursor?: string): Promise<RecentChanges> =>
+        fetchRevisionsJson(
+          client,
+          `_feed${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`,
+        ),
+      description:
+        "Lists recent page changes, newest first, with bursts of edits to one page folded into one entry. Pass the previous result's `cursor` to load older ones.",
+      signatures: ["space.getRecentChanges(cursor?)"],
+    },
+    "space.getRangeDiff": {
+      callback: (
+        _ctx,
+        path: string,
+        from: string,
+        to: string,
+        renamedFrom?: string,
+      ): Promise<string> => {
+        const query = `rev=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}${
+          renamedFrom ? `&renamedFrom=${encodeURIComponent(renamedFrom)}` : ""
+        }`;
+        return fetchRevisionsDiff(
+          client,
+          `${historyPath(path)}?${query}`,
+          "range diff",
+        );
+      },
+      description:
+        "Reads a unified diff of a file between two revisions (from is the older one). Pass `renamedFrom`, the file's path before a rename within that range, to see only its content change.",
+      signatures: ["space.getRangeDiff(path, from, to, renamedFrom?)"],
     },
     "space.getActivity": {
       callback: (

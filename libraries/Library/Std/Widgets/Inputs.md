@@ -57,19 +57,33 @@ A checkbox. `onChange` receives `true` or `false`.
 ## widgets.dateInput(opts)
 A date field for a `YYYY-MM-DD` `value`, always shown as `YYYY-MM-DD` (never in the browser's locale format), with a calendar button that opens the browser's date picker. `onChange` receives the date as a `YYYY-MM-DD` string, or `nil` when the field is cleared. Typed text that isn't a real `YYYY-MM-DD` date is marked invalid (the reason shows as the field's tooltip) and not passed on.
 
+## widgets.dateTimeInput(opts)
+A date-time field with side-by-side `YYYY-MM-DD` date and `HH:MM` time fields (always displayed and edited in local time), plus calendar and clock buttons opening the browser's native date and time pickers. `onChange` receives an RFC 3339 timestamp string with the target date's local UTC offset (preserving any original non-zero seconds when only the date is changed), or `nil` when cleared. Pass `allowDate = true` to let the time field remain empty and emit a plain `YYYY-MM-DD` date string; otherwise an empty time alongside a date is marked invalid. Typed text that isn't a valid date or time is marked invalid (the reason shows as the field's tooltip) and not passed on.
+
 ## widgets.selectInput(opts)
-A dropdown over `opts.options`, a list of values. `onChange` receives the picked value, or `nil` for the empty choice.
+A dropdown over `opts.options`, a list of values. `onChange` receives the picked value, or `nil` for the empty choice. When `opts.values` provides per-value presentation metadata (`icon`, `color`, `cssClass`, or `label`) for any option or the current value, the control renders a styled chip trigger and dropdown popover instead of a native `<select>` (and a styled chip in `readOnly` mode). Plain enums without presentation metadata keep the native `<select>`.
+
+## widgets.enumChip(value, meta?, opts?)
+Renders an enum value as an inline widget (`widget.html(...)`) so it can be concatenated directly into query templates and table cells (for example, `"* " .. widgets.enumChip(item.status, meta)`). `meta` is an optional table with `icon` (a Lucide icon name), `color` (any CSS color supported by `CSS.supports`), `cssClass` (a safe class token or list of tokens), and `label` (display text overriding `value`). `opts` is an optional table with `onClick` (makes the chip focusable with `role="button"` and activates on click, Enter, or Space), `title`, and `iconSvg`.
+
+```lua
+widgets.enumChip("done", {
+  icon = "check",
+  color = "#16a34a",
+  label = "Done",
+})
+```
 
 ## widgets.listInput(opts)
 A list of strings, one text field per item. Items show and complete `[[links]]` like `widgets.textInput` (`links = false` turns that off). Each item has a `widgets.menu` (Move up, Move down, Insert below, Remove), and "+ add item" appends one. Keys: Enter inserts an item below, Shift-Enter inserts a newline in the item, Backspace in an empty item removes it, Alt+ArrowUp and Alt+ArrowDown move the item. `onChange` receives the new list, or `nil` when it's empty.
 
 ## widgets.menu(opts)
 A "..." context button that opens a context menu. `opts.items` is a list, or a function returning one when the menu opens, of:
-* `{ label = …, onSelect = function() … end }`, plus optionally `disabled = true` with a `reason` (shown muted, the reason as tooltip; picking it flashes the reason) and `danger = true` (for Delete and the like);
+* `{ label = …, onSelect = function() … end }`, plus optionally `disabled = true` with a `reason` (shown muted, the reason as tooltip; picking it flashes the reason) and `danger = true` (for Delete and the like), and `render = function() … end` returning the item's content (shown instead of the label; `label` is still required, as the accessible name and in messages);
 * `{ header = "…" }`: a muted line that can't be picked;
 * `{ separator = true }`.
 
-`opts.title` is the button's tooltip; with `opts.keepFocus`, clicking the button leaves focus where it was (in a field being edited). The button shows when the mouse rests on the nearest element with class `sb-in-menu-owner` (after a moment, fading again once the mouse is still, like every ⋯ menu), when that element has focus, and always on touch screens. Keys: Enter or Space on the button opens it with focus on the first item; ArrowUp/ArrowDown move, Enter picks, Esc closes (and returns focus to the button when focus was in the menu). A click outside closes it. `widgets.openMenu(node)` opens a menu node the same way, e.g. for a keyboard shortcut.
+`opts.title` is the button's tooltip; with `opts.keepFocus`, clicking the button leaves focus where it was (in a field being edited). With `opts.trigger = "span"` the button is a `span` with `role="button"` (keys and clicks work the same), for a ⋯ that is also dragged: Firefox doesn't start a drag from a `<button>`. `opts.icon` names a Lucide icon to show instead of ⋯ (⋯ stays when it doesn't resolve). The button shows when the mouse rests on the nearest element with class `sb-in-menu-owner` (after a moment, fading again once the mouse is still, like every ⋯ menu), when that element has focus, and always on touch screens. Keys: Enter or Space on the button opens it with focus on the first item; ArrowUp/ArrowDown move, Enter picks, Esc closes (and returns focus to the button when focus was in the menu). A click outside closes it. `widgets.openMenu(node)` opens a menu node the same way, e.g. for a keyboard shortcut.
 
 ```lua
 dom.div {
@@ -112,7 +126,7 @@ Chips for `@names`, completing from known identities. Values are names without `
 One or a list of references (`"[[Page]]"`, `"[[$anchor]]"`), as chips completing from pages and anchored objects. `opts.tag` limits them to that tag. Clicking a chip navigates to its target.
 
 ## widgets.schemaInput(schema, opts)
-Picks the input for a JSON Schema property and passes `opts` on (with `opts.schema` set): a registered format first, then `enum`, `ref` (`schema.ref()`), lists of refs, tags (`schema.tags()`), identities (`schema.identities()`), lists of strings, `date`, and the plain types. The schema's `description` becomes the input's tooltip.
+Picks the input for a JSON Schema property and passes `opts` on (with `opts.schema` set): a registered format first, then `enum`, `ref` (`schema.ref()`), lists of refs, tags (`schema.tags()`), identities (`schema.identities()`), lists of strings, `date`, `datetime` (`schema.dateTime()`), and the plain types. The schema's `description` becomes the input's tooltip.
 
 ## widgets.inputFormats
 Inputs for custom string formats, by format name. `widgets.schemaInput` (and so the object form) uses one for any property with that `format`:

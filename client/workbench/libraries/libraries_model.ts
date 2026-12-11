@@ -11,7 +11,7 @@ import {
   type LibrariesViewModel,
   type LibraryCheck,
 } from "./libraries_backend.ts";
-import { REPOSITORY_PAGE_PREFIX } from "./library_names.ts";
+import { LIBRARY_ROOT, REPOSITORY_PAGE_PREFIX } from "./library_names.ts";
 import {
   libraryLabel,
   removeBlockedMessage,
@@ -270,6 +270,8 @@ export type LibraryLists = {
   repositories: LibraryRow[];
   /** Installed libraries Update all would update, filter aside */
   updatable: number;
+  /** Repositories the Repositories section's Update all would update */
+  updatableRepositories: number;
 };
 
 export function libraryLists(
@@ -278,6 +280,8 @@ export function libraryLists(
   checks: Record<string, LibraryCheck> = {},
   /** Repository pages the server ships (`bootConfig.bundledRepositories`) */
   bundledRepositories: readonly string[] = [],
+  /** Whether this user can update the library or repository at page `name` */
+  canWriteLibrary: (name: string) => boolean,
 ): LibraryLists {
   const bundled = new Set(bundledRepositories);
   const label = (name: string) => displayName(data.installed, name);
@@ -380,7 +384,12 @@ export function libraryLists(
     installed: [...libraries, ...plugs],
     groups,
     repositories,
-    updatable: data.installed.filter(isUpdatable).length,
+    updatable: data.installed.filter(
+      (l) => isUpdatable(l) && canWriteLibrary(l.name),
+    ).length,
+    updatableRepositories: data.repositories.filter(
+      (r) => isUpdatableRepository(r) && canWriteLibrary(r.name),
+    ).length,
   };
 }
 
@@ -400,7 +409,21 @@ export type RowDeps = {
   copy: () => Promise<void>;
 };
 
-/** A row's ⋯ menu, in order; a read-only space only opens and copies. */
+/**
+ * What a row's Update and Remove write to, to check its access: a plug's own
+ * file, else the folder its page sits in, where the library's files go too.
+ */
+export function rowTarget(row: LibraryRow): string {
+  return row.kind === "plug" ? row.name : pageTarget(row.name);
+}
+
+/** What updating or removing the library or repository at page `name` writes to: the folder its page sits in. */
+export function pageTarget(name: string): string {
+  const slash = name.lastIndexOf("/");
+  return slash < 0 ? `${name}.md` : name.slice(0, slash + 1);
+}
+
+/** A row's ⋯ menu, in order; a row it can't write only opens and copies. */
 export function rowActions(
   row: LibraryRow,
   writable: boolean,
@@ -494,6 +517,8 @@ export type UpdateAllDeps = {
     name: string;
     uri: string;
   }) => Promise<RunResult<{ changed: boolean }>>;
+  /** Whether this user can update the library at page `name`; one it can't is skipped */
+  canWriteLibrary: (name: string) => boolean;
   dispatch: (event: LibrariesEvent) => void;
   setError: (section: SectionKey, message?: string) => void;
   setInfo: (section: SectionKey, message?: string) => void;
@@ -508,7 +533,9 @@ export async function updateAllLibraries(
   guard.running = true;
   try {
     const { dispatch, setError, setInfo } = deps;
-    const targets = (await deps.ensureLoaded()).installed.filter(isUpdatable);
+    const targets = (await deps.ensureLoaded()).installed.filter(
+      (l) => isUpdatable(l) && deps.canWriteLibrary(l.name),
+    );
     if (targets.length === 0) {
       setInfo("installed", "Nothing to update");
       return;
@@ -550,8 +577,14 @@ export async function updateAllLibraries(
   }
 }
 
-/** The Libraries tab's state and everything it can do. */
-export function useLibraries(writable: boolean) {
+/**
+ * The Libraries tab's state and everything it can do, for a user who can
+ * write the paths `canWrite` accepts: `writable` is the install root's
+ * access, `canWriteLibrary` a library's or repository's own folder's.
+ */
+export function useLibraries(canWrite: (path: string) => boolean) {
+  const writable = canWrite(LIBRARY_ROOT);
+  const canWriteLibrary = (name: string) => canWrite(pageTarget(name));
   const [state, dispatch] = useReducer(
     librariesReducer,
     undefined,
@@ -645,15 +678,20 @@ export function useLibraries(writable: boolean) {
 
   const updateAll = () =>
     updateAllLibraries(
-      { ensureLoaded, update: updateLibrary, dispatch, setError, setInfo },
+      {
+        ensureLoaded,
+        update: updateLibrary,
+        canWriteLibrary,
+        dispatch,
+        setError,
+        setInfo,
+      },
       updating.current,
     );
 
   const updateAllRepositories = async () => {
-    const r = await run(
-      BUSY.updateAllRepositories,
-      "repositories",
-      backend.updateAllRepositories,
+    const r = await run(BUSY.updateAllRepositories, "repositories", () =>
+      backend.updateAllRepositories(canWriteLibrary),
     );
     if (!r.ok) return;
     const { updated, errors } = r.data;
@@ -705,6 +743,7 @@ export function useLibraries(writable: boolean) {
   return {
     state,
     writable,
+    canWriteLibrary,
     isBusy: (key: string) => state.busy.has(key),
     setError,
     setInfo,

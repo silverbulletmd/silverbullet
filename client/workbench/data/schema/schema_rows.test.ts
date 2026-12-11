@@ -197,6 +197,16 @@ describe("inferredSchema", () => {
     expect(
       inferredSchema(info("a", "mixed", { mixed: { number: 3, text: 2 } })),
     ).toEqual({ anyOf: [{ type: "number" }, { type: "string" }] });
+    expect(
+      inferredSchema(
+        info("start", "mixed", { mixed: { date: 2, datetime: 3 } }),
+      ),
+    ).toEqual({
+      anyOf: [
+        { type: "string", format: "date-time" },
+        { type: "string", format: "date" },
+      ],
+    });
   });
 });
 

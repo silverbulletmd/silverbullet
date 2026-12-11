@@ -28,7 +28,7 @@ const VALID_WRITE_SOURCES: [&str; 3] = ["editor", "sync", "external"];
 /// Opaque client identifier from `X-Client-Id`, or `None` if absent or over
 /// the 64-character limit. Never trusted for identity (constraint 4) --
 /// purely a correlation token the client chose for itself.
-fn client_id_header(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn client_id_header(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get("X-Client-Id")?.to_str().ok()?;
     if raw.is_empty() || raw.chars().count() > 64 {
         return None;
@@ -93,29 +93,38 @@ fn query_flag(query: Option<&str>, name: &str) -> bool {
 
 /// The space's files: a plain array, as every client has always read it, or,
 /// for `?folders=1` on a space with folders of its own, `{ files, folders }`
-/// with every folder in it. A space without folders answers the plain array
-/// either way, exactly as an older server (which ignores the parameter)
-/// does, so a client tells the two apart by the response's shape.
+/// with every folder in it, plus `readOnlyFolders` naming the folders this
+/// caller can't write (the space's own, and the mounted ones), when there are
+/// any. A space without folders answers the plain array either way, exactly
+/// as an older server (which ignores the parameter) does, so a client tells the two apart by the response's shape.
 pub async fn handle_fs_list(
     State(state): State<Arc<ServerState>>,
+    Extension(actor): Extension<Actor>,
     RawQuery(query): RawQuery,
 ) -> impl IntoResponse {
     let with_folders = query_flag(query.as_deref(), "folders");
     let state_inner = state.clone();
     let listed = run_blocking(move || {
+        // Mounted files carry their source's permissions.
+        let read_only = state_inner.read_only_folders_for(&actor);
+        let restrict = |files: &mut [FileMeta]| read_only.mark(files);
         if !with_folders {
-            return state_inner
-                .space
-                .fetch_file_list()
-                .map(|files| serde_json::to_string(&files));
+            return state_inner.space.fetch_file_list().map(|mut files| {
+                restrict(&mut files);
+                serde_json::to_string(&files)
+            });
         }
-        state_inner
-            .space
-            .fetch_listing()
-            .map(|listing| match listing.folders {
-                Some(_) => serde_json::to_string(&listing),
-                None => serde_json::to_string(&listing.files),
-            })
+        state_inner.space.fetch_listing().map(|mut listing| {
+            restrict(&mut listing.files);
+            if listing.folders.is_none() {
+                return serde_json::to_string(&listing.files);
+            }
+            // New pages there would be refused.
+            listing
+                .read_only_folders
+                .extend(read_only.all().map(str::to_string));
+            serde_json::to_string(&listing)
+        })
     })
     .await;
     match listed {
@@ -824,6 +833,7 @@ pub async fn handle_fs_put(
                 result_meta.last_modified,
             );
             if let Some(engine) = &state_inner.revisions {
+                engine.record_save(&path_inner, &actor);
                 engine.notify_file_saved();
             }
             Ok(Ok((result_meta, body_hash)))
@@ -1071,6 +1081,9 @@ fn write_and_record(
         meta.size,
         meta.last_modified,
     );
+    if let Some(engine) = &state.revisions {
+        engine.record_save(path, &attribution.actor);
+    }
     let revision = revision_of(&meta, hash);
     Ok((meta, revision))
 }
@@ -1599,6 +1612,66 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let files: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(files.as_array().unwrap().len(), 1);
+    }
+
+    /// The caller's folder listing, as `actor` sees it.
+    async fn listing_for(
+        state: &Arc<crate::state::ServerState>,
+        level: crate::auth::AccessLevel,
+    ) -> serde_json::Value {
+        let actor = crate::auth::Actor {
+            level,
+            ..Default::default()
+        };
+        let resp = axum::response::IntoResponse::into_response(
+            super::handle_fs_list(
+                axum::extract::State(state.clone()),
+                axum::Extension(actor),
+                axum::extract::RawQuery(Some("folders=1".into())),
+            )
+            .await,
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_caller_who_cannot_write_the_space_sees_it_all_read_only() {
+        let state = test_state();
+        state
+            .space
+            .write_file("Notes/a.md", b"hello", None)
+            .unwrap();
+        let state = Arc::new(state);
+
+        let reader = listing_for(&state, crate::auth::AccessLevel::Read).await;
+        assert_eq!(
+            reader["readOnlyFolders"],
+            serde_json::json!([""]),
+            "{reader}"
+        );
+        // Files keep their own permissions: the whole space is said once.
+        assert_eq!(reader["files"][0]["perm"], "rw", "{reader}");
+
+        let writer = listing_for(&state, crate::auth::AccessLevel::Write).await;
+        assert!(writer.get("readOnlyFolders").is_none(), "{writer}");
+        assert_eq!(writer["files"][0]["perm"], "rw", "{writer}");
+
+        let mut frozen = test_state();
+        frozen.boot_config.read_only = true;
+        frozen
+            .space
+            .write_file("Notes/a.md", b"hello", None)
+            .unwrap();
+        let frozen = Arc::new(frozen);
+        let writer = listing_for(&frozen, crate::auth::AccessLevel::Write).await;
+        assert_eq!(
+            writer["readOnlyFolders"],
+            serde_json::json!([""]),
+            "{writer}"
+        );
     }
 
     #[tokio::test]

@@ -102,3 +102,35 @@ test("a read reported after its entry was dropped holds nothing", async () => {
   await done;
   expect(hook.listenerCount()).toEqual({ names: 0, listeners: 0 });
 });
+
+test("widget heights are cached per editor width", () => {
+  const hook = new EventHook();
+  new System<EventHookT>(undefined).addHook(hook);
+  const ds = { set: async () => {} } as any;
+  const cache = new WidgetCache(ds, new EventInterest(hook));
+  cache.setWidth(700);
+  cache.setCachedWidgetMeta("k", { height: 120, block: true });
+  // A scrollbar's worth narrower still wraps the same
+  cache.setWidth(703);
+  expect(cache.getCachedWidgetHeight("k")).toBe(120);
+  cache.setWidth(360);
+  expect(cache.getCachedWidgetHeight("k")).toBe(-1);
+  cache.setCachedWidgetMeta("k", { height: 300, block: true });
+  cache.setWidth(700);
+  expect(cache.getCachedWidgetHeight("k")).toBe(120);
+});
+
+test("heights stored before they were cached per width are dropped on load", async () => {
+  const hook = new EventHook();
+  new System<EventHookT>(undefined).addHook(hook);
+  const stored = {
+    old: { value: { height: 50, block: true }, la: 1 },
+    "new@700": { value: { height: 80, block: true }, la: 2 },
+  };
+  const ds = { get: async () => stored, set: async () => {} } as any;
+  const cache = new WidgetCache(ds, new EventInterest(hook));
+  await cache.load();
+  cache.setWidth(700);
+  expect(cache.getCachedWidgetHeight("new")).toBe(80);
+  expect((cache as any).widgetMetaCache.toJSON()).not.toHaveProperty("old");
+});

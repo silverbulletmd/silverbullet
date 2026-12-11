@@ -2,7 +2,7 @@
 share:
   uri: "github:silverbulletmd/silverbullet-libraries@main/Library/Repository/SilverBulletMD.md"
   mode: pull
-  hash: "cbb63dab"
+  hash: "a3b6cdea"
 name: Repositories/SilverBulletMD
 tags: meta/repository
 ---
@@ -20,6 +20,13 @@ name: Pele
 author: SilverBullet
 description: Fast Mermaid-syntax diagrams with zoom, pan and theme-aware colors, drawn by Pele.
 uri: github:silverbulletmd/silverbullet-libraries@main/Library/silverbulletmd/Pele.md
+```
+
+```#meta/library/remote
+name: Issues
+author: SilverBullet
+description: "Lightweight page-based issue tracking with a predefined #issue schema, icon, interactive query templates, and creation template."
+uri: github:silverbulletmd/silverbullet-libraries@main/Library/silverbulletmd/Issues.md
 ```
 
 ```#meta/library/remote

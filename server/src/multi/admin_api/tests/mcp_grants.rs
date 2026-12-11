@@ -64,7 +64,8 @@ fn router_with_grants_in(
         )
         .with_mcp(grants.clone(), availability),
     );
-    let router = axum::Router::new().nest("/api", build_admin_api_router(state));
+    let router =
+        axum::Router::new().nest("/api", build_admin_api_router(state, axum::Router::new()));
     (router, users, grants)
 }
 

@@ -129,6 +129,15 @@ pub struct Listing {
     /// its own (an older server, or a backend without folder support): then
     /// folders are only what file paths imply, and sync leaves them alone.
     pub folders: Option<Vec<String>>,
+    /// Folders the caller can't write to (a read-only mount), as relative
+    /// paths without a trailing slash, `""` for the whole space. Empty when
+    /// none, or when the backend doesn't say.
+    #[serde(
+        rename = "readOnlyFolders",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub read_only_folders: Vec<String>,
 }
 
 /// The folders a file path implies: "a/b/c.md" -> ["a", "a/b"].
@@ -180,6 +189,7 @@ pub trait SpacePrimitives: Send + Sync {
         Ok(Listing {
             files: self.fetch_file_list()?,
             folders: None,
+            ..Default::default()
         })
     }
     /// Creates the folder and any missing parents; a no-op if it exists.

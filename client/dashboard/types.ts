@@ -3,10 +3,13 @@ import type { SemanticChoice } from "@silverbulletmd/silverbullet/type/search_ad
 export type RevisionsMode = "managed" | "unmanaged" | "disabled";
 
 export type SpaceAccess = "none" | "read" | "write";
-export type MemberRole = "read" | "write";
+/** `none` is stored only for admins, to give up their default full access. */
+export type MemberRole = "none" | "read" | "write";
 export type MemberEntry = {
   role: MemberRole;
   runtimeApi?: boolean;
+  /** False hides the space from this grantee's space list and MCP overview; access is unchanged. Defaults to true. */
+  listed?: boolean;
   [key: string]: unknown;
 };
 
@@ -78,6 +81,13 @@ export type GitTestResult = {
   message: string;
 };
 
+/**
+ * One folder of another space (`source`), shown and editable in the host at
+ * the same path. The server stores `folder` as `Shared/`; the client may send
+ * `Shared` or `Shared/`.
+ */
+export type MountConfig = { source: string; folder: string };
+
 export type SpaceInfo = {
   name: string;
   folder: string;
@@ -94,9 +104,13 @@ export type SpaceInfo = {
   gitSync?: GitSyncConfig;
   revisionsCommit?: CommitTiming;
   indexPage: string;
+  description: string;
   // Semantic search: the stored choice; null (or absent) follows the
   // server's default, which is on once a search model is chosen.
   semanticSearch?: SemanticChoice;
+  mounts?: MountConfig[];
+  // Derived and read-only: host files hidden under a mounted folder.
+  mountClashes?: string[];
   status: { state: "running" | "errored"; reason?: string };
 };
 
@@ -140,11 +154,22 @@ export type ProfileInfo = {
  * What `GET api/spaces` returns to an ordinary account — an allowlist, not a
  * trimmed SpaceInfo. Admin screens use `SpaceInfo` from the admin API instead.
  */
-export type VisibleSpace = {
+/** Where a space is served, as binding checks need it. */
+export type SpaceBinding = {
   id: string;
   name: string;
   binding: Binding;
   access: SpaceAccess;
+};
+
+/** A space in an account's space list. */
+export type VisibleSpace = SpaceBinding & {
+  /** What the space is for; empty when unset. */
+  description?: string;
+  /** False when an admin may manage the space but not open it; the server decides, since admin access to content is a server policy. Defaults to true. */
+  canOpen?: boolean;
+  /** False when this account's grants unlist the space; only admins receive such spaces. */
+  listed: boolean;
 };
 
 /** Where the Dashboard is in its session lifecycle. */

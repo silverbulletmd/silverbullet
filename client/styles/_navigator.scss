@@ -246,8 +246,41 @@
   color: var(--modal-header-label-color);
 }
 
-.sb-nav-root-content.sb-nav-root-modal .sb-nav-body {
+.sb-nav-root-content.sb-nav-root-modal .sb-nav-body,
+.sb-nav-root-tall.sb-nav-root-modal .sb-nav-body {
   max-height: min(60vh, 640px);
+}
+
+/* Tall rows give their text the width and keep the chips in a column on the
+   right, laid out from the right edge: the first chip sits flush right and
+   the last is the first to wrap away when the row is narrow. */
+.sb-nav-root-tall .sb-nav-body {
+  container-type: inline-size;
+}
+
+.sb-nav-root-tall .sb-nav-trailing {
+  flex: 0 1 auto;
+  flex-direction: row-reverse;
+  max-width: 50%;
+  margin-left: auto;
+}
+
+/* Too narrow for a column (docked, phone): the chips get a line of their own
+   under the text, still flush right, kept from reaching left of where the
+   text starts (past the chevron spacer, the icon and the row's gaps). */
+@container (max-width: 480px) {
+  .sb-nav-root-tall .sb-nav-row {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: var(--sb-nav-row-height);
+  }
+
+  .sb-nav-root-tall .sb-nav-trailing {
+    flex: 1 0 100%;
+    box-sizing: border-box;
+    max-width: none;
+    padding-left: calc(2.05em + 12px);
+  }
 }
 
 .sb-nav-dropdown {

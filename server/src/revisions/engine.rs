@@ -21,7 +21,7 @@ const CONFLICT_RETRY: Duration = Duration::from_secs(60);
 const SWEEP_MESSAGE: &str = "Periodic sweep";
 const DEFAULT_DOMAIN: &str = "silverbullet.local";
 const EXTERNAL_AUTHOR: &str = "External";
-const SYSTEM_AUTHOR: &str = "SilverBullet";
+pub(crate) const SYSTEM_AUTHOR: &str = "SilverBullet";
 
 /// Who a pending change gets committed as. The commit grouping key: two
 /// attributions in one debounce window produce two commits.
@@ -33,8 +33,42 @@ pub enum Attribution {
     System,
 }
 
+/// Everyone who changed a path since its last commit, in the order they
+/// first did. The commit can only hold the file's newest state, so instead of
+/// one commit per author it credits all of them: the first person to edit it
+/// as the author, everyone else as a co-author.
+struct PendingChange {
+    contributors: Vec<Attribution>,
+}
+
+impl PendingChange {
+    fn new(attribution: Attribution) -> Self {
+        PendingChange {
+            contributors: vec![attribution],
+        }
+    }
+
+    /// The commit's author followed by its co-authors: the accounts that
+    /// edited it, first one first. Without any, whoever changed it last --
+    /// an external change or a rescan never earns a co-author credit, since a
+    /// rescan marks every file whether or not it changed.
+    fn credit(mut self) -> Vec<Attribution> {
+        let accounts: Vec<Attribution> = self
+            .contributors
+            .iter()
+            .filter(|a| matches!(a, Attribution::Account { .. }))
+            .cloned()
+            .collect();
+        if accounts.is_empty() {
+            self.contributors.pop().into_iter().collect()
+        } else {
+            accounts
+        }
+    }
+}
+
 struct EngineState {
-    dirty: HashMap<String, Attribution>,
+    dirty: HashMap<String, PendingChange>,
     first_mark: Option<Instant>,
     last_mark: Option<Instant>,
     /// When the reconciling sweep last ran, successfully or not.
@@ -167,6 +201,11 @@ struct EngineInner {
     /// never on every tick -- a conflict persists across many ticks, and
     /// resending it each time would train users to dismiss the notification.
     sync_events: tokio::sync::broadcast::Sender<SyncState>,
+    /// Fires when the history moves on: a commit, a sweep, a pull. Backs the
+    /// `/.events` `history` SSE event, which refreshes open history views.
+    history_events: tokio::sync::broadcast::Sender<()>,
+    /// The HEAD last announced on `history_events`.
+    last_head: Mutex<Option<String>>,
     last_sync: Mutex<Option<Instant>>,
     sync_failures: AtomicU32,
     sync_paused: AtomicBool,
@@ -177,6 +216,18 @@ struct EngineInner {
 }
 
 impl EngineInner {
+    /// Announces a moved HEAD on `history_events`. Comparing HEADs rather
+    /// than hooking each commit site also catches a pull or a merge, and
+    /// says nothing for a tick that committed nothing.
+    fn publish_history(&self) {
+        let head = self.store.head_id();
+        let mut last = self.last_head.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != head {
+            *last = head;
+            let _ = self.history_events.send(());
+        }
+    }
+
     fn request_stop(&self) {
         let (lock, cv) = &self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -207,6 +258,9 @@ impl EngineInner {
                 self.mark(&ev.name, attribution_for(ev.origin.as_ref()));
             }
             FsAction::Resync => self.rescan_as_external(),
+            // Both halves already arrived from the watcher as a change and a
+            // delete; the announcement adds nothing to history.
+            FsAction::Rename => {}
         }
     }
 
@@ -229,8 +283,8 @@ impl EngineInner {
         telemetry.pending = None;
     }
 
-    /// `overwrite: false` keeps an already-pending per-user attribution, so a
-    /// blanket rescan can't relabel a user's own edit as external.
+    /// `overwrite: false` only marks a path nobody has changed yet, so a
+    /// blanket rescan can't credit a user's own edit to an external change.
     fn record(&self, space_path: &str, attribution: Attribution, overwrite: bool) {
         if !self.store.auto_commit_allowed() {
             return;
@@ -247,13 +301,17 @@ impl EngineInner {
         let was_idle = guard.first_mark.is_none();
         guard.first_mark.get_or_insert(now);
         guard.last_mark = Some(now);
-        if overwrite {
-            guard.dirty.insert(space_path.to_string(), attribution);
-        } else {
-            guard
-                .dirty
-                .entry(space_path.to_string())
-                .or_insert(attribution);
+        match guard.dirty.get_mut(space_path) {
+            None => {
+                guard
+                    .dirty
+                    .insert(space_path.to_string(), PendingChange::new(attribution));
+            }
+            Some(pending) => {
+                if overwrite && !pending.contributors.contains(&attribution) {
+                    pending.contributors.push(attribution);
+                }
+            }
         }
         drop(guard);
         if was_idle {
@@ -289,23 +347,28 @@ impl EngineInner {
         if batch.is_empty() {
             return committed;
         }
-        let mut by_attribution: HashMap<Attribution, Vec<String>> = HashMap::new();
-        for (path, attribution) in batch {
-            by_attribution.entry(attribution).or_default().push(path);
+        let mut by_credit: HashMap<Vec<Attribution>, Vec<String>> = HashMap::new();
+        for (path, pending) in batch {
+            by_credit.entry(pending.credit()).or_default().push(path);
         }
-        for (attribution, mut paths) in by_attribution {
+        for (credit, mut paths) in by_credit {
             paths.sort();
-            let (name, email) = self.identity_for(&attribution);
+            let (name, email) = self.identity_for(&credit[0]);
+            let co_authors: Vec<(String, String)> =
+                credit[1..].iter().map(|a| self.identity_for(a)).collect();
             // Changes SilverBullet did not make honor `.gitignore`: otherwise
             // a resync, or an `npm install` in the folder, commits whatever
             // the user told git to leave alone. Edits made in SilverBullet
             // are always kept.
-            let staged = if attribution == Attribution::External {
+            let staged = if credit == [Attribution::External] {
                 self.store.without_ignored(paths.clone())
             } else {
                 Ok(paths.clone())
             };
-            match staged.and_then(|staged| self.store.commit_batch_auto(&name, &email, &staged)) {
+            match staged.and_then(|staged| {
+                self.store
+                    .commit_batch_auto(&name, &email, &co_authors, &staged)
+            }) {
                 Ok(id) => {
                     committed |= id.is_some();
                     self.warned.store(false, Ordering::Relaxed);
@@ -320,7 +383,14 @@ impl EngineInner {
                     guard.first_mark.get_or_insert(now);
                     guard.last_mark = Some(now);
                     for p in paths {
-                        guard.dirty.entry(p).or_insert_with(|| attribution.clone());
+                        let pending = guard.dirty.entry(p).or_insert_with(|| PendingChange {
+                            contributors: Vec::new(),
+                        });
+                        // Ahead of anyone who changed it since: they came later
+                        let mut contributors = credit.clone();
+                        contributors.retain(|a| !pending.contributors.contains(a));
+                        contributors.append(&mut pending.contributors);
+                        pending.contributors = contributors;
                     }
                     // The batch was taken, so this is an idle -> dirty
                     // transition: the waiting thread needs a new deadline to
@@ -864,6 +934,8 @@ impl RevisionEngine {
             None
         };
         let (sync_events, _) = tokio::sync::broadcast::channel(16);
+        let (history_events, _) = tokio::sync::broadcast::channel(16);
+        let last_head = Mutex::new(store.head_id());
         let initial_sync_state = if sync.as_ref().is_some_and(|s| s.paused) {
             SyncState::Paused {
                 reason: "Sync is paused".into(),
@@ -894,6 +966,8 @@ impl RevisionEngine {
             sync_state: Mutex::new(initial_sync_state.clone()),
             last_broadcast_sync_state: Mutex::new(initial_sync_state),
             sync_events,
+            history_events,
+            last_head,
             last_sync: Mutex::new(None),
             sync_failures: AtomicU32::new(0),
             sync_running: AtomicBool::new(false),
@@ -922,6 +996,7 @@ impl RevisionEngine {
                             first_pass = false;
                             drop(guard);
                             tick_inner.ensure_initial_snapshot();
+                            tick_inner.publish_history();
                             continue;
                         }
                         let commit_due = match (guard.first_mark, guard.last_mark) {
@@ -986,6 +1061,7 @@ impl RevisionEngine {
                         if sync_due {
                             let _ = tick_inner.sync_now(false);
                         }
+                        tick_inner.publish_history();
                     }
                 })
                 .expect("failed to spawn history thread");
@@ -1038,16 +1114,35 @@ impl RevisionEngine {
 
     pub fn commit_now(&self) {
         self.inner.commit_now();
+        self.inner.publish_history();
     }
 
     /// Commit everything outstanding right now, instead of waiting for the
     /// debounce. `Ok(false)` means there was nothing to commit.
     pub fn snapshot_now(&self) -> Result<bool, String> {
-        self.inner.snapshot_now()
+        let result = self.inner.snapshot_now();
+        self.inner.publish_history();
+        result
     }
 
     pub fn notify_file_saved(&self) {
         self.inner.notify_file_saved();
+    }
+
+    /// Credits a save to `path` made through the Server, at the moment it
+    /// was written. The watcher reports writes late and coalesces close
+    /// ones, so it would miss everyone but the last of two people saving the
+    /// same page in quick succession.
+    pub fn record_save(&self, path: &str, actor: &crate::auth::Actor) {
+        let origin = EventOrigin {
+            kind: EventOriginKind::User,
+            display_name: actor.full_name.clone().or_else(|| actor.username.clone()),
+            email: actor.email.clone(),
+            client_id: None,
+            source: None,
+        };
+        self.inner
+            .record(path, attribution_for(Some(&origin)), true);
     }
 
     pub fn request_sync(&self) {
@@ -1116,11 +1211,14 @@ impl RevisionEngine {
         super::conflicts::list(&repo)
     }
 
+    /// Resolves conflict `id`, unless `may_write` refuses its path (space
+    /// relative; repo relative when outside the space folder).
     pub fn resolve_conflict(
         &self,
         id: &str,
         request: &super::conflicts::ResolveRequest,
         actor: &crate::auth::Actor,
+        may_write: &dyn Fn(&str) -> bool,
     ) -> Result<super::conflicts::ConflictList, super::conflicts::ResolveError> {
         let result = {
             let _guard = self
@@ -1141,6 +1239,16 @@ impl RevisionEngine {
                 .iter()
                 .find(|c| c.id == id)
                 .map(|c| c.path.clone());
+            if let Some(path) = &path {
+                let in_space = self
+                    .store()
+                    .space_prefix()
+                    .and_then(|prefix| path.strip_prefix(&prefix))
+                    .unwrap_or(path);
+                if !may_write(in_space) {
+                    return Err(super::conflicts::ResolveError::ReadOnly);
+                }
+            }
             let attribution = attribution_for(Some(&EventOrigin {
                 kind: EventOriginKind::User,
                 display_name: actor.full_name.clone().or_else(|| actor.username.clone()),
@@ -1223,6 +1331,19 @@ impl RevisionEngine {
         });
     }
 
+    /// Stops sync for good on an engine whose space is being replaced, and
+    /// waits out a sync in flight. Unlike `quiesce_sync` it says nothing:
+    /// clients still connected to the old space would otherwise show "Sync
+    /// paused" for a pause nobody asked for.
+    pub fn retire_sync(&self) {
+        self.inner.sync_paused.store(true, Ordering::Release);
+        let _guard = self
+            .inner
+            .commit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
     pub fn set_sync_paused(&self, paused: bool) {
         if paused {
             self.quiesce_sync();
@@ -1266,6 +1387,12 @@ impl RevisionEngine {
     /// the `/.events` `sync` SSE event.
     pub fn subscribe_sync(&self) -> tokio::sync::broadcast::Receiver<SyncState> {
         self.inner.sync_events.subscribe()
+    }
+
+    /// The history moving on -- see `publish_history`. Backs the `/.events`
+    /// `history` SSE event.
+    pub fn subscribe_history(&self) -> tokio::sync::broadcast::Receiver<()> {
+        self.inner.history_events.subscribe()
     }
 
     #[cfg(test)]
@@ -1329,6 +1456,24 @@ mod tests {
 
     fn managed(dir: &tempfile::TempDir) -> RevisionStore {
         RevisionStore::open(dir.path(), RevisionsMode::Managed).unwrap()
+    }
+
+    #[test]
+    fn a_commit_announces_the_history_moved_and_an_empty_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = RevisionEngine::start(managed(&dir), None, Timing::default(), None);
+        let mut history = handle.subscribe_history();
+
+        std::fs::write(dir.path().join("a.md"), b"one").unwrap();
+        handle.mark("a.md", Attribution::LocalUser);
+        handle.commit_now();
+        assert!(history.try_recv().is_ok(), "no history event for a commit");
+
+        handle.commit_now();
+        assert!(
+            history.try_recv().is_err(),
+            "a commit of nothing was announced"
+        );
     }
 
     #[test]
@@ -1420,6 +1565,112 @@ mod tests {
             .collect();
         authors.sort();
         assert_eq!(authors, vec!["External", "SilverBullet", "alice"]);
+    }
+
+    fn saved_by(dir: &tempfile::TempDir, name: &str, text: &str, author: &str) -> FsEvent {
+        std::fs::write(dir.path().join(name), text).unwrap();
+        FsEvent {
+            name: name.to_string(),
+            action: FsAction::Change,
+            rename: None,
+            last_modified: 1,
+            revision: None,
+            origin: Some(user_origin(Some(author), None)),
+        }
+    }
+
+    #[test]
+    fn two_authors_saving_one_page_in_a_window_share_one_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), "one\n").unwrap();
+        let handle = RevisionEngine::start(managed(&dir), None, Timing::default(), None);
+        handle.commit_now();
+
+        handle
+            .inner
+            .on_event(saved_by(&dir, "a.md", "one\nalice\n", "alice"));
+        handle
+            .inner
+            .on_event(saved_by(&dir, "a.md", "one\nalice\nbob\n", "bob"));
+        handle
+            .inner
+            .on_event(saved_by(&dir, "a.md", "one\nalice 2\nbob\n", "alice"));
+        handle.commit_now();
+
+        assert_eq!(
+            git_out(dir.path(), &["log", "--format=%an", "--", "a.md"]),
+            "alice\nSilverBullet"
+        );
+        assert_eq!(
+            git_out(
+                dir.path(),
+                &[
+                    "log",
+                    "-1",
+                    "--format=%(trailers:key=Co-authored-by,valueonly)"
+                ]
+            ),
+            "bob <bob@silverbullet.local>"
+        );
+    }
+
+    #[test]
+    fn a_save_whose_watcher_event_was_coalesced_away_is_still_credited() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), "one\n").unwrap();
+        let handle = RevisionEngine::start(managed(&dir), None, Timing::default(), None);
+        handle.commit_now();
+        let actor = |name: &str| crate::auth::Actor {
+            username: Some(name.to_lowercase()),
+            full_name: Some(name.to_string()),
+            ..Default::default()
+        };
+
+        std::fs::write(dir.path().join("a.md"), "one\nalice\n").unwrap();
+        handle.record_save("a.md", &actor("Alice"));
+        // Bob saves right after; the watcher reports only the final state
+        let bob = saved_by(&dir, "a.md", "one\nalice\nbob\n", "Bob");
+        handle.record_save("a.md", &actor("Bob"));
+        handle.inner.on_event(bob);
+        handle.commit_now();
+
+        assert_eq!(
+            git_out(
+                dir.path(),
+                &[
+                    "log",
+                    "-1",
+                    "--format=%an|%(trailers:key=Co-authored-by,valueonly)"
+                ]
+            ),
+            "Alice|Bob <bob@silverbullet.local>"
+        );
+    }
+
+    #[test]
+    fn a_rescan_never_earns_an_external_co_author_credit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), "one\n").unwrap();
+        let handle = RevisionEngine::start(managed(&dir), None, Timing::default(), None);
+        handle.commit_now();
+
+        handle.inner.rescan_as_external();
+        handle
+            .inner
+            .on_event(saved_by(&dir, "a.md", "one\nalice\n", "alice"));
+        handle.commit_now();
+
+        assert_eq!(
+            git_out(
+                dir.path(),
+                &[
+                    "log",
+                    "-1",
+                    "--format=%an|%(trailers:key=Co-authored-by,valueonly)"
+                ]
+            ),
+            "alice|"
+        );
     }
 
     #[test]
@@ -1586,6 +1837,22 @@ mod tests {
         handle.commit_now();
         let authors = git_out(dir.path(), &["log", "--format=%an"]);
         assert!(authors.contains("carol"), "{authors}");
+    }
+
+    #[test]
+    fn retiring_sync_stops_it_without_telling_clients_it_paused() {
+        let (engine, _dir) = engine_with_sync_for_test();
+        let mut rx = engine.subscribe_sync();
+        engine.retire_sync();
+        assert!(engine.sync_snapshot().paused);
+        assert!(
+            rx.try_recv().is_err(),
+            "a retired engine broadcast a sync state"
+        );
+        assert!(!matches!(
+            engine.sync_snapshot().sync,
+            SyncState::Paused { .. }
+        ));
     }
 
     #[test]
@@ -2023,6 +2290,7 @@ mod tests {
         FsEvent {
             name: name.to_string(),
             action: FsAction::Change,
+            rename: None,
             last_modified: 1,
             revision: None,
             origin: Some(user_origin(display_name, None)),

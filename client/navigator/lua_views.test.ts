@@ -80,6 +80,11 @@ const rejections: [string, string, string][] = [
     `name = "v", ${SOURCE}, ${ON_SELECT}, dock = "left"`,
     "view.define: dock must be one of lhs, rhs, bhs, modal, page-top, page-bottom",
   ],
+  [
+    "non-number priority",
+    `name = "v", ${CONTENT}, priority = "high"`,
+    "view.define: priority must be a number",
+  ],
 ];
 
 test.each(rejections)(
@@ -122,6 +127,33 @@ test("the dropdown hook evaluates options fresh and masks rows per option, faili
       [false, false],
     ],
   });
+});
+
+test("the dropdown hook passes the loaded rows to an options function", async () => {
+  const spec = luaSpec(`{
+    name = "v",
+    ${SOURCE},
+    ${ON_SELECT},
+    dropdown = {
+      options = function(rows)
+        local out = {}
+        for _, row in ipairs(rows) do
+          table.insert(out, { label = row.target, value = row.target })
+        end
+        return out
+      end,
+      key = function(obj) return obj.target end,
+    },
+  }`);
+
+  const state = await luaHandle(spec, "dropdown", {
+    objs: [{ target: "a" }, { target: "b" }],
+  });
+
+  expect(state.options).toEqual([
+    { label: "a", value: "a" },
+    { label: "b", value: "b" },
+  ]);
 });
 
 test("the dropdown hook takes a static options list and skips malformed entries", async () => {
@@ -269,6 +301,13 @@ test("a content view needs no onSelect, and projects hasContent + noFilter", () 
   expect(withFilter.noFilter).toBe(true);
 });
 
+test("priority projects as a number, 0 when absent", () => {
+  expect(
+    wireMeta(luaSpec(`{ name = "v", ${CONTENT}, priority = 10 }`)).priority,
+  ).toBe(10);
+  expect(wireMeta(luaSpec(`{ name = "v", ${CONTENT} }`)).priority).toBe(0);
+});
+
 test("a row view leaves hasContent off", () => {
   expect(
     wireMeta(luaSpec(`{ name = "v", ${SOURCE}, ${ON_SELECT} }`)).hasContent,
@@ -373,6 +412,22 @@ test("the rows hook runs the spec's own closures", async () => {
   expect(rows).toEqual([
     { obj: { name: "a!", weight: 2 }, primary: "a!", description: "w=2" },
   ]);
+});
+
+test("a tree's hierarchy.field becomes each row's path", async () => {
+  const spec = luaSpec(`{
+    name = "v",
+    source = function() return {
+      { name = "Intro", treePath = "Book/Intro" },
+      { name = "Loose" },
+    } end,
+    presentation = { mode = "tree", hierarchy = { field = "treePath", separator = "/" } },
+    ${ON_SELECT},
+  }`);
+
+  const rows = await luaHandle(spec, "rows", {});
+
+  expect(rows.map((r: any) => r.path)).toEqual(["Book/Intro", undefined]);
 });
 
 // A source returning nil must surface an error, not an apparently empty view.

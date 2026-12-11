@@ -169,11 +169,7 @@ pub(crate) fn dashboard_ui_path(path: &str) -> bool {
     }) {
         return false;
     }
-    matches!(
-        parts.as_slice(),
-        ["new" | "users" | "login" | "profile" | "settings" | "status"] | ["users", _]
-    ) || (parts.len() == 1 && uuid::Uuid::parse_str(parts[0]).is_ok())
-        || (parts.len() == 2 && parts[1] == "git" && uuid::Uuid::parse_str(parts[0]).is_ok())
+    !matches!(parts[0], "api" | "assets")
 }
 
 async fn dashboard_origin(
@@ -377,6 +373,8 @@ mod tests {
             shell_disabled: false,
             shutdown: None,
             search: crate::search::SpaceSearch::in_memory(),
+            access_extension: std::sync::Arc::new(crate::multi::policy::MountsOn),
+            mount_directory: Default::default(),
         }
     }
 
@@ -1253,7 +1251,19 @@ mod tests {
         ] {
             assert!(dashboard_ui_path(path), "{path}");
         }
-        assert!(!dashboard_ui_path("/.dashboard/elsewhere"));
-        assert!(!dashboard_ui_path("/.dashboard/admin"));
+        assert!(!dashboard_ui_path("/.dashboard/api/spaces"));
+        assert!(!dashboard_ui_path("/.dashboard/assets/dashboard.js"));
+        assert!(!dashboard_ui_path("/.dashboard/a/../b"));
+    }
+
+    #[test]
+    fn dashboard_ui_path_accepts_nested_extension_paths() {
+        for path in [
+            "/.dashboard/groups",
+            "/.dashboard/groups/abc",
+            "/.dashboard/groups/new",
+        ] {
+            assert!(dashboard_ui_path(path), "{path}");
+        }
     }
 }

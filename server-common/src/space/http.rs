@@ -15,6 +15,18 @@ pub enum AuthCredential {
     Cookie(String),
 }
 
+impl AuthCredential {
+    /// The header that carries this credential on a request to the remote.
+    pub fn header(&self) -> (reqwest::header::HeaderName, String) {
+        match self {
+            AuthCredential::Bearer(token) => {
+                (reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+            }
+            AuthCredential::Cookie(cookie) => (reqwest::header::COOKIE, cookie.clone()),
+        }
+    }
+}
+
 /// Slugify one component of the auth cookie name: every non-word character
 /// becomes `_`. Mirrors the server's `\W` regex replacement (word chars are
 /// Unicode alphanumerics plus `_`).
@@ -171,19 +183,9 @@ impl HttpSpacePrimitives {
         tracing::debug!("[http] {method} {url}");
         let mut req = self.client.request(method, &url);
         req = req.header("X-Sync-Mode", "true");
-        let cred = self.credential.read().unwrap();
-        match cred.as_ref() {
-            Some(AuthCredential::Bearer(token)) => {
-                req = req.header("Authorization", format!("Bearer {token}"));
-            }
-            Some(AuthCredential::Cookie(cookie)) => {
-                tracing::debug!(
-                    "[http] Sending Cookie header: {}=<jwt>",
-                    cookie.split('=').next().unwrap_or("?")
-                );
-                req = req.header("Cookie", cookie);
-            }
-            None => {}
+        if let Some(credential) = self.credential.read().unwrap().as_ref() {
+            let (name, value) = credential.header();
+            req = req.header(name, value);
         }
         req
     }
@@ -544,6 +546,7 @@ impl SpacePrimitives for HttpSpacePrimitives {
             return Ok(Listing {
                 files: serde_json::from_value(body).map_err(parse_error)?,
                 folders: None,
+                ..Default::default()
             });
         }
         let listing: Listing = serde_json::from_value(body).map_err(parse_error)?;
@@ -814,6 +817,17 @@ mod tests {
     }
 
     #[test]
+    fn listing_reads_read_only_folders() {
+        let body = r#"{"files":[],"folders":["Shared"],"readOnlyFolders":["Shared"]}"#;
+        let (base_url, request) = serve_once(response("200 OK", body));
+        let listing = HttpSpacePrimitives::new(&base_url, None)
+            .fetch_listing()
+            .unwrap();
+        assert_eq!(listing.read_only_folders, vec!["Shared".to_string()]);
+        request.join().unwrap();
+    }
+
+    #[test]
     fn listing_from_an_older_server_has_no_folders() {
         let (base_url, request) = serve_once(response("200 OK", &format!("[{FILE_JSON}]")));
         let listing = HttpSpacePrimitives::new(&base_url, None)
@@ -1002,5 +1016,20 @@ mod tests {
             auth_cookie_header("https://sb.zef.pub/space", "the.jwt.value"),
             "auth_sb_zef_pub_space=the.jwt.value; auth_sb_zef_pub=the.jwt.value"
         );
+    }
+}
+
+#[cfg(test)]
+mod auth_credential_tests {
+    use super::*;
+
+    #[test]
+    fn auth_credential_header_bearer_and_cookie() {
+        let (name, value) = AuthCredential::Bearer("t0k".into()).header();
+        assert_eq!(name, reqwest::header::AUTHORIZATION);
+        assert_eq!(value, "Bearer t0k");
+        let (name, value) = AuthCredential::Cookie("sb_auth=jwt".into()).header();
+        assert_eq!(name, reqwest::header::COOKIE);
+        assert_eq!(value, "sb_auth=jwt");
     }
 }

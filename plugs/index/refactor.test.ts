@@ -1,19 +1,37 @@
-import type { PageMeta } from "@silverbulletmd/silverbullet/type/index";
+import type {
+  FileMeta,
+  PageMeta,
+} from "@silverbulletmd/silverbullet/type/index";
 import YAML from "js-yaml";
 import { describe, expect, test } from "vitest";
 import { parseMarkdown } from "../../client/markdown_parser/parser.ts";
+import { CheckedSpacePrimitives } from "../../client/spaces/checked_space_primitives.ts";
+import type {
+  SpaceListing,
+  SpacePrimitives,
+} from "../../client/spaces/space_primitives.ts";
 import { createMockSystem } from "../../plug-api/system_mock.ts";
 import { indexPage } from "./indexer.ts";
-import { batchRenameFiles, renameFolderCommand } from "./refactor.ts";
+import {
+  batchRenameFiles,
+  renameDocumentCommand,
+  renameFolderCommand,
+  renamePageCommand,
+  renamePrefixCommand,
+} from "./refactor.ts";
 import { applySplices, type Splice, yamlRegions } from "./refactor_yaml.ts";
 import { requalifyAfterSave } from "./requalify.ts";
 
-async function indexPageForTest(name: string, text: string) {
+async function indexPageForTest(
+  name: string,
+  text: string,
+  perm: "ro" | "rw" = "rw",
+) {
   const meta: PageMeta = {
     ref: name,
     tag: "page",
     name,
-    perm: "rw",
+    perm,
     lastModified: "2026-08-18T00:00:00Z",
     created: "",
   };
@@ -585,4 +603,625 @@ test("moving a folder takes its empty folders along", async () => {
     "Archive/Proj/Empty",
     "Archive/Proj/Empty/Deeper",
   ]);
+});
+
+test("renamePageCommand reports a rename batchRenameFiles refused", async () => {
+  const { space, system } = createMockSystem();
+  const flashes: string[] = [];
+  system.registerSyscalls([], {
+    "editor.save": () => {},
+    "editor.getCurrentPage": () => "Unrelated/Page",
+    "editor.getCurrentPath": () => "Unrelated/Page",
+    "editor.flashNotification": (_ctx: unknown, msg: string) => {
+      flashes.push(msg);
+    },
+    "editor.navigate": () => {},
+  });
+  await space.writePage("a", "A");
+  await space.writePage("Taken", "T");
+  expect(await renamePageCommand({ oldPage: "a", page: "Taken" })).toBe(false);
+  expect(flashes).toEqual([
+    "Taken.md already exists, cannot rename to existing file.",
+  ]);
+  expect(await renamePageCommand({ oldPage: "a", page: "Free" })).toBe(true);
+});
+
+/**
+ * Space files as the server keeps them on a case-insensitive file system
+ * (macOS, Windows): one file per name whatever the casing. A write re-cases
+ * the file, the listing shows its one true casing, and a delete addressed to
+ * another casing does nothing (it would destroy the re-cased file). Reads and
+ * metadata still answer for any casing, as the file system does.
+ */
+class CaseInsensitivePrimitives implements SpacePrimitives {
+  constructor(private inner: SpacePrimitives) {}
+  private async actual(path: string): Promise<string | undefined> {
+    const lower = path.toLowerCase();
+    return (await this.inner.fetchFileList()).find(
+      (f) => f.name.toLowerCase() === lower,
+    )?.name;
+  }
+  fetchFileList(): Promise<FileMeta[]> {
+    return this.inner.fetchFileList();
+  }
+  fetchListing(): Promise<SpaceListing> {
+    return this.inner.fetchListing();
+  }
+  async getFileMeta(path: string): Promise<FileMeta> {
+    const meta = await this.inner.getFileMeta(
+      (await this.actual(path)) ?? path,
+    );
+    return { ...meta, name: path };
+  }
+  async readFile(path: string) {
+    const { data, meta } = await this.inner.readFile(
+      (await this.actual(path)) ?? path,
+    );
+    return { data, meta: { ...meta, name: path } };
+  }
+  async writeFile(path: string, data: Uint8Array, meta?: FileMeta) {
+    const actual = await this.actual(path);
+    if (actual !== undefined && actual !== path) {
+      await this.inner.deleteFile(actual);
+    }
+    // A later modification time, as a real write gets
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    return this.inner.writeFile(path, data, meta);
+  }
+  async deleteFile(path: string) {
+    const actual = await this.actual(path);
+    if (actual !== undefined && actual !== path) return;
+    return this.inner.deleteFile(path);
+  }
+  createFolder(path: string) {
+    return this.inner.createFolder(path);
+  }
+  deleteFolder(path: string, opts?: { recursive?: boolean }) {
+    return this.inner.deleteFolder(path, opts);
+  }
+}
+
+test("a case-only rename on a case-insensitive space leaves no page under the old casing", async () => {
+  const mock = createMockSystem();
+  const { space, system, eventHook, spacePrimitives, mq, objectIndex } = mock;
+  const evented = spacePrimitives as any;
+  evented.wrapped = new CaseInsensitivePrimitives(evented.wrapped);
+  await spacePrimitives.enable();
+  system.registerSyscalls([], {
+    "editor.save": () => {},
+    "editor.getCurrentPage": () => "Unrelated/Page",
+    "editor.getCurrentPath": () => "Unrelated/Page",
+    "editor.flashNotification": () => {},
+    "editor.navigate": () => {},
+  });
+  // As in the client: changed files are queued and indexed in the background
+  const queued: string[] = [];
+  eventHook.addLocalListener("file:changedBatch", (changed: any[]) => {
+    queued.push(...changed.map(({ name }) => name));
+    return mq.batchSend(
+      "indexQueue",
+      changed.map(({ name }) => ({ path: name })),
+    );
+  });
+  const worker = startIndexWorker(mock);
+  try {
+    await space.writePage("gamma", "Gamma.\n");
+    await space.fetchPageList();
+    await mq.awaitEmptyQueue("indexQueue");
+    expect(
+      await objectIndex.getObjectByRef("gamma", "page", "gamma"),
+    ).toBeTruthy();
+    queued.length = 0;
+
+    expect(await renamePageCommand({ oldPage: "gamma", page: "Gamma" })).toBe(
+      true,
+    );
+    await mq.awaitEmptyQueue("indexQueue");
+    // The old casing still reads (the file system aliases it), so anything
+    // that touches it after the move, a probe before deleting it say,
+    // registers it as a new file, and indexing that brings the page back. In
+    // the client that entry then outlives every later listing.
+    expect(queued).toEqual(["Gamma.md"]);
+    expect(
+      await objectIndex.getObjectByRef("gamma", "page", "gamma"),
+    ).toBeFalsy();
+    expect(
+      await objectIndex.getObjectByRef("Gamma", "page", "Gamma"),
+    ).toBeTruthy();
+    expect((await space.fetchPageList()).map((p) => p.name)).toEqual(["Gamma"]);
+  } finally {
+    worker.stop();
+  }
+});
+
+describe("rename with read-only backlinks", () => {
+  type Seen = {
+    chooses: any[];
+    confirms: string[];
+    flashes: [string, string][];
+  };
+
+  /** A space with `Old Plan`, a read-only `Shared/Roadmap` and a writable
+   * `Notes/Foo` both linking to it. `answer` is what `editor.choose` returns;
+   * `null` makes the dialog fail the test if it is ever shown. */
+  async function setup(
+    answer: string | undefined | null,
+    confirmAnswer = true,
+  ) {
+    const mock = createMockSystem();
+    const seen: Seen = { chooses: [], confirms: [], flashes: [] };
+    mock.system.registerSyscalls([], {
+      "editor.save": () => {},
+      "editor.getCurrentPage": () => "Unrelated/Page",
+      "editor.getCurrentPath": () => "Unrelated/Page",
+      "editor.flashNotification": (
+        _ctx: unknown,
+        msg: string,
+        type = "info",
+      ) => {
+        seen.flashes.push([msg, type]);
+      },
+      "editor.showProgress": () => {},
+      "editor.hideProgress": () => {},
+      "editor.navigate": () => {},
+      "editor.confirm": (_ctx: unknown, message: string) => {
+        seen.confirms.push(message);
+        return confirmAnswer;
+      },
+      "editor.choose": (_ctx: unknown, options: any) => {
+        if (answer === null)
+          throw new Error("editor.choose must not be called");
+        seen.chooses.push(options);
+        return answer;
+      },
+    });
+    return { ...mock, seen };
+  }
+
+  async function writePage(
+    mock: ReturnType<typeof createMockSystem>,
+    name: string,
+    text: string,
+    perm: "ro" | "rw" = "rw",
+  ) {
+    if (perm === "ro") {
+      await mock.spacePrimitives.writeFile(
+        `${name}.md`,
+        new TextEncoder().encode(text),
+        { perm: "ro" } as FileMeta,
+      );
+    } else {
+      await mock.space.writePage(name, text);
+    }
+    await indexPageForTest(name, text, perm);
+  }
+
+  async function seedPlan(mock: ReturnType<typeof createMockSystem>) {
+    await writePage(mock, "Old Plan", "# Plan\n");
+    await writePage(mock, "Shared/Roadmap", "See [[Old Plan]].", "ro");
+    await writePage(mock, "Notes/Foo", "Also [[Old Plan]].");
+  }
+
+  async function aliasesOf(
+    mock: ReturnType<typeof createMockSystem>,
+    name: string,
+  ): Promise<unknown> {
+    const { text } = await mock.space.readPage(name);
+    const m = text.match(/^---\n([\s\S]*?)\n---/);
+    return m ? (YAML.load(m[1]) as any)?.aliases : undefined;
+  }
+
+  async function pageNames(): Promise<string[]> {
+    return (await (globalThis as any).syscall("space.listPages"))
+      .map((page: { name: string }) => page.name)
+      .sort();
+  }
+
+  test("no read-only backlinks: renames without asking", async () => {
+    const mock = await setup(null);
+    await writePage(mock, "Old Plan", "# Plan\n");
+    await writePage(mock, "Notes/Foo", "Also [[Old Plan]].");
+    expect(
+      await renamePageCommand({
+        oldPage: "Old Plan",
+        page: "Projects/Plan",
+        onUnwritableBacklinks: "ask",
+      }),
+    ).toBe(true);
+    expect((await mock.space.readPage("Notes/Foo")).text).toBe(
+      "Also [[Projects/Plan]].",
+    );
+    expect(mock.seen.chooses).toEqual([]);
+  });
+
+  test("ask + alias: the read-only page is untouched and the renamed page gains the old name in aliases", async () => {
+    const mock = await setup("alias");
+    await seedPlan(mock);
+    expect(
+      await renamePageCommand({
+        oldPage: "Old Plan",
+        page: "Projects/Plan",
+        onUnwritableBacklinks: "ask",
+      }),
+    ).toBe(true);
+    expect(mock.seen.chooses).toHaveLength(1);
+    expect(mock.seen.chooses[0].title).toBe('Rename "Old Plan"');
+    expect(mock.seen.chooses[0].message).toContain("* [[Shared/Roadmap]]");
+    expect((await mock.space.readPage("Shared/Roadmap")).text).toBe(
+      "See [[Old Plan]].",
+    );
+    expect((await mock.space.readPage("Notes/Foo")).text).toBe(
+      "Also [[Projects/Plan]].",
+    );
+    expect(await aliasesOf(mock, "Projects/Plan")).toEqual(["Old Plan"]);
+    expect((await mock.space.readPage("Projects/Plan")).text).toMatch(
+      /\n---\n# Plan\n$/,
+    );
+    expect(mock.seen.flashes).toEqual([
+      [
+        'Renamed Old Plan to Projects/Plan, updated 1 backlinks, kept "Old Plan" as an alias',
+        "info",
+      ],
+    ]);
+  });
+
+  test("ask + ignore: renames, leaves the read-only page, and reports no error toast", async () => {
+    const mock = await setup("ignore");
+    await seedPlan(mock);
+    expect(
+      await renamePageCommand({
+        oldPage: "Old Plan",
+        page: "Projects/Plan",
+        onUnwritableBacklinks: "ask",
+      }),
+    ).toBe(true);
+    expect((await mock.space.readPage("Shared/Roadmap")).text).toBe(
+      "See [[Old Plan]].",
+    );
+    expect(await aliasesOf(mock, "Projects/Plan")).toBeUndefined();
+    expect(mock.seen.flashes).toEqual([
+      [
+        "Renamed Old Plan to Projects/Plan, updated 1 backlinks, 1 read-only page still links to the old name",
+        "info",
+      ],
+    ]);
+  });
+
+  test("a dismissed dialog renames nothing and returns false", async () => {
+    const mock = await setup(undefined);
+    await seedPlan(mock);
+    expect(
+      await renamePageCommand({
+        oldPage: "Old Plan",
+        page: "Projects/Plan",
+        onUnwritableBacklinks: "ask",
+      }),
+    ).toBe(false);
+    expect(await pageNames()).toEqual([
+      "Notes/Foo",
+      "Old Plan",
+      "Shared/Roadmap",
+    ]);
+    expect((await mock.space.readPage("Notes/Foo")).text).toBe(
+      "Also [[Old Plan]].",
+    );
+  });
+
+  test("a scripted rename (no option) never prompts and behaves as ignore", async () => {
+    const mock = await setup(null);
+    await seedPlan(mock);
+    expect(await batchRenameFiles([["Old Plan.md", "Projects/Plan.md"]])).toBe(
+      true,
+    );
+    expect((await mock.space.readPage("Shared/Roadmap")).text).toBe(
+      "See [[Old Plan]].",
+    );
+    expect((await mock.space.readPage("Notes/Foo")).text).toBe(
+      "Also [[Projects/Plan]].",
+    );
+    expect(await aliasesOf(mock, "Projects/Plan")).toBeUndefined();
+    expect(mock.seen.flashes.filter(([, type]) => type === "error")).toEqual(
+      [],
+    );
+  });
+
+  test("onUnwritableBacklinks: cancel returns false without changes", async () => {
+    const mock = await setup(null);
+    await seedPlan(mock);
+    expect(
+      await batchRenameFiles([["Old Plan.md", "Projects/Plan.md"]], {
+        onUnwritableBacklinks: "cancel",
+      }),
+    ).toBe(false);
+    expect(await pageNames()).toEqual([
+      "Notes/Foo",
+      "Old Plan",
+      "Shared/Roadmap",
+    ]);
+    expect(mock.seen.flashes[0][0]).toContain("1 read-only page");
+  });
+
+  test("a folder move with read-only backlinks shows one dialog: the alias dialog with the move summary, and no editor.confirm", async () => {
+    const mock = await setup("alias");
+    await writePage(mock, "Proj/One", "# One\n");
+    await writePage(mock, "Shared/Roadmap", "See [[Proj/One]].", "ro");
+    expect(
+      await renameFolderCommand({
+        oldName: "Proj",
+        newName: "Archive/Proj",
+        onUnwritableBacklinks: "ask",
+      }),
+    ).toBe(true);
+    expect(mock.seen.confirms).toEqual([]);
+    expect(mock.seen.chooses).toHaveLength(1);
+    expect(mock.seen.chooses[0].message).toMatch(
+      /^Move "Proj" to "Archive\/Proj"\? This moves 1 page and updates links to them\.\n\n/,
+    );
+    expect(await aliasesOf(mock, "Archive/Proj/One")).toEqual(["Proj/One"]);
+  });
+
+  test("a folder move without read-only backlinks shows only editor.confirm", async () => {
+    const mock = await setup(null);
+    await writePage(mock, "Proj/One", "# One\n");
+    await writePage(mock, "Notes/Foo", "See [[Proj/One]].");
+    expect(
+      await renameFolderCommand({
+        oldName: "Proj",
+        newName: "Archive/Proj",
+        onUnwritableBacklinks: "ask",
+      }),
+    ).toBe(true);
+    expect(mock.seen.confirms).toEqual([
+      'Move "Proj" to "Archive/Proj"? This moves 1 page and updates links to them.',
+    ]);
+    expect(mock.seen.chooses).toEqual([]);
+  });
+
+  test("moving an empty folder still asks, and declining moves nothing", async () => {
+    const mock = await setup(null, false);
+    await mock.spacePrimitives.createFolder("Empty");
+    expect(
+      await renameFolderCommand({
+        oldName: "Empty",
+        newName: "Archive/Empty",
+        onUnwritableBacklinks: "ask",
+      }),
+    ).toBe(false);
+    expect(mock.seen.confirms).toEqual([
+      'Move "Empty" to "Archive/Empty"? This moves no files and updates links to them.',
+    ]);
+  });
+
+  test("without the alias dialog, the batch confirmation comes before any work", async () => {
+    const mock = await setup(null, false);
+    await writePage(mock, "Proj/One", "# One\n");
+    let saved = false;
+    mock.system.registerSyscalls([], {
+      "editor.save": () => {
+        saved = true;
+      },
+    });
+    expect(
+      await renameFolderCommand({ oldName: "Proj", newName: "Archive/Proj" }),
+    ).toBe(false);
+    expect(mock.seen.confirms).toHaveLength(1);
+    expect(saved).toBe(false);
+  });
+
+  test("existing aliases are kept and the old name is not duplicated", async () => {
+    const mock = await setup("alias");
+    await writePage(mock, "A", "---\naliases: [Other]\n---\nBody\n");
+    await writePage(mock, "Notes/Link A", "[[A]]", "ro");
+
+    // Re-indexes every page as the index queue would after a rename: the
+    // renamed page first, so links resolve through its new aliases.
+    const reindex = async (current: string) => {
+      await (globalThis as any).syscall(
+        "index.clearFileIndex",
+        current === "A" ? "B.md" : "A.md",
+      );
+      const pages: [string, "ro" | "rw"][] = [
+        [current, "rw"],
+        ["Notes/Link A", "ro"],
+        ["Notes/Link B", "ro"],
+      ];
+      for (const [name, perm] of pages) {
+        await (globalThis as any).syscall("index.clearFileIndex", `${name}.md`);
+        try {
+          await indexPageForTest(
+            name,
+            (await mock.space.readPage(name)).text,
+            perm,
+          );
+        } catch {
+          // Not created yet
+        }
+      }
+    };
+
+    await batchRenameFiles([["A.md", "B.md"]], {
+      onUnwritableBacklinks: "ask",
+    });
+    expect(await aliasesOf(mock, "B")).toEqual(["Other", "A"]);
+    await writePage(mock, "Notes/Link B", "[[B]]", "ro");
+    await reindex("B");
+
+    await batchRenameFiles([["B.md", "A.md"]], {
+      onUnwritableBacklinks: "ask",
+    });
+    expect(await aliasesOf(mock, "A")).toEqual(["Other", "B"]);
+    await reindex("A");
+
+    await batchRenameFiles([["A.md", "B.md"]], {
+      onUnwritableBacklinks: "ask",
+    });
+    expect(await aliasesOf(mock, "B")).toEqual(["Other", "A"]);
+    expect(mock.seen.chooses).toHaveLength(3);
+  });
+
+  test("alias links are not counted in updated backlinks", async () => {
+    const mock = await setup(null);
+    await writePage(mock, "Projects/Plan", "---\naliases: [Old Plan]\n---\n");
+    await writePage(mock, "Notes/Foo", "[[Old Plan]] and [[Projects/Plan]]");
+    expect(
+      await batchRenameFiles([["Projects/Plan.md", "Projects/Plan 2026.md"]]),
+    ).toBe(true);
+    expect((await mock.space.readPage("Notes/Foo")).text).toBe(
+      "[[Old Plan]] and [[Projects/Plan 2026]]",
+    );
+    expect(mock.seen.flashes).toEqual([
+      [
+        "Renamed Projects/Plan to Projects/Plan 2026, updated 1 backlinks",
+        "info",
+      ],
+    ]);
+  });
+});
+
+/**
+ * A mock system whose space locks `Library/` for this user, as the server
+ * reports it: the listing names the folder read-only and the files in it
+ * carry `perm: "ro"`. Writes and deletes that reach the space are recorded.
+ */
+async function lockedLibrarySystem(
+  pages: Record<string, string>,
+  documents: string[] = [],
+) {
+  const mock = createMockSystem();
+  const { space, system } = mock;
+  const flashes: string[] = [];
+  const confirms: string[] = [];
+  system.registerSyscalls([], {
+    "editor.save": () => {},
+    "editor.getCurrentPage": () => "Unrelated/Page",
+    "editor.getCurrentPath": () => "Unrelated/Page",
+    "editor.flashNotification": (_ctx: unknown, msg: string) => {
+      flashes.push(msg);
+    },
+    "editor.confirm": (_ctx: unknown, msg: string) => {
+      confirms.push(msg);
+      return true;
+    },
+    "editor.navigate": () => {},
+  });
+  for (const [name, text] of Object.entries(pages)) {
+    await space.writePage(name, text);
+    await indexPageForTest(
+      name,
+      text,
+      name.startsWith("Library/") ? "ro" : "rw",
+    );
+  }
+
+  for (const name of documents) {
+    await space.writeDocument(name, new Uint8Array([1, 2, 3]));
+  }
+
+  const evented = mock.spacePrimitives as any;
+  const inner: SpacePrimitives = evented.wrapped;
+  const writes: string[] = [];
+  const metaLookups: string[] = [];
+  const markLocked = (files: FileMeta[]): FileMeta[] =>
+    files.map((file) =>
+      file.name.startsWith("Library/") ? { ...file, perm: "ro" } : file,
+    );
+  const locked = new Proxy(inner, {
+    get(target: any, prop) {
+      if (prop === "fetchListing") {
+        return async () => {
+          const listing: SpaceListing = await target.fetchListing();
+          return {
+            ...listing,
+            files: markLocked(listing.files),
+            readOnlyFolders: ["Library"],
+          };
+        };
+      }
+      if (prop === "fetchFileList") {
+        return async () => markLocked(await target.fetchFileList());
+      }
+      if (prop === "getFileMeta") {
+        return (path: string, ...rest: unknown[]) => {
+          metaLookups.push(path);
+          return target.getFileMeta(path, ...rest);
+        };
+      }
+      if (prop === "writeFile" || prop === "deleteFile") {
+        return (path: string, ...rest: unknown[]) => {
+          writes.push(`${String(prop)} ${path}`);
+          return target[prop](path, ...rest);
+        };
+      }
+      const value = target[prop];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as SpacePrimitives;
+  const checked = new CheckedSpacePrimitives(locked, false);
+  await checked.fetchListing();
+  evented.wrapped = checked;
+  return { space, flashes, confirms, writes, metaLookups };
+}
+
+test("rename_into_locked_folder_writes_nothing", async () => {
+  const { space, writes } = await lockedLibrarySystem({
+    "Journal/Note": "A note",
+    Index: "See [[Journal/Note]]",
+  });
+
+  expect(
+    await renamePageCommand({ oldPage: "Journal/Note", page: "Library/Note" }),
+  ).toBe(false);
+  expect(writes).toEqual([]);
+  expect((await space.readPage("Journal/Note")).text).toBe("A note");
+  // Its links still point where the page still is
+  expect((await space.readPage("Index")).text).toBe("See [[Journal/Note]]");
+});
+
+test("rename_out_of_locked_folder_writes_nothing", async () => {
+  const { space, flashes, confirms, writes, metaLookups } =
+    await lockedLibrarySystem(
+      {
+        "Library/Guide": "A guide",
+        "Library/Guide/Part": "A part",
+        Index: "See [[Library/Guide]]",
+      },
+      ["Library/x.pdf"],
+    );
+
+  expect(
+    await renamePageCommand({
+      oldPage: "Library/Guide",
+      page: "Journal/Guide",
+    }),
+  ).toBe(false);
+  expect(flashes).toEqual([
+    "You can only read Library/Guide, so it can't be renamed",
+  ]);
+
+  expect(
+    await renameFolderCommand({ oldName: "Library", newName: "Archive" }),
+  ).toBe(false);
+  // Refused before the user is asked to confirm a move that can't happen
+  expect(confirms).toEqual([]);
+
+  expect(
+    await renamePrefixCommand({ oldPrefix: "Library/", newPrefix: "Archive/" }),
+  ).toBe(false);
+  expect(flashes.at(-1)).toMatch(/^You can only read Library\//);
+
+  await renameDocumentCommand({
+    oldDocument: "Library/x.pdf",
+    document: "Journal/x.pdf",
+  });
+  expect(flashes.at(-1)).toBe(
+    "You can only read Library/x.pdf, so it can't be renamed",
+  );
+
+  // Refused before the user is asked to confirm a move that can't happen
+  expect(confirms).toEqual([]);
+  expect(writes).toEqual([]);
+  // The listing carries each file's permission: no file is probed for it
+  expect(metaLookups.filter((path) => path.startsWith("Library/"))).toEqual([]);
+  expect((await space.readPage("Library/Guide")).text).toBe("A guide");
+  expect((await space.readPage("Index")).text).toBe("See [[Library/Guide]]");
 });

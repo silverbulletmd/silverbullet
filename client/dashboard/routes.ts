@@ -1,16 +1,10 @@
-import { SPACE_SECTIONS, type SpaceSection } from "./space_settings.ts";
+import { settingsSections } from "./components/settings_sections.tsx";
+import type { DashboardExtensions } from "./extensions.ts";
+import { isKnownSection, type SpaceSectionId } from "./space_settings.ts";
 export const DASHBOARD_BASE = new URL(document.baseURI).pathname.replace(
   /\/+$/,
   "",
 );
-
-export const SETTINGS_SECTIONS = {
-  server: "Server",
-  authentication: "Authentication",
-  search: "Search",
-  apis: "APIs",
-} as const;
-export type SettingsSection = keyof typeof SETTINGS_SECTIONS;
 
 export const STATUS_SECTIONS = {
   runtimes: "Runtimes",
@@ -24,14 +18,20 @@ export type DashboardRoute =
   | { screen: "login"; next?: string }
   | { screen: "spaces" }
   | { screen: "space-new" }
-  | { screen: "space"; id: string; section?: SpaceSection }
+  | { screen: "space"; id: string; section?: SpaceSectionId }
   | { screen: "space-git"; id: string }
   | { screen: "users" }
   | { screen: "user-new" }
   | { screen: "user"; username: string }
   | { screen: "profile" }
-  | { screen: "settings"; section: SettingsSection }
+  | { screen: "settings"; section: string }
   | { screen: "status"; section: StatusSection }
+  | {
+      screen: "extension";
+      navId: string;
+      routeIndex: number;
+      params: Record<string, string>;
+    }
   | { screen: "not-found" };
 
 export function dashboardUrl(path: string): string {
@@ -57,7 +57,93 @@ function pickSection<S extends string>(
     : undefined;
 }
 
-export function parseDashboardRoute(): DashboardRoute {
+/** `segments` bound to `pattern`'s `:name` parts, or null when they differ. */
+function matchPattern(
+  pattern: string,
+  segments: string[],
+): Record<string, string> | null {
+  const parts = pattern.split("/").filter(Boolean);
+  if (parts.length !== segments.length) return null;
+  const params: Record<string, string> = {};
+  for (const [i, part] of parts.entries()) {
+    if (part.startsWith(":")) {
+      const value = decoded(segments[i]);
+      if (value === undefined) return null;
+      params[part.slice(1)] = value;
+    } else if (part !== segments[i]) {
+      return null;
+    }
+  }
+  return params;
+}
+
+/** The extension route `segments` name, preferring literal parts over params. */
+function matchExtension(
+  extensions: DashboardExtensions,
+  segments: string[],
+): DashboardRoute | undefined {
+  let best: Extract<DashboardRoute, { screen: "extension" }> | undefined;
+  for (const item of extensions.navItems ?? []) {
+    for (const [routeIndex, route] of item.routes.entries()) {
+      const params = matchPattern(route.pattern, segments);
+      if (!params) continue;
+      if (
+        !best ||
+        Object.keys(params).length < Object.keys(best.params).length
+      ) {
+        best = { screen: "extension", navId: item.id, routeIndex, params };
+      }
+    }
+  }
+  return best;
+}
+
+type NavEntry = {
+  id: string;
+  label: string;
+  path: string;
+  order: number;
+  admin: boolean;
+};
+
+const CORE_NAV: NavEntry[] = [
+  { id: "spaces", label: "Spaces", path: "/", order: 10, admin: false },
+  { id: "users", label: "Users", path: "/users", order: 20, admin: true },
+  {
+    id: "profile",
+    label: "Profile",
+    path: "/profile",
+    order: 30,
+    admin: false,
+  },
+  {
+    id: "settings",
+    label: "Settings",
+    path: "/settings",
+    order: 40,
+    admin: true,
+  },
+  { id: "status", label: "Status", path: "/status", order: 50, admin: true },
+];
+
+/** The sidebar: core and extension sections a viewer may open, in order. */
+export function dashboardNav(
+  extensions: DashboardExtensions,
+  admin: boolean,
+): { id: string; label: string; href: string }[] {
+  const added: NavEntry[] = (extensions.navItems ?? []).map((item) => ({
+    ...item,
+    path: `/${item.routes[0]?.pattern ?? item.id}`,
+  }));
+  return [...CORE_NAV, ...added]
+    .filter((entry) => admin || !entry.admin)
+    .sort((a, b) => a.order - b.order)
+    .map(({ id, label, path }) => ({ id, label, href: dashboardUrl(path) }));
+}
+
+export function parseDashboardRoute(
+  extensions: DashboardExtensions,
+): DashboardRoute {
   const pathname = location.pathname.replace(/\/+$/, "");
   const relative = pathname.startsWith(DASHBOARD_BASE)
     ? pathname.slice(DASHBOARD_BASE.length)
@@ -79,10 +165,9 @@ export function parseDashboardRoute(): DashboardRoute {
     return { screen: "space-new" };
   }
   if (segments[0] === "settings" && segments.length === 1) {
-    return {
-      screen: "settings",
-      section: pickSection(SETTINGS_SECTIONS) ?? "server",
-    };
+    const requested = new URLSearchParams(location.search).get("section");
+    const match = settingsSections(extensions).find((s) => s.key === requested);
+    return { screen: "settings", section: match?.key ?? "server" };
   }
   if (segments[0] === "status" && segments.length === 1) {
     return {
@@ -101,6 +186,8 @@ export function parseDashboardRoute(): DashboardRoute {
     const username = decoded(segments[1]);
     if (segments.length === 2 && username) return { screen: "user", username };
   }
+  const extension = matchExtension(extensions, segments);
+  if (extension) return extension;
   if (segments.length === 2 && segments[1] === "git") {
     const id = decoded(segments[0]);
     if (id) return { screen: "space-git", id };
@@ -110,7 +197,11 @@ export function parseDashboardRoute(): DashboardRoute {
   if (segments.length === 1) {
     const id = decoded(segments[0]);
     if (id) {
-      const section = pickSection(SPACE_SECTIONS);
+      const requested = new URLSearchParams(location.search).get("section");
+      const section =
+        requested !== null && isKnownSection(requested, extensions)
+          ? requested
+          : undefined;
       return section
         ? { screen: "space", id, section }
         : { screen: "space", id };

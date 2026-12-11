@@ -7,6 +7,7 @@ import {
   type SchemaChanges,
 } from "../../../config_management/schema_block.ts";
 import type { JsonSchema } from "../../../config_management/schema_lua.ts";
+import type { WriteAccess } from "../../shared/write_access.ts";
 import { type SchemaDraftDeps, SchemaDrafts } from "./schema_drafts.ts";
 
 const PAGE_SCHEMA = {
@@ -22,7 +23,7 @@ type World = {
   configText: string;
   definitions: Record<string, any>;
   scripts: { ref: string; page: string; script: string }[];
-  writable: boolean;
+  access: WriteAccess;
 };
 
 function setup(
@@ -39,7 +40,7 @@ function setup(
         script: 'tag.define { name = "page", schema = { type = "object" } }',
       },
     ],
-    writable: true,
+    access: { writable: true },
     ...over,
   };
   let reload = () => {};
@@ -429,7 +430,7 @@ describe("saving", () => {
   });
 
   test("a read-only space ignores edits", async () => {
-    const { drafts } = setup({ writable: false });
+    const { drafts } = setup({ access: { writable: false } });
     await ready(drafts);
     drafts.setRule("meeting", "room", { type: "string" });
     expect(drafts.draft("meeting")).toBeUndefined();

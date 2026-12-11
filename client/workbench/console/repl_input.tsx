@@ -149,11 +149,12 @@ export function ReplInput({
     return el ? focusTarget(el) : undefined;
   }, [focusTarget]);
 
+  // Rebuilt per page too: read-only mode follows the current page's access
   useEffect(() => {
     viewRef.current?.dispatch({
       effects: commandKeys.reconfigure(commandKeymap(client)),
     });
-  }, [client, commands]);
+  }, [client, commands, pageName]);
 
   return (
     <div className="sb-workbench-input">
@@ -168,8 +169,7 @@ function commandKeymap(client: Client) {
     replCommandBindings(client.ui.viewState.commands.values(), {
       isMac: isMacLike,
       readOnly:
-        client.bootConfig.readOnly ||
-        client.ui.viewState.uiOptions.forcedROMode,
+        client.isReadOnlyMode() || client.ui.viewState.uiOptions.forcedROMode,
       run: (cmd) => {
         void Promise.resolve()
           .then(() => cmd.run?.())

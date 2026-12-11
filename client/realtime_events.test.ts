@@ -9,13 +9,26 @@ import {
 function makeHooks() {
   return {
     noteOrigin: vi.fn(
+      (_name: string, _origin: RealtimeFsEventOrigin, _lastModified: number) =>
+        undefined,
+    ),
+    fileRenamed: vi.fn(
+      (
+        _from: string,
+        _to: string,
+        _sourceHash: string | undefined,
+        _origin: RealtimeFsEventOrigin | undefined,
+      ) => undefined,
+    ),
+    noteDeletion: vi.fn(
       (_name: string, _origin: RealtimeFsEventOrigin) => undefined,
     ),
     probeFile: vi.fn((_name: string) => Promise.resolve()),
-    syncFile: vi.fn((_name: string, _lastModified: number) =>
+    syncFile: vi.fn((_name: string, _lastModified?: number) =>
       Promise.resolve(),
     ),
     syncSpace: vi.fn(() => Promise.resolve()),
+    retryFailedSave: vi.fn(() => Promise.resolve()),
     refreshFileList: vi.fn(() => Promise.resolve()),
     serviceWorkerActive: vi.fn(() => false),
     notifyStatus: vi.fn(),
@@ -37,6 +50,42 @@ describe("RealtimeEvents routing", () => {
     await vi.runAllTimersAsync();
     expect(hooks.probeFile).toHaveBeenCalledWith("page.md");
     expect(hooks.syncFile).not.toHaveBeenCalled();
+  });
+
+  it("hands a rename to the client at once, outside the batch", () => {
+    const origin = { kind: "user" as const, displayName: "Bob" };
+    rt.handleEvent({
+      name: "Old.md",
+      action: "rename",
+      lastModified: 0,
+      to: "New.md",
+      sourceHash: "abc",
+      origin,
+    });
+    expect(hooks.fileRenamed).toHaveBeenCalledWith(
+      "Old.md",
+      "New.md",
+      "abc",
+      origin,
+    );
+    expect(hooks.probeFile).not.toHaveBeenCalled();
+  });
+
+  it("notes who deleted a file and, with a service worker, syncs the deletion", async () => {
+    hooks.serviceWorkerActive.mockReturnValue(true);
+    const origin = { kind: "user" as const, displayName: "Bob" };
+    rt.handleEvent({
+      name: "gone.md",
+      action: "delete",
+      lastModified: 5,
+      origin,
+    });
+    await vi.runAllTimersAsync();
+    expect(hooks.noteDeletion).toHaveBeenCalledWith("gone.md", origin);
+    expect(hooks.syncFile).toHaveBeenCalledWith("gone.md", 5, undefined);
+    expect(hooks.syncFile.mock.invocationCallOrder[0]).toBeLessThan(
+      hooks.refreshFileList.mock.invocationCallOrder[0],
+    );
   });
 
   it("syncs then probes when a service worker is active", async () => {
@@ -131,7 +180,7 @@ describe("RealtimeEvents routing", () => {
     await vi.runAllTimersAsync();
     expect(hooks.syncSpace).toHaveBeenCalledTimes(1);
     expect(hooks.noteOrigin).toHaveBeenCalledTimes(6);
-    expect(hooks.noteOrigin).toHaveBeenCalledWith("f3.md", origin);
+    expect(hooks.noteOrigin).toHaveBeenCalledWith("f3.md", origin, 1);
   });
 
   it("treats a resync event as a full refresh", async () => {
@@ -413,6 +462,19 @@ describe("RealtimeEvents connection lifecycle", () => {
     rt.stop();
   });
 
+  it("tells onHistoryChanged listeners when the history moved", async () => {
+    const rt = new RealtimeEvents(hooks);
+    const listener = vi.fn();
+    rt.onHistoryChanged(listener);
+    rt.start("http://localhost/.events");
+    instances[0].onopen?.();
+
+    instances[0].emit("history", "{}");
+
+    expect(listener).toHaveBeenCalledTimes(1);
+    rt.stop();
+  });
+
   it("a malformed sync payload is dropped without throwing or notifying listeners", async () => {
     const rt = new RealtimeEvents(hooks);
     const listener = vi.fn();
@@ -458,12 +520,16 @@ describe("RealtimeEvents connection lifecycle", () => {
       }),
     });
     await vi.runAllTimersAsync();
-    expect(hooks.noteOrigin).toHaveBeenCalledWith("a.md", {
-      kind: "user",
-      displayName: "zef",
-      clientId: "client-1",
-      source: "editor",
-    });
+    expect(hooks.noteOrigin).toHaveBeenCalledWith(
+      "a.md",
+      {
+        kind: "user",
+        displayName: "zef",
+        clientId: "client-1",
+        source: "editor",
+      },
+      1,
+    );
     expect(hooks.probeFile).toHaveBeenCalledWith("a.md");
     // The origin must be recorded BEFORE the probe: the file:changed dispatch
     // it labels can be triggered by any concurrent metadata fetch, including
@@ -497,6 +563,98 @@ describe("RealtimeEvents connection lifecycle", () => {
   });
 });
 
+describe("RealtimeEvents catch-up after a gap", () => {
+  let hooks: ReturnType<typeof makeHooks>;
+  let instances: FakeEventSource[];
+  let originalEventSource: typeof EventSource;
+  const listeners = new Map<string, () => void>();
+  let origAdd: any;
+  let origRemove: any;
+
+  beforeEach(() => {
+    hooks = makeHooks();
+    hooks.serviceWorkerActive.mockReturnValue(true);
+    instances = [];
+    originalEventSource = globalThis.EventSource;
+    (globalThis as any).EventSource = class extends FakeEventSource {
+      constructor(url: string) {
+        super(url);
+        instances.push(this);
+      }
+    };
+    origAdd = (globalThis as any).addEventListener;
+    origRemove = (globalThis as any).removeEventListener;
+    (globalThis as any).addEventListener = (name: string, fn: () => void) => {
+      listeners.set(name, fn);
+    };
+    (globalThis as any).removeEventListener = (name: string) => {
+      listeners.delete(name);
+    };
+  });
+
+  afterEach(() => {
+    globalThis.EventSource = originalEventSource;
+    (globalThis as any).addEventListener = origAdd;
+    (globalThis as any).removeEventListener = origRemove;
+    listeners.clear();
+  });
+
+  it("syncs the space when the stream reopens after a gap", async () => {
+    const rt = new RealtimeEvents(hooks);
+    rt.start("http://localhost/.events");
+    instances[0].onopen?.();
+    expect(hooks.syncSpace).not.toHaveBeenCalled();
+
+    instances[0].onerror?.();
+    listeners.get("online")?.();
+    instances[1].onopen?.();
+    await vi.waitFor(() => expect(hooks.refreshFileList).toHaveBeenCalled());
+    expect(hooks.syncSpace).toHaveBeenCalledTimes(1);
+    expect(hooks.syncSpace.mock.invocationCallOrder[0]).toBeLessThan(
+      hooks.refreshFileList.mock.invocationCallOrder[0],
+    );
+    rt.stop();
+  });
+
+  // The stream can outlive a brief outage, so no reopen ever comes
+  it("syncs the space on the online event while the stream stayed up", async () => {
+    const rt = new RealtimeEvents(hooks);
+    rt.start("http://localhost/.events");
+    instances[0].onopen?.();
+    listeners.get("online")?.();
+    await vi.waitFor(() => expect(hooks.refreshFileList).toHaveBeenCalled());
+    expect(hooks.syncSpace).toHaveBeenCalledTimes(1);
+    expect(instances).toHaveLength(1);
+    rt.stop();
+  });
+
+  // A save that failed while offline would otherwise wait out its retry
+  // timer; it must land before the sync pushes the local replica.
+  it("retries a failed save first", async () => {
+    const rt = new RealtimeEvents(hooks);
+    rt.start("http://localhost/.events");
+    instances[0].onopen?.();
+    listeners.get("online")?.();
+    await vi.waitFor(() => expect(hooks.refreshFileList).toHaveBeenCalled());
+    expect(hooks.retryFailedSave).toHaveBeenCalledTimes(1);
+    expect(hooks.retryFailedSave.mock.invocationCallOrder[0]).toBeLessThan(
+      hooks.syncSpace.mock.invocationCallOrder[0],
+    );
+    rt.stop();
+  });
+
+  it("only refreshes the file list without a service worker", async () => {
+    hooks.serviceWorkerActive.mockReturnValue(false);
+    const rt = new RealtimeEvents(hooks);
+    rt.start("http://localhost/.events");
+    instances[0].onopen?.();
+    listeners.get("online")?.();
+    await vi.waitFor(() => expect(hooks.refreshFileList).toHaveBeenCalled());
+    expect(hooks.syncSpace).not.toHaveBeenCalled();
+    rt.stop();
+  });
+});
+
 describe("fileListPollDue", () => {
   const now = 1_000_000;
   it("polls every tick while the stream is down", () => {
@@ -513,5 +671,49 @@ describe("fileListPollDue", () => {
   });
   it("keeps polling the service worker's local listing at full pace", () => {
     expect(fileListPollDue(now, now - 10_000, now + 30_000, true)).toBe(true);
+  });
+});
+
+describe("RealtimeEvents rename announcements", () => {
+  let originalEventSource: typeof EventSource;
+
+  beforeEach(() => {
+    originalEventSource = globalThis.EventSource;
+    (globalThis as any).EventSource = FakeEventSource;
+  });
+
+  afterEach(() => {
+    globalThis.EventSource = originalEventSource;
+    vi.unstubAllGlobals();
+  });
+
+  it("syncs both halves first, then posts each page rename with the client id", async () => {
+    const hooks = makeHooks();
+    hooks.serviceWorkerActive.mockReturnValue(true);
+    const fetch = vi.fn(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetch);
+    const rt = new RealtimeEvents(hooks);
+    rt.start("http://localhost/.events");
+
+    await rt.announceRenames(
+      [
+        { from: "Old.md", to: "New.md", sourceHash: "abc" },
+        // Not a page: nobody can have it open in an editor
+        { from: "a.png", to: "b.png" },
+      ],
+      "client-1",
+    );
+
+    expect(hooks.syncFile.mock.calls).toEqual([["New.md"], ["Old.md"]]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledWith("http://localhost/.events/rename", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Client-Id": "client-1",
+      },
+      body: JSON.stringify({ from: "Old.md", to: "New.md", sourceHash: "abc" }),
+    });
+    rt.stop();
   });
 });

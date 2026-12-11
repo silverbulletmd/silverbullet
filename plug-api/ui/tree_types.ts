@@ -20,6 +20,10 @@ export type Row = {
   summary?: RowSummary;
   obj: Record<string, any>;
   primary: string;
+  /** Where a *tree* row nests, read from `presentation.hierarchy.field`.
+   * Unset (built-in views, or an object without that field) means the
+   * row's name: see `rowPath`. */
+  path?: string;
   cells?: unknown[];
   /**
    * What a *tree* row shows in place of its last path segment. For a view

@@ -23,11 +23,15 @@ pub struct StagedChange {
     pub renamed_from: Option<String>,
 }
 
+pub(crate) const CO_AUTHOR_TRAILER: &str = "Co-authored-by";
+
 pub struct RevisionStore {
     root: PathBuf,
     repo: Mutex<Option<PathBuf>>,
     mode: RevisionsMode,
     auto_commit: bool,
+    /// Recent Changes digests already worked out for this repository.
+    feed_digests: super::feed::DigestCache,
 }
 
 /// The work-tree root of the repository containing `path`, if any.
@@ -48,15 +52,20 @@ fn managed_marker(repo: &Path) -> bool {
     marker_state(repo).unwrap_or(false)
 }
 
-const IN_PROGRESS_MARKERS: [&str; 4] = [
+const IN_PROGRESS_MARKERS: [&str; 5] = [
     "MERGE_HEAD",
-    "REBASE_HEAD",
+    "rebase-merge",
+    "rebase-apply",
     "CHERRY_PICK_HEAD",
     "REVERT_HEAD",
 ];
 
 /// `.git` is a file rather than a directory inside a worktree or submodule,
 /// so the real git dir has to be asked for rather than assumed.
+///
+/// A rebase is detected by its state directory (`rebase-merge`/`rebase-apply`),
+/// as git itself does; a bare `REBASE_HEAD` can be left behind after the rebase
+/// is over and must not count.
 pub(crate) fn merge_in_progress(repo: &Path) -> bool {
     let Ok(git_dir) = git::run(repo, &["rev-parse", "--absolute-git-dir"], &[]) else {
         return false;
@@ -143,7 +152,12 @@ impl RevisionStore {
             repo: Mutex::new(repo),
             mode,
             auto_commit,
+            feed_digests: Default::default(),
         })
+    }
+
+    pub(crate) fn feed_digests(&self) -> &super::feed::DigestCache {
+        &self.feed_digests
     }
 
     pub fn mode(&self) -> RevisionsMode {
@@ -168,6 +182,12 @@ impl RevisionStore {
     }
 
     /// Repo-root-relative path for a space-relative path.
+    /// The space folder's path inside the repository, with its trailing
+    /// slash; none when the space is the repository root.
+    pub(crate) fn space_prefix(&self) -> Option<String> {
+        Some(self.rel("")).filter(|p| !p.is_empty())
+    }
+
     pub fn rel(&self, space_path: &str) -> String {
         let prefix = self
             .repo_root()
@@ -182,6 +202,14 @@ impl RevisionStore {
             Some(p) => format!("{p}/{space_path}"),
             None => space_path.to_string(),
         }
+    }
+
+    /// The commit HEAD points at, if there is one.
+    pub fn head_id(&self) -> Option<String> {
+        let repo = self.repo_root()?;
+        git::run(&repo, &["rev-parse", "--verify", "--quiet", "HEAD"], &[])
+            .ok()
+            .map(|id| id.trim().to_string())
     }
 
     pub fn head_exists(&self) -> bool {
@@ -340,10 +368,13 @@ impl RevisionStore {
     /// actually landed in the index instead of taking one from the caller.
     /// A classification failure must never cost a commit, so it falls back
     /// to the generic multi-path summary rather than erroring out.
+    /// `co_authors` (`name`, `email`) are credited with `Co-authored-by:`
+    /// trailers, git's convention for a commit more than one person made.
     pub fn commit_batch_auto(
         &self,
         author_name: &str,
         author_email: &str,
+        co_authors: &[(String, String)],
         paths: &[String],
     ) -> Result<Option<String>, String> {
         if paths.is_empty() {
@@ -351,11 +382,17 @@ impl RevisionStore {
         }
         let repo = self.prepare_commit()?;
         self.stage_paths(&repo, paths)?;
-        let message = self
+        let mut message = self
             .classify_staged(&repo, paths)
             .ok()
             .and_then(|c| derive_message(&c))
             .unwrap_or_else(|| fallback_message(paths));
+        if !co_authors.is_empty() {
+            message.push('\n');
+            for (name, email) in co_authors {
+                message.push_str(&format!("\n{CO_AUTHOR_TRAILER}: {name} <{email}>"));
+            }
+        }
         self.commit_staged(&repo, author_name, author_email, &message)
     }
 
@@ -664,7 +701,7 @@ mod tests {
         std::fs::remove_file(dir.path().join("gone.md")).unwrap();
 
         let id = store
-            .commit_batch_auto("A", "a@x", &["gone.md".into()])
+            .commit_batch_auto("A", "a@x", &[], &["gone.md".into()])
             .unwrap();
 
         assert!(id.is_none());
@@ -680,7 +717,7 @@ mod tests {
         std::fs::write(dir.path().join("live.md"), b"kept").unwrap();
 
         let id = store
-            .commit_batch_auto("A", "a@x", &["gone.md".into(), "live.md".into()])
+            .commit_batch_auto("A", "a@x", &[], &["gone.md".into(), "live.md".into()])
             .unwrap();
 
         assert!(id.is_some());
@@ -715,7 +752,7 @@ mod tests {
                 std::fs::write(dir.path().join(path), b"y").unwrap();
             }
         }
-        let id = store.commit_batch_auto("A", "a@x", &paths).unwrap();
+        let id = store.commit_batch_auto("A", "a@x", &[], &paths).unwrap();
 
         assert!(id.is_some());
         assert_eq!(
@@ -893,6 +930,59 @@ mod tests {
     }
 
     #[test]
+    fn stale_rebase_head_alone_is_not_in_progress() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = RevisionStore::open(dir.path(), RevisionsMode::Managed).unwrap();
+        std::fs::write(dir.path().join("note.md"), "base\n").unwrap();
+        store
+            .commit_batch("A", "a@x.test", "base", &["note.md".into()])
+            .unwrap();
+
+        // A leftover REBASE_HEAD without rebase-merge/ or rebase-apply/ is
+        // not a rebase in progress for git, so it must not be for us either.
+        let head = git_out(dir.path(), &["rev-parse", "HEAD"]);
+        std::fs::write(dir.path().join(".git/REBASE_HEAD"), format!("{head}\n")).unwrap();
+        assert!(!merge_in_progress(dir.path()));
+    }
+
+    #[test]
+    fn conflicted_rebase_is_in_progress() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = RevisionStore::open(dir.path(), RevisionsMode::Managed).unwrap();
+        std::fs::write(dir.path().join("note.md"), "base\n").unwrap();
+        store
+            .commit_batch("A", "a@x.test", "base", &["note.md".into()])
+            .unwrap();
+
+        git_out(dir.path(), &["checkout", "-b", "other"]);
+        std::fs::write(dir.path().join("note.md"), "theirs\n").unwrap();
+        store
+            .commit_batch("B", "b@x.test", "theirs", &["note.md".into()])
+            .unwrap();
+        git_out(dir.path(), &["checkout", "-"]);
+        std::fs::write(dir.path().join("note.md"), "ours\n").unwrap();
+        store
+            .commit_batch("A", "a@x.test", "ours", &["note.md".into()])
+            .unwrap();
+
+        let error = git::run(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=Sample",
+                "-c",
+                "user.email=sample@example.test",
+                "rebase",
+                "other",
+            ],
+            &[],
+        )
+        .unwrap_err();
+        assert!(merge_in_progress(dir.path()), "rebase failed: {error}");
+        assert!(dir.path().join(".git/REBASE_HEAD").exists());
+    }
+
+    #[test]
     fn space_as_subfolder_of_a_larger_repo_maps_paths_via_prefix() {
         let dir = tempfile::tempdir().unwrap();
         git_out(dir.path(), &["init", "-q"]);
@@ -925,7 +1015,7 @@ mod tests {
         let store = RevisionStore::open(dir.path(), RevisionsMode::Managed).unwrap();
         std::fs::write(dir.path().join("Alpha.md"), b"hi").unwrap();
         store
-            .commit_batch_auto("alice", "alice@x", &["Alpha.md".into()])
+            .commit_batch_auto("alice", "alice@x", &[], &["Alpha.md".into()])
             .unwrap();
         assert_eq!(message_of(&dir), "Create Alpha.md");
     }
@@ -941,19 +1031,20 @@ mod tests {
             .commit_batch_auto(
                 "alice",
                 "alice@x",
+                &[],
                 &["Alpha.md".into(), "Beta.md".into(), "Gamma.md".into()],
             )
             .unwrap();
 
         std::fs::write(dir.path().join("Alpha.md"), b"changed").unwrap();
         store
-            .commit_batch_auto("alice", "alice@x", &["Alpha.md".into()])
+            .commit_batch_auto("alice", "alice@x", &[], &["Alpha.md".into()])
             .unwrap();
         assert_eq!(message_of(&dir), "Update Alpha.md");
 
         std::fs::remove_file(dir.path().join("Beta.md")).unwrap();
         store
-            .commit_batch_auto("alice", "alice@x", &["Beta.md".into()])
+            .commit_batch_auto("alice", "alice@x", &[], &["Beta.md".into()])
             .unwrap();
         assert_eq!(message_of(&dir), "Delete Beta.md");
 
@@ -961,7 +1052,12 @@ mod tests {
         // rename detector fires at 100% similarity and this can't go flaky.
         std::fs::rename(dir.path().join("Gamma.md"), dir.path().join("Delta.md")).unwrap();
         store
-            .commit_batch_auto("alice", "alice@x", &["Gamma.md".into(), "Delta.md".into()])
+            .commit_batch_auto(
+                "alice",
+                "alice@x",
+                &[],
+                &["Gamma.md".into(), "Delta.md".into()],
+            )
             .unwrap();
         assert_eq!(message_of(&dir), "Rename Gamma.md \u{2192} Delta.md");
     }
@@ -977,6 +1073,7 @@ mod tests {
             .commit_batch_auto(
                 "alice",
                 "alice@x",
+                &[],
                 &["a.md".into(), "b.md".into(), "c.md".into()],
             )
             .unwrap();
@@ -989,6 +1086,7 @@ mod tests {
             .commit_batch_auto(
                 "alice",
                 "alice@x",
+                &[],
                 &["a.md".into(), "c.md".into(), "d.md".into()],
             )
             .unwrap();
@@ -1002,7 +1100,12 @@ mod tests {
         std::fs::write(dir.path().join("logo.png"), b"\x89PNG").unwrap();
         std::fs::write(dir.path().join("icon.png"), b"\x89PNG").unwrap();
         store
-            .commit_batch_auto("alice", "alice@x", &["logo.png".into(), "icon.png".into()])
+            .commit_batch_auto(
+                "alice",
+                "alice@x",
+                &[],
+                &["logo.png".into(), "icon.png".into()],
+            )
             .unwrap();
         assert_eq!(message_of(&dir), "Create 2 files");
     }

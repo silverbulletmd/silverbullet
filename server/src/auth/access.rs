@@ -19,6 +19,18 @@ pub trait AccessPolicy: Send + Sync {
     fn runtime_allowed(&self, username: Option<&str>) -> bool {
         self.level_for(username) == AccessLevel::Write
     }
+
+    /// Whether the space shows in this user's space list and MCP overview.
+    /// Never affects access.
+    fn listed_for(&self, _username: Option<&str>) -> bool {
+        true
+    }
+
+    /// Folders this user can't write, on top of their level: no trailing
+    /// slash, `""` for the whole space.
+    fn read_only_folders(&self, _username: Option<&str>) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Reaching the policy at all means the authorizer already said yes, which on

@@ -29,10 +29,14 @@ The link or “string refs” has to follow some specific formatting:
   - `@` followed by a number _n_. This will point to the _nth_ character in the page (0-based), e.g. [[CHANGELOG@123]]
 
 # Link resolution
-A wiki link target is resolved against the space in two steps:
+A wiki link target is resolved against the space in up to four steps. The first step that finds a match wins:
 
 1. **Exact path match**: if the ref matches a page or document path from the space root, that file is the target. An exact match always wins.
 2. **Name lookup**: if no file exists at the literal path, SilverBullet looks for files matching the ref _anywhere_ in the space, comparing case-insensitively. A bare name (no `/`) matches any file carrying that name. A ref containing `/` matches any file whose path _ends_ in it (on folder boundaries, so `[[api/Auth]]` matches `docs/api/Auth` but not `webapi/Auth`). Candidates spelled with the exact same case are preferred. If exactly one remains, that is the target.
+3. **Exact alias match**: if no file matches, a page whose `aliases` [[Frontmatter|frontmatter]] contains the ref is the target. Aliases are absolute names: an alias `Old Plan` on `Projects/Plan` answers to `[[Old Plan]]` from anywhere.
+4. **Alias name lookup**: like step 2, but matching against aliases instead of paths, so `[[Query]]` finds a page with the alias `Workbench/Query`.
+
+Aliases never win over a real page: a link that resolves to a page by path or name keeps doing so when another page adds that name as an alias. Aliases on pages tagged `meta` or `meta/…` (such as [[^Library/Std/Infrastructure/Slash Templates|slash templates]], which use them as trigger words) are left out of link resolution; they still work in the page picker and completion.
 
 So `[[Note]]` finds `some/folder/Note` when that is the only page named `Note`, `[[note]]` finds `Note` when nothing is spelled `note` exactly, and `[[api/Auth]]` finds `docs/api/Auth` when no other path ends in `api/Auth`.
 
@@ -40,7 +44,9 @@ Suffix matching is what makes links independent of where the space root sits: op
 
 Because an exact match always wins, a page at the space root beats a page in your own folder: with both `Config` and `docs/api/Config` in the space, a `[[Config]]` written on `docs/api/Auth` resolves to the root-level `Config`. Such a link is *not* flagged as ambiguous — its text is already the full path of the page it finds, so there is nothing you could write instead.
 
-A bare name that matches nothing at all is a dangling link and produces an [[Aspiring Pages|aspiring page]] at the space root.
+A bare name that matches nothing at all, not even an alias, is a dangling link and produces an [[Aspiring Pages|aspiring page]] at the space root.
+
+Aliases also cover page URLs: opening a URL or bookmark for a name that no longer exists, such as a page’s name before it was renamed, redirects to the page that has it as an alias. When you rename a page that pages you can’t edit link to, SilverBullet offers to keep the old name as an alias so those links keep working (see [[Frontmatter]]).
 
 Name lookup also applies to [[Reference/Concepts/Document|documents]] and [[Transclusions|transclusions]], so `![[diagram.png]]` finds `assets/diagram.png`. It does _not_ apply to relative [[#Internal links|Markdown links]], which keep their folder-relative meaning.
 
@@ -53,6 +59,8 @@ Candidates are ranked relative to the page the link is written on:
 1. **Proximity**: the deepest folder prefix shared with the linking page wins — your own folder first, then the nearest common ancestor.
 2. **Shallowest path**, which lets a root-level page win once proximity ties.
 3. **Alphabetical order**, as the final tie-break.
+
+The same applies to aliases: when two pages declare the same alias, a link to it is ambiguous. The page’s lint (also run by the space-wide lint in [[Workbench/Maintenance]]) warns about such duplicate aliases, and about aliases that can never be reached because a page already answers to that name.
 
 Every ambiguous link to a page is indexed as an [[Tag/ambiguous-link|ambiguous-link]] object.
 

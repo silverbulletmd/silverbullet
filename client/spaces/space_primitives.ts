@@ -1,4 +1,8 @@
 import type { FileMeta } from "../../plug-api/types/index.ts";
+import type {
+  ReconcileRequest,
+  ReconcileResponse,
+} from "./http_space_primitives.ts";
 
 /**
  * Everything in a space in one go. `folders` lists every folder, including
@@ -9,6 +13,12 @@ import type { FileMeta } from "../../plug-api/types/index.ts";
 export type SpaceListing = {
   files: FileMeta[];
   folders?: string[];
+  // Folders this user can't write (folder rules, mounted folders), where new
+  // pages would be refused. Only a server reports them. Undefined when
+  // unknown (a service worker before its first full sync): keep the last
+  // known ones. On the wire, `null` is unknown, and a server leaves the key
+  // out when there are none.
+  readOnlyFolders?: string[];
 };
 
 /**
@@ -56,4 +66,16 @@ export type SpacePrimitives = {
    * unless `recursive`, which deletes everything in it too.
    */
   deleteFolder(path: string, opts?: { recursive?: boolean }): Promise<void>;
+
+  /**
+   * Writes `req.proposedText` three-way merged against whatever the backend
+   * holds now, with `req.baseText` as the common ancestor (see the server's
+   * reconcile endpoint). Only backends that talk to a server implement it;
+   * `null` means the backend can't reconcile, so the caller should write
+   * plainly instead.
+   */
+  reconcile?(
+    path: string,
+    req: ReconcileRequest,
+  ): Promise<ReconcileResponse | null>;
 };

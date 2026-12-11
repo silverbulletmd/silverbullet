@@ -58,6 +58,26 @@ impl AuthOutcome {
     }
 }
 
+/// A host forwarding a request in-process vouches for `username`: the
+/// receiving space grades it with its own policy, like a signed-in user. Only
+/// this crate can build one, and it never carries a grant, so no other
+/// extension on a request can stand in for the authorizer.
+#[derive(Debug, Clone)]
+pub(crate) struct Forwarded(Option<String>);
+
+impl Forwarded {
+    pub(crate) fn new(username: Option<String>) -> Self {
+        Self(username)
+    }
+
+    pub(crate) fn outcome(&self) -> AuthOutcome {
+        AuthOutcome {
+            username: self.0.clone(),
+            ..AuthOutcome::default()
+        }
+    }
+}
+
 pub trait RequestAuthorizer: Send + Sync {
     fn authorize(&self, ctx: &AuthContext) -> Option<AuthOutcome>;
 

@@ -54,6 +54,24 @@ test("reset releases storage and sync references without deleting local files", 
   ).toBe("Saved draft");
 });
 
+test("a page attaching to a running worker updates the sync config and syncs the whole space", () => {
+  // The worker kept running while its pages were away (another space was
+  // open), so the server may have moved on: waiting for the next timed cycle
+  // would leave the returning page stale for up to a minute.
+  const router = new ProxyRouter("", "http://localhost/", {});
+  const calls: string[] = [];
+  router.syncEngine = {
+    setSyncConfig(config: { syncDocuments: boolean }) {
+      calls.push(`config:${config.syncDocuments}`);
+    },
+    requestSpaceSync() {
+      calls.push("spaceSync");
+    },
+  } as any;
+  router.pageAttached({ syncDocuments: true, syncIgnore: "" });
+  expect(calls).toEqual(["config:true", "spaceSync"]);
+});
+
 test.each([
   "/notes/.client/auth.js",
   "/notes/.client/client.js",
@@ -569,6 +587,69 @@ test("the root shell comes from the network while online, the precache only offl
   }
 });
 
+test("a cold worker, not yet configured, still opens the precached shell offline", async () => {
+  // Relaunching an installed app in airplane mode: the page that would send
+  // the worker its configuration has not loaded yet
+  const router = new ProxyRouter("", "http://localhost/", {
+    "/": "http://localhost/?v=cache-1",
+  });
+  try {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockRejectedValue(new TypeError("Load failed")),
+    );
+    expect(await (await navigateToRoot(router)).text()).toBe("precached shell");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test("a cold worker that can't reach the server answers file reads once the page configures it", async () => {
+  // The page posts its configuration while its first /.fs reads are in flight
+  const router = new ProxyRouter("", "http://localhost/", {});
+  vi.stubGlobal(
+    "fetch",
+    vi.fn().mockRejectedValue(new TypeError("Load failed")),
+  );
+  vi.stubGlobal("caches", { match: async () => undefined });
+  try {
+    let responsePromise: Promise<Response> | undefined;
+    router.onFetch({
+      request: new Request("http://localhost/.fs/note.md", {
+        headers: { "X-Sync-Mode": "1" },
+      }),
+      respondWith: (p: Promise<Response>) => {
+        responsePromise = p;
+      },
+    });
+    const data = new TextEncoder().encode("hello");
+    // Lands after the network attempt has already failed
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    router.configure({
+      local: {
+        readFile: async () => ({
+          meta: {
+            name: "note.md",
+            contentType: "text/markdown",
+            size: data.byteLength,
+            created: 0,
+            lastModified: 0,
+            perm: "rw",
+          },
+          data,
+        }),
+      },
+      snapshot: { files: new Map([["note.md", {}]]) },
+      on: () => {},
+    } as any);
+    const response = await responsePromise!;
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("hello");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 test("a chunk from the previous build is served from the previous generation's cache", async () => {
   const router = new ProxyRouter("", "http://localhost/", {
     "/.client/client.js": "http://localhost/.client/client.js?v=cache-2",
@@ -598,12 +679,14 @@ test("a chunk from the previous build is served from the previous generation's c
   }
 });
 
-function routerWithFolders() {
+function routerWithFolders(readOnlyFolders: string[] | "unknown" = []) {
   const router = new ProxyRouter("", "http://localhost/", {});
   const local = new DataStoreSpacePrimitives(new MemoryKvPrimitives());
   let spaceSyncs = 0;
   router.localSpacePrimitives = local;
   router.syncEngine = {
+    readOnlyFolders:
+      readOnlyFolders === "unknown" ? undefined : readOnlyFolders,
     snapshot: { nonSyncedFiles: new Map() },
     requestSpaceSync: () => spaceSyncs++,
   } as any;
@@ -639,6 +722,21 @@ test("the local listing includes folders only when asked for", async () => {
   const listing = await (await request("GET", "/.fs?folders=1")).json();
   expect(listing.files.map((f: any) => f.name)).toEqual(["Projects/Plan.md"]);
   expect(listing.folders).toEqual(["Projects"]);
+});
+
+test("the folder listing passes on the server's read-only folders", async () => {
+  const { request } = routerWithFolders(["Shared"]);
+  const listing = await (await request("GET", "/.fs?folders=1")).json();
+  expect(listing.readOnlyFolders).toEqual(["Shared"]);
+  const { request: plain } = routerWithFolders();
+  expect(
+    (await (await plain("GET", "/.fs?folders=1")).json()).readOnlyFolders,
+  ).toEqual([]);
+  // Before its first full sync the worker doesn't know them
+  const { request: unsynced } = routerWithFolders("unknown");
+  expect(
+    (await (await unsynced("GET", "/.fs?folders=1")).json()).readOnlyFolders,
+  ).toBeNull();
 });
 
 test("file listing skips non-synced entries without meta", async () => {
@@ -691,4 +789,26 @@ test("PUT of a non-synced file without meta headers leaves the snapshot clean", 
   } finally {
     fetchSpy.mockRestore();
   }
+});
+
+test("DELETE of a synced file queues it for an immediate sync", async () => {
+  const router = new ProxyRouter("", "http://localhost/", {});
+  const deleted: string[] = [];
+  router.localSpacePrimitives = {
+    deleteFile: async (path: string) => {
+      deleted.push(path);
+    },
+  } as any;
+  const requestFileSync = vi.fn();
+  router.syncEngine = {
+    isSyncCandidate: () => true,
+    requestFileSync,
+  } as any;
+  const resp = await router.handleDelete(
+    "Note.md",
+    new Request("http://localhost/.fs/Note.md", { method: "DELETE" }),
+  );
+  expect(resp.status).toBe(200);
+  expect(deleted).toEqual(["Note.md"]);
+  expect(requestFileSync).toHaveBeenCalledWith("Note.md", { type: "local" });
 });

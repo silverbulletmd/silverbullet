@@ -31,14 +31,25 @@ export function cleanLinkLabel(to: string): string | undefined {
   return undefined;
 }
 
+function displayNameOf(target: unknown): string | undefined {
+  if (target && typeof target === "object") {
+    const raw = (target as Record<string, unknown>).displayName;
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (trimmed) return trimmed;
+    }
+  }
+  return undefined;
+}
+
 /**
  * `[[target]]` or `[[target|alias]]`; undefined when there's nothing to link
- * to. A link to a position in a page shows the page's name unless an alias is
- * given.
+ * to. Uses `target.displayName` when `alias` is omitted; a link to a position
+ * in a page shows the page's name unless an alias or `displayName` is given.
  */
 export function wikiLink(target: unknown, alias?: string): string | undefined {
   const to = linkTarget(target);
   if (!to) return undefined;
-  const label = alias || cleanLinkLabel(to);
+  const label = alias || displayNameOf(target) || cleanLinkLabel(to);
   return label ? `[[${to}|${label}]]` : `[[${to}]]`;
 }

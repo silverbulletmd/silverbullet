@@ -14,6 +14,7 @@
 .sb-in-text,
 .sb-in-number,
 .sb-in-date,
+.sb-in-time,
 .sb-in-select {
   min-width: 0;
   box-sizing: border-box;
@@ -35,14 +36,30 @@
   width: 100%;
   max-width: 16em;
 }
+.sb-in-datetime-field {
+  position: relative;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  width: 100%;
+  max-width: 24em;
+}
 .sb-in-date { flex: 1 1 auto; width: 100%; }
+.sb-in-datetime-field .sb-in-date { flex: 1 1 6.5em; min-width: 5.5em; }
+.sb-in-time { flex: 0 1 5em; width: 5em; min-width: 4em; }
 .sb-in-date.sb-in-invalid,
 .sb-in-date.sb-in-invalid:hover,
-.sb-in-date.sb-in-invalid:focus {
+.sb-in-date.sb-in-invalid:focus,
+.sb-in-time.sb-in-invalid,
+.sb-in-time.sb-in-invalid:hover,
+.sb-in-time.sb-in-invalid:focus {
   border-color: var(--danger-color);
   color: var(--danger-color);
 }
-.sb-in-date-button {
+.sb-in-date-button,
+.sb-in-time-button {
   position: relative;
   display: inline-flex;
   padding: 2px 4px;
@@ -51,10 +68,18 @@
   background: none;
   color: var(--subtle-color);
   cursor: pointer;
+
+  svg {
+    display: block;
+    width: 14px;
+    height: 14px;
+  }
 }
-.sb-in-date-button:hover { border-color: var(--ui-surface-border-color); color: var(--root-color); }
-/* The real date input, invisible over the calendar icon */
-.sb-in-date-picker {
+.sb-in-date-button:hover,
+.sb-in-time-button:hover { border-color: var(--ui-surface-border-color); color: var(--root-color); }
+/* The real date/time input, invisible over the picker icon */
+.sb-in-date-picker,
+.sb-in-time-picker {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -80,6 +105,7 @@
 .sb-in-text:not(:focus):hover,
 .sb-in-number:hover,
 .sb-in-date:hover,
+.sb-in-time:hover,
 .sb-in-select:hover,
 .sb-in-chips:hover {
   border-color: var(--ui-surface-border-color);
@@ -87,14 +113,107 @@
 .sb-in-text:focus,
 .sb-in-number:focus,
 .sb-in-date:focus,
+.sb-in-time:focus,
 .sb-in-select:focus,
 .sb-in-chips:focus-within {
   border-color: var(--text-field-focus-color);
   outline: none;
 }
 .sb-in-select option { background: var(--root-background-color); color: var(--root-color); }
+
+.sb-in-enum-chip {
+  display: inline-flex;
+  // The label sets the chip's baseline, so it lines up with text beside it
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 1px 8px;
+  border-radius: var(--ui-radius-pill);
+  background: var(--sb-enum-color-soft, var(--tone-neutral-soft));
+  color: var(--sb-enum-color, var(--tone-neutral));
+  font-family: var(--ui-font);
+  font-size: 0.92em;
+  font-weight: 500;
+  line-height: 1.4;
+  vertical-align: middle;
+}
+.sb-in-enum-chip[role="button"] { cursor: pointer; }
+.sb-in-enum-chip[role="button"]:hover { filter: brightness(0.95); }
+.sb-in-enum-chip[role="button"]:focus-visible { outline: var(--ui-focus-ring); outline-offset: 1px; }
+.sb-in-enum-icon {
+  display: inline-flex;
+  align-self: center;
+  align-items: center;
+  flex-shrink: 0;
+
+  svg {
+    display: block;
+    width: 1em;
+    height: 1em;
+  }
+}
+.sb-in-enum-label {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+#sb-main .cm-editor .sb-lua-directive-inline:has(> .sb-in-enum-chip) {
+  border: none;
+  box-shadow: none;
+  border-radius: 0;
+  padding: 0;
+}
+
+.sb-in-select-styled {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+.sb-in-select-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--ui-radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.sb-in-select-trigger:hover { border-color: var(--ui-surface-border-color); }
+.sb-in-select-trigger:focus { border-color: var(--text-field-focus-color); outline: none; }
+.sb-in-select-value {
+  display: inline-flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.sb-in-select-empty { color: var(--subtle-color); }
+.sb-in-select-chevron {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  color: var(--subtle-color);
+
+  svg {
+    display: block;
+    width: 14px;
+    height: 14px;
+  }
+}
 .sb-in-text::placeholder,
 .sb-in-number::placeholder,
+.sb-in-date::placeholder,
+.sb-in-time::placeholder,
 .sb-in-chip-input::placeholder { color: var(--subtle-color); opacity: 0.6; }
 .sb-in-boolean { margin: 0 6px; }
 
@@ -199,8 +318,12 @@
 }
 .sb-in-dropdown[hidden] { display: none; }
 .sb-in-menu { left: auto; right: 0; min-width: 9em; }
+// Would run off the left edge right-aligned (Inputs/Menus measures that).
+// Specific enough to win over a widget's own alignment of its menu
+.sb-in-dropdown.sb-in-menu.sb-in-menu-start { left: 0; right: auto; }
 .sb-in-option {
   display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
   padding: 3px 10px;
@@ -237,6 +360,8 @@
 .sb-in-link { cursor: pointer; }
 .sb-in-menu-root { position: relative; display: inline-flex; flex-shrink: 0; }
 .sb-in-more { flex-shrink: 0; margin-top: 2px; opacity: 0; }
+/* The span form (widgets.menu's trigger = "span") looks like the button */
+span.sb-in-more { display: inline-block; line-height: normal; user-select: none; }
 /* Once the mouse rests on its owner (installHoverReveal), not on any hover */
 .sb-in-menu-owner.sb-hover-revealed .sb-in-more,
 .sb-in-menu-owner:focus-within .sb-in-more,
@@ -248,8 +373,9 @@
 }
 /* Touch: small buttons get a 44px hit area without changing their size */
 @media (hover: none), (pointer: coarse) {
-  .sb-in-more, .sb-in-x, .sb-in-date-button { position: relative; }
-  .sb-in-date-picker {
+  .sb-in-more, .sb-in-x, .sb-in-date-button, .sb-in-time-button { position: relative; }
+  .sb-in-date-picker,
+  .sb-in-time-picker {
     inset: auto;
     left: 50%;
     top: 50%;
@@ -287,6 +413,310 @@
 .sb-in-option.sb-in-danger { color: var(--danger-color); }
 .sb-in-add { align-self: flex-start; padding: 0 6px; }
 
+// Table widget (Library/Std/Widgets/Table)
+.sb-table {
+  display: grid;
+  // grid-template-columns is set inline from the column widths. Their
+  // minimums can add up to more than the widget is wide: then the table
+  // keeps them and the widget scrolls sideways
+  min-width: min-content;
+}
+.sb-table-row {
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+  align-items: baseline;
+  column-gap: 12px;
+  padding: 3px 4px;
+  border-radius: var(--ui-radius-sm);
+
+  &:not(.sb-table-header):hover {
+    background-color: var(--ui-surface-hover-background-color);
+  }
+}
+.sb-table-header {
+  border-bottom: 1px solid var(--ui-surface-border-color);
+  color: var(--subtle-color);
+  font-size: 0.85em;
+  font-weight: 600;
+}
+// A sortable header's label: it takes the header's free width, so a click
+// anywhere in the header but on its filter sorts
+.sb-table-sort {
+  all: unset;
+  flex: 1 1 auto;
+  min-width: 0;
+  cursor: pointer;
+  border-radius: var(--ui-radius-sm);
+
+  &:hover { color: var(--root-color); }
+  &:focus-visible { outline: 2px solid var(--ui-accent-color, currentColor); outline-offset: 2px; }
+}
+.sb-table-head[aria-sort="ascending"] > .sb-table-sort::after { content: " \25B2"; font-size: 0.7em; }
+.sb-table-head[aria-sort="descending"] > .sb-table-sort::after { content: " \25BC"; font-size: 0.7em; }
+.sb-table-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+  min-width: 0;
+
+  // Rightmost columns open their popover leftwards, so it stays on screen
+  &:last-child .sb-table-filter-popover { left: auto; right: 0; }
+}
+// The leading ⋯ of each row: its menu, and its drag handle when reorderable
+.sb-table-menu-cell { display: flex; align-items: center; }
+// At the table's start, the menu opens rightwards
+.sb-table-menu-cell .sb-in-menu { left: 0; right: auto; }
+// A grip while it drags, ⋮ otherwise (Table/Controls); a soft rounded
+// background on hover marks it as a control in both states
+.sb-table-menu-cell .sb-in-more {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 0;
+  padding: 2px;
+  border-radius: var(--ui-radius-sm);
+
+  svg { display: block; width: 14px; height: 14px; }
+  &:hover { background-color: color-mix(in srgb, var(--root-color) 10%, transparent); }
+}
+.sb-table-menu-cell .sb-in-more[draggable="true"] { cursor: grab; }
+.sb-table-menu-cell .sb-in-more[draggable="true"]:active { cursor: grabbing; }
+.sb-table-action { display: inline-flex; align-items: center; gap: 6px; }
+.sb-table-action svg { width: 14px; height: 14px; flex: none; }
+.sb-table-row[hidden], .sb-table-no-match[hidden] { display: none; }
+.sb-table-row {
+  position: relative;
+
+  &.sb-table-dragging { opacity: 0.45; }
+
+  // A straight line between rows (a box-shadow would follow the rounded corners)
+  &.sb-table-drop-before::before,
+  &.sb-table-drop-after::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 2px;
+    background-color: var(--ui-accent-color);
+    pointer-events: none;
+  }
+  &.sb-table-drop-before::before { top: -1px; }
+  &.sb-table-drop-after::after { bottom: -1px; }
+
+  // Below the last row the line would overflow the widget and add a scrollbar
+  &:has(+ .sb-table-no-match).sb-table-drop-after::after { bottom: 0; }
+}
+.sb-table-row-stale { opacity: 0.55; }
+// Opacity makes the row a stacking context: an editor or menu in it would
+// show through, and under the rows below
+.sb-table-row-stale:has(.sb-data-editor, .sb-in-menu-open) { opacity: 1; }
+// A table that scrolls sideways unclips only 20em below its widget
+// (editor.scss); its menus scroll within that
+.sb-data-scrolls .sb-in-dropdown:not(.sb-table-filter-popover) {
+  max-height: 18em;
+  overflow-y: auto;
+}
+.sb-table-filter {
+  all: unset;
+  cursor: pointer;
+  width: 1.2em;
+  height: 1.2em;
+  text-align: center;
+  line-height: 1.2em;
+  border-radius: var(--ui-radius-sm);
+  opacity: 0.45;
+
+  &::before { content: "\25BE"; }
+  &:hover, &:focus-visible, &[aria-pressed="true"] { opacity: 1; }
+  &[aria-pressed="true"] { color: var(--ui-accent-color, currentColor); }
+  &:focus-visible { outline: 2px solid var(--ui-accent-color, currentColor); outline-offset: 1px; }
+}
+.sb-table-filter-root { font-weight: normal; }
+.sb-table .sb-table-filter-popover {
+  min-width: 14rem;
+  // Header cells break anywhere; a popover on a narrow column must not
+  overflow-wrap: normal;
+  max-height: 16em;
+  overflow-y: auto;
+  gap: 2px;
+}
+.sb-table-filter-options { display: flex; flex-direction: column; gap: 2px; }
+.sb-table-filter-option { cursor: pointer; justify-content: flex-start; }
+.sb-table-filter-choice {
+  cursor: pointer;
+  &[aria-pressed="true"] { background-color: var(--ui-surface-hover-background-color); font-weight: 600; }
+}
+.sb-table .sb-table-filter-field {
+  white-space: nowrap;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.sb-table-filter-text { font: inherit; }
+.sb-table-clear-filters {
+  all: unset;
+  cursor: pointer;
+  font-size: 0.9em;
+  font-weight: normal;
+  color: var(--ui-accent-color, currentColor);
+  text-decoration: underline;
+  border-radius: var(--ui-radius-sm);
+
+  &:focus-visible { outline: 2px solid var(--ui-accent-color, currentColor); outline-offset: 2px; }
+}
+.sb-table-add {
+  grid-column: 1 / -1;
+  padding: 2px 0;
+}
+.sb-table-add-button {
+  all: unset;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border-radius: var(--ui-radius-sm);
+  font-family: var(--ui-font);
+  font-size: 0.85em;
+  color: var(--subtle-color);
+  cursor: pointer;
+
+  svg { display: block; width: 14px; height: 14px; flex: none; }
+  &:hover { color: var(--root-color); background-color: var(--ui-surface-hover-background-color); }
+  &:focus-visible { outline: 2px solid var(--ui-accent-color, currentColor); outline-offset: 1px; }
+}
+.sb-table-more {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 4px 2px;
+  font-size: 0.9em;
+  color: var(--subtle-color);
+}
+.sb-table-more-button {
+  all: unset;
+  cursor: pointer;
+  color: var(--ui-accent-color, currentColor);
+  text-decoration: underline;
+  border-radius: var(--ui-radius-sm);
+
+  &[hidden] { display: none; }
+  &:focus-visible { outline: 2px solid var(--ui-accent-color, currentColor); outline-offset: 2px; }
+}
+.sb-table-no-match {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: 8px;
+  padding: 4px 2px;
+  color: var(--subtle-color);
+  font-style: italic;
+}
+.sb-data-cell {
+  position: relative;
+  min-width: 0;
+  overflow-wrap: anywhere;
+
+  min-height: 1.4em;
+
+  // A dropdown's value lines up with the text of the cells around it: its
+  // button's padding and border (2px 6px, 1px) sit in the gap before the
+  // column, which is wider (10px on a card, 12px in a table)
+  .sb-in-select-trigger {
+    margin-left: -7px;
+    width: calc(100% + 7px);
+  }
+  // Its empty value looks like the other cells' empty placeholder
+  .sb-in-select-empty { opacity: 0.55; }
+
+  // A text baseline for an empty cell (its value shows as an empty span,
+  // followed by the editor while one is open): rows align cells on their
+  // baselines, and an empty cell's would otherwise be its bottom edge,
+  // raising it above the row's text
+  &:has(> span:empty:first-child)::before { content: "\200b"; }
+
+  [aria-invalid="true"] {
+    color: var(--danger-color);
+  }
+
+  &[tabindex="0"] {
+    cursor: text;
+    border-radius: var(--ui-radius-sm);
+
+    &:hover { background-color: var(--ui-surface-hover-background-color); }
+    &:focus-visible { outline: 2px solid var(--ui-accent-color, currentColor); outline-offset: -2px; }
+  }
+  &[aria-invalid="true"] {
+    outline: 1px solid var(--danger-color);
+    outline-offset: -1px;
+  }
+}
+// An open editor is an overlay on its cell, at least as wide as the cell and
+// readable in a narrow column, so it never resizes a grid track. The value
+// stays underneath, hidden, keeping the row's height; lists and chips grow
+// downwards. Anchored to the cell's right edge when it would run out of the
+// table's visible area (Table/Screen measures that)
+.sb-data-cell-editing > :not(.sb-data-editor) { visibility: hidden; }
+.sb-data-widget .sb-data-editor {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 10;
+  display: block;
+  box-sizing: border-box;
+  min-width: max(100%, 12rem);
+  overflow-wrap: break-word;
+  border-radius: var(--ui-radius-sm);
+  background-color: var(--root-background-color);
+  box-shadow: var(--ui-shadow-card);
+
+  &.sb-data-editor-end { left: auto; right: 0; }
+  > * { width: 100%; max-width: none; box-sizing: border-box; }
+}
+// Editing a cell whose value is a link: clicking the link navigates
+.sb-data-edit {
+  position: absolute;
+  top: 0;
+  right: 0;
+  display: none;
+  align-items: center;
+  height: 1.4em;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: var(--ui-radius-sm);
+  background-color: var(--root-background-color);
+  color: var(--subtle-color);
+  cursor: pointer;
+
+  &:hover { border-color: var(--ui-surface-border-color); color: var(--root-color); }
+  svg { display: block; width: 14px; height: 14px; }
+}
+.sb-data-cell:hover > .sb-data-edit,
+.sb-data-cell:focus-within > .sb-data-edit { display: inline-flex; }
+@media (hover: none) {
+  .sb-data-cell > .sb-data-edit { display: inline-flex; }
+  // Always shown: make room for it rather than cover the link's end
+  .sb-data-cell:has(> .sb-data-edit) { padding-right: 1.6em; }
+}
+.sb-data-list {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+}
+.sb-data-identity {
+  color: var(--subtle-color);
+}
+.sb-table-error {
+  padding: 4px 2px;
+  color: var(--danger-color);
+}
+.sb-table-empty {
+  padding: 4px 2px;
+  color: var(--subtle-color);
+  font-style: italic;
+}
+
 // Object Form
 .sb-fm-form {
   display: grid;
@@ -316,6 +746,7 @@
 }
 .sb-fm-value > .sb-in-text,
 .sb-fm-value > .sb-in-linkfield,
+.sb-fm-value > .sb-in-select-styled,
 .sb-fm-value > .sb-in-chips,
 .sb-fm-value > .sb-in-list,
 .sb-fm-value > .sb-in-plain { flex: 1 1 auto; }
@@ -362,7 +793,17 @@
 .sb-data-block-preview .sb-fm-form { background-color: var(--editor-code-background-color); }
 .sb-frontmatter-preview .sb-fm-key { font-weight: 500; color: var(--ui-label-color); }
 .sb-fm-add-row { grid-column: 1 / -1; padding: 2px 0 4px; }
-.sb-fm-warning { display: inline-flex; color: var(--alert-warning-color); cursor: help; }
+.sb-fm-warning {
+  display: inline-flex;
+  color: var(--alert-warning-color);
+  cursor: help;
+
+  svg {
+    display: block;
+    width: 13px;
+    height: 13px;
+  }
+}
 .sb-fm-locked {
   display: flex;
   align-items: baseline;
@@ -372,10 +813,16 @@
   color: var(--subtle-color);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+
+  svg {
+    display: block;
+    width: 12px;
+    height: 12px;
+    flex-shrink: 0;
+    align-self: center;
+  }
 }
-.sb-fm-locked .sb-fm-icon { flex-shrink: 0; align-self: center; }
 .sb-fm-complex { padding: 2px 6px; color: var(--subtle-color); font-style: italic; }
-.sb-fm-icon { display: block; }
 /* Too narrow for three columns: each key goes above its full-width value,
    with its warning and menu at the end of the key's line */
 @media (max-width: 600px) {
@@ -391,7 +838,9 @@
   .sb-in-text,
   .sb-in-number,
   .sb-in-date,
-  .sb-in-select {
+  .sb-in-time,
+  .sb-in-select,
+  .sb-in-select-trigger {
     font-family: var(--ui-font);
     font-size: 0.85em;
     padding: 0.3em 0.75em;
@@ -406,7 +855,7 @@
     }
   }
 
-  :is(.sb-in-text, .sb-in-select, .sb-in-number, .sb-in-linkfield, .sb-in-date-field, .sb-in-chips) {
+  :is(.sb-in-text, .sb-in-select, .sb-in-select-styled, .sb-in-number, .sb-in-linkfield, .sb-in-date-field, .sb-in-datetime-field, .sb-in-chips) {
     width: auto;
     min-width: 9em;
     max-width: 100%;
@@ -417,7 +866,7 @@
     display: inline-block;
   }
 
-  :is(.sb-in-date-field, .sb-in-chips) {
+  :is(.sb-in-date-field, .sb-in-datetime-field, .sb-in-select-styled, .sb-in-chips) {
     display: inline-flex;
   }
 
@@ -425,7 +874,21 @@
     vertical-align: middle;
   }
 
-  .sb-in-date.sb-in-invalid {
+  .sb-in-date.sb-in-invalid,
+  .sb-in-time.sb-in-invalid {
     border-color: var(--danger-color);
   }
+}
+
+// Read by screen readers, not shown (widgets.nameControls)
+.sb-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }

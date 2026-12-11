@@ -265,6 +265,7 @@ mod tests {
                 role: crate::multi::config::MemberRole::Write,
                 runtime_api: true,
                 runtime_api_explicit: true,
+                listed: true,
                 extra: Default::default(),
             },
         );
@@ -274,14 +275,25 @@ mod tests {
                 role: crate::multi::config::MemberRole::Read,
                 runtime_api: false,
                 runtime_api_explicit: true,
+                listed: true,
                 extra: Default::default(),
             },
         );
-        Arc::new(crate::multi::policy::SpaceAccessPolicy::new(
-            store,
-            crate::multi::config::SpaceAccess::None,
+        let config = crate::multi::config::SpaceConfig {
+            access: Some(crate::multi::config::SpaceAccess::None),
             members,
-            false,
+            ..crate::multi::config::SpaceConfig::test(
+                "s",
+                crate::multi::config::Binding::Prefix {
+                    prefix: "/s".into(),
+                },
+            )
+        };
+        Arc::new(crate::multi::policy::SpaceAccessPolicy::new(
+            "s".into(),
+            &config,
+            store,
+            Arc::new(crate::multi::policy::NoAccessExtension),
         ))
     }
 

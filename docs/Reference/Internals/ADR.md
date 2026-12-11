@@ -51,16 +51,38 @@ ${pele.diagram(pele.relationGraph {
   color = "status",
 } .. "\n  classDef superseded fill:#f3d3d3,color:#222\n  classDef deprecated fill:#e6e6e6,color:#222")}
 
+# By status
+${widgets.board(query[[
+  from a = index.pages("adr")
+  order by a.date desc, a.name desc
+]], {
+  stateKey = "adr-board",
+  groupBy = "status",
+  columns = {
+    "proposed",
+    "accepted",
+    "superseded",
+    "deprecated",
+    { value = "rejected", collapsed = true },
+  },
+  subtitle = function(a)
+    local num = (a.name:match("[^/]+$") or ""):match("^(%d+)")
+    return num and ("ADR-" .. num) or ""
+  end,
+  title = function(a)
+    return widget.markdown(markdown.link(a))
+  end,
+  fields = {
+    { label = "Date", attribute = "date", editable = true },
+    { label = "Owner", attribute = "owner", editable = true },
+    { label = "Reviewed", attribute = "lastReviewed", editable = true },
+    { label = "Superseded by", attribute = "supersededBy" },
+  },
+})}
+
 # Decision history
 ${pele.diagram(pele.timeline{
   pages = query[[from index.pages("adr")]],
   title = "ADR decision history"
 })}
 
-# By status
-${pele.diagram(pele.distribution{
-  pages = query[[from index.pages("adr")]],
-  by = "status",
-  title = "ADRs by status",
-  showData = true,
-})}

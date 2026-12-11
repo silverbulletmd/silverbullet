@@ -10,8 +10,11 @@ import mime from "mime";
 import { EventEmitter } from "../plugos/event.ts";
 import type { BaseStore } from "./base_store.ts";
 import { isStdLibFile } from "./constants.ts";
+import { inReadOnlyFolder } from "./read_only_folders.ts";
+import { RefusedWrites } from "./refused_writes.ts";
 import { syncFolders } from "./folder_sync.ts";
 import {
+  PermissionDeniedError,
   PreconditionFailedError,
   type ReconcileRequest,
   type ReconcileResponse,
@@ -52,6 +55,14 @@ type SyncHash = number;
 export type SyncStatusItem = [SyncHash, SyncHash];
 
 export class SyncSnapshot {
+  /**
+   * The secondary's read-only folders (see `SpaceListing`) as of the last
+   * full sync; undefined (unknown) until one has listed the secondary.
+   * Persisted so a restarted sync engine knows them before its first full
+   * sync.
+   */
+  public readOnlyFolders?: string[];
+
   constructor(
     public files: Map<string, SyncStatusItem> = new Map(),
     public nonSyncedFiles: Map<string, FileMeta> = new Map(),
@@ -79,17 +90,22 @@ export class SyncSnapshot {
       remoteHashes: Object.fromEntries(this.remoteHashes),
       baseHashes: Object.fromEntries(this.baseHashes),
       folders: [...this.folders],
+      ...(this.readOnlyFolders && { readOnlyFolders: this.readOnlyFolders }),
     };
   }
 
   static fromJSON(json: any | undefined): SyncSnapshot {
-    return new SyncSnapshot(
+    const snapshot = new SyncSnapshot(
       new Map(Object.entries(json?.files || {})),
       new Map(Object.entries(json?.nonSyncedFiles || {})),
       new Map(Object.entries(json?.remoteHashes || {})),
       new Map(Object.entries(json?.baseHashes || {})),
       new Set(json?.folders || []),
     );
+    if (Array.isArray(json?.readOnlyFolders)) {
+      snapshot.readOnlyFolders = json.readOnlyFolders;
+    }
+    return snapshot;
   }
 }
 
@@ -308,6 +324,10 @@ export type SyncEvents = {
   // A file was pulled from the secondary and is now locally present and
   // current.
   fileSynced?: (path: string) => void | Promise<void>;
+  // The server refused to write or delete `path` (the user may only read
+  // it). `undone`: the server's state was put back locally; otherwise the
+  // change stays local.
+  writeRefused?: (path: string, undone: boolean) => void | Promise<void>;
 };
 
 // Implementation of this algorithm: https://unterwaditzer.net/2016/sync-algorithm.html
@@ -316,6 +336,7 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
   // Once the secondary responds with 404/405 to a reconcile request, it's
   // remembered as unsupported for the lifetime of this instance.
   private reconcileUnsupported = false;
+  private refused = new RefusedWrites();
 
   constructor(
     private primary: SpacePrimitives,
@@ -345,6 +366,7 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
     try {
       const primaryListing = await this.primary.fetchListing();
       const secondaryListing = await this.secondary.fetchListing();
+      snapshot.readOnlyFolders = secondaryListing.readOnlyFolders ?? [];
       const primaryAllPages = primaryListing.files;
       const secondaryAllPages = secondaryListing.files;
 
@@ -378,7 +400,7 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
       await processWithConcurrency(
         sortedPaths,
         async (path) => {
-          const fileOperations = await this.syncFile(
+          const fileOperations = await this.syncFileGuarded(
             path,
             primaryFileMap.get(path),
             secondaryFileMap.get(path),
@@ -477,7 +499,7 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
           throw e;
         }
       }
-      operations = await this.syncFile(
+      operations = await this.syncFileGuarded(
         path,
         primaryMeta,
         secondaryMeta,
@@ -493,6 +515,152 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
     }
 
     return operations;
+  }
+
+  /**
+   * `syncFile`, except that a write the server refuses fails only this file:
+   * see `writeRefused`.
+   */
+  private async syncFileGuarded(
+    path: string,
+    primaryMeta: FileMeta | undefined,
+    secondaryMeta: FileMeta | undefined,
+    syncBack: boolean,
+    snapshot: SyncSnapshot,
+    signal: SyncSignal,
+  ): Promise<number> {
+    if (this.refused.stillRefused(path, primaryMeta)) {
+      return 0;
+    }
+    try {
+      const operations = await this.syncFile(
+        path,
+        primaryMeta,
+        secondaryMeta,
+        syncBack,
+        snapshot,
+        signal,
+      );
+      return operations > 0
+        ? operations
+        : await this.adoptPermission(
+            path,
+            primaryMeta,
+            secondaryMeta,
+            snapshot,
+          );
+    } catch (e) {
+      if (!(e instanceof PermissionDeniedError)) {
+        throw e;
+      }
+      return await this.handleRefusedWrite(
+        path,
+        primaryMeta,
+        secondaryMeta,
+        snapshot,
+      );
+    }
+  }
+
+  /**
+   * A file both sides agree on whose permission changed on the secondary
+   * (the user's role in a space, or in a space it mounts from) takes the new
+   * permission locally, content and timestamps untouched.
+   */
+  private async adoptPermission(
+    path: string,
+    primaryMeta: FileMeta | undefined,
+    secondaryMeta: FileMeta | undefined,
+    snapshot: SyncSnapshot,
+  ): Promise<number> {
+    if (!primaryMeta || !secondaryMeta) {
+      return 0;
+    }
+    if (!secondaryMeta.perm || primaryMeta.perm === secondaryMeta.perm) {
+      return 0;
+    }
+    const recorded = snapshot.files.get(path);
+    if (
+      !recorded ||
+      recorded[0] !== primaryMeta.lastModified ||
+      recorded[1] !== secondaryMeta.lastModified
+    ) {
+      return 0;
+    }
+    console.log(
+      "[sync]",
+      "Permission changed on secondary, updating primary",
+      path,
+      secondaryMeta.perm,
+    );
+    const { data } = await this.primary.readFile(path);
+    await this.primary.writeFile(path, data, {
+      ...primaryMeta,
+      perm: secondaryMeta.perm,
+    });
+    void this.emit("fileSynced", path);
+    return 1;
+  }
+
+  private async handleRefusedWrite(
+    path: string,
+    primaryMeta: FileMeta | undefined,
+    secondaryMeta: FileMeta | undefined,
+    snapshot: SyncSnapshot,
+  ): Promise<number> {
+    const knownReadOnly =
+      secondaryMeta?.perm === "ro" ||
+      inReadOnlyFolder(path, snapshot.readOnlyFolders ?? []);
+    if (knownReadOnly) {
+      void this.emit("writeRefused", path, true);
+      return await this.undoRefusedChange(
+        path,
+        primaryMeta,
+        secondaryMeta,
+        snapshot,
+      );
+    }
+    console.warn(
+      "[sync]",
+      "The server refused a change, keeping it local",
+      path,
+    );
+    if (this.refused.refuse(path, primaryMeta, secondaryMeta) === "restore") {
+      void this.emit("writeRefused", path, true);
+      return (await this.pullAndRecord(path, snapshot, { type: "absent" }))
+        ? 1
+        : 0;
+    }
+    void this.emit("writeRefused", path, false);
+    return 0;
+  }
+
+  /**
+   * The server refused a change to something it marks read-only: put the
+   * server's state back locally. Its version replaces the local copy; a new
+   * file it doesn't have is removed.
+   */
+  private async undoRefusedChange(
+    path: string,
+    primaryMeta: FileMeta | undefined,
+    secondaryMeta: FileMeta | undefined,
+    snapshot: SyncSnapshot,
+  ): Promise<number> {
+    console.warn("[sync]", "The server refused a change, undoing it", path);
+    if (secondaryMeta) {
+      const expected: ExpectedLocal = primaryMeta
+        ? { type: "unchanged", lastModified: primaryMeta.lastModified }
+        : { type: "absent" };
+      return (await this.pullAndRecord(path, snapshot, expected)) ? 1 : 0;
+    }
+    if (primaryMeta) {
+      await this.primary.deleteFile(path);
+    }
+    snapshot.files.delete(path);
+    snapshot.remoteHashes.delete(path);
+    snapshot.baseHashes.delete(path);
+    snapshot.nonSyncedFiles.delete(path);
+    return primaryMeta ? 1 : 0;
   }
 
   /**
@@ -566,19 +734,9 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
           "New file to sync on secondary, copying from secondary to primary",
           path,
         );
-        const pulled = await this.pullFromSecondary(path, snapshot, {
-          type: "absent",
-        });
-        if (!pulled) {
+        if (!(await this.pullAndRecord(path, snapshot, { type: "absent" }))) {
           return operations;
         }
-        snapshot.files.set(path, [
-          pulled.writtenMeta.lastModified,
-          pulled.meta.lastModified,
-        ]);
-        snapshot.nonSyncedFiles.delete(path);
-        await this.captureBase(path, pulled.data, snapshot);
-        void this.emit("fileSynced", path);
         operations++;
       } else {
         console.log(
@@ -673,20 +831,16 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
             "Remote changed since last sync, pulling instead of deleting",
             path,
           );
-          const pulled = await this.pullFromSecondary(path, snapshot, {
-            type: "absent",
-          });
-          if (!pulled) {
+          if (
+            !(await this.pullAndRecord(
+              path,
+              snapshot,
+              { type: "absent" },
+              () => void this.emit("suppressedDeletion", path),
+            ))
+          ) {
             return operations;
           }
-          snapshot.files.set(path, [
-            pulled.writtenMeta.lastModified,
-            pulled.meta.lastModified,
-          ]);
-          snapshot.nonSyncedFiles.delete(path);
-          await this.captureBase(path, pulled.data, snapshot);
-          void this.emit("suppressedDeletion", path);
-          void this.emit("fileSynced", path);
           operations++;
         } else {
           throw e;
@@ -916,21 +1070,12 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
       );
       return await this.reconcileOrResolve(path, snapshot);
     }
-    const pulled = await this.pullFromSecondary(path, snapshot, {
+    return (await this.pullAndRecord(path, snapshot, {
       type: "unchanged",
       lastModified: localLastModified,
-    });
-    if (!pulled) {
-      return 0;
-    }
-    snapshot.files.set(path, [
-      pulled.writtenMeta.lastModified,
-      pulled.meta.lastModified,
-    ]);
-    snapshot.nonSyncedFiles.delete(path);
-    await this.captureBase(path, pulled.data, snapshot);
-    void this.emit("fileSynced", path);
-    return 1;
+    }))
+      ? 1
+      : 0;
   }
 
   /**
@@ -1074,6 +1219,32 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
    * next cycle sees both sides changed and reconciles. `null` reports that
    * abandoned pull.
    */
+  /**
+   * `pullFromSecondary`, then records the pulled file as in sync: snapshot,
+   * merge base and `fileSynced` (after `beforeSynced`, for events that must
+   * precede it). `false` reports an abandoned pull.
+   */
+  private async pullAndRecord(
+    path: string,
+    snapshot: SyncSnapshot,
+    expected: ExpectedLocal,
+    beforeSynced?: () => void,
+  ): Promise<boolean> {
+    const pulled = await this.pullFromSecondary(path, snapshot, expected);
+    if (!pulled) {
+      return false;
+    }
+    snapshot.files.set(path, [
+      pulled.writtenMeta.lastModified,
+      pulled.meta.lastModified,
+    ]);
+    snapshot.nonSyncedFiles.delete(path);
+    await this.captureBase(path, pulled.data, snapshot);
+    beforeSynced?.();
+    void this.emit("fileSynced", path);
+    return true;
+  }
+
   private async pullFromSecondary(
     path: string,
     snapshot: SyncSnapshot,

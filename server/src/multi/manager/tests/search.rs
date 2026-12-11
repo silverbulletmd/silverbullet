@@ -313,6 +313,7 @@ fn member(role: MemberRole) -> MemberEntry {
         role,
         runtime_api: false,
         runtime_api_explicit: true,
+        listed: true,
         extra: Default::default(),
     }
 }

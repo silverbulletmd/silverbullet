@@ -33,6 +33,18 @@ export function parseDeclaredNames(value: unknown): string[] {
     .filter((entry) => entry !== "");
 }
 
+/** The identity names in a `recipients:`/`authors:`-style value: the
+ * declared entries minus wikilinks (those name pages, not identities), with
+ * spaces dropped so `Pete Smith` stays one name. `identity.list` in
+ * Library/Std/APIs/Identity.md ports this rule to Lua; the cases in
+ * client/space_lua/identity_mentions.test.ts run against both. */
+export function declaredIdentityNames(value: unknown): string[] {
+  return parseDeclaredNames(value)
+    .filter((entry) => !/\[\[[\s\S]*?\]\]/.test(entry))
+    .map((entry) => entry.replaceAll(" ", ""))
+    .filter((entry) => entry !== "");
+}
+
 export type IdentityListing = {
   name: string;
   id: string;

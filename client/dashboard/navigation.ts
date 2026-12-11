@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
 } from "preact/hooks";
+import type { DashboardExtensions } from "./extensions.ts";
 import {
   DASHBOARD_BASE,
   type DashboardRoute,
@@ -74,70 +75,32 @@ export function shouldIntercept(
   return isDashboardUrl(new URL(anchor.href, location.href));
 }
 
-/** A history entry of this app, and where it was entered from. */
+/** A history entry of this app. */
 type Entry = {
   url: string;
   index: number;
-  /** The screen this one was opened from; kept across a section switch. */
-  origin?: { url: string; index: number };
 };
-
-const pathOf = (url: string) =>
-  new URL(url, location.href).pathname.replace(/\/+$/, "");
-
-/** Where a screen at `url`, opened from `from`, counts as entered from. */
-export function originFor(from: Entry, url: string): Entry["origin"] {
-  // Another section of the same screen (`?section=…`) keeps the screen's origin
-  if (pathOf(url) === pathOf(from.url)) return from.origin;
-  return { url: from.url, index: from.index };
-}
-
-let current: Entry | undefined;
-
-/**
- * After a save, go back to the list at `listUrl` when the current screen was
- * entered from it, as the browser's Back would, so it keeps its scroll
- * position. False (and nothing happens) when it was entered some other way,
- * such as a link or a typed address: then the screen stays.
- */
-export function returnToList(listUrl: string): boolean {
-  const origin = current?.origin;
-  if (!current || !origin || pathOf(origin.url) !== pathOf(listUrl)) {
-    return false;
-  }
-  history.go(origin.index - current.index);
-  return true;
-}
 
 /**
  * The current screen, kept in sync with the address bar. `navigate` pushes a
  * history entry and re-renders; the browser's back and forward buttons work
  * because `popstate` re-parses the URL the same way the initial render did.
  */
-export function useDashboardRouter(): {
+export function useDashboardRouter(extensions: DashboardExtensions): {
   route: DashboardRoute;
   navigate: Navigate;
 } {
-  const [route, setRoute] = useState<DashboardRoute>(parseDashboardRoute);
+  const [route, setRoute] = useState<DashboardRoute>(() =>
+    parseDashboardRoute(extensions),
+  );
   const entry = useRef<Entry>({
     url: `${location.pathname}${location.search}`,
     index: history.state?.dashboardIndex ?? 0,
-    origin: history.state?.dashboardOrigin,
   });
 
-  const enter = (next: Entry) => {
-    entry.current = next;
-    current = next;
-  };
-
   useEffect(() => {
-    current = entry.current;
     history.replaceState(
-      {
-        ...history.state,
-        dashboardIndex: entry.current.index,
-        dashboardOrigin: entry.current.origin,
-      },
+      { ...history.state, dashboardIndex: entry.current.index },
       "",
     );
     const onPopState = (event: PopStateEvent) => {
@@ -147,21 +110,17 @@ export function useDashboardRouter(): {
         if (typeof index === "number") history.go(entry.current.index - index);
         else
           history.pushState(
-            {
-              dashboardIndex: entry.current.index,
-              dashboardOrigin: entry.current.origin,
-            },
+            { dashboardIndex: entry.current.index },
             "",
             entry.current.url,
           );
         return;
       }
-      enter({
+      entry.current = {
         url: `${location.pathname}${location.search}`,
         index: index ?? 0,
-        origin: event.state?.dashboardOrigin,
-      });
-      setRoute(parseDashboardRoute());
+      };
+      setRoute(parseDashboardRoute(extensions));
     };
     addEventListener("popstate", onPopState);
     return () => removeEventListener("popstate", onPopState);
@@ -170,14 +129,9 @@ export function useDashboardRouter(): {
   const navigate = useCallback<Navigate>((url) => {
     if (url === `${location.pathname}${location.search}`) return;
     if (!canNavigate(url)) return;
-    const origin = originFor(entry.current, url);
-    enter({ url, index: entry.current.index + 1, origin });
-    history.pushState(
-      { dashboardIndex: entry.current.index, dashboardOrigin: origin },
-      "",
-      url,
-    );
-    setRoute(parseDashboardRoute());
+    entry.current = { url, index: entry.current.index + 1 };
+    history.pushState({ dashboardIndex: entry.current.index }, "", url);
+    setRoute(parseDashboardRoute(extensions));
     // A screen change is a fresh page as far as the reader is concerned; a
     // long list left the next screen scrolled into its middle.
     scrollTo(0, 0);

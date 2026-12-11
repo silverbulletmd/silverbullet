@@ -26,6 +26,15 @@ local function dropdown(onPick, sigil)
     self.items, self.index = items, index or 0
     local rows = {}
     for i, item in ipairs(items) do
+      local body
+      if type(item.render) == "function" then
+        body = item.render()
+      else
+        body = dom.span {
+          class = "sb-in-option-label",
+          dom.text((sigil or "") .. tostring(item.label or item.value)),
+        }
+      end
       rows[i] = dom.button {
         type = "button",
         tabindex = "-1",
@@ -37,10 +46,7 @@ local function dropdown(onPick, sigil)
           e.preventDefault()
           onPick(item)
         end,
-        dom.span {
-          class = "sb-in-option-label",
-          dom.text((sigil or "") .. tostring(item.label or item.value)),
-        },
+        body,
         item.description and dom.span {
           class = "sb-in-option-description",
           dom.text(tostring(item.description)),
@@ -49,6 +55,8 @@ local function dropdown(onPick, sigil)
     end
     node.replaceChildren(table.unpack(rows))
     node.hidden = false
+    -- Lets the block widget holding the list stop clipping it
+    node.classList.add("sb-in-menu-open")
     self.open = true
     mark()
   end
@@ -56,6 +64,7 @@ local function dropdown(onPick, sigil)
   function self.hide()
     self.open, self.items, self.index = false, {}, 0
     node.hidden = true
+    node.classList.remove("sb-in-menu-open")
   end
 
   function self.move(delta)
@@ -80,7 +89,7 @@ end
 local function onOutsideClick(within, close)
   local controller = js.new(js.window.AbortController)
   js.window.document.addEventListener("mousedown", function(e)
-    if not within.contains(e.target) then close() end
+    if not within.isConnected or not within.contains(e.target) then close() end
   end, { capture = true, signal = controller.signal })
   return function() controller.abort() end
 end
@@ -94,7 +103,7 @@ local function cycleIndex(index, count, delta)
 end
 
 --- A quiet ⋯ button that opens a small menu, shown when the mouse rests on its `sb-in-menu-owner` ancestor, or it has focus.
---- @param opts table { items: table | function() (a list of { label, onSelect, disabled?, reason?, danger? }, { header }, { separator = true }), title?: string, keepFocus?: boolean }
+--- @param opts table { items: table | function() (a list of { label, onSelect, disabled?, reason?, danger?, render?: function() returning the item's content }, { header }, { separator = true }), title?: string, keepFocus?: boolean, trigger?: "span" (a `span` with `role="button"` instead of a `<button>`, e.g. to make it draggable), icon?: string (a Lucide icon name shown instead of ⋯, which stays when it doesn't resolve) }
 --- @return table an inline widget
 --- @see API/widgets
 function widgets.menu(opts)
@@ -116,10 +125,12 @@ function widgets.menu(opts)
 
   local function close(refocus)
     if not list then return end
-    for _, stop in ipairs(stops) do stop() end
-    stops = {}
-    list.remove()
-    list, entries, index = nil, {}, 0
+    -- Claim the menu before anything that can yield: Escape and an outside
+    -- click may both close it, and the second must find it already closed
+    local closing, stopping = list, stops
+    list, stops, entries, index = nil, {}, {}, 0
+    for _, stop in ipairs(stopping) do stop() end
+    closing.remove()
     root.classList.remove("sb-in-menu-open")
     button.setAttribute("aria-expanded", "false")
     if refocus then button.focus() end
@@ -166,7 +177,8 @@ function widgets.menu(opts)
             e.preventDefault()
             choose(item)
           end,
-          dom.span { class = "sb-in-option-label", dom.text(tostring(item.label)) },
+          type(item.render) == "function" and item.render()
+            or dom.span { class = "sb-in-option-label", dom.text(tostring(item.label)) },
         }
         table.insert(entries, { item = item, node = node })
         table.insert(nodes, node)
@@ -174,6 +186,13 @@ function widgets.menu(opts)
     end
     list = dom.div { class = "sb-in-dropdown sb-in-menu", role = "menu", nodes }
     root.appendChild(list)
+    -- It hangs right-aligned under its trigger; when that runs it off the
+    -- left of the screen (or of the scrolling area it is in), left-aligned
+    local area = root.closest(".content")
+    local minLeft = area and math.max(0, area.getBoundingClientRect().left) or 0
+    if list.getBoundingClientRect().left < minLeft then
+      list.classList.add("sb-in-menu-start")
+    end
     root.classList.add("sb-in-menu-open")
     button.setAttribute("aria-expanded", "true")
     index = preselect and cycleIndex(0, #entries, 1) or 0
@@ -206,8 +225,7 @@ function widgets.menu(opts)
     table.insert(stops, onOutsideClick(root, function() close(false) end))
   end
 
-  button = dom.button {
-    type = "button",
+  local trigger = {
     tabindex = "-1",
     class = "sb-in-more",
     title = opts.title or "Actions",
@@ -222,8 +240,21 @@ function widgets.menu(opts)
       -- detail is 0 for a click from the keyboard (Enter or Space)
       open(e.detail == 0)
     end,
-    dom.text("⋯"),
+    (opts.icon and widget.icon(opts.icon)) or dom.text("⋯"),
   }
+  if opts.trigger == "span" then
+    -- Browsers don't all start a drag from a <button>; a span acts as one
+    trigger.role = "button"
+    trigger.onkeydown = function(e)
+      if e.key ~= "Enter" and e.key ~= " " then return end
+      e.preventDefault()
+      button.click()
+    end
+    button = dom.span(trigger)
+  else
+    trigger.type = "button"
+    button = dom.button(trigger)
+  end
   root = dom.span { class = "sb-in-menu-root", button }
   return root
 end
@@ -244,5 +275,6 @@ end
 widgets.inputMenus = {
   dropdown = dropdown,
   cycleIndex = cycleIndex,
+  onOutsideClick = onOutsideClick,
 }
 ```

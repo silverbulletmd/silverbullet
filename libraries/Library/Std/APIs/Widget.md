@@ -77,6 +77,16 @@ function widget.html(html)
   }
 end
 
+--- Creates an inline widget showing a Lucide icon, or nil when `name` isn't an icon.
+--- @param name string a Lucide icon name, e.g. `lock`
+--- @return table? a widget
+--- @see API/widget
+function widget.icon(name)
+  local svg = type(name) == "string" and name ~= "" and icon.svg(name)
+  if svg then return widget.html(svg) end
+  return nil
+end
+
 --- Creates a block-level HTML widget.
 --- @param html string|HTMLElement HTML code or a DOM node, e.g. built with `dom.*`
 --- @return table a widget

@@ -21,9 +21,14 @@ async fn boots_and_serves_ping_config_and_bundle() {
     std::env::set_var("SB_FOLDER", &folder);
     let handle = tokio::spawn(async move {
         // `run` blocks until shutdown; the test process exiting tears it down.
-        let _ =
-            silverbullet::server::run(Some("127.0.0.1".into()), Some(port), Some(folder), false)
-                .await;
+        let _ = silverbullet::server::run(
+            Some("127.0.0.1".into()),
+            Some(port),
+            Some(folder),
+            false,
+            silverbullet::multi::no_extensions(),
+        )
+        .await;
     });
 
     let base = format!("http://127.0.0.1:{port}");

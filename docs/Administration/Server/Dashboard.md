@@ -46,12 +46,16 @@ Access to a space can be configured to one of three levels:
 
 `write` carries real trust — see [[Security#What `write` really means]].
 
-The effective level for a request is the **maximum** of three independent sources:
+The effective level for a request is the **maximum** of these sources:
 
 * **`access` — what a visitor with no session gets:** `none` (default), `read`, `write`.
-* **`username.role` — what one account gets:** absent (no access), `read`, `write`.
-* **admin:** always `write` on every space.
+* **`username.role` — what one account gets:** absent (no access), `read`, `write`, or `none` (see below).
+* **admin:** `write` on every space where the admin has no `username.role` entry. An admin's own entry replaces that and counts like anyone else's: untick **Write** on their row to make them read-only, or **Read** to store `none` and give up their own access. Public access still applies. An admin who can't open a space can still manage it; their list shows it as **Manage only**. This is a policy, not a security boundary: any admin can tick the boxes again.
+
+### Unlisted spaces
+Spaces can be “unlisted” — meaning they will not show up in the Dashboard’s space list. This is merely a technique to hide, not to block access. Untick **Listed** next to a member in **Space settings → Access** to keep the space out of that member's space list and out of the overview an AI assistant gets from [[Integrations/MCP]]'s `help`.
+
 # Dashboard access
-When no space is bound to the server root (`/`), opening `/` redirects to `/.dashboard` instead of opening a space. Any account can log in there. Ordinary accounts see spaces with anonymous [[#Access|access]] and spaces where they are members, administrators see every space, plus two more sections: **Settings** holds server-wide settings (server name and address, sign-in, the search model, the [[Integrations/Runtime API]] and [[Integrations/MCP]]), and **Status** shows what is happening: active runtimes, every account’s connected MCP apps, each space’s search indexes with Rebuild, and the Git sync state of every space that syncs with a repository.
+When no space is bound to the server root (`/`), opening `/` redirects to `/.dashboard` instead of opening a space. Any account can log in there. Ordinary accounts see spaces with anonymous [[#Access|access]] and spaces where they are members, except [[#Unlisted spaces|unlisted]] ones; administrators see every space, plus two more sections: **Settings** holds server-wide settings (server name and address, sign-in, the search model, the [[Integrations/Runtime API]] and [[Integrations/MCP]]), and **Status** shows what is happening: active runtimes, every account’s connected MCP apps, each space’s search indexes with Rebuild, and the Git sync state of every space that syncs with a repository.
 
 The Dashboard lives at the root of the server, under `/.dashboard` and `/.instance`. If a reverse proxy forwards only a space’s path, also forward these paths to reach the Dashboard.

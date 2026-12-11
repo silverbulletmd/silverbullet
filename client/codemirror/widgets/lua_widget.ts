@@ -14,6 +14,7 @@ import { recordMeasure } from "../../lib/perf.ts";
 import { Disposers } from "../../lib/util.ts";
 import {
   disposeRendered,
+  type RenderContext,
   type RenderedValue,
   renderValue,
 } from "../../markdown_renderer/compose.ts";
@@ -229,6 +230,19 @@ function renderSignature(
   return `${luaError}\n${rendered.chrome.cssClasses?.join(" ") ?? ""}\n${markup}`;
 }
 
+// A widget is in use while one of its menus is open (the class an open
+// dropdown or menu carries, Library/Std/Widgets/Inputs) or one of its fields
+// has focus: a text field, a checkbox, a table or card cell. A button isn't a
+// field: after a click on one (a board's +), the update it causes shows.
+const OPEN_MENU = ".sb-in-menu-open";
+const FIELD = "input, textarea, select, .sb-data-cell";
+
+function inUse(div: HTMLElement): boolean {
+  if (div.querySelector(OPEN_MENU)) return true;
+  const field = document.activeElement?.closest(FIELD);
+  return !!field && div.contains(field);
+}
+
 export class LuaWidget extends WidgetType {
   public dom?: HTMLElement;
   public contentDiv?: HTMLElement;
@@ -243,6 +257,8 @@ export class LuaWidget extends WidgetType {
   private shownSignature?: string;
   // Compared on every decoration rebuild; serialized once
   private readonly wrapperKey: string;
+  // Stops watching for the widget to be out of use (see liveReload)
+  private stopWaiting?: () => void;
 
   constructor(readonly opts: LuaWidgetOptions) {
     super();
@@ -250,11 +266,9 @@ export class LuaWidget extends WidgetType {
     this.wrapperKey = JSON.stringify(
       host.kind === "directive" ? host.wrappers : [],
     );
-    this.live = new LiveBinding(opts.client.eventInterest, () => {
-      this.reload({ keepIfUnchanged: true }).catch((e) =>
-        console.error("Live widget reload failed", e),
-      );
-    });
+    this.live = new LiveBinding(opts.client.eventInterest, () =>
+      this.liveReload(),
+    );
     if (this.cachesResult) {
       this.prewarm().catch(() => {
         // Ignore: rendering re-awaits the same promise and handles errors
@@ -266,7 +280,7 @@ export class LuaWidget extends WidgetType {
     return this.opts.cacheKey;
   }
 
-  private get cachesResult(): boolean {
+  get cachesResult(): boolean {
     const kind = this.opts.host.kind;
     // Editable DOM and its callbacks belong to a mount, never a source cache.
     return kind !== "panel" && kind !== "object";
@@ -298,7 +312,8 @@ export class LuaWidget extends WidgetType {
     }
   }
 
-  private prewarm(): Promise<LuaWidgetContent | null> {
+  /** The widget's result, computed once per cache key (see WidgetCache). */
+  prewarm(): Promise<LuaWidgetContent | null> {
     const { client, cacheKey, expressionText, callback } = this.opts;
     const page = client.currentName();
     return client.widgetCache.prewarmResult(cacheKey, (track) =>
@@ -314,6 +329,7 @@ export class LuaWidget extends WidgetType {
 
   private teardown(): void {
     this.renderVersion++;
+    this.stopWaiting?.();
     this.scope.dispose();
     this.live.dispose();
     if (this.dom) disposeRendered(this.dom);
@@ -366,6 +382,44 @@ export class LuaWidget extends WidgetType {
 
   async renderContent(div: HTMLElement): Promise<void> {
     await this.render(div).done;
+  }
+
+  /**
+   * A live update (what the widget read changed). It waits while the widget
+   * is in use (see inUse): new DOM would close the menu just opened or drop
+   * the focus, say on the field Tab moved to after an edit. It runs once
+   * the menu closes or focus leaves.
+   */
+  private liveReload(): void {
+    const div = this.contentDiv;
+    if (!div?.isConnected || !inUse(div)) {
+      this.reload({ keepIfUnchanged: true }).catch((e) =>
+        console.error("Live widget reload failed", e),
+      );
+      return;
+    }
+    if (this.stopWaiting) return;
+    const check = () => {
+      if (div.isConnected && inUse(div)) return;
+      this.stopWaiting?.();
+      this.liveReload();
+    };
+    // Focus has moved on only after focusout
+    const onFocusOut = () => setTimeout(check, 0);
+    // A menu closing, or the focused field taken out of the DOM
+    const observer = new MutationObserver(check);
+    observer.observe(div, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["class"],
+    });
+    div.addEventListener("focusout", onFocusOut);
+    this.stopWaiting = () => {
+      observer.disconnect();
+      div.removeEventListener("focusout", onFocusOut);
+      this.stopWaiting = undefined;
+    };
   }
 
   /**
@@ -489,6 +543,81 @@ export class LuaWidget extends WidgetType {
     return host.kind === "directive" && host.formula !== undefined && !luaError;
   }
 
+  /** What commit shows for `rendered`, and whether it shows as a block. */
+  private presentValue(
+    rendered: RenderedValue,
+    luaError: boolean,
+  ): { block: boolean; valueNode: HTMLElement } {
+    const host = this.opts.host;
+    const hideValue = this.hidesValue(luaError);
+    const block = rendered.block && !hideValue;
+    if (hideValue) disposeRendered(rendered.node);
+    const valueNode =
+      host.kind !== "directive" || !host.label
+        ? rendered.node
+        : hideValue
+          ? hiddenPageVar(host.label, host.formula!)
+          : labelPageVar(rendered.node, host.label, block);
+    return { block, valueNode };
+  }
+
+  /**
+   * The widget's result as toDOM would show it, rendered in `ctx` without
+   * mounting it, for measuring its height before it scrolls into view (see
+   * height_probe.ts). Undefined when there is nothing to measure: no result,
+   * or a view or sandbox, which only know their size once mounted.
+   */
+  async renderDetached(
+    ctx: RenderContext,
+  ): Promise<
+    { wrapper: HTMLElement; content: HTMLElement; block: boolean } | undefined
+  > {
+    if (!this.cachesResult) return;
+    let value = await this.prewarm();
+    const luaError = isLuaWidgetError(value);
+    const hideValue = this.hidesValue(luaError);
+    if (value === null || value === undefined) {
+      if (!this.renderEmpty && !hideValue) return;
+      value = { markdown: "nil", _isWidget: true };
+    }
+    const rendered = await renderValue(value, ctx);
+    if (
+      rendered.kind === "view" ||
+      rendered.kind === "sandbox" ||
+      rendered.node.querySelector("[data-sandbox-content], .sb-inline-view") ||
+      (rendered.empty && rendered.fromWidget && !hideValue)
+    ) {
+      disposeRendered(rendered.node);
+      return;
+    }
+    // Same classes, in the same order, as renderInto and commit set
+    const content = document.createElement("div");
+    content.classList.toggle("sb-lua-error", luaError);
+    if (rendered.chrome.cssClasses) {
+      content.className = rendered.chrome.cssClasses.join(" ");
+    }
+    const { block, valueNode } = this.presentValue(rendered, luaError);
+    content.classList.add(
+      block ? "sb-lua-directive-block" : "sb-lua-directive-inline",
+    );
+    const host = this.opts.host;
+    if (host.kind === "transclusion" && host.openRef) {
+      content.dataset.sbSource = encodeRef(host.openRef);
+    }
+    content.append(
+      this.wrap(block, valueNode, {
+        kind: rendered.kind,
+        bakeable: rendered.bakeable,
+        copyable: rendered.copyable,
+        luaError,
+      }),
+    );
+    const wrapper = document.createElement("span");
+    wrapper.className = "sb-lua-wrapper";
+    wrapper.append(content);
+    return { wrapper, content, block };
+  }
+
   private commit(
     div: HTMLElement,
     version: number,
@@ -498,8 +627,7 @@ export class LuaWidget extends WidgetType {
   ): void {
     const client = this.opts.client;
     this.scope.dispose();
-    const hideValue = this.hidesValue(luaError);
-    const block = rendered.block && !hideValue;
+    const { block, valueNode } = this.presentValue(rendered, luaError);
     // Reloads render into the same div, so replace the kind class rather than append
     div.classList.remove("sb-lua-directive-block", "sb-lua-directive-inline");
     div.classList.add(
@@ -519,13 +647,6 @@ export class LuaWidget extends WidgetType {
     if (host.kind === "transclusion" && host.openRef) {
       div.dataset.sbSource = encodeRef(host.openRef);
     }
-    if (hideValue) disposeRendered(rendered.node);
-    const valueNode =
-      host.kind !== "directive" || !host.label
-        ? rendered.node
-        : hideValue
-          ? hiddenPageVar(host.label, host.formula!)
-          : labelPageVar(rendered.node, host.label, block);
     disposeRendered(div);
     div.replaceChildren(this.wrap(block, valueNode, shown));
     this.registerMenu(div, block, shown);

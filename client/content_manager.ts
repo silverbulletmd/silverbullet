@@ -1,8 +1,10 @@
+import { inListedReadOnlyFolder } from "./spaces/read_only_folders.ts";
 import { isolateHistory } from "@codemirror/commands";
-import { type ChangeSet, StateEffect, type Text } from "@codemirror/state";
+import { type ChangeSet, StateEffect, Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { notFoundError } from "@silverbulletmd/silverbullet/constants";
 import { throttle } from "@silverbulletmd/silverbullet/lib/async";
+import { hashSHA256 } from "@silverbulletmd/silverbullet/lib/crypto";
 import {
   encodePageURI,
   encodeRef,
@@ -13,14 +15,21 @@ import {
   type Path,
   type Ref,
 } from "@silverbulletmd/silverbullet/lib/ref";
+import {
+  type AliasIndex,
+  NO_ALIASES,
+  resolveAlias,
+} from "@silverbulletmd/silverbullet/lib/resolve_path";
 import type {
   PageCreatingContent,
   PageCreatingEvent,
 } from "@silverbulletmd/silverbullet/type/event";
 import type {
   DocumentMeta,
+  FileMeta,
   PageMeta,
 } from "@silverbulletmd/silverbullet/type/index";
+import { aliasIndexOf, type PageAliasRecord } from "../plug-api/lib/aliases.ts";
 import type { Client } from "./client.ts";
 import { diffAndPrepareChanges } from "./codemirror/cm_util.ts";
 import {
@@ -38,6 +47,7 @@ import {
   type ConflictHunk,
   findConflictHunks,
 } from "./codemirror/syntax/conflict_markers.ts";
+import { settleWidgetHeights } from "./codemirror/widgets/height_probe.ts";
 import {
   type ActiveDocumentEditor,
   IFrameDocumentEditor,
@@ -47,12 +57,17 @@ import {
   resolveDocumentEditor,
 } from "./document_editor_resolver.ts";
 import { computeExternalChanges } from "./external_merge.ts";
-import { parsePageMetaLastModified } from "./lib/page_meta.ts";
+import {
+  aliasIndex,
+  parsePageMetaLastModified,
+  whichPagePicker,
+} from "./lib/page_meta.ts";
 import { recordMark } from "./lib/perf.ts";
 import { parseMarkdown } from "./markdown_parser/parser.ts";
 import { browserMediaCapabilities, type MediaCapabilities } from "./media.ts";
 import { MediaDocumentViewer } from "./media_document_viewer.ts";
 import type { LocationState } from "./navigator.ts";
+import { RemoteMoves, type RemoteRename } from "./remote_moves.ts";
 import { fsEndpoint } from "./spaces/constants.ts";
 import { PermissionDeniedError } from "./spaces/http_space_primitives.ts";
 import {
@@ -74,6 +89,22 @@ function selectionHunk(state: {
 }
 
 const autoSaveInterval = 1000;
+// The longest a change waits to be saved while typing keeps postponing the
+// save: past this, others see nothing of a steady stream of typing until it
+// stops, and the window for both sides to edit the same text keeps growing.
+const maxAutoSaveDelay = 3000;
+// Merging saves the server answered with "retry" (the page kept changing
+// under its own merge attempts) before the save is reported as failed
+const maxReconcileAttempts = 3;
+
+/** Recent on-disk versions kept to find a rename's merge base among. */
+const maxRecentDiskTexts = 20;
+
+/**
+ * How long an editor whose open page was deleted elsewhere waits for the
+ * rename announcement that may follow the deletion.
+ */
+const renameGraceMs = 3000;
 
 /**
  * Manages content lifecycle: loading, saving, reloading, and editor mode switching
@@ -85,9 +116,36 @@ export class ContentManager {
   hostEditorMode: EditorMode | null = { kind: "page", pageName: "" };
   private inactiveDocumentReadOnly = false;
   saveTimeout?: ReturnType<typeof setTimeout>;
+  // When the oldest change still waiting for the scheduled save was made
+  private saveDeferredSince?: number;
+  /** The last save failed and waits on its retry timer. */
+  private saveFailed = false;
   private scrollRestoreCleanup?: () => void;
+  // Counts loadPage calls, so one that waited can tell a later one took over
+  private pageLoads = 0;
   // Last content known to be on disk (base for 3-way external merges)
-  private lastKnownDiskText = "";
+  private diskText = "";
+  private get lastKnownDiskText(): string {
+    return this.diskText;
+  }
+  private set lastKnownDiskText(text: string) {
+    this.diskText = text;
+    if (this.recentDiskTexts.at(-1) !== text) {
+      this.recentDiskTexts.push(text);
+      if (this.recentDiskTexts.length > maxRecentDiskTexts) {
+        this.recentDiskTexts.shift();
+      }
+    }
+  }
+  // The open page's recent on-disk versions, newest last: when someone else
+  // renames it, the one their copy was made from is the merge base.
+  private recentDiskTexts: string[] = [];
+  // A page removed elsewhere while open: its buffer is no longer saved, so
+  // the next edit can't silently bring it back.
+  private heldPath?: string;
+  /** Renames and deletions other clients announced, for the open page. */
+  private readonly remoteMoves = new RemoteMoves();
+  private goneNoticeId?: number;
   // lastModified backing lastKnownDiskText, used to reject an apply whose
   // fetched content is older than what's already applied (out-of-order
   // resolution of overlapping reloads for the same page)
@@ -128,7 +186,14 @@ export class ContentManager {
   }
 
   /** Rebuild the editor's extensions from the current configuration */
-  rebuildEditorState(): void {
+  /**
+   * `readOnly` defaults to the open page's permission in the view state, which
+   * a dispatch only updates on the next render: pass a permission just
+   * dispatched explicitly.
+   */
+  rebuildEditorState(
+    readOnly = this.client.currentPageMeta()?.perm === "ro",
+  ): void {
     const editorView = this.client.editorView;
     // Boot creates the editor only after the theme is applied, and the UI's
     // first effects can run before that; the editor starts from the current
@@ -142,11 +207,7 @@ export class ContentManager {
       // their elements; they render again in them, so their heights hold.
       editorView.dispatch({
         effects: StateEffect.reconfigure.of(
-          buildEditorExtensions(
-            this.client,
-            mode,
-            this.client.currentPageMeta()?.perm === "ro",
-          ),
+          buildEditorExtensions(this.client, mode, readOnly),
         ),
       });
       return;
@@ -173,7 +234,7 @@ export class ContentManager {
             this.client,
             this.hostEditorMode,
             text,
-            this.client.currentPageMeta()?.perm === "ro",
+            readOnly,
             previousSelection,
           )
         : createInactiveEditorState(
@@ -198,146 +259,230 @@ export class ContentManager {
       if (this.saveTimeout) {
         clearTimeout(this.saveTimeout);
       }
-      this.saveTimeout = setTimeout(
-        async () => {
-          if (
-            (!this.client.ui.viewState.unsavedChanges &&
-              !(
-                this.documentEditor instanceof TextDocumentEditor &&
-                this.documentEditor.hasUnsavedChanges
-              )) ||
-            this.client.isReadOnlyMode()
-          ) {
-            return resolve();
-          }
+      const now = Date.now();
+      this.saveDeferredSince ??= now;
+      const delay = immediate
+        ? 0
+        : Math.max(
+            0,
+            Math.min(
+              autoSaveInterval,
+              this.saveDeferredSince + maxAutoSaveDelay - now,
+            ),
+          );
+      this.saveTimeout = setTimeout(async () => {
+        this.saveDeferredSince = undefined;
+        if (
+          (!this.client.ui.viewState.unsavedChanges &&
+            !(
+              this.documentEditor instanceof TextDocumentEditor &&
+              this.documentEditor.hasUnsavedChanges
+            )) ||
+          this.client.isReadOnlyMode()
+        ) {
+          return resolve();
+        }
 
-          if (this.isDocumentEditor()) {
-            console.log(
-              "Requesting save for document",
-              this.client.currentPath(),
-            );
-            void this.client.dispatchAppEvent(
-              "editor:documentSaving",
-              this.client.currentPath(),
-            );
+        if (this.isDocumentEditor()) {
+          console.log(
+            "Requesting save for document",
+            this.client.currentPath(),
+          );
+          void this.client.dispatchAppEvent(
+            "editor:documentSaving",
+            this.client.currentPath(),
+          );
 
-            try {
-              const editor = this.documentEditor;
-              for (;;) {
-                await editor.requestSave();
-                if (
-                  this.documentEditor !== editor ||
-                  !(editor instanceof TextDocumentEditor) ||
-                  !editor.hasUnsavedChanges ||
-                  this.client.editorView.state.readOnly ||
-                  this.client.isReadOnlyMode()
-                ) {
-                  return resolve();
-                }
-              }
-            } catch (error) {
-              return reject(error);
-            }
-          } else {
-            if (this.client.editorView.composing) {
-              this.saveTimeout = setTimeout(
-                this.save.bind(this),
-                autoSaveInterval,
-              );
-              return resolve();
-            }
-
-            // Captured before the await below: clearTimeout can't cancel a
-            // callback that already suspended, so without pinning these a
-            // save resuming after a navigation would write this buffer under
-            // the *next* page's name.
-            const path = this.client.currentPath();
-            const pageName = getNameFromPath(path);
-
-            const divergentBase = this.settlePendingExternal();
-            if (divergentBase !== undefined) {
-              await this.client
-                .declareDivergentBase(path, divergentBase)
-                .catch((e) =>
-                  console.error("Could not declare divergent base", e),
-                );
-              if (this.client.currentPath() !== path) {
-                console.log("Page changed while saving, dropping write", path);
+          try {
+            const editor = this.documentEditor;
+            for (;;) {
+              await editor.requestSave();
+              if (
+                this.documentEditor !== editor ||
+                !(editor instanceof TextDocumentEditor) ||
+                !editor.hasUnsavedChanges ||
+                this.client.editorView.state.readOnly ||
+                this.client.isReadOnlyMode()
+              ) {
                 return resolve();
               }
             }
-
-            console.log("Saving page", path);
-            void this.client.dispatchAppEvent("editor:pageSaving", pageName);
-            const text = this.client.editorView.state.sliceDoc(0);
-            const writePromise = this.client.space.writePage(pageName, text);
-            // Separate from the promise save() returns: waiters need the base
-            // updated, not the events and meta fetch that follow it.
-            const baseUpdated = writePromise.then(
-              (meta) =>
-                this.adoptOwnWriteAsBase(
-                  text,
-                  parsePageMetaLastModified(meta.lastModified),
-                ),
-              () => {}, // errors are reported by the .catch() below
+          } catch (error) {
+            return reject(error);
+          }
+        } else {
+          if (this.client.editorView.composing) {
+            this.saveTimeout = setTimeout(
+              this.save.bind(this),
+              autoSaveInterval,
             );
-            this.pendingWrite = baseUpdated;
-            void baseUpdated.then(() => {
-              if (this.pendingWrite === baseUpdated) {
-                this.pendingWrite = undefined;
-              }
-            });
-            writePromise
-              .then(async (meta) => {
-                this.client.ui.viewDispatch({ type: "page-saved" });
-                await this.client.dispatchAppEvent(
-                  "editor:pageSaved",
-                  this.client.currentName(),
-                  meta,
+            return resolve();
+          }
+
+          // Captured before the await below: clearTimeout can't cancel a
+          // callback that already suspended, so without pinning these a
+          // save resuming after a navigation would write this buffer under
+          // the *next* page's name.
+          const path = this.client.currentPath();
+          if (path === this.heldPath) {
+            // Removed elsewhere: writing would quietly bring it back.
+            return resolve();
+          }
+          const pageName = getNameFromPath(path);
+
+          const divergentBase = this.settlePendingExternal();
+          if (divergentBase !== undefined) {
+            await this.client
+              .declareDivergentBase(path, divergentBase)
+              .catch((e) =>
+                console.error("Could not declare divergent base", e),
+              );
+            if (this.client.currentPath() !== path) {
+              console.log("Page changed while saving, dropping write", path);
+              return resolve();
+            }
+          }
+
+          console.log("Saving page", path);
+          void this.client.dispatchAppEvent("editor:pageSaving", pageName);
+          const write = this.writePageText(path, pageName);
+          const writePromise = write.then(({ meta }) => meta);
+          // Separate from the promise save() returns: waiters need the base
+          // updated, not the events and meta fetch that follow it.
+          const baseUpdated = write.then(
+            ({ meta, text, mergedText }) => {
+              const modified = parsePageMetaLastModified(meta.lastModified);
+              this.adoptOwnWriteAsBase(text, modified);
+              if (
+                mergedText !== undefined &&
+                this.client.currentPath() === path
+              ) {
+                // Edits saved by others since our base came back merged
+                // into what we wrote: fold them into the buffer exactly
+                // like any other external change to the text we wrote.
+                this.applyExternalPatches(
+                  mergedText,
+                  modified,
+                  this.client.recentOriginLabel(path),
                 );
+              }
+            },
+            () => {}, // errors are reported by the .catch() below
+          );
+          this.pendingWrite = baseUpdated;
+          void baseUpdated.then(() => {
+            if (this.pendingWrite === baseUpdated) {
+              this.pendingWrite = undefined;
+            }
+          });
+          writePromise
+            .then(async (meta) => {
+              this.saveFailed = false;
+              this.client.ui.viewDispatch({ type: "page-saved" });
+              await this.client.dispatchAppEvent(
+                "editor:pageSaved",
+                this.client.currentName(),
+                meta,
+              );
 
-                resolve();
+              resolve();
 
-                const enrichedMeta =
-                  await this.client.objectIndex.getObjectByRef(
-                    this.client.currentName(),
-                    "page",
-                    this.client.currentName(),
-                  );
-                if (enrichedMeta) {
-                  this.client.ui.viewDispatch({
-                    type: "update-current-page-meta",
-                    meta: enrichedMeta,
-                  });
+              const enrichedMeta = await this.client.objectIndex.getObjectByRef(
+                this.client.currentName(),
+                "page",
+                this.client.currentName(),
+              );
+              if (enrichedMeta) {
+                this.client.ui.viewDispatch({
+                  type: "update-current-page-meta",
+                  meta: enrichedMeta,
+                });
 
-                  if (!this.client.editorView.composing) {
-                    // Trigger editor re-render to update Lua widgets
-                    // with the new metadata
-                    this.client.editorView.dispatch({});
-                  }
+                if (!this.client.editorView.composing) {
+                  // Trigger editor re-render to update Lua widgets
+                  // with the new metadata
+                  this.client.editorView.dispatch({});
                 }
-              })
-              .catch((e) => {
-                if (e instanceof PermissionDeniedError) {
-                  this.client.ui.flashNotification(
-                    "You have read-only access to this space",
-                    "error",
-                  );
-                  reject(e);
-                  return;
-                }
+              }
+            })
+            .catch((e) => {
+              if (e instanceof PermissionDeniedError) {
                 this.client.ui.flashNotification(
-                  "Could not save page, retrying again in 10 seconds",
+                  "You have read-only access to this space",
                   "error",
                 );
-                this.saveTimeout = setTimeout(this.save.bind(this), 10000);
                 reject(e);
-              });
-          }
-        },
-        immediate ? 0 : autoSaveInterval,
-      );
+                return;
+              }
+              this.client.ui.flashNotification(
+                "Could not save page, retrying again in 10 seconds",
+                "error",
+              );
+              this.saveFailed = true;
+              this.saveTimeout = setTimeout(this.save.bind(this), 10000);
+              reject(e);
+            });
+        }
+      }, delay);
     });
+  }
+
+  /**
+   * Retries a failed save now rather than when its retry timer fires: the
+   * connection is back, so edits made offline need not wait for it.
+   */
+  retryFailedSave(): Promise<void> {
+    if (!this.saveFailed) return Promise.resolve();
+    return this.save(true).catch(() => {});
+  }
+
+  /**
+   * Writes the buffer's text for `pageName`. With a service worker, its sync
+   * engine reconciles the write with the server, so a plain write to the
+   * local replica is all it takes. Without one the write goes straight to the
+   * server, where a plain write would silently overwrite whatever someone
+   * else saved since we last saw the page; so it is merged there instead,
+   * against the text the buffer descends from. `mergedText` is set when that
+   * merge brought in changes the buffer doesn't have yet.
+   */
+  private async writePageText(
+    path: Path,
+    pageName: string,
+  ): Promise<{ meta: PageMeta; text: string; mergedText?: string }> {
+    let text = this.client.editorView.state.sliceDoc(0);
+    if (this.client.canDeferExternalUpdate() || !isMarkdownPath(path)) {
+      return { meta: await this.client.space.writePage(pageName, text), text };
+    }
+    // A save still in flight moves the base this one must be merged against,
+    // and may fold others' edits into the buffer: the text is read after it,
+    // or the merge would take those edits for deletions.
+    if (this.pendingWrite) {
+      await this.pendingWrite;
+      if (this.client.currentPath() === path) {
+        text = this.client.editorView.state.sliceDoc(0);
+      }
+    }
+    for (let attempt = 0; attempt < maxReconcileAttempts; attempt++) {
+      const result = await this.client.space.reconcilePage(
+        pageName,
+        this.lastKnownDiskText,
+        text,
+      );
+      if (result === null) {
+        return {
+          meta: await this.client.space.writePage(pageName, text),
+          text,
+        };
+      }
+      if (result.status !== "retry") {
+        return {
+          meta: result.meta,
+          text,
+          mergedText: result.text === text ? undefined : result.text,
+        };
+      }
+    }
+    throw new Error(`${pageName} kept changing while saving`);
   }
 
   /**
@@ -379,6 +524,198 @@ export class ContentManager {
     }
     this.lastKnownDiskText = text;
     this.lastKnownDiskModified = modified;
+  }
+
+  /**
+   * The open page was deleted by another client. Stops saving it at once,
+   * then gives the rename announcement that may follow a moment to arrive:
+   * a rename is followed, a deletion leaves the text in place with an offer
+   * to restore the page.
+   */
+  async onOpenPageRemoved(path: Path): Promise<void> {
+    if (
+      this.isDocumentEditor() ||
+      !isMarkdownPath(path) ||
+      this.client.currentPath() !== path ||
+      this.heldPath === path
+    ) {
+      return;
+    }
+    this.holdPage(path);
+    const rename = await this.remoteMoves.waitForRename(path, renameGraceMs);
+    if (this.client.currentPath() !== path || this.heldPath !== path) {
+      return;
+    }
+    if (rename) {
+      await this.followRename(path, rename);
+    } else {
+      this.offerRestore(path);
+    }
+  }
+
+  /**
+   * Another client announced it renamed `from`. Hands it to the removal
+   * already waiting for it, follows it at once when `from` is the open page,
+   * and otherwise keeps it for the removal that may still come.
+   */
+  remoteRenamed(from: Path, rename: RemoteRename): void {
+    if (this.remoteMoves.noteRename(from, rename)) return;
+    if (from !== this.client.currentPath()) return;
+    this.remoteMoves.take(from);
+    this.followRename(from, rename).catch(console.error);
+  }
+
+  /** Another client deleted `path`: remembers who, for the notice. */
+  remoteDeleted(path: string, label: string): void {
+    this.remoteMoves.noteDeletion(path, label);
+  }
+
+  /**
+   * Another client renamed the open page: moves there, carrying over what
+   * this buffer has that the copy they made lacks.
+   */
+  private async followRename(from: Path, rename: RemoteRename): Promise<void> {
+    if (this.isDocumentEditor() || this.client.currentPath() !== from) {
+      return;
+    }
+    this.holdPage(from);
+    const toName = getNameFromPath(rename.to as Path);
+    if (this.client.canDeferExternalUpdate()) {
+      // Pull the new page into the local replica first: writing it there
+      // before the worker knows it would make the two sides look like
+      // independently created files.
+      await this.client.clientSystem
+        .localSyscall("sync.performFileSync", [rename.to])
+        .catch((e) => console.warn("Could not sync renamed page", e));
+    }
+    let renamedText: string;
+    try {
+      renamedText = (await this.client.space.readPage(toName)).text;
+    } catch (e: any) {
+      console.warn("Could not read renamed page", rename.to, e.message);
+      if (this.client.currentPath() === from) this.offerRestore(from);
+      return;
+    }
+    if (this.client.currentPath() !== from) return;
+    const view = this.client.editorView;
+    const buffer = view.state.sliceDoc(0);
+    const { anchor, head } = view.state.selection.main;
+    const hadFocus = view.hasFocus;
+    const merged = await this.carryOver(buffer, renamedText, rename);
+
+    await this.client.navigate({ path: rename.to as Path }, true);
+    if (this.client.currentPath() !== rename.to) return;
+    if (merged.text !== renamedText) {
+      // An ordinary edit, so it is saved (and merged by the sync engine or
+      // the server) like any other.
+      this.setEditorText(merged.text);
+    }
+    // Wherever they were typing, they carry on: not at the top of the page.
+    const length = this.client.editorView.state.doc.length;
+    this.client.editorView.dispatch({
+      selection: {
+        anchor: Math.min(merged.mapPos(anchor), length),
+        head: Math.min(merged.mapPos(head), length),
+      },
+      scrollIntoView: true,
+    });
+    if (hadFocus) this.client.editorView.focus();
+    this.client.ui.flashNotification(
+      `${rename.label} renamed this page to ${toName}`,
+    );
+  }
+
+  /**
+   * `buffer` moved onto `renamedText`. With the version the renamer copied
+   * from known, a three-way merge keeps both their changes to the text
+   * (rewritten links) and ours. Without it nothing safe can be inferred
+   * about what they changed, so ours is kept whole.
+   */
+  private async carryOver(
+    buffer: string,
+    renamedText: string,
+    rename: RemoteRename,
+  ): Promise<{ text: string; mapPos: (pos: number) => number }> {
+    const unchanged = { text: buffer, mapPos: (pos: number) => pos };
+    if (buffer === renamedText) return unchanged;
+    let base: string | undefined;
+    if (rename.sourceHash) {
+      for (const text of [...this.recentDiskTexts].reverse()) {
+        if ((await hashSHA256(text)) === rename.sourceHash) {
+          base = text;
+          break;
+        }
+      }
+    }
+    if (base === undefined) return unchanged;
+    const { changes } = computeExternalChanges(base, renamedText, buffer, {
+      canDefer: false,
+    });
+    return {
+      text: changes.apply(Text.of(buffer.split("\n"))).toString(),
+      mapPos: (pos) => changes.mapPos(pos, 1),
+    };
+  }
+
+  private offerRestore(path: Path) {
+    const label = this.remoteMoves.deleterLabel(path) ?? "Someone else";
+    this.dismissGoneNotice();
+    this.goneNoticeId = this.client.ui.flashNotification(
+      `${label} deleted this page. Your text stays here but is no longer saved.`,
+      "info",
+      {
+        timeout: 0,
+        actions: [
+          {
+            name: "Restore page",
+            run: () => {
+              this.restorePage(path).catch((e) => {
+                console.error("Could not restore page", e);
+                this.client.ui.flashNotification(
+                  `Could not restore page: ${e.message}`,
+                  "error",
+                );
+              });
+            },
+          },
+        ],
+      },
+    );
+  }
+
+  /** Recreates a page deleted elsewhere from what the editor holds. */
+  private async restorePage(path: Path): Promise<void> {
+    if (this.client.currentPath() !== path) return;
+    this.releaseHeldPage();
+    const text = this.client.editorView.state.sliceDoc(0);
+    const meta = await this.client.space.writePage(getNameFromPath(path), text);
+    this.adoptOwnWriteAsBase(
+      text,
+      parsePageMetaLastModified(meta.lastModified),
+    );
+    if (this.client.editorView.state.sliceDoc(0) === text) {
+      this.client.ui.viewDispatch({ type: "page-saved" });
+    } else {
+      void this.save();
+    }
+    this.client.ui.flashNotification("Page restored");
+  }
+
+  private holdPage(path: Path) {
+    this.heldPath = path;
+    clearTimeout(this.saveTimeout);
+  }
+
+  private releaseHeldPage() {
+    this.heldPath = undefined;
+    this.dismissGoneNotice();
+  }
+
+  private dismissGoneNotice() {
+    if (this.goneNoticeId !== undefined) {
+      this.client.ui.dismissNotification(this.goneNoticeId);
+      this.goneNoticeId = undefined;
+    }
   }
 
   async reloadEditor() {
@@ -525,12 +862,94 @@ export class ContentManager {
     throw new Error("Opened externally");
   }
 
+  /**
+   * A missing page name that is another page's alias (an old URL, a bookmark,
+   * `editor.navigate` from Lua) opens that page instead of a new empty one.
+   * Returns true when it took the load over; nothing is created then.
+   *
+   * The follow-up navigation is not awaited: this runs inside the navigator's
+   * current navigation, which a nested `navigate` waits for.
+   */
+  /**
+   * Leaves `path` without opening it: back to `previousPath`, or the index
+   * page on a fresh load (or when `previousPath` is `path` itself), replacing
+   * `path`'s history entry.
+   */
+  private stayWhereWeWere(path: Path, previousPath: Path | undefined): void {
+    const back =
+      previousPath && previousPath !== path
+        ? this.client.open({ path: previousPath }, true)
+        : this.client.navigate(this.client.getIndexRef(), true);
+    back.catch(console.error);
+  }
+
+  private async redirectThroughAlias(
+    locationState: LocationState,
+    previousPath: Path | undefined,
+  ): Promise<boolean> {
+    const resolution = resolveAlias(
+      locationState.path,
+      previousPath ?? locationState.path,
+      await this.aliasesForRedirect(),
+    );
+    if (!resolution.exists) {
+      return false;
+    }
+    let target = resolution.path;
+    if (resolution.ambiguous && resolution.candidates) {
+      const picker = whichPagePicker(
+        getNameFromPath(locationState.path),
+        resolution.candidates,
+      );
+      const selected = (await this.client.ui.filterBox(
+        picker.label,
+        picker.options,
+        picker.helpText,
+      )) as (typeof picker.options)[number] | undefined;
+      if (!selected) {
+        // When the current page is this missing path (a reload of its unsaved
+        // mock page), reopening it would show the picker again
+        this.stayWhereWeWere(locationState.path, previousPath);
+        return true;
+      }
+      target = selected.path;
+    }
+    const ref: Ref = { path: target };
+    if (locationState.details) {
+      ref.details = locationState.details;
+    }
+    this.client.navigate(ref, true).catch(console.error);
+    return true;
+  }
+
+  /**
+   * The editor's alias map, or, while the page list is still empty, the
+   * aliases stored in the index. On a fresh load the first page opens before
+   * the page list is filled, and that first page is exactly the bookmark or
+   * shared link the redirect exists for.
+   */
+  private async aliasesForRedirect(): Promise<AliasIndex> {
+    const allPages = this.client.ui.viewState.allPages ?? [];
+    if (allPages.length > 0) {
+      return aliasIndex(allPages);
+    }
+    try {
+      return aliasIndexOf(
+        await this.client.queryLuaObjects<PageAliasRecord>("page-alias", {}),
+      );
+    } catch (e) {
+      console.warn("Could not read page aliases from the index", e);
+      return NO_ALIASES;
+    }
+  }
+
   async loadPage(
     locationState: LocationState,
     navigateWithinPage: boolean = true,
   ) {
     const path = locationState.path;
     if (!isMarkdownPath(path)) throw Error("This is not a markdown path");
+    const load = ++this.pageLoads;
 
     const { previousPath, loadingDifferentPath } =
       await this.leaveCurrentPage(path);
@@ -543,6 +962,10 @@ export class ContentManager {
     } catch (e: any) {
       if (e.message !== notFoundError.message) {
         throw e;
+      }
+
+      if (await this.redirectThroughAlias(locationState, previousPath)) {
+        return;
       }
 
       console.log(`Page doesn't exist, creating new page: ${pageName}`);
@@ -567,6 +990,23 @@ export class ContentManager {
           name: pageName,
         } as PageCreatingEvent,
       )) as PageCreatingContent[];
+
+      if (
+        results.length === 0 &&
+        // A read-only space lists itself as read-only too; it gets the
+        // "Page not found" page below instead
+        !this.client.bootConfig.readOnly &&
+        this.client.bootConfig.folders &&
+        (await inListedReadOnlyFolder(this.client.space.spacePrimitives, path))
+      ) {
+        // A folder this user may only read: no page can be created here
+        this.client.ui.flashNotification(
+          "You can only read this folder, so new pages can't be created here",
+          "error",
+        );
+        this.stayWhereWeWere(path, previousPath);
+        return;
+      }
 
       if (results.length === 1) {
         doc.text = results[0].text;
@@ -608,6 +1048,10 @@ export class ContentManager {
 
     await this.refreshCurrentPageMeta(pageName, doc.meta);
 
+    if (loadingDifferentPath) {
+      this.recentDiskTexts = [];
+      this.releaseHeldPage();
+    }
     if (loadingDifferentPath || doc.meta.perm === "ro") {
       // Fresh state, nothing to diff against yet: doc.text *is* the new base.
       this.pendingExternal = undefined;
@@ -615,12 +1059,16 @@ export class ContentManager {
       this.lastKnownDiskModified = parsePageMetaLastModified(
         doc.meta.lastModified,
       );
-      const editorState = createEditorState(
+      const editorState = await settleWidgetHeights(
         this.client,
-        this.hostEditorMode,
-        doc.text,
-        doc.meta.perm === "ro",
+        createEditorState(
+          this.client,
+          this.hostEditorMode,
+          doc.text,
+          doc.meta.perm === "ro",
+        ),
       );
+      if (load !== this.pageLoads) return;
       // A native selection left in an unfocused (e.g. read-only) editor, say
       // by a click, would be collapsed by the browser when the old content is
       // replaced and then read back, moving the cursor to the end of the page.
@@ -894,6 +1342,23 @@ export class ContentManager {
     return undefined;
   }
 
+  /**
+   * `path`'s permission changed on the server (the user's role in its space,
+   * or in a space it's mounted from): if it's the open page, the editor
+   * switches between read-only and editable in place.
+   */
+  applyPermission(path: string, perm: FileMeta["perm"]): void {
+    const current = this.client.ui.viewState.current;
+    if (current?.path !== path || !current.meta || current.meta.perm === perm) {
+      return;
+    }
+    this.client.ui.viewDispatch({
+      type: "update-current-page-meta",
+      meta: { ...current.meta, perm },
+    });
+    this.rebuildEditorState(perm === "ro");
+  }
+
   async reloadPageContent(source = "external"): Promise<void> {
     const path = this.client.currentPath();
     if (!isMarkdownPath(path)) {
@@ -1072,11 +1537,12 @@ export class ContentManager {
     }
 
     const scrollDOM = this.client.editorView.scrollDOM;
+    const contentDOM = this.client.editorView.contentDOM;
     let settled = false;
 
     const applyScroll = () => {
       if (settled) return;
-      // Skip no-op writes so the observer below doesn't fight CodeMirror's
+      // Skip no-op writes so the observers below don't fight CodeMirror's
       // own scroll-anchoring on widget-unrelated mutations.
       if (scrollDOM.scrollTop !== scrollTop) {
         scrollDOM.scrollTop = scrollTop;
@@ -1104,14 +1570,25 @@ export class ContentManager {
       attributeFilter: ["style", "class"],
     });
 
-    const onUserScroll = () => {
+    let resizeObserver: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(() => {
+        applyScroll();
+      });
+      resizeObserver.observe(contentDOM);
+    }
+
+    // Stop restoring as soon as the user takes over. We listen for input
+    // gestures rather than "scroll", because our own scrollTop writes also
+    // fire (asynchronous) scroll events that can't be told apart from the
+    // user's. pointerdown covers scrollbar drags, keydown keyboard scrolling.
+    const userGestures = ["wheel", "touchmove", "keydown", "pointerdown"];
+    const onUserGesture = () => {
       cleanup();
     };
-    // Delay attaching the scroll listener so our own scroll assignments don't
-    // trigger it
-    const scrollListenerTimer = setTimeout(() => {
-      scrollDOM.addEventListener("scroll", onUserScroll, { once: true });
-    }, 100);
+    for (const type of userGestures) {
+      scrollDOM.addEventListener(type, onUserGesture, { passive: true });
+    }
 
     const timeout = setTimeout(() => {
       cleanup();
@@ -1122,9 +1599,11 @@ export class ContentManager {
       settled = true;
       scrollDOM.style.visibility = "";
       observer.disconnect();
+      resizeObserver?.disconnect();
       clearTimeout(timeout);
-      clearTimeout(scrollListenerTimer);
-      scrollDOM.removeEventListener("scroll", onUserScroll);
+      for (const type of userGestures) {
+        scrollDOM.removeEventListener(type, onUserGesture);
+      }
       if (this.scrollRestoreCleanup === cleanup) {
         this.scrollRestoreCleanup = undefined;
       }

@@ -253,11 +253,7 @@ fn rfc3339(secs: u64) -> String {
 /// The grant list the connected-apps screens read. Space names are resolved
 /// live; ids of spaces that no longer exist are omitted.
 pub(crate) fn grants_json(manager: &MultiManager, grants: Vec<Grant>) -> serde_json::Value {
-    let names: std::collections::HashMap<String, String> = manager
-        .list_accessible("", true)
-        .into_iter()
-        .map(|space| (space.id, space.name))
-        .collect();
+    let names = manager.space_names();
     let list: Vec<_> = grants
         .into_iter()
         .map(|grant| {
@@ -398,15 +394,6 @@ pub fn build_dashboard_router(state: Arc<DashboardState>, admin_api: Router) -> 
     Router::new()
         .route("/", get(handle_shell))
         .route("/index.html", get(handle_shell))
-        .route("/new", get(handle_shell))
-        .route("/users", get(handle_shell))
-        .route("/users/new", get(handle_shell))
-        .route("/users/{name}", get(handle_shell))
-        .route("/login", get(handle_shell))
-        // Single-segment catch-all for a space id. Static segments above win
-        // in matchit, so `/new`, `/users` and `/login` are unaffected.
-        .route("/{id}", get(handle_shell))
-        .route("/{id}/git", get(handle_shell))
         .route("/assets/{file}", get(handle_asset))
         .route("/api/session", get(handle_session))
         .route(
@@ -421,9 +408,25 @@ pub fn build_dashboard_router(state: Arc<DashboardState>, admin_api: Router) -> 
             "/api/mcp/grants/{id}",
             axum::routing::delete(handle_revoke_grant),
         )
+        // Every other GET is a client-side route (core screens, space ids and
+        // whatever a dashboard extension adds); the client renders its own
+        // not-found. `/api` paths stay real 404s.
+        .fallback(handle_shell_fallback)
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .with_state(state)
         .nest("/api/admin", admin_api)
+}
+
+async fn handle_shell_fallback(
+    State(state): State<Arc<DashboardState>>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+) -> Response {
+    let api = uri.path() == "/api" || uri.path().starts_with("/api/");
+    if method != axum::http::Method::GET || api {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    handle_shell(State(state)).await
 }
 
 #[cfg(test)]
@@ -503,6 +506,8 @@ mod tests {
             shell_disabled: false,
             shutdown: None,
             search: crate::search::SpaceSearch::in_memory(),
+            access_extension: std::sync::Arc::new(crate::multi::policy::MountsOn),
+            mount_directory: Default::default(),
         };
         let manager =
             MultiManager::boot(dir.path().to_path_buf(), deps, users.usernames()).unwrap();
@@ -552,7 +557,7 @@ mod tests {
             dir,
             build_dashboard_router(
                 state,
-                crate::multi::admin_api::build_admin_api_router(admin_state),
+                crate::multi::admin_api::build_admin_api_router(admin_state, axum::Router::new()),
             ),
             grants,
         )
@@ -659,7 +664,18 @@ mod tests {
             // An allowlist catches newly exposed fields that a denylist would miss.
             let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
             keys.sort();
-            assert_eq!(keys, vec!["access", "binding", "id", "name"]);
+            assert_eq!(
+                keys,
+                vec![
+                    "access",
+                    "binding",
+                    "canOpen",
+                    "description",
+                    "id",
+                    "listed",
+                    "name"
+                ]
+            );
         }
     }
 
@@ -1348,5 +1364,92 @@ mod tests {
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
         }
         assert_eq!(grants.list_for_user("alice").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn extension_deep_link_serves_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let users = UserStore::create_empty(dir.path()).unwrap();
+        users
+            .create_user("admin", "adminpw", true, Profile::default())
+            .unwrap();
+        let authenticator = Arc::new(
+            Authenticator::from_secret_bytes(vec![7; 32], "v1".into()).with_browser_sessions(
+                Arc::new(crate::auth::BrowserSessions::load(dir.path()).unwrap()),
+            ),
+        );
+        let session = SessionPolicy::default();
+        let deps = InstanceDeps {
+            root: Some(dir.path().to_path_buf()),
+            assets: AssetFactories {
+                client_bundle: Box::new(|| Box::new(MemorySpacePrimitives::new())),
+                base_fs: Box::new(|| Box::new(MemorySpacePrimitives::new())),
+            },
+            runtime_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            runtime_availability: crate::runtime::RuntimeAvailability::Available,
+            runtime_idle_timeout: Default::default(),
+            runtime: Arc::new(|_| None),
+            metrics: None,
+            auth: InstanceAuth::Accounts {
+                users: users.clone(),
+                authenticator: authenticator.clone(),
+                session,
+            },
+            version: "test".into(),
+            main_port: 3000,
+            disable_service_worker: true,
+            shell_disabled: false,
+            shutdown: None,
+            search: crate::search::SpaceSearch::in_memory(),
+            access_extension: std::sync::Arc::new(crate::multi::policy::MountsOn),
+            mount_directory: Default::default(),
+        };
+        let manager =
+            MultiManager::boot(dir.path().to_path_buf(), deps, users.usernames()).unwrap();
+        let bundle = MemorySpacePrimitives::new();
+        bundle
+            .write_file(".client/dashboard.html", b"DASHBOARD-SHELL", None)
+            .unwrap();
+        let admin_state = Arc::new(crate::multi::admin_api::AdminState::new(
+            manager.clone(),
+            users.clone(),
+            authenticator.clone(),
+            crate::runtime::RuntimeAvailability::Available,
+        ));
+        let state = Arc::new(DashboardState::new(
+            manager,
+            users,
+            authenticator,
+            session,
+            Box::new(bundle),
+        ));
+        let router = build_dashboard_router(
+            state,
+            crate::multi::admin_api::build_admin_api_router(admin_state, axum::Router::new()),
+        );
+
+        let resp = send(
+            &router,
+            Request::builder()
+                .uri("/api/nope")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "unknown api path");
+
+        for uri in ["/groups", "/groups/abc", "/groups/abc/members"] {
+            let resp = send(
+                &router,
+                Request::builder().uri(uri).body(Body::empty()).unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            assert_eq!(resp.headers()[header::CONTENT_TYPE], "text/html", "{uri}");
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(&bytes[..], b"DASHBOARD-SHELL", "{uri}");
+        }
     }
 }

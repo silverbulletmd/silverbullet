@@ -107,8 +107,11 @@ impl Tools {
         topic: Option<&str>,
         space: Option<&str>,
     ) -> Outcome {
-        let only = match spaces {
-            [only] => Some(only.id.as_str()),
+        // Unlisted spaces don't count: someone with one working space and a
+        // shared library mounted into it still gets that space by default.
+        let mut listed = spaces.iter().filter(|s| s.listed);
+        let only = match (listed.next(), listed.next()) {
+            (Some(only), None) => Some(only.id.as_str()),
             _ => None,
         };
         let space = space.or(only);
@@ -183,14 +186,17 @@ impl Tools {
         spaces: &[SpaceInfo],
         space: Option<&str>,
     ) -> Outcome {
+        // Unlisted spaces stay out of the overview unless asked for by name.
         let rows: Vec<SpaceRow> = spaces
             .iter()
+            .filter(|s| s.listed || space == Some(s.id.as_str()))
             .map(|s| SpaceRow {
                 id: s.id.clone(),
                 name: s.name.clone(),
                 location: None,
                 runtime: Some(s.runtime),
                 selected: space == Some(s.id.as_str()),
+                description: s.description.clone(),
             })
             .collect();
         let (data, note) = match space {

@@ -64,7 +64,7 @@ Do not call a construct invalid without running it. Existing pages may use forms
 Keep `ref` in rows so an answer can point back to its source. If you fall back to reading Markdown because the index is unavailable, say the result comes from reading files, not from an exhaustive index query. A limit gives a partial answer: if completeness matters, count first or page with `order by` plus `limit` and `offset`. Do not put mutations in a query.
 
 # Tasks
-Tasks have `done` (true when checked), `state` (the text between the brackets, for custom states) and `page`. There is no built-in due date: spaces usually add an inline attribute such as `[due: "2026-10-01"]`. ISO date strings compare as text, so `where not t.done and t.due and t.due <= date.today()` finds overdue tasks.
+Tasks have `done` (true when checked), `state` (the text between the brackets, for custom states) and `page`. There is no built-in due date: spaces usually add an inline attribute such as `[due: "2026-10-01"]`. ISO date strings compare as text, so `where not t.done and t.due and t.due <= date.today()` finds overdue tasks. The `date` API works on those strings: `date.add(date.today(), { days = 7 })`, `date.startOf(date.today(), "week")`, `date.format(p.lastModified, "%Y-%m")` (for `group by`), `date.diffDays(a, b)` and `date.relative(p.lastModified)`; `spacelua.describe("date.add")` lists the rest.
 
 # Reading the source and searching
 A query result is an index snippet, not the page: to answer from content, `read` the page and quote from it. The index is not full-text search: use the `search` tool for names, phrases and wording, and SLIQ for structure.

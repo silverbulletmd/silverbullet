@@ -255,7 +255,15 @@ export class HttpSpacePrimitives implements SpacePrimitives {
     if (Array.isArray(body)) {
       return { files: body };
     }
-    return { files: body.files, folders: body.folders };
+    // The server leaves `readOnlyFolders` out when there are none; a
+    // service worker that hasn't synced yet sends `null` (unknown)
+    return {
+      files: body.files,
+      folders: body.folders,
+      ...(body.readOnlyFolders !== null && {
+        readOnlyFolders: body.readOnlyFolders ?? [],
+      }),
+    };
   }
 
   async createFolder(path: string): Promise<void> {

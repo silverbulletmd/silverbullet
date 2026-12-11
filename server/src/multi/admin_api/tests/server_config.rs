@@ -275,7 +275,7 @@ fn router_with_update_check(
         .with_update_check(update_check),
     );
     (
-        axum::Router::new().nest("/api", build_admin_api_router(state)),
+        axum::Router::new().nest("/api", build_admin_api_router(state, axum::Router::new())),
         users,
     )
 }

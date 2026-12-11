@@ -6,6 +6,7 @@ import {
 import * as TagConstants from "../../../plugs/index/constants.ts";
 import { bakeSectionsInText } from "../../baked_sections/bake.ts";
 import type { Client } from "../../client.ts";
+import { aliasIndex } from "../../lib/page_meta.ts";
 import { wikiLink } from "../../lib/wiki_link.ts";
 import { parse } from "../../markdown_parser/parse_tree.ts";
 import { buildExtendedMarkdownLanguage } from "../../markdown_parser/parser.ts";
@@ -138,6 +139,7 @@ export function markdownSyscalls(client: Client): SysCallMapping {
           {
             page: options.sourcePage ?? client.currentName(),
             files: client.clientSystem.allKnownFiles,
+            aliases: aliasIndex(client.ui.viewState.allPages),
             language: markdownLanguageWithUserExtensions(client),
           },
           options.maxChars === undefined || !Number.isFinite(options.maxChars)
@@ -288,7 +290,7 @@ export function markdownSyscalls(client: Client): SysCallMapping {
       callback: (_ctx, target: unknown, alias?: string) =>
         wikiLink(target, alias),
       description:
-        "Markdown for a wiki link: to a page, to an object by its ref, or to a page or ref given as a string. A link to a position in a page (`Page@123`) shows the page name unless you give an alias. Nothing when there's nothing to link to, so a missing attribute leaves an empty table cell.",
+        "Markdown for a wiki link: to a page, to an object by its ref, or to a page or ref given as a string. When `alias` is omitted, uses `target.displayName` if present, or the page name for a position ref (`Page@123`). Nothing when there's nothing to link to, so a missing attribute leaves an empty table cell.",
       parameters: [
         {
           name: "target",

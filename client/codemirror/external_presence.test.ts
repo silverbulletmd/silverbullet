@@ -1,5 +1,6 @@
-import { EditorState, Transaction } from "@codemirror/state";
+import { ChangeSet, EditorState, Transaction } from "@codemirror/state";
 import { describe, expect, it } from "vitest";
+import { diffAndPrepareChanges } from "./cm_util.ts";
 import {
   buildPresenceLabelElement,
   expirePresence,
@@ -7,6 +8,7 @@ import {
   externalSource,
   externalUndoField,
   originLabel,
+  presenceAnchor,
 } from "./external_presence.ts";
 
 describe("originLabel", () => {
@@ -239,5 +241,66 @@ describe("externalUndoField", () => {
     // history membership) -- but this exercises the branch that must not
     // clear pendingRedo for addToHistory:false transactions.
     expect(tr.state.field(externalUndoField).pendingUndo).toHaveLength(1);
+  });
+});
+
+describe("presenceAnchor", () => {
+  // Applies `base` -> `disk` the way an external reload does and returns the
+  // new doc with a `|` where the newest hunk's caret and label anchor.
+  function labelAt(base: string, disk: string): string {
+    const state = EditorState.create({
+      doc: base,
+      extensions: [externalPresenceField],
+    }).update({
+      changes: ChangeSet.of(diffAndPrepareChanges(base, disk), base.length),
+      annotations: externalSource.of("bob"),
+    }).state;
+    const { hunks } = state.field(externalPresenceField);
+    const pos = presenceAnchor(state.doc, hunks[hunks.length - 1]);
+    const doc = state.doc.toString();
+    return doc.slice(0, pos) + "|" + doc.slice(pos);
+  }
+
+  it.each([
+    [
+      "typing mid-line",
+      "hello world\n",
+      "hello big world\n",
+      "hello big |world\n",
+    ],
+    ["a new line", "a\nb\n", "a\nnew\nb\n", "a\nnew|\nb\n"],
+    [
+      "a new paragraph between two others",
+      "one\n\ntwo\n",
+      "one\n\nnew para\n\ntwo\n",
+      "one\n\nnew para|\n\ntwo\n",
+    ],
+    ["a new paragraph at the end", "one\n", "one\n\nnew\n", "one\n\nnew|\n"],
+    ["an empty line", "a\nb\n", "a\n\nb\n", "a|\n\nb\n"],
+    ["splitting a line", "one two\n", "one\ntwo\n", "one|\ntwo\n"],
+    ["splitting a paragraph", "one two\n", "one\n\ntwo\n", "one|\n\ntwo\n"],
+    ["joining lines", "a\nb\n", "ab\n", "a|b\n"],
+    ["deleting a line", "a\nb\nc\n", "a\nc\n", "a|\nc\n"],
+    ["deleting a paragraph", "p1\n\np2\n\np3\n", "p1\n\np3\n", "p1|\n\np3\n"],
+    ["deleting the last paragraph", "p1\n\np2\n", "p1\n", "p1|\n"],
+    ["deleting the first line", "a\nb\n", "b\n", "|b\n"],
+  ])(
+    "sits at the end of the changed text for %s",
+    (_name, base, disk, expected) => {
+      expect(labelAt(base, disk)).toBe(expected);
+    },
+  );
+
+  it("keeps an inserted paragraph's trailing blank line out of its hunk", () => {
+    const state = EditorState.create({
+      doc: "one\n\ntwo\n",
+      extensions: [externalPresenceField],
+    }).update({
+      changes: { from: 5, insert: "new\n\n" },
+      annotations: externalSource.of("bob"),
+    }).state;
+    expect(state.field(externalPresenceField).hunks).toMatchObject([
+      { from: 5, to: 8 },
+    ]);
   });
 });

@@ -11,13 +11,12 @@ import type {
 } from "./runtime_availability.ts";
 import type {
   AuthenticationStatus,
-  FieldError,
   GitStatus,
   GitDraft,
   ProfileInfo,
   UserInfo,
   SpaceInfo,
-  VisibleSpace,
+  SpaceBinding,
 } from "./types.ts";
 
 export async function api(
@@ -121,7 +120,7 @@ export function rebuildSpaceSearch(id: string): Promise<SpaceSearchInfo> {
   return adminApi("POST", `spaces/${encodeURIComponent(id)}/search/rebuild`);
 }
 
-export async function listSpaceBindings(): Promise<VisibleSpace[]> {
+export async function listSpaceBindings(): Promise<SpaceBinding[]> {
   const spaces: Record<string, SpaceInfo> = await adminApi("GET", "spaces");
   return Object.entries(spaces).map(([id, space]) => ({
     id,

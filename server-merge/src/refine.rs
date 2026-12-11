@@ -44,36 +44,40 @@ pub(crate) fn refine_chunk(base: &str, a: &str, b: &str) -> Option<String> {
 }
 
 fn tokenize(text: &str) -> Vec<&str> {
+    // Spaces lead the word they precede and each line break stands alone, so
+    // an edit at the end of a line touches only its last word, never the one
+    // before it, and stays clear of a neighbouring edit earlier on the line.
+    let bytes = text.as_bytes();
+    let is_space = |c: char| c.is_whitespace() && c != '\n' && c != '\r';
     let mut tokens = Vec::new();
-    let mut chars = text.char_indices().peekable();
+    let mut start = 0;
 
-    while let Some(&(start, ch)) = chars.peek() {
-        let mut end = start;
-        if ch.is_whitespace() {
-            while let Some(&(idx, c)) = chars.peek() {
-                if !c.is_whitespace() {
-                    break;
-                }
-                end = idx + c.len_utf8();
-                chars.next();
-            }
+    while start < text.len() {
+        let rest = &text[start..];
+        let len = if rest.starts_with("\r\n") {
+            2
+        } else if bytes[start] == b'\n' {
+            1
         } else {
-            while let Some(&(idx, c)) = chars.peek() {
-                if c.is_whitespace() {
-                    break;
-                }
-                end = idx + c.len_utf8();
-                chars.next();
+            let spaces: usize = rest
+                .chars()
+                .take_while(|&c| is_space(c))
+                .map(char::len_utf8)
+                .sum();
+            let word: usize = rest[spaces..]
+                .chars()
+                .take_while(|c| !c.is_whitespace())
+                .map(char::len_utf8)
+                .sum();
+            if spaces + word == 0 {
+                // A lone '\r' not followed by '\n'.
+                rest.chars().next().map_or(1, char::len_utf8)
+            } else {
+                spaces + word
             }
-            while let Some(&(idx, c)) = chars.peek() {
-                if !c.is_whitespace() {
-                    break;
-                }
-                end = idx + c.len_utf8();
-                chars.next();
-            }
-        }
-        tokens.push(&text[start..end]);
+        };
+        tokens.push(&text[start..start + len]);
+        start += len;
     }
 
     tokens
@@ -98,6 +102,8 @@ mod tests {
             "héllo wörld",
             "",
             "nospaceshere",
+            "a \n\n b\r",
+            "x\r\r\ny",
         ] {
             assert_lossless(text);
         }
@@ -105,10 +111,13 @@ mod tests {
 
     #[test]
     fn tokenizer_boundaries() {
-        assert_eq!(tokenize("a b  c"), vec!["a ", "b  ", "c"]);
-        assert_eq!(tokenize("  leading"), vec!["  ", "leading"]);
-        assert_eq!(tokenize("trailing  "), vec!["trailing  "]);
-        assert_eq!(tokenize("a\r\nb"), vec!["a\r\n", "b"]);
+        assert_eq!(tokenize("a b  c"), vec!["a", " b", "  c"]);
+        assert_eq!(tokenize("  leading"), vec!["  leading"]);
+        assert_eq!(tokenize("trailing  "), vec!["trailing", "  "]);
+        assert_eq!(tokenize("a\r\nb"), vec!["a", "\r\n", "b"]);
+        assert_eq!(tokenize("Line two.\n"), vec!["Line", " two.", "\n"]);
+        assert_eq!(tokenize("a \n\n b"), vec!["a", " ", "\n", "\n", " b"]);
+        assert_eq!(tokenize("a\rb"), vec!["a", "\r", "b"]);
         assert_eq!(tokenize(""), Vec::<&str>::new());
         assert_eq!(tokenize("nospaceshere"), vec!["nospaceshere"]);
     }

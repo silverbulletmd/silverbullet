@@ -167,7 +167,8 @@ export function indexSyscalls(
       description: "Returns all indexed tag objects as a query collection.",
     },
     "index.describeSchema": {
-      dependsOn: () => ["index"],
+      // Reads config, not the index: config only changes on a script reload,
+      // which renders every widget again anyway
       callback: (): Record<string, unknown> => {
         return describeSchemas(client.config.get(["tags"], {}));
       },
@@ -175,7 +176,7 @@ export function indexSyscalls(
         "Returns raw JSON Schemas for every configured tag that declares one.",
     },
     "index.tagSchema": {
-      dependsOn: () => ["index"],
+      // Config, like index.describeSchema: no dependency
       callback: (_ctx, tagName: string): unknown | null => {
         return tagSchema(client.config.get(["tags"], {}), tagName);
       },

@@ -7,7 +7,10 @@ Widgets, dashboards, custom block rendering and styling. This page covers choosi
 # Pick the mechanism
 * Plain Markdown and `${query[[...]]}` expressions first. A query result renders as a table and updates by itself when the pages it reads change, with links and hover previews intact. For a simple table of pages or tasks, this is the whole answer: `${query[[from p = index.pages("book") where p.status == "unread" select {Book = markdown.link(p), Author = p.author}]]}`.
 * A live widget, `widget.new { source = ..., presentation = { mode = "table" } }`, only when the table needs more: a filter box, selection, actions, or columns of `ref` type. What its source reads is tracked, so `refreshOn` is only for things SilverBullet does not track, such as your own events.
-* Custom HTML: `widget.htmlBlock(dom.div { ... })` or `widget.html(...)`. Isolated JavaScript: `widget.sandbox`.
+* `widgets.table(query[[...]], { columns = {...} })` for a table of pages or tasks with inline editing, sorting, filtering or drag-to-reorder, with columns taken from the tag's schema.
+* `widgets.board(query[[...]], { groupBy = "...", ... })` for a Kanban-style board of cards grouped by a schema enum or single-value attribute, with drag-and-drop across columns, inline editing, collapsible lanes, and optional `rank` reordering.
+* `widgets.calendar(query[[...]], { ... })` for an interactive calendar (Month and Week views) that plots schema-dated pages or objects automatically (or by explicit `start` / `endDate` attributes), with board-style cards, drag-to-reschedule, Week duration resizing, context menus, and direct object navigation.
+* Custom HTML: `widget.htmlBlock(dom.div { ... })` or `widget.html(...)`, with form controls from [[^Library/Std/Widgets/Inputs]] (such as `widgets.textInput`, `widgets.dateInput`, `widgets.dateTimeInput`, and `widgets.schemaInput`). Isolated JavaScript: `widget.sandbox`.
 * Fenced data blocks: a fence whose language is a hash-tag name (for example a fence opened with `#contact`) holds YAML. Each document becomes a queryable object with that tag.
 * Code widgets: `codeWidget.define { language = "#contact", render = function(body, pageName) ... end }` draws every fenced block of that language. `render` returns Markdown or a widget.
 * Views: `view.define` for panels and docks outside the page body.

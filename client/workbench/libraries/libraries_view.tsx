@@ -12,6 +12,7 @@ import type { Client } from "../../client.ts";
 import { copyText, openRef } from "../shared/action.ts";
 import { ActionMenu } from "../shared/action_menu.tsx";
 import { BlockNote } from "../shared/block_ui.tsx";
+import { readOnlyNote } from "../shared/write_access.ts";
 import type { TabProps } from "../tab.ts";
 import { onWorkbenchTarget, takeWorkbenchTarget } from "../workbench_target.ts";
 import {
@@ -33,12 +34,14 @@ import {
   revertMessage,
   rowActions,
   rowKey,
+  rowTarget,
   type SectionKey,
   toolbar,
   useLibraries,
   whileShowing,
 } from "./libraries_model.ts";
 import {
+  LIBRARY_ROOT,
   REPOSITORY_PAGE_PREFIX,
   suggestRepoNameFromUri,
 } from "./library_names.ts";
@@ -109,8 +112,9 @@ function Busy(props: {
 }
 
 export function LibrariesView({ client, focusTarget, showing }: TabProps) {
-  // The write syscalls aren't registered in a read-only space
-  const libs = useLibraries(!client.bootConfig.readOnly);
+  // The write syscalls aren't registered in a read-only space, and
+  // libraries install under Library/
+  const libs = useLibraries((path) => client.writeAccess(path).writable);
   const { state, writable } = libs;
   const [phrase, setPhrase] = useState("");
   const filterInput = useRef<HTMLInputElement>(null);
@@ -125,7 +129,11 @@ export function LibrariesView({ client, focusTarget, showing }: TabProps) {
   useEffect(() => {
     if (!showing) return;
     return whileShowing({
-      reload: () => latest.current.reload(),
+      // The reload re-renders, picking up the refreshed access
+      reload: async () => {
+        await client.refreshWriteAccess();
+        return latest.current.reload();
+      },
       take: () => takeWorkbenchTarget("Libraries")?.focus,
       run: (focus) => runFocus(latest.current, focus),
       subscribe: onWorkbenchTarget,
@@ -139,7 +147,9 @@ export function LibrariesView({ client, focusTarget, showing }: TabProps) {
         phrase,
         state.checks,
         client.bootConfig.bundledRepositories,
+        libs.canWriteLibrary,
       ),
+    // canWriteLibrary reads the access refreshed with each reload of state.data
     [state.data, phrase, state.checks],
   );
   const { progress } = state;
@@ -207,7 +217,11 @@ export function LibrariesView({ client, focusTarget, showing }: TabProps) {
           </Button>
         )}
       </div>
-      {!writable && <BlockNote>{READ_ONLY_NOTE}</BlockNote>}
+      {!writable && (
+        <BlockNote>
+          {readOnlyNote(client.writeAccess(LIBRARY_ROOT), READ_ONLY_NOTE)}
+        </BlockNote>
+      )}
       {progress.running && (
         <div className="sb-wb-lib-progress">
           <Progress
@@ -266,7 +280,7 @@ export function LibrariesView({ client, focusTarget, showing }: TabProps) {
               count={lists.repositories.length}
               actions={
                 writable &&
-                lists.repositories.length > 0 && (
+                lists.updatableRepositories > 0 && (
                   <Button
                     title="Update all repositories"
                     disabled={libs.isBusy(BUSY.updateAllRepositories)}
@@ -391,13 +405,18 @@ function Row({
       confirm: (m) => editor.confirm(m, { destructive: true }),
       setError: libs.setError,
     });
-  const actions = rowActions(row, libs.writable, {
-    update: () => libs.updateOne(row),
-    revert: () => ask(revertMessage(row), () => libs.revertOne(row)),
-    remove: () => ask(removeMessage(row), () => libs.removeOne(row)),
-    open,
-    copy: () => copyText(client, row.uri ?? ""),
-  });
+  const actions = rowActions(
+    row,
+    // Its own target: a stray plug outside a read-only Library/ still goes
+    client.writeAccess(rowTarget(row)).writable,
+    {
+      update: () => libs.updateOne(row),
+      revert: () => ask(revertMessage(row), () => libs.revertOne(row)),
+      remove: () => ask(removeMessage(row), () => libs.removeOne(row)),
+      open,
+      copy: () => copyText(client, row.uri ?? ""),
+    },
+  );
   return (
     <div
       className={`sb-wb-lib-row${row.openable ? " sb-wb-lib-openable" : ""}`}

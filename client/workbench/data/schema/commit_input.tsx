@@ -2,7 +2,9 @@ import { useEffect, useState } from "preact/hooks";
 
 /**
  * A text field that hands its value over when it is left or Enter is
- * pressed, since each hand-over saves; Escape puts the value back.
+ * pressed, since each hand-over saves; Escape puts the value back. Text that
+ * `isInvalid` refuses is marked (`aria-invalid`) while typed and put back
+ * instead of handed over.
  */
 export function CommitInput({
   className,
@@ -10,6 +12,7 @@ export function CommitInput({
   placeholder,
   value,
   disabled,
+  isInvalid,
   onCommit,
 }: {
   className: string;
@@ -17,6 +20,7 @@ export function CommitInput({
   placeholder?: string;
   value: string;
   disabled: boolean;
+  isInvalid?: (text: string) => boolean;
   onCommit: (value: string) => void;
 }) {
   const [text, setText] = useState(value);
@@ -25,12 +29,17 @@ export function CommitInput({
     <input
       className={className}
       aria-label={label}
+      aria-invalid={isInvalid?.(text) ? "true" : undefined}
       placeholder={placeholder}
       value={text}
       disabled={disabled}
       onInput={(e) => setText(e.currentTarget.value)}
-      onBlur={() => {
-        if (text !== value) onCommit(text);
+      onBlur={(e) => {
+        // The element's own value: an input in this same tick hasn't rendered yet
+        const current = e.currentTarget.value;
+        if (current === value) return;
+        if (isInvalid?.(current)) setText(value);
+        else onCommit(current);
       }}
       onKeyDown={(e) => {
         if (e.isComposing) return;

@@ -49,3 +49,19 @@ test("splits errors into the form's own fields and the rest", () => {
     "This server is already configured",
   ]);
 });
+
+test("a mount row's errors are labelled by row, never as the space's folder", () => {
+  const errors = [
+    { field: "garden.mounts.1.folder", message: "overlaps Shared/" },
+    { field: "mounts.0.source", message: "unknown space" },
+    { field: "garden.mounts", message: "two spaces can't mount each other" },
+  ];
+  expect(describeFieldError(errors[2])).toBe(
+    "Mounts: Two spaces can't mount each other",
+  );
+  // A row's folder is never taken for the space's own folder field.
+  expect(splitFieldErrors(errors, ["folder"]).byField).toEqual({});
+  expect(describeFieldError(errors[0])).toBe(
+    "Mount 2, folder: Overlaps Shared/",
+  );
+});

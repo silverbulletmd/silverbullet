@@ -59,6 +59,12 @@ export function registerNavigatorCommands(
       run: openCommand("std.spaceLog"),
     });
     hook.registerCommand({
+      name: "Revision: Recent Changes",
+      key: "Ctrl-Alt-u",
+      mac: "Ctrl-Alt-h",
+      run: openCommand("std.recentChanges"),
+    });
+    hook.registerCommand({
       name: "Revision: Create snapshot",
       requireMode: "rw",
       menu: {

@@ -1,5 +1,6 @@
 import type { Client } from "../../client.ts";
 import {
+  CONFIG_PATH,
   readConfigPage,
   saveSchemaChanges,
 } from "../../config_management/config_page.ts";
@@ -55,16 +56,22 @@ export function dataModel(client: Client, builder: QueryBuilder): DataModel {
 export function schemaDrafts(client: Client): SchemaDrafts {
   return new SchemaDrafts({
     autoSave: true,
-    load: async () => ({
-      configText: await readConfigPage(),
-      definitions: client.config.get<Record<string, any>>(["tags"], {}),
-      scripts: await client.queryLuaObjects<{
-        ref: string;
-        page: string;
-        script: string;
-      }>("space-lua", {}),
-      writable: !client.bootConfig.readOnly,
-    }),
+    load: async () => {
+      const [configText] = await Promise.all([
+        readConfigPage(),
+        client.refreshWriteAccess(),
+      ]);
+      return {
+        configText,
+        definitions: client.config.get<Record<string, any>>(["tags"], {}),
+        scripts: await client.queryLuaObjects<{
+          ref: string;
+          page: string;
+          script: string;
+        }>("space-lua", {}),
+        access: client.writeAccess(CONFIG_PATH),
+      };
+    },
     save: saveSchemaChanges,
     effective: (tag) => client.config.get(["tags", tag, "schema"], null),
     subscribeReload: (changed) =>

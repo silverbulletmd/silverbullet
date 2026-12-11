@@ -55,15 +55,49 @@ const MAX_VALUES = 50;
 const ENUM_MAX_DISTINCT = 8;
 const ENUM_MIN_COVERAGE = 0.8;
 
+const MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const DATE_TIME =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:[Zz]|[+-](\d{2}):(\d{2}))?$/;
+
+/**
+ * Whether `s` is a date-time: `YYYY-MM-DDTHH:MM` on a real calendar date, then
+ * optional seconds and time zone. Without a zone it's local time, as in
+ * SilverBullet's own `created` and `lastModified`. Mirrors Lua's
+ * `date.isDateTime` (Library/Std/APIs/Date).
+ */
+export function isDateTime(s: string): boolean {
+  const m = DATE_TIME.exec(s);
+  if (!m) return false;
+  // Missing seconds and zone parts read as 0
+  const [y, mo, d, h, mi, sec, tzH, tzM] = m
+    .slice(1)
+    .map((g) => Number(g ?? 0));
+  const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+  const daysInMonth = mo === 2 && leap ? 29 : MONTH_DAYS[mo - 1];
+  return (
+    mo >= 1 &&
+    mo <= 12 &&
+    d >= 1 &&
+    d <= daysInMonth &&
+    h <= 23 &&
+    mi <= 59 &&
+    sec <= 59 &&
+    tzH <= 23 &&
+    tzM <= 59
+  );
+}
+
 export function valueType(v: unknown): ValueType | null {
   if (v === null || v === undefined) return null;
   if (Array.isArray(v)) return "list";
   if (typeof v === "boolean") return "boolean";
   if (typeof v === "number") return "number";
+  // The indexer stringifies YAML timestamps, but a Date is a date-time either way
+  if (v instanceof Date) return "datetime";
   if (typeof v === "object") return "record";
   const s = String(v);
   if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return "date";
-  if (/^\d{4}-\d{2}-\d{2}T/.test(s)) return "datetime";
+  if (isDateTime(s)) return "datetime";
   if (/^\[\[.+\]\]$/.test(s)) return "pagelink";
   if (/^https?:\/\//.test(s)) return "url";
   return "text";

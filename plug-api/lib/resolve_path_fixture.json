@@ -293,6 +293,125 @@
         "exists": true,
         "ambiguous": false
       }
+    },
+    {
+      "name": "alias resolves when no page matches",
+      "files": ["Projects/Plan.md"],
+      "aliases": [{ "alias": "Old Plan.md", "page": "Projects/Plan.md" }],
+      "from": "Page.md",
+      "link": "Old Plan.md",
+      "expect": {
+        "path": "Projects/Plan.md",
+        "exists": true,
+        "ambiguous": false
+      }
+    },
+    {
+      "name": "a page name beats an alias",
+      "files": ["Old Plan.md", "Projects/Plan.md"],
+      "aliases": [{ "alias": "Old Plan.md", "page": "Projects/Plan.md" }],
+      "from": "Page.md",
+      "link": "Old Plan.md",
+      "expect": {
+        "path": "Old Plan.md",
+        "exists": true,
+        "ambiguous": false
+      }
+    },
+    {
+      "name": "a basename page match beats an exact alias",
+      "files": ["Notes/Foo.md", "Bar.md"],
+      "aliases": [{ "alias": "Foo.md", "page": "Bar.md" }],
+      "from": "Page.md",
+      "link": "Foo.md",
+      "expect": {
+        "path": "Notes/Foo.md",
+        "exists": true,
+        "ambiguous": false
+      }
+    },
+    {
+      "name": "alias suffix match",
+      "files": ["Workbench/Query Tab.md"],
+      "aliases": [
+        { "alias": "Workbench/Query.md", "page": "Workbench/Query Tab.md" }
+      ],
+      "from": "Page.md",
+      "link": "Query.md",
+      "expect": {
+        "path": "Workbench/Query Tab.md",
+        "exists": true,
+        "ambiguous": false
+      }
+    },
+    {
+      "name": "alias match ignores case through the suffix step",
+      "files": ["Projects/Plan.md"],
+      "aliases": [{ "alias": "Old Plan.md", "page": "Projects/Plan.md" }],
+      "from": "Page.md",
+      "link": "old plan.md",
+      "expect": {
+        "path": "Projects/Plan.md",
+        "exists": true,
+        "ambiguous": false
+      }
+    },
+    {
+      "name": "alias declared by two pages is ambiguous",
+      "files": ["a/One.md", "b/Two.md"],
+      "aliases": [
+        { "alias": "Shared.md", "page": "a/One.md" },
+        { "alias": "Shared.md", "page": "b/Two.md" }
+      ],
+      "from": "z/Page.md",
+      "link": "Shared.md",
+      "expect": {
+        "path": "a/One.md",
+        "exists": true,
+        "ambiguous": true,
+        "candidates": ["a/One.md", "b/Two.md"]
+      }
+    },
+    {
+      "name": "numeric alias",
+      "files": ["Notes/HTTP Errors.md"],
+      "aliases": [{ "alias": "429.md", "page": "Notes/HTTP Errors.md" }],
+      "from": "Page.md",
+      "link": "429.md",
+      "expect": {
+        "path": "Notes/HTTP Errors.md",
+        "exists": true,
+        "ambiguous": false
+      }
+    },
+    {
+      "name": "exact-case alias matches outrank other-case ones when ranking",
+      "files": ["p/One.md", "q/Two.md", "Three.md"],
+      "aliases": [
+        { "alias": "a/X.md", "page": "p/One.md" },
+        { "alias": "b/X.md", "page": "q/Two.md" },
+        { "alias": "c/x.md", "page": "Three.md" }
+      ],
+      "from": "z/Page.md",
+      "link": "X.md",
+      "expect": {
+        "path": "p/One.md",
+        "exists": true,
+        "ambiguous": true,
+        "candidates": ["p/One.md", "q/Two.md"]
+      }
+    },
+    {
+      "name": "unknown name with aliases present stays missing",
+      "files": ["Projects/Plan.md"],
+      "aliases": [{ "alias": "Old Plan.md", "page": "Projects/Plan.md" }],
+      "from": "Page.md",
+      "link": "Nothing.md",
+      "expect": {
+        "path": "Nothing.md",
+        "exists": false,
+        "ambiguous": false
+      }
     }
   ]
 }

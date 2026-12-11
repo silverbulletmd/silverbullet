@@ -5,6 +5,7 @@ import {
 } from "@silverbulletmd/silverbullet/lib/ref";
 import {
   lookupIndex,
+  resolveAlias,
   resolvePath,
 } from "@silverbulletmd/silverbullet/lib/resolve_path";
 import {
@@ -30,6 +31,7 @@ import {
   space,
 } from "@silverbulletmd/silverbullet/syscalls";
 import type { ClickEvent } from "@silverbulletmd/silverbullet/type/client";
+import { loadAliasIndex } from "../index/alias_index.ts";
 import { tagPrefix } from "../index/constants.ts";
 import { identityId } from "../index/identity.ts";
 
@@ -78,11 +80,20 @@ async function actionClickOrActionEnter(
         // renderer does, or following it would create an empty page at the
         // root instead of opening the one the link points at. An unresolved
         // path is left alone so "click to create" still works.
-        const resolution = resolvePath(
+        let resolution = resolvePath(
           ref.path,
           currentPath as Path,
           lookupIndex(await space.lookupPaths([ref.path])),
         );
+        if (!resolution.exists) {
+          // Aliases only fill in for a missing page, so the alias index is
+          // loaded only when no page matched.
+          resolution = resolveAlias(
+            ref.path,
+            currentPath as Path,
+            await loadAliasIndex(),
+          );
+        }
         if (resolution.ambiguous && resolution.candidates) {
           // Following an ambiguous link means saying which page was meant.
           // The link text itself is left alone: following a link is reading,

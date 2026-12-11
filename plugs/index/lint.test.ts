@@ -4,7 +4,7 @@ import { describe, expect, test } from "vitest";
 import { parseMarkdown } from "../../client/markdown_parser/parser.ts";
 import { createMockSystem } from "../../plug-api/system_mock.ts";
 import { extractFrontMatter } from "./frontmatter.ts";
-import { indexMarkdown } from "./indexer.ts";
+import { indexMarkdown, indexPage } from "./indexer.ts";
 
 const { lintAnchors } = await import("./lint.ts");
 
@@ -182,6 +182,23 @@ describe("lintAnchors", () => {
       /anchor not found|ambiguous|duplicate/i.test(d.message),
     );
     expect(anchorDiags).toHaveLength(0);
+  });
+
+  test("an anchor link through an alias checks the aliased page's anchors", async () => {
+    createMockSystem();
+    await indexPageFully(
+      "Projects/Plan",
+      "---\naliases: [Old Plan]\n---\nThe goal is clear $goal\n",
+    );
+    const text = "See [[Old Plan$goal]].";
+    await indexPageFully(defaultPageMeta.name, text);
+    const diagnostics = await lintAnchors({
+      tree: parseMarkdown(text),
+      name: defaultPageMeta.name,
+      pageMeta: defaultPageMeta,
+      text,
+    });
+    expect(diagnostics).toEqual([]);
   });
 });
 
@@ -514,5 +531,89 @@ describe("lintThemeFonts", () => {
 
   test("is silent on an ordinary page", async () => {
     expect(await lintTheme(`---\ntags: other\n---\n${style}\n`)).toEqual([]);
+  });
+});
+
+/** Writes a page and runs the full page indexer on it (page-alias objects included). */
+async function indexPageFully(name: string, text: string) {
+  const { space } = await import("@silverbulletmd/silverbullet/syscalls");
+  await space.writePage(name, text);
+  await indexPage({
+    name,
+    tree: parseMarkdown(text),
+    meta: { ...defaultPageMeta, ref: name, name },
+    text,
+  });
+}
+
+describe("lintAliases", () => {
+  async function lintAliasesFor(
+    name: string,
+    text: string,
+    otherPages: Record<string, string> = {},
+  ) {
+    createMockSystem();
+    for (const [pageName, pageText] of Object.entries(otherPages)) {
+      await indexPageFully(pageName, pageText);
+    }
+    await indexPageFully(name, text);
+    const { lintAliases } = await import("./lint.ts");
+    const pageMeta: PageMeta = { ...defaultPageMeta, ref: name, name };
+    pageMeta.tags = extractFrontMatter(parseMarkdown(text)).tags;
+    return lintAliases({ tree: parseMarkdown(text), name, pageMeta, text });
+  }
+
+  test("an alias that a page already answers to warns", async () => {
+    const text = "---\naliases: [Foo]\n---\nPlan.\n";
+    const diags = await lintAliasesFor("Projects/Plan", text, {
+      "Notes/Foo": "Foo.\n",
+    });
+    expect(diags).toHaveLength(1);
+    expect(diags[0].severity).toBe("warning");
+    expect(diags[0].source).toBe("aliases");
+    expect(diags[0].message).toContain("Foo");
+    expect(diags[0].message).toContain("Notes/Foo");
+    // Placed on the alias value itself
+    expect(text.slice(diags[0].from, diags[0].to)).toBe("Foo");
+  });
+
+  test("an alias declared by another page warns", async () => {
+    const text = "---\naliases:\n  - Shared\n  - Old Plan\n---\nPlan.\n";
+    const diags = await lintAliasesFor("Projects/Plan", text, {
+      "Notes/Foo": "---\naliases: [Shared]\n---\nFoo.\n",
+    });
+    expect(diags).toHaveLength(1);
+    expect(diags[0].message).toContain("Shared");
+    expect(diags[0].message).toContain("Notes/Foo");
+    expect(text.slice(diags[0].from, diags[0].to)).toBe("Shared");
+  });
+
+  test("unique, unshadowed aliases give no diagnostics", async () => {
+    const diags = await lintAliasesFor(
+      "Projects/Plan",
+      "---\naliases: [Old Plan, 429]\n---\nPlan.\n",
+      { "Notes/Foo": "Foo.\n" },
+    );
+    expect(diags).toEqual([]);
+  });
+
+  test("a non-list aliases value warns", async () => {
+    const text = "---\naliases: Old Plan\n---\nPlan.\n";
+    const diags = await lintAliasesFor("Projects/Plan", text);
+    expect(diags).toHaveLength(1);
+    expect(diags[0].message).toContain("aliases must be a list");
+    expect(text.slice(diags[0].from, diags[0].to)).toBe("Old Plan");
+  });
+
+  test("meta pages are not linted for aliases", async () => {
+    const diags = await lintAliasesFor(
+      "Library/Custom/Callout",
+      "---\ntags: meta/template/slash\naliases: [Foo, Shared]\n---\nx\n",
+      {
+        "Notes/Foo": "Foo.\n",
+        "Notes/Bar": "---\naliases: [Shared]\n---\nBar.\n",
+      },
+    );
+    expect(diags).toEqual([]);
   });
 });

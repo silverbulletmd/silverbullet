@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
+import { CONFIG_PATH } from "../../config_management/config_page.ts";
 import { ResizeHandle } from "../../../plug-api/ui/resize_handle.tsx";
 import { SegmentedControl } from "../../../plug-api/ui/segmented_control.tsx";
 import { QueryPane } from "../query/query_pane.tsx";
@@ -40,7 +41,8 @@ export function DataView({
   const entries = data.tags ? allEntries(data.tags) : [];
   const entry = entries.find((e) => e.name === data.selected);
   const m = builder.model;
-  const writable = !client.bootConfig.readOnly;
+  // Pins are saved to the config page
+  const writable = client.writeAccess(CONFIG_PATH).writable;
 
   useEffect(
     () => (filterRef.current ? focusTarget(filterRef.current) : undefined),

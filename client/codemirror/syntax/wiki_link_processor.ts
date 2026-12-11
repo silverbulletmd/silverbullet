@@ -17,7 +17,7 @@ import {
   resolvePath,
 } from "@silverbulletmd/silverbullet/lib/resolve_path";
 import type { Client } from "../../client.ts";
-import { pageByPath } from "../../lib/page_meta.ts";
+import { aliasIndex, pageByPath } from "../../lib/page_meta.ts";
 import { liveContextForClient } from "../../markdown_renderer/compose_client.ts";
 import { renderMarkdownInto } from "../../markdown_renderer/render_into.ts";
 import { isCursorInRange, LinkWidget } from "../util.ts";
@@ -89,6 +89,7 @@ export function processWikiLink(options: WikiLinkProcessorOptions): any[] {
       ref.path,
       client.currentPath(),
       client.clientSystem.allKnownFiles,
+      aliasIndex(client.ui.viewState.allPages),
     );
     if (resolution.ambiguous) {
       linkStatus = "ambiguous";

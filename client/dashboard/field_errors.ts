@@ -17,6 +17,8 @@ const FIELD_LABELS: Record<string, string> = {
   binding: "Path",
   folder: "Folder",
   indexPage: "Index page",
+  mounts: "Mounts",
+  source: "Space",
   serverName: "Server name",
   primaryUrl: "Server address",
   model: "Search model",
@@ -28,14 +30,31 @@ export function fieldName(field: string): string {
   return field.slice(field.lastIndexOf(".") + 1);
 }
 
-function sentence(message: string): string {
+/**
+ * The mount row an error belongs to: `mounts.1.folder` (or scoped,
+ * `garden.mounts.1.folder`) → row 1's `folder`. Section-wide mount errors
+ * (`garden.mounts`) have no row.
+ */
+export function mountRowField(
+  field: string,
+): { index: number; name: string } | undefined {
+  const match = /(?:^|\.)mounts\.(\d+)\.(\w+)$/.exec(field);
+  return match ? { index: Number(match[1]), name: match[2] } : undefined;
+}
+
+export function sentence(message: string): string {
   return message.charAt(0).toUpperCase() + message.slice(1);
 }
 
 /** One error as the user should read it: `Path: Prefix is required`. */
 export function describeFieldError(error: FieldError): string {
-  const label = FIELD_LABELS[fieldName(error.field)];
   const message = sentence(error.message);
+  const row = mountRowField(error.field);
+  if (row) {
+    const label = FIELD_LABELS[row.name] ?? row.name;
+    return `Mount ${row.index + 1}, ${label.toLowerCase()}: ${message}`;
+  }
+  const label = FIELD_LABELS[fieldName(error.field)];
   return label ? `${label}: ${message}` : message;
 }
 
@@ -51,7 +70,8 @@ export function splitFieldErrors(
   const other: FieldError[] = [];
   for (const error of errors) {
     const name = fieldName(error.field);
-    if (error.field && inline.includes(name)) {
+    // A mount row's `folder` is not the space's own folder field.
+    if (error.field && !mountRowField(error.field) && inline.includes(name)) {
       const message = sentence(error.message);
       byField[name] = byField[name] ? `${byField[name]}; ${message}` : message;
     } else {
