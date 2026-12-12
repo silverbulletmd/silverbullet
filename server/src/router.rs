@@ -208,9 +208,24 @@ async fn require_authorization(
     let profile = state.identity.resolve(username.as_deref());
     let mut actor = actor_from(profile, level);
     actor.credential_version = credential_version;
-    actor.agent = origin.and_then(|o| o.agent);
+    actor.agent = origin
+        .and_then(|o| o.agent)
+        .or_else(|| is_account.then(|| declared_agent(req.headers())).flatten());
     req.extensions_mut().insert(actor);
     next.run(req).await
+}
+
+/// The agent a signed-in client says made this request, from
+/// [`silverbullet_server_common::AGENT_HEADER`]: Desktop sync sends it for
+/// files an MCP app changed. It only adds a label after the caller's own
+/// name, so it is taken at the client's word once it passes the same check
+/// as a grant's label; anything else is ignored.
+fn declared_agent(headers: &axum::http::HeaderMap) -> Option<String> {
+    let value = headers
+        .get(silverbullet_server_common::AGENT_HEADER)?
+        .to_str()
+        .ok()?;
+    crate::auth::mcp::grants::clean_label(value)
 }
 
 /// An anonymous caller is sent to the login page, because signing in is the

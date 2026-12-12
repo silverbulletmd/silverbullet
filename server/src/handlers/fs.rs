@@ -2944,6 +2944,65 @@ mod tests {
         assert_eq!(origin.source.as_deref(), Some("mcp"));
     }
 
+    /// A PUT carrying `agent` in the agent header, as alice when `signed_in`
+    /// (else on a server without sign-in), and what it recorded.
+    async fn put_declaring_agent(agent: &str, signed_in: bool) -> crate::fs_guard::ExpectedWrite {
+        use crate::auth::authenticator::Authenticator;
+        use crate::auth::JwtAuthorizer;
+
+        let mut state = test_state();
+        let auth = std::sync::Arc::new(Authenticator::from_secret_bytes(vec![7u8; 32], "h".into()));
+        let token = auth.issue_jwt("alice", 3600).unwrap();
+        if signed_in {
+            state.authorizer = Some(std::sync::Arc::new(JwtAuthorizer::new(auth, "tok".into())));
+        }
+        let state = Arc::new(state);
+        let put = crate::build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/.fs/note.md")
+                    .header("host", "localhost")
+                    .header("cookie", format!("auth_localhost={token}"))
+                    .header(silverbullet_server_common::AGENT_HEADER, agent)
+                    .header("X-Source", "sync")
+                    .body(Body::from("content"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+        let hash = silverbullet_server_common::revision::sha256_hex(b"content");
+        state
+            .fs_guard
+            .lookup_expected_write("note.md", &hash)
+            .expect("expected write recorded")
+    }
+
+    #[tokio::test]
+    async fn a_signed_in_write_can_name_the_agent_that_made_it() {
+        let ew = put_declaring_agent("  Notes Helper ", true).await;
+        assert_eq!(ew.actor.username.as_deref(), Some("alice"));
+        assert_eq!(ew.actor.agent.as_deref(), Some("Notes Helper"));
+        let origin = crate::watcher::EventOrigin::by_actor(ew.actor, ew.client_id, ew.source);
+        assert_eq!(origin.display_name.as_deref(), Some("alice (Notes Helper)"));
+    }
+
+    #[tokio::test]
+    async fn a_declared_agent_that_is_not_a_valid_label_is_ignored() {
+        for bad in ["<Notes>", "", &"x".repeat(41)] {
+            let ew = put_declaring_agent(bad, true).await;
+            assert_eq!(ew.actor.agent, None, "{bad:?}");
+            assert_eq!(ew.actor.username.as_deref(), Some("alice"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_without_sign_in_takes_the_agent_from_its_owner() {
+        let ew = put_declaring_agent("Notes Helper", false).await;
+        assert_eq!(ew.actor.agent.as_deref(), Some("Notes Helper"));
+    }
+
     #[tokio::test]
     async fn put_by_an_authenticated_user_records_their_username_as_actor() {
         use crate::auth::authenticator::Authenticator;

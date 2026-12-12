@@ -53,6 +53,9 @@ A precondition that doesn’t hold returns `412 Precondition Failed` instead of 
 
 This is the same mechanism the built-in clients use to drive the automatic merging and conflict handling described in [[Collaboration]].
 
+## Writes by an AI agent
+A `PUT` or `DELETE` (and the merge request a sync client sends after a `412`) can carry `X-Agent: <label>` to say an AI agent made the change for the signed-in person. The change is then credited as “<person> (<label>)” in open editors, the revision history and **Edits by person**, the same way as changes made through [[Integrations/MCP]]. The label must be 1 to 40 characters without control characters, `<` or `>`; otherwise the header is ignored and the change is credited to the person alone. It only adds a label to the caller’s own name and grants nothing. [[Features/Desktop]] sync sends it for changes its MCP apps make in a joined space.
+
 # Revisions
 Present when [[Revisions]] are enabled for the space: every endpoint below answers `404` with `{"error": "revisions disabled"}` when they are not. A `rev` is always a full 40-character commit hash — anything else is a `404`.
 

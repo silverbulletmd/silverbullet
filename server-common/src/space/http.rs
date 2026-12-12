@@ -133,10 +133,16 @@ impl HttpSpacePrimitives {
         self
     }
 
+    /// The headers a change carries: which client and kind of writer sent it,
+    /// and the agent that made it, when one did.
     fn apply_client_headers(
         &self,
         mut req: reqwest::blocking::RequestBuilder,
+        agent: Option<&str>,
     ) -> reqwest::blocking::RequestBuilder {
+        if let Some(agent) = agent {
+            req = req.header(crate::AGENT_HEADER, agent);
+        }
         if let Some(client_id) = &self.client_id {
             req = req.header("X-Client-Id", client_id);
         }
@@ -522,12 +528,12 @@ impl SpacePrimitives for HttpSpacePrimitives {
         data: &[u8],
         meta: Option<&FileMeta>,
     ) -> Result<FileMeta, SpaceError> {
-        self.write_file_conditional(path, data, meta, None)
+        self.write_file_conditional(path, data, meta, None, None)
             .map(|(meta, _hash)| meta)
     }
 
     fn delete_file(&self, path: &str) -> Result<(), SpaceError> {
-        self.delete_file_conditional(path, None)
+        self.delete_file_conditional(path, None, None)
     }
 
     /// One request for files and folders. A server without folder support
@@ -559,7 +565,7 @@ impl SpacePrimitives for HttpSpacePrimitives {
     fn create_folder(&self, path: &str) -> Result<(), SpaceError> {
         let folder = format!("{path}/");
         self.send_checked("create_folder", &folder, None, |this| {
-            this.apply_client_headers(this.request(reqwest::Method::PUT, &folder))
+            this.apply_client_headers(this.request(reqwest::Method::PUT, &folder), None)
         })?;
         Ok(())
     }
@@ -579,7 +585,7 @@ impl SpacePrimitives for HttpSpacePrimitives {
                 } else {
                     request
                 };
-                this.apply_client_headers(request)
+                this.apply_client_headers(request, None)
             },
         )?;
         Ok(())
@@ -593,6 +599,7 @@ impl ConditionalSpacePrimitives for HttpSpacePrimitives {
         data: &[u8],
         meta: Option<&FileMeta>,
         precondition: Option<WritePrecondition>,
+        agent: Option<&str>,
     ) -> Result<(FileMeta, Option<String>), SpaceError> {
         let build_req = |this: &Self| {
             let mut req = this
@@ -604,7 +611,7 @@ impl ConditionalSpacePrimitives for HttpSpacePrimitives {
                     .header("X-Last-Modified", m.last_modified.to_string())
                     .header("X-Perm", &m.perm);
             }
-            req = this.apply_client_headers(req);
+            req = this.apply_client_headers(req, agent);
             match &precondition {
                 Some(WritePrecondition::MatchesHash(hash)) => {
                     req.header("If-Match", etag_for_hash(hash))
@@ -637,9 +644,10 @@ impl ConditionalSpacePrimitives for HttpSpacePrimitives {
         &self,
         path: &str,
         expected_hash: Option<&str>,
+        agent: Option<&str>,
     ) -> Result<(), SpaceError> {
         let build_req = |this: &Self| {
-            let req = this.apply_client_headers(this.request(reqwest::Method::DELETE, path));
+            let req = this.apply_client_headers(this.request(reqwest::Method::DELETE, path), agent);
             match expected_hash {
                 Some(hash) => req.header("If-Match", etag_for_hash(hash)),
                 None => req,
@@ -697,6 +705,7 @@ impl ConditionalSpacePrimitives for HttpSpacePrimitives {
         &self,
         path: &str,
         request: &ReconcileRequest,
+        agent: Option<&str>,
     ) -> Result<Option<ReconcileResponse>, SpaceError> {
         let body =
             serde_json::to_vec(request).map_err(|e| SpaceError::WriteError(e.to_string()))?;
@@ -704,7 +713,7 @@ impl ConditionalSpacePrimitives for HttpSpacePrimitives {
             let req = this
                 .request(reqwest::Method::POST, path)
                 .header("Content-Type", "application/json");
-            this.apply_client_headers(req)
+            this.apply_client_headers(req, agent)
         };
         let resp = build_req(self)
             .body(body.clone())
