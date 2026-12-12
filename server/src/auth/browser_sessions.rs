@@ -8,7 +8,29 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 
 const FILE_NAME: &str = ".silverbullet.browser-sessions.json";
-const MAX_SESSIONS: usize = 10_000;
+pub(crate) const MAX_SESSIONS: usize = 10_000;
+
+/// Why the store could not issue a session.
+#[derive(Debug, thiserror::Error)]
+pub enum IssueError {
+    /// The store is at its cap; carries the operator-facing message.
+    #[error("{0}")]
+    Limit(String),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+#[cfg(test)]
+fn test_session() -> BrowserSession {
+    BrowserSession {
+        username: "river".into(),
+        provider: None,
+        created_at: 1,
+        expires_at: now_secs() + 3600,
+        idle_secs: 3600,
+        shared: false,
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct BrowserSession {
@@ -40,6 +62,22 @@ pub(crate) fn renewal_interval(idle_secs: u64) -> u64 {
     (idle_secs / 10).min(86_400)
 }
 
+/// At the cap nobody can sign in to revoke sessions, so name the file and the
+/// restart that makes clearing it stick.
+fn session_limit_error(path: Option<&Path>) -> IssueError {
+    match path {
+        Some(path) => {
+            let store = path.display();
+            IssueError::Limit(format!(
+                "this server has reached its maximum of {MAX_SESSIONS} supported browser sessions; to recover, stop SilverBullet, delete {store}, and start it again (everyone will need to sign in)"
+            ))
+        }
+        None => IssueError::Limit(format!(
+            "this server has reached its maximum of {MAX_SESSIONS} supported browser sessions"
+        )),
+    }
+}
+
 pub struct BrowserSessions {
     /// `None`: kept in memory only, lost on restart.
     path: Option<PathBuf>,
@@ -56,7 +94,7 @@ impl BrowserSessions {
         };
         sessions.retain(|_, session| session.expires_at > now_secs());
         if sessions.len() > MAX_SESSIONS {
-            return Err(io::Error::other("browser session limit exceeded"));
+            return Err(io::Error::other(session_limit_error(Some(path.as_path()))));
         }
         persist(&path, &sessions)?;
         Ok(Self {
@@ -72,23 +110,33 @@ impl BrowserSessions {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fill_for_test(&self, count: usize) {
+        let mut guard = self.sessions.lock().unwrap();
+        let sessions = guard.as_mut().unwrap();
+        for i in 0..count {
+            sessions.insert(i.to_string(), test_session());
+        }
+    }
+
     pub fn issue(
         &self,
         username: &str,
         provider: Option<&str>,
         idle_secs: u64,
         shared: bool,
-    ) -> io::Result<String> {
+    ) -> Result<String, IssueError> {
         let now = now_secs();
         if username.is_empty() || idle_secs == 0 {
-            return Err(io::Error::other("invalid browser session"));
+            return Err(io::Error::other("invalid browser session").into());
         }
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
         let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let path = self.path.as_deref();
         self.mutate(|sessions| {
             if sessions.len() >= MAX_SESSIONS {
-                return Err(io::Error::other("browser session limit exceeded"));
+                return Err(session_limit_error(path));
             }
             sessions.insert(
                 id.clone(),
@@ -176,10 +224,10 @@ impl BrowserSessions {
         })
     }
 
-    fn mutate(
+    fn mutate<E: From<io::Error>>(
         &self,
-        change: impl FnOnce(&mut BTreeMap<String, BrowserSession>) -> io::Result<()>,
-    ) -> io::Result<()> {
+        change: impl FnOnce(&mut BTreeMap<String, BrowserSession>) -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut guard = self
             .sessions
             .lock()
@@ -193,7 +241,7 @@ impl BrowserSessions {
         if let Some(path) = &self.path {
             if let Err(error) = persist(path, &updated) {
                 *guard = None;
-                return Err(error);
+                return Err(error.into());
             }
         }
         *guard = Some(updated);
@@ -303,13 +351,6 @@ pub fn logout_allowed(headers: &axum::http::HeaderMap) -> bool {
 mod tests {
     use super::*;
     use tempfile::tempdir;
-    fn future() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 3600
-    }
 
     #[test]
     fn revocation_survives_restart_and_preserves_other_sessions() {
@@ -398,19 +439,7 @@ mod tests {
     fn session_store_is_bounded_without_evicting_active_sessions() {
         let dir = tempdir().unwrap();
         let records: BTreeMap<_, _> = (0..MAX_SESSIONS)
-            .map(|i| {
-                (
-                    i.to_string(),
-                    BrowserSession {
-                        username: "river".into(),
-                        provider: None,
-                        created_at: 1,
-                        expires_at: future(),
-                        idle_secs: 3600,
-                        shared: false,
-                    },
-                )
-            })
+            .map(|i| (i.to_string(), test_session()))
             .collect();
         std::fs::write(
             dir.path().join(FILE_NAME),
@@ -418,7 +447,9 @@ mod tests {
         )
         .unwrap();
         let sessions = BrowserSessions::load(dir.path()).unwrap();
-        assert!(sessions.issue("river", None, 3600, false).is_err());
+        let error = sessions.issue("river", None, 3600, false).unwrap_err();
+        assert!(matches!(&error, IssueError::Limit(_)), "{error:?}");
+        assert!(error.to_string().contains(FILE_NAME), "{error}");
         assert!(sessions.is_active("0", "river"));
     }
 

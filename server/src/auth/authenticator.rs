@@ -1,3 +1,4 @@
+use crate::auth::browser_sessions::IssueError;
 use crate::auth::BrowserSessions;
 use std::path::Path;
 use std::sync::Arc;
@@ -31,6 +32,27 @@ pub struct Claims {
 pub struct RenewedSession {
     pub jwt: String,
     pub max_age_secs: Option<u64>,
+}
+
+/// Why a browser session could not be issued.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionIssueError {
+    /// The session store is full.
+    #[error("browser session limit reached")]
+    Limit,
+    #[error(transparent)]
+    Jwt(jsonwebtoken::errors::Error),
+}
+
+impl SessionIssueError {
+    /// The message to show on a login page when the visitor can act on this
+    /// failure, or `None` when the response should stay generic.
+    pub fn user_message(&self) -> Option<&'static str> {
+        match self {
+            SessionIssueError::Limit => Some(crate::auth::login::SESSION_LIMIT_MESSAGE),
+            SessionIssueError::Jwt(_) => None,
+        }
+    }
 }
 
 /// Issues and verifies HS256 session tokens with a persisted signing secret.
@@ -123,18 +145,26 @@ impl Authenticator {
         provider: Option<&str>,
         idle_secs: u64,
         shared: bool,
-    ) -> Result<String, jsonwebtoken::errors::Error> {
+    ) -> Result<String, SessionIssueError> {
         let Some(sessions) = &self.browser_sessions else {
             let exp = now_secs().saturating_add(idle_secs);
-            return self.issue_jwt_with_version_and_exp(username, credential_version, exp as usize);
+            return self
+                .issue_jwt_with_version_and_exp(username, credential_version, exp as usize)
+                .map_err(SessionIssueError::Jwt);
         };
         let id = sessions
             .issue(username, provider, idle_secs, shared)
             .map_err(|error| {
                 tracing::error!("could not persist browser session: {error}");
-                jsonwebtoken::errors::Error::from(jsonwebtoken::errors::ErrorKind::InvalidToken)
+                match error {
+                    IssueError::Limit(_) => SessionIssueError::Limit,
+                    IssueError::Io(_) => {
+                        SessionIssueError::Jwt(jsonwebtoken::errors::ErrorKind::InvalidToken.into())
+                    }
+                }
             })?;
         self.issue_browser_jwt_for_session(username, credential_version, &id, u64::MAX)
+            .map_err(SessionIssueError::Jwt)
     }
 
     /// A JWT for an existing browser session, expiring with the session but

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use crate::auth::authenticator::Authenticator;
+use crate::auth::authenticator::{Authenticator, SessionIssueError};
 use crate::auth::client_id::ClientId;
 use crate::auth::config::SHARED_SESSION_IDLE_SECS;
 use crate::auth::lockout::LockoutTimer;
@@ -15,6 +15,10 @@ type CredentialVersionProvider = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
 pub const DEFAULT_ACCESS_TOKEN_DAYS: u64 = 365;
 pub const REFRESH_TOKEN_DAYS: u64 = 730;
+
+/// Shown on a login page when the server cannot record another browser session.
+pub const SESSION_LIMIT_MESSAGE: &str =
+    "This server has reached its maximum number of supported browser sessions. An administrator must clear the stored sessions before anyone can sign in again; the server log has the steps.";
 
 /// The access and refresh token issued to a client by any grant
 pub struct ClientTokens {
@@ -137,11 +141,7 @@ impl LoginManager {
     /// Start a browser session for `username` and mint its JWT. A `shared`
     /// session ("Shared computer") gets the short idle window; the cookie
     /// lifetime comes from [`Self::cookie_max_age`].
-    pub fn issue_session(
-        &self,
-        username: &str,
-        shared: bool,
-    ) -> Result<String, jsonwebtoken::errors::Error> {
+    pub fn issue_session(&self, username: &str, shared: bool) -> Result<String, SessionIssueError> {
         self.issue_session_with_provider(username, shared, None)
     }
 
@@ -150,7 +150,7 @@ impl LoginManager {
         username: &str,
         shared: bool,
         provider: &str,
-    ) -> Result<String, jsonwebtoken::errors::Error> {
+    ) -> Result<String, SessionIssueError> {
         self.issue_session_with_provider(username, shared, Some(provider))
     }
 
@@ -166,7 +166,7 @@ impl LoginManager {
         username: &str,
         shared: bool,
         provider: Option<&str>,
-    ) -> Result<String, jsonwebtoken::errors::Error> {
+    ) -> Result<String, SessionIssueError> {
         let secs = if shared {
             SHARED_SESSION_IDLE_SECS
         } else {
