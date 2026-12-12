@@ -116,8 +116,11 @@ pub async fn handle_auth_post(
     let shared = !form.shared_computer.is_empty();
     let jwt = match login.issue_session(&form.username, shared) {
         Ok(v) => v,
-        Err(e) => {
-            tracing::error!("failed to mint session JWT: {e}");
+        Err(error) => {
+            if let Some(message) = error.user_message() {
+                return json_error(message);
+            }
+            tracing::error!("failed to mint session JWT: {error}");
             return (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response();
         }
     };
@@ -288,9 +291,19 @@ mod tests {
     }
 
     fn auth_state(user_pass: &str) -> Arc<ServerState> {
+        auth_state_with_sessions(
+            user_pass,
+            Arc::new(crate::auth::BrowserSessions::in_memory()),
+        )
+    }
+
+    fn auth_state_with_sessions(
+        user_pass: &str,
+        sessions: Arc<crate::auth::BrowserSessions>,
+    ) -> Arc<ServerState> {
         let authenticator = Arc::new(
             Authenticator::from_parts(vec![4u8; 32], "c2FsdA==".into(), "h".into())
-                .with_browser_sessions(Arc::new(crate::auth::BrowserSessions::in_memory())),
+                .with_browser_sessions(sessions),
         );
         let config = AuthConfig::try_parse(Some(user_pass), None, None, None, None)
             .unwrap()
@@ -356,6 +369,24 @@ mod tests {
             .unwrap();
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["status"], "error");
+    }
+
+    #[tokio::test]
+    async fn a_full_session_store_explains_the_limit_in_the_response() {
+        let sessions = Arc::new(crate::auth::BrowserSessions::in_memory());
+        sessions.fill_for_test(crate::auth::browser_sessions::MAX_SESSIONS);
+        let resp = post_login(
+            auth_state_with_sessions("alice:s3cret", sessions),
+            "username=alice&password=s3cret",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["status"], "error");
+        assert_eq!(v["error"], crate::auth::SESSION_LIMIT_MESSAGE);
     }
 
     async fn redirect_after_login(from: &'static str) -> String {

@@ -23,9 +23,11 @@ pub mod oidc;
 pub mod password;
 
 pub use access::{AccessLevel, AccessPolicy, AnonymousFallbackAuthorizer, AuthorizedPolicy};
-pub use authenticator::{Authenticator, RenewedSession, AUTH_FILE_NAME, MULTI_AUTH_FILE_NAME};
+pub use authenticator::{
+    Authenticator, RenewedSession, SessionIssueError, AUTH_FILE_NAME, MULTI_AUTH_FILE_NAME,
+};
 pub use authorizer::{Actor, AuthContext, AuthOutcome, RequestAuthorizer};
-pub use browser_sessions::{BrowserSessions, SessionInfo};
+pub use browser_sessions::{BrowserSessions, IssueError, SessionInfo};
 pub use config::AuthConfig;
 pub use cookie::{
     auth_cookie_name, cookie_value, is_secure_request, request_host, request_origin,
@@ -35,7 +37,7 @@ pub use headless_token::{headless_cookie_name, HeadlessTokenAuthorizer};
 pub use identity::{clean_email, clean_full_name, username_only, IdentityResolver, UserProfile};
 pub use jwt_authorizer::JwtAuthorizer;
 pub use lockout::LockoutTimer;
-pub use login::LoginManager;
+pub use login::{LoginManager, SESSION_LIMIT_MESSAGE};
 pub use oauth::{AuthCodeStore, CodeGrant, CodeStore, OAuthError};
 
 /// Verifies a username/password pair against some backing credential store.
