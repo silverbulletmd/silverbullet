@@ -11,6 +11,7 @@ import {
   luaToString,
   luaValueToJS,
 } from "./runtime.ts";
+import { isTaggedFloat, makeLuaFloat } from "./numeric.ts";
 import { SLIQ_NULL } from "./sliq_null.ts";
 
 test("Test Lua Rutime", async () => {
@@ -73,6 +74,16 @@ test("Lua functions accept documented definition objects", () => {
     name: "demo.echo",
     description: "Returns the provided value.",
   });
+});
+
+test("jsToLuaValue keeps tagged floats as numbers", () => {
+  const two = makeLuaFloat(2);
+  expect(jsToLuaValue(two)).toBe(two);
+  const list = jsToLuaValue([1.5, two]);
+  expect(list).toBeInstanceOf(LuaTable);
+  expect(list.get(1)).toBe(1.5);
+  expect(isTaggedFloat(list.get(2))).toBe(true);
+  expect(jsToLuaValue({ n: two }).get("n")).toBe(two);
 });
 
 test("luaValueToJS turns the SQL null sentinel into null, keeping the key", () => {
