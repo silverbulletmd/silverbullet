@@ -189,6 +189,22 @@ impl LoginManager {
         self.authenticator.revoke_browser_jwt(token)
     }
 
+    /// Signs the browser out: revokes the session its cookie carries and
+    /// returns the `Set-Cookie` value that deletes that cookie.
+    pub fn end_browser_session(&self, headers: &axum::http::HeaderMap) -> std::io::Result<String> {
+        let name = crate::auth::scoped_auth_cookie_name(
+            &crate::auth::request_host(headers),
+            &self.session_url_prefix,
+        );
+        if let Some(token) = crate::auth::cookie_value(headers, &name) {
+            self.revoke_browser_session(&token)?;
+        }
+        Ok(crate::auth::cookie::session_cookie_removal(
+            headers,
+            &self.session_url_prefix,
+        ))
+    }
+
     pub fn verify_browser_session(
         &self,
         token: &str,

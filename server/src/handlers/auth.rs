@@ -177,46 +177,33 @@ pub async fn handle_logout(State(state): State<Arc<ServerState>>, headers: Heade
         .as_ref()
         .map(|l| l.host_url_prefix().to_string())
         .unwrap_or_else(|| state.host_url_prefix.clone());
-    let session_prefix = state
-        .login
-        .as_ref()
-        .map(|l| l.session_url_prefix().to_string())
-        .unwrap_or_else(|| state.host_url_prefix.clone());
-
-    let host = request_host(&headers);
-    if let Some(login) = &state.login {
-        if let Some(token) = crate::auth::cookie_value(
-            &headers,
-            &crate::auth::scoped_auth_cookie_name(&host, &session_prefix),
-        ) {
-            if let Err(error) = login.revoke_browser_session(&token) {
+    let (session_prefix, clear) = match &state.login {
+        Some(login) => match login.end_browser_session(&headers) {
+            Ok(clear) => (login.session_url_prefix().to_string(), clear),
+            Err(error) => {
                 tracing::error!("could not revoke browser session: {error}");
                 return (StatusCode::INTERNAL_SERVER_ERROR, "Could not sign out").into_response();
             }
-        }
-    }
-    let secure = is_secure_request(&headers);
+        },
+        None => (
+            state.host_url_prefix.clone(),
+            crate::auth::cookie::session_cookie_removal(&headers, &state.host_url_prefix),
+        ),
+    };
+    let mut resp = Response::builder()
+        .status(StatusCode::FOUND)
+        .header(axum::http::header::LOCATION, format!("{page_prefix}/.auth"))
+        .header(axum::http::header::SET_COOKIE, clear)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    // Older servers set it alongside "remember me"; clear it on the way out.
     let del = CookieOptions {
         path: format!("{session_prefix}/"),
         max_age_secs: Some(0),
         http_only: true,
-        secure,
+        secure: is_secure_request(&headers),
         same_site: "Lax",
     };
-
-    let location = format!("{page_prefix}/.auth");
-    let mut resp = Response::builder()
-        .status(StatusCode::FOUND)
-        .header(axum::http::header::LOCATION, location)
-        .body(axum::body::Body::empty())
-        .unwrap();
-    append_cookie(
-        &mut resp,
-        &crate::auth::scoped_auth_cookie_name(&host, &session_prefix),
-        "",
-        &del,
-    );
-    // Older servers set it alongside "remember me"; clear it on the way out.
     append_cookie(&mut resp, "refreshLogin", "", &del);
     resp
 }
