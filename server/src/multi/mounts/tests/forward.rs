@@ -14,7 +14,7 @@ use silverbullet_server_common::RevisionsMode;
 use tower::ServiceExt;
 
 use super::storage::mount;
-use crate::auth::Authenticator;
+use crate::auth::{AccessLevel, Authenticator, McpOrigin};
 use crate::multi::config::{Binding, MemberEntry, MemberRole, SpaceAccess, SpaceConfig};
 use crate::multi::dispatch::build_main_router;
 use crate::multi::instance::InstanceAuth;
@@ -198,6 +198,19 @@ impl Fixture {
         body: &str,
         extra: &[(&str, &str)],
     ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        self.send_from(user, method, path, body, extra, None).await
+    }
+
+    /// As [`Self::send_with`], arriving in-process from the MCP host with `origin`.
+    async fn send_from(
+        &self,
+        user: Option<&str>,
+        method: &str,
+        path: &str,
+        body: &str,
+        extra: &[(&str, &str)],
+        origin: Option<McpOrigin>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
         let mut req = Request::builder()
             .method(method)
             .uri(format!("/design/.fs{path}"))
@@ -208,6 +221,9 @@ impl Fixture {
         }
         for (name, value) in extra {
             req = req.header(*name, *value);
+        }
+        if let Some(origin) = origin {
+            req = req.extension(origin);
         }
         let response = self
             .router
@@ -779,4 +795,61 @@ async fn non_canonical_paths_cannot_bypass_a_nested_rule() {
     let host_file = f.folder(&f.host).join("Notes/Locked/a.md");
     assert_eq!(std::fs::read_to_string(host_file).unwrap(), "orig");
     assert_eq!(f.lib_has("Shared/Locked/a.md").as_deref(), Some("orig"));
+}
+
+#[tokio::test]
+async fn mount_forward_keeps_mcp_origin() {
+    let f = Fixture::new(MEMBERS);
+    let read_only = McpOrigin {
+        agent: Some("Notes Helper".into()),
+        level_cap: Some(AccessLevel::Read),
+    };
+    let (status, _, _) = f
+        .send_from(
+            Some("bob"),
+            "PUT",
+            "/Shared/Plan.md",
+            "# Plan",
+            &[],
+            Some(read_only),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(f.lib_has("Shared/Plan.md").is_none());
+
+    let labelled = McpOrigin {
+        agent: Some("Notes Helper".into()),
+        level_cap: None,
+    };
+    let (status, _, _) = f
+        .send_from(
+            Some("bob"),
+            "PUT",
+            "/Shared/Plan.md",
+            "# Plan",
+            &[],
+            Some(labelled.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(f.lib_has("Shared/Plan.md").as_deref(), Some("# Plan"));
+
+    // The host refuses a capped write before forwarding it, so whether the
+    // source sees the origin is checked on the forwarded request itself.
+    for origin in [
+        labelled,
+        McpOrigin {
+            agent: None,
+            level_cap: Some(AccessLevel::Read),
+        },
+    ] {
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/Shared/Plan.md")
+            .extension(origin.clone())
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let forwarded = crate::multi::mounts::forward::forwarded_request(req, Some("bob".into()));
+        assert_eq!(forwarded.extensions().get::<McpOrigin>(), Some(&origin));
+    }
 }

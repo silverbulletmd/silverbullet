@@ -1134,13 +1134,7 @@ impl RevisionEngine {
     /// ones, so it would miss everyone but the last of two people saving the
     /// same page in quick succession.
     pub fn record_save(&self, path: &str, actor: &crate::auth::Actor) {
-        let origin = EventOrigin {
-            kind: EventOriginKind::User,
-            display_name: actor.full_name.clone().or_else(|| actor.username.clone()),
-            email: actor.email.clone(),
-            client_id: None,
-            source: None,
-        };
+        let origin = EventOrigin::by_actor(actor.clone(), None, None);
         self.inner
             .record(path, attribution_for(Some(&origin)), true);
     }
@@ -1249,13 +1243,11 @@ impl RevisionEngine {
                     return Err(super::conflicts::ResolveError::ReadOnly);
                 }
             }
-            let attribution = attribution_for(Some(&EventOrigin {
-                kind: EventOriginKind::User,
-                display_name: actor.full_name.clone().or_else(|| actor.username.clone()),
-                email: actor.email.clone(),
-                client_id: None,
-                source: Some("git-conflict-resolution".into()),
-            }));
+            let attribution = attribution_for(Some(&EventOrigin::by_actor(
+                actor.clone(),
+                None,
+                Some("git-conflict-resolution".into()),
+            )));
             let (name, email) = self.inner.identity_for(&attribution);
             let result = super::conflicts::resolve_as(
                 &repo,
@@ -1644,6 +1636,39 @@ mod tests {
                 ]
             ),
             "Alice|Bob <bob@silverbullet.local>"
+        );
+    }
+
+    #[test]
+    fn agent_edit_commits_under_combined_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), "one\n").unwrap();
+        let handle = RevisionEngine::start(managed(&dir), None, Timing::default(), None);
+        handle.commit_now();
+        let ada = |agent: Option<&str>| crate::auth::Actor {
+            username: Some("ada".into()),
+            full_name: Some("Ada".into()),
+            email: Some("ada@example.org".into()),
+            agent: agent.map(str::to_string),
+            ..Default::default()
+        };
+
+        std::fs::write(dir.path().join("a.md"), "one\nhelper\n").unwrap();
+        handle.record_save("a.md", &ada(Some("Notes Helper")));
+        std::fs::write(dir.path().join("a.md"), "one\nhelper\nada\n").unwrap();
+        handle.record_save("a.md", &ada(None));
+        handle.commit_now();
+
+        assert_eq!(
+            git_out(
+                dir.path(),
+                &[
+                    "log",
+                    "-1",
+                    "--format=%an|%ae|%(trailers:key=Co-authored-by,valueonly)"
+                ]
+            ),
+            "Ada (Notes Helper)|ada@example.org|Ada <ada@example.org>"
         );
     }
 

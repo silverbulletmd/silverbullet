@@ -391,6 +391,56 @@ mod tests {
         assert!(!data.runtime);
     }
 
+    struct IdleRuntime;
+    impl crate::runtime::RuntimeBackend for IdleRuntime {
+        fn eval_global(
+            &self,
+            _fn_name: &str,
+            _arg: &str,
+            _timeout: std::time::Duration,
+        ) -> Result<serde_json::Value, crate::runtime::RuntimeError> {
+            Ok(serde_json::Value::Null)
+        }
+        fn logs(&self, _limit: usize, _since: Option<i64>) -> Vec<crate::runtime::LogEntry> {
+            Vec::new()
+        }
+        fn ready(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn help_reports_no_runtime_under_a_read_cap() {
+        let mut state = state(&[("index.md", "# Home\n")], &[], true);
+        state.authorizer = Some(Arc::new(Fixed(Some(AuthOutcome::user("ada".into())))));
+        state.runtime = Some(Arc::new(IdleRuntime));
+        let state = Arc::new(state);
+        let runtime = |origin: Option<crate::auth::McpOrigin>| {
+            let state = state.clone();
+            async move {
+                let mut request = Request::builder().uri("/.help");
+                if let Some(origin) = origin {
+                    request = request.extension(origin);
+                }
+                let response = crate::build_router(state)
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<HelpData>(&body).unwrap().runtime
+            }
+        };
+        assert!(runtime(None).await);
+        let read_cap = crate::auth::McpOrigin {
+            agent: None,
+            level_cap: Some(AccessLevel::Read),
+        };
+        assert!(!runtime(Some(read_cap)).await);
+    }
+
     #[tokio::test]
     async fn help_answers_a_caller_with_a_grant_and_no_username() {
         let state = guarded(Some(AuthOutcome::trusted()));

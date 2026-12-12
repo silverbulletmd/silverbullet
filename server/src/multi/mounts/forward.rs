@@ -13,7 +13,7 @@ use tower::ServiceExt;
 
 use super::{HostMounts, Owner};
 use crate::auth::authorizer::Forwarded;
-use crate::auth::{AccessLevel, AccessPolicy, Actor};
+use crate::auth::{AccessLevel, AccessPolicy, Actor, McpOrigin};
 use crate::path_rules::folders_overlap;
 use crate::state::ServerState;
 
@@ -135,10 +135,11 @@ pub async fn mount_layer(
 
 /// `req` for the source's router: same method, path, query, body and
 /// headers, minus the caller's credentials (the source must not
-/// re-authenticate them) and every extension: the only one it carries is
-/// the caller's [`Forwarded`], which the source's
-/// `require_authorization` grades in place of its authorizer.
-fn forwarded_request(req: Request, username: Option<String>) -> Request {
+/// re-authenticate them) and every extension but two: the caller's
+/// [`Forwarded`], which the source's `require_authorization` grades in
+/// place of its authorizer, and any [`McpOrigin`], so the source applies
+/// the same cap and label as the host.
+pub(super) fn forwarded_request(req: Request, username: Option<String>) -> Request {
     let (parts, body) = req.into_parts();
     let mut forwarded = Request::new(body);
     *forwarded.method_mut() = parts.method;
@@ -149,5 +150,8 @@ fn forwarded_request(req: Request, username: Option<String>) -> Request {
     headers.remove(header::AUTHORIZATION);
     *forwarded.headers_mut() = headers;
     forwarded.extensions_mut().insert(Forwarded::new(username));
+    if let Some(origin) = parts.extensions.get::<McpOrigin>() {
+        forwarded.extensions_mut().insert(origin.clone());
+    }
     forwarded
 }

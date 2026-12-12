@@ -832,6 +832,7 @@ fn actor(level: AccessLevel, username: Option<&str>) -> crate::auth::Actor {
         full_name: None,
         email: None,
         level,
+        agent: None,
     }
 }
 

@@ -238,13 +238,12 @@ pub(crate) async fn handle_rename_announcement(
         Ok(false) => return StatusCode::CONFLICT.into_response(),
         Err(e) => return crate::handlers::space_error_response(e),
     }
-    let origin = crate::watcher::EventOrigin {
-        kind: crate::watcher::EventOriginKind::User,
-        display_name: actor.full_name.or(actor.username),
-        email: None,
-        client_id: crate::handlers::fs::client_id_header(&headers),
-        source: None,
-    };
+    let mut origin = crate::watcher::EventOrigin::by_actor(
+        actor,
+        crate::handlers::fs::client_id_header(&headers),
+        None,
+    );
+    origin.email = None;
     // No subscribers is fine: nobody has the page open.
     // A hash is all it may carry; anything else would be relayed verbatim.
     let source_hash = body

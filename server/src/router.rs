@@ -180,7 +180,11 @@ async fn require_authorization(
     else {
         return refuse(&state, false);
     };
-    let level = grant.unwrap_or_else(|| state.access_policy.level_for(username.as_deref()));
+    let origin = req.extensions().get::<crate::auth::McpOrigin>().cloned();
+    let mut level = grant.unwrap_or_else(|| state.access_policy.level_for(username.as_deref()));
+    if let Some(cap) = origin.as_ref().and_then(|o| o.level_cap) {
+        level = level.min(cap);
+    }
     let is_account = username.is_some() || grant.is_some();
 
     if requires_account(req.uri().path()) && !is_account {
@@ -204,6 +208,7 @@ async fn require_authorization(
     let profile = state.identity.resolve(username.as_deref());
     let mut actor = actor_from(profile, level);
     actor.credential_version = credential_version;
+    actor.agent = origin.and_then(|o| o.agent);
     req.extensions_mut().insert(actor);
     next.run(req).await
 }
@@ -235,6 +240,7 @@ fn actor_from(profile: crate::auth::UserProfile, level: AccessLevel) -> crate::a
         full_name: profile.full_name,
         email: profile.email,
         level,
+        agent: None,
     }
 }
 
@@ -1226,6 +1232,128 @@ mod auth_tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert!(response.headers().get("location").is_some());
+    }
+
+    fn state_for(level: AccessLevel) -> Arc<ServerState> {
+        let mut s = test_state();
+        s.authorizer = Some(Arc::new(AsUser("sam")));
+        s.access_policy = Arc::new(FixedPolicy(level));
+        Arc::new(s)
+    }
+
+    async fn send_as(
+        state: Arc<ServerState>,
+        method: &str,
+        uri: &str,
+        origin: Option<crate::auth::McpOrigin>,
+    ) -> StatusCode {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(origin) = origin {
+            req = req.extension(origin);
+        }
+        crate::build_router(state)
+            .oneshot(req.body(Body::from("hello")).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    fn read_cap() -> crate::auth::McpOrigin {
+        crate::auth::McpOrigin {
+            agent: None,
+            level_cap: Some(AccessLevel::Read),
+        }
+    }
+
+    #[tokio::test]
+    async fn cap_lowers_writer_to_read() {
+        let st = state_for(AccessLevel::Write);
+        st.space.write_file("a.md", b"hello", None).unwrap();
+        assert_eq!(
+            send_as(st.clone(), "PUT", "/.fs/a.md", Some(read_cap())).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send_as(st, "GET", "/.fs/a.md", Some(read_cap())).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn cap_never_raises_level() {
+        let origin = crate::auth::McpOrigin {
+            agent: None,
+            level_cap: Some(AccessLevel::Write),
+        };
+        assert_eq!(
+            send_as(
+                state_for(AccessLevel::Read),
+                "PUT",
+                "/.fs/a.md",
+                Some(origin)
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn capped_actor_gets_no_runtime() {
+        let st = state_for(AccessLevel::Write);
+        for (method, uri) in [
+            ("POST", "/.runtime/lua"),
+            ("POST", "/.runtime/lua_script"),
+            ("GET", "/.runtime/logs"),
+            ("GET", "/.runtime/screenshot"),
+        ] {
+            assert_eq!(
+                send_as(st.clone(), method, uri, Some(read_cap())).await,
+                StatusCode::FORBIDDEN,
+                "{method} {uri} with a read cap"
+            );
+            assert_ne!(
+                send_as(st.clone(), method, uri, None).await,
+                StatusCode::FORBIDDEN,
+                "{method} {uri} without a cap"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn origin_agent_reaches_actor() {
+        use axum::routing::get;
+        use axum::Extension;
+
+        async fn probe(Extension(actor): Extension<Actor>) -> String {
+            format!("{:?}|{:?}", actor.agent, actor.level)
+        }
+
+        let st = state_for(AccessLevel::Write);
+        let probe_router = axum::Router::new()
+            .route("/probe", get(probe))
+            .route_layer(axum::middleware::from_fn_with_state(
+                st.clone(),
+                super::require_authorization,
+            ))
+            .with_state(st);
+        let resp = probe_router
+            .oneshot(
+                Request::builder()
+                    .uri("/probe")
+                    .extension(crate::auth::McpOrigin {
+                        agent: Some("Notes Helper".into()),
+                        level_cap: None,
+                    })
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"Some(\"Notes Helper\")|Write");
     }
 
     #[test]

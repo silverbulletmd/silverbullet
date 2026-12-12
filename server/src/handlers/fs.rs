@@ -1269,10 +1269,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    use super::{is_inline_safe, query_flag};
+    use super::{is_inline_safe, query_flag, source_header};
     use crate::test_support::test_state;
     use axum::body::Body;
-    use axum::http::{Request, StatusCode};
+    use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
     use silverbullet_server_common::revision::etag_for_hash;
     use silverbullet_server_common::revision::sha256_hex;
     use silverbullet_server_common::{FileMeta, SpaceError, SpacePrimitives};
@@ -2886,6 +2886,62 @@ mod tests {
         // No authorizer configured in `test_state`, so `Actor.username` is
         // `None` (open server, never a fabricated identity).
         assert_eq!(ew.actor.username, None);
+    }
+
+    #[tokio::test]
+    async fn x_source_cannot_claim_mcp() {
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Source", HeaderValue::from_static("mcp"));
+        assert_eq!(source_header(&headers), None);
+
+        let state = Arc::new(test_state());
+        let put = crate::build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/.fs/note.md")
+                    .header("X-Source", "mcp")
+                    .body(Body::from("content"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+        let hash = silverbullet_server_common::revision::sha256_hex(b"content");
+        let ew = state
+            .fs_guard
+            .lookup_expected_write("note.md", &hash)
+            .expect("expected write recorded");
+        assert_eq!(ew.source, None);
+    }
+
+    #[tokio::test]
+    async fn put_with_an_mcp_origin_records_source_mcp() {
+        let state = Arc::new(test_state());
+        let put = crate::build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/.fs/note.md")
+                    .header("X-Source", "editor")
+                    .extension(crate::auth::McpOrigin {
+                        agent: Some("Notes Helper".into()),
+                        level_cap: None,
+                    })
+                    .body(Body::from("content"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+        let hash = silverbullet_server_common::revision::sha256_hex(b"content");
+        let ew = state
+            .fs_guard
+            .lookup_expected_write("note.md", &hash)
+            .expect("expected write recorded");
+        assert_eq!(ew.actor.agent.as_deref(), Some("Notes Helper"));
+        let origin = crate::watcher::EventOrigin::by_actor(ew.actor, ew.client_id, ew.source);
+        assert_eq!(origin.source.as_deref(), Some("mcp"));
     }
 
     #[tokio::test]
