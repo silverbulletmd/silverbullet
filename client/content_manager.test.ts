@@ -18,6 +18,8 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import type { Client } from "./client.ts";
 import type { EditorMode } from "./codemirror/editor_state.ts";
 import { loadLanguageFor } from "./languages.ts";
+import reducer from "./reducer.ts";
+import type { Action, AppViewState } from "./types/ui.ts";
 import type { MediaCapabilities } from "./media.ts";
 import type { PageReconcileResult } from "./space.ts";
 import { MediaDocumentViewer } from "./media_document_viewer.ts";
@@ -2369,5 +2371,76 @@ describe("ContentManager retrying a failed save", () => {
     await vi.advanceTimersByTimeAsync(0);
     await again;
     expect(writes).toEqual(["typed offline"]);
+  });
+});
+
+describe("ContentManager save of an edit made while a write is in flight", () => {
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  // A page whose writes stay in flight until the test finishes them, after a
+  // first edit whose write has started.
+  async function setup() {
+    const writes: { text: string; finish: () => void }[] = [];
+    const client = makeClientStub({
+      initialDoc: "",
+      readPage: async () => ({
+        text: "one\n",
+        meta: pageMeta("2026-01-01T00:00:00.000"),
+      }),
+      writePage: (_name: string, text: string) =>
+        new Promise<PageMeta>((resolve) => {
+          writes.push({
+            text,
+            finish: () => resolve(pageMeta("2026-01-01T00:00:05.000")),
+          });
+        }),
+    });
+    client.currentPathValue = "index.md";
+    const cm = new ContentManager(client as unknown as Client);
+    client.contentManager = cm;
+    await cm.loadPage({ path: "index.md" }, false);
+    // page-saved as the real client applies it, through reducer.ts: it clears
+    // unsavedChanges, which the stub's own dispatch leaves.
+    const dispatch = client.ui.viewDispatch;
+    client.ui.viewDispatch = (action) => {
+      dispatch(action);
+      if (action.type === "page-saved") {
+        Object.assign(
+          client.viewState,
+          reducer(client.viewState as AppViewState, action as Action),
+        );
+      }
+    };
+    // A user's change as editor_state.ts marks it (page-changed).
+    const type = (appended: string) => {
+      client.editorView.dispatch({
+        changes: { from: client.editorView.state.doc.length, insert: appended },
+      });
+      client.viewState.unsavedChanges = true;
+    };
+    type("two");
+    void cm.save(true);
+    await flush();
+    const written = () => writes.map((write) => write.text);
+    return { cm, type, writes, written };
+  }
+
+  test("an edit made while the previous save is being written is saved too", async () => {
+    const { cm, type, writes, written } = await setup();
+    // Its save is scheduled, and the first write is acknowledged before it runs.
+    type("three");
+    void cm.save(true);
+    writes[0].finish();
+    await vi.waitFor(() => expect(written()).toContain("one\ntwothree"));
+  });
+
+  test("leaving the page right after such an edit saves it before navigating", async () => {
+    const { cm, type, writes, written } = await setup();
+    type("three");
+    const navigation = cm.loadPage({ path: "Next.md" }, false);
+    writes[0].finish();
+    await vi.waitFor(() => expect(written()).toContain("one\ntwothree"));
+    writes.at(-1)?.finish();
+    await navigation;
   });
 });

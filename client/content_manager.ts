@@ -378,7 +378,14 @@ export class ContentManager {
           writePromise
             .then(async (meta) => {
               this.saveFailed = false;
-              this.client.ui.viewDispatch({ type: "page-saved" });
+              // An edit made while this write was in flight set unsavedChanges
+              // again and scheduled its own save: clearing the flag would make
+              // that save find nothing to write.
+              const { text, mergedText } = await write;
+              const written = mergedText ?? text;
+              if (this.client.editorView.state.sliceDoc(0) === written) {
+                this.client.ui.viewDispatch({ type: "page-saved" });
+              }
               await this.client.dispatchAppEvent(
                 "editor:pageSaved",
                 this.client.currentName(),
