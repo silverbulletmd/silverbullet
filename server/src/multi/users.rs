@@ -639,6 +639,77 @@ impl UserStore {
         Ok(username)
     }
 
+    /// Creates an account for an identity nobody provisioned, named after its
+    /// `preferred_username` and bound to it at once, for providers whose own
+    /// groups decide who may enroll.
+    pub fn enroll_sso_user(
+        &self,
+        provider_id: &str,
+        identity: &VerifiedIdentity,
+        admin: bool,
+    ) -> Result<String, String> {
+        let name = identity
+            .preferred_username
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default();
+        if name.is_empty() || name.contains(':') || name.contains('/') {
+            return Err("identity has no usable preferred_username".into());
+        }
+        if provider_id.trim().is_empty()
+            || identity.issuer.trim().is_empty()
+            || identity.subject.trim().is_empty()
+        {
+            return Err("identity issuer or subject is invalid".into());
+        }
+        if !identity.email_verified {
+            return Err("identity email is not verified".into());
+        }
+        let email = normalize_sso_email(identity.email.as_deref().unwrap_or_default())?;
+        let full_name = identity
+            .full_name
+            .as_deref()
+            .and_then(|value| clean_full_name(value).ok().flatten());
+        self.mutate(|c| {
+            if c.users.contains_key(name) {
+                return Err(format!("user {name:?} already exists"));
+            }
+            if c.users.values().any(|user| {
+                user.sso.as_ref().is_some_and(|sso| {
+                    sso.provider_id == provider_id
+                        && normalize_sso_email(&sso.expected_email).is_ok_and(|want| want == email)
+                })
+            }) {
+                return Err("SSO enrollment already exists".into());
+            }
+            c.users.insert(
+                name.to_string(),
+                UserEntry {
+                    password_hash: None,
+                    sso: Some(SsoAccount {
+                        provider_id: provider_id.to_string(),
+                        expected_email: email.clone(),
+                        identity: Some(SsoIdentity {
+                            issuer: identity.issuer.clone(),
+                            subject: identity.subject.clone(),
+                        }),
+                    }),
+                    admin,
+                    disabled: false,
+                    full_name: full_name.clone(),
+                    email: Some(email.clone()),
+                    tokens: BTreeMap::new(),
+                    session_epoch: 0,
+                    account_generation: Some(uuid::Uuid::new_v4().to_string()),
+                    last_login: None,
+                    extra: Default::default(),
+                },
+            );
+            Ok(())
+        })?;
+        Ok(name.to_string())
+    }
+
     pub fn set_profile(&self, name: &str, profile: Profile) -> Result<(), String> {
         self.mutate(|c| {
             let entry = c
@@ -1153,6 +1224,8 @@ mod tests {
 
     fn verified_identity(subject: &str, email: Option<&str>) -> VerifiedIdentity {
         VerifiedIdentity {
+            preferred_username: None,
+            groups: Vec::new(),
             issuer: "https://identity.example.test".into(),
             subject: subject.into(),
             email: email.map(str::to_string),
@@ -1206,6 +1279,25 @@ mod tests {
             s.get("morgan-notes").unwrap()["sso"]["expectedEmail"],
             "Morgan@example.test"
         );
+    }
+
+    #[test]
+    fn enrollment_creates_a_bound_account_named_by_preferred_username() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        let mut identity = verified_identity("subject-1", Some("Morgan@example.test"));
+        identity.preferred_username = Some("morgan".into());
+
+        assert_eq!(
+            s.enroll_sso_user("work", &identity, true).unwrap(),
+            "morgan"
+        );
+        assert!(s.is_admin("morgan"));
+        assert_eq!(s.resolve_or_bind_sso("work", &identity).unwrap(), "morgan");
+        assert!(s.enroll_sso_user("work", &identity, false).is_err());
+
+        let unnamed = verified_identity("subject-2", Some("sam@example.test"));
+        assert!(s.enroll_sso_user("work", &unnamed, false).is_err());
     }
 
     #[test]

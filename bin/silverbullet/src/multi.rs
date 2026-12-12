@@ -281,6 +281,12 @@ pub async fn build_multi_stack(
         Some(root) => silverbullet_server::auth::oidc::store::ProviderStore::open(root)?,
         None => silverbullet_server::auth::oidc::store::ProviderStore::empty_in_memory(),
     });
+    if let Some(config) = provider_from_env() {
+        providers
+            .pin(config)
+            .map_err(|e| format!("invalid SB_OIDC_* provider settings: {e}"))?;
+        tracing::info!("SSO provider set from SB_OIDC_* environment variables");
+    }
     let mut admin_state = AdminState::new(
         manager.clone(),
         store.clone(),
@@ -361,7 +367,8 @@ pub async fn build_multi_stack(
             }),
         )?
         .with_primary_url(Arc::new(move || primary_manager.primary_url()))
-        .with_server_name(Arc::new(move || name_manager.server_name())),
+        .with_server_name(Arc::new(move || name_manager.server_name()))
+        .with_enrollment(enrollment(manager.clone(), store.clone())),
     );
     let extra_admin = extension.admin_routes(&MultiStackContext {
         users: store.clone(),
@@ -575,6 +582,50 @@ fn spawn_client_gc(clients: Arc<ClientRegistry>, grants: Arc<GrantStore>) {
             .await;
         }
     });
+}
+
+/// The SSO provider from `SB_OIDC_ISSUER`, `SB_OIDC_CLIENT_ID` and
+/// `SB_OIDC_CENTRAL_ORIGIN`, with an optional `SB_OIDC_CLIENT_SECRET` and
+/// `SB_OIDC_BUTTON_LABEL`. Set, it replaces the Dashboard's at each start.
+fn provider_from_env() -> Option<silverbullet_server::auth::oidc::config::ProviderConfig> {
+    let var = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
+    Some(silverbullet_server::auth::oidc::config::ProviderConfig {
+        provider_id: String::new(),
+        issuer: var("SB_OIDC_ISSUER")?,
+        central_origin: var("SB_OIDC_CENTRAL_ORIGIN")?,
+        client_id: var("SB_OIDC_CLIENT_ID")?,
+        client_secret: var("SB_OIDC_CLIENT_SECRET").unwrap_or_default(),
+        workspace_domain: String::new(),
+        button_label: var("SB_OIDC_BUTTON_LABEL").unwrap_or_else(|| "Sign in".into()),
+    })
+}
+
+/// Enrollment at first SSO sign-in, from `SB_OIDC_ENROLL_GROUPS` and
+/// `SB_OIDC_ADMIN_GROUPS` (comma-separated). Each new account gets a private
+/// space at `/<username>`.
+fn enrollment(
+    manager: Arc<MultiManager>,
+    store: Arc<UserStore>,
+) -> silverbullet_server::handlers::central_auth::Enrollment {
+    let groups = |key: &str| -> Vec<String> {
+        std::env::var(key)
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|group| !group.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    silverbullet_server::handlers::central_auth::Enrollment {
+        groups: groups("SB_OIDC_ENROLL_GROUPS"),
+        admin_groups: groups("SB_OIDC_ADMIN_GROUPS"),
+        enrolled: Arc::new(move |username| {
+            manager.set_known_users(store.usernames());
+            if let Err(e) = manager.ensure_personal_space(username) {
+                tracing::warn!(%username, error = ?e, "could not create the enrolled account's space");
+            }
+        }),
+    }
 }
 
 pub(crate) async fn run_multi(
