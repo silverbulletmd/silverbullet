@@ -111,7 +111,9 @@ impl Voice {
         no_spaces: "(no spaces available)",
         spaces_header: "| Space | id | Runtime | Description |\n| --- | --- | --- | --- |",
         space_row: |row| {
-            let runtime = if row.runtime.unwrap_or(true) {
+            let runtime = if row.read_only {
+                "no: read-only for this connection, so `write`, `edit`, `lua` and `screenshot` are refused"
+            } else if row.runtime.unwrap_or(true) {
                 "yes"
             } else {
                 "no: `lua` and `screenshot` are unavailable"
@@ -181,6 +183,9 @@ pub struct SpaceRow {
     pub selected: bool,
     /// What the space is for, when it has a description.
     pub description: Option<String>,
+    /// The caller may read the space but not change it.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 const DESCRIPTION_CHARS: usize = 500;
@@ -612,6 +617,7 @@ mod tests {
             runtime,
             selected,
             description: None,
+            read_only: false,
         }
     }
 

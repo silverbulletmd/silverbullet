@@ -634,6 +634,7 @@ impl McpHost for HelpHost {
             runtime: true,
             description: None,
             listed: true,
+            read_only: false,
         }]
     }
 
@@ -664,6 +665,7 @@ fn some_caller() -> Caller {
     Caller {
         username: "ada".into(),
         credential: CallerCredential::Local,
+        agent: None,
     }
 }
 
@@ -726,6 +728,7 @@ async fn help_reads_help_route_through_host() {
         runtime: Some(true),
         selected: true,
         description: None,
+        read_only: false,
     };
     let expected = render_overview(
         std::slice::from_ref(&row),
@@ -799,6 +802,7 @@ impl McpHost for SpaceCopyHost {
             runtime: true,
             description: None,
             listed: true,
+            read_only: false,
         }]
     }
 
@@ -854,6 +858,7 @@ impl McpHost for UnlistedHost {
                 runtime: true,
                 description: None,
                 listed: true,
+                read_only: false,
             },
             SpaceInfo {
                 id: "library".into(),
@@ -861,6 +866,7 @@ impl McpHost for UnlistedHost {
                 runtime: true,
                 description: None,
                 listed: false,
+                read_only: false,
             },
         ]
     }
@@ -909,4 +915,57 @@ async fn the_only_listed_space_is_selected_despite_unlisted_ones() {
         text(&r).contains("Could not read the outline and own skills of Notes"),
         "{r}"
     );
+}
+
+/// Two spaces, `Notes` writable and `Archive` read-only for the caller.
+struct ReadOnlyHost;
+
+#[async_trait]
+impl McpHost for ReadOnlyHost {
+    fn spaces(&self, _: &Caller) -> Vec<SpaceInfo> {
+        let space = |id: &str, name: &str, read_only: bool| SpaceInfo {
+            id: id.into(),
+            name: name.into(),
+            runtime: !read_only,
+            description: None,
+            listed: true,
+            read_only,
+        };
+        vec![
+            space("archive", "Archive", true),
+            space("notes", "Notes", false),
+        ]
+    }
+
+    async fn request(
+        &self,
+        _: &Caller,
+        _: &str,
+        _: SpaceRequest,
+    ) -> Result<SpaceResponse, HostError> {
+        Ok(SpaceResponse {
+            status: StatusCode::NOT_FOUND,
+            headers: HeaderMap::new(),
+            body: Vec::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn help_marks_read_only_spaces() {
+    let tools = Tools::new(Arc::new(ReadOnlyHost), "2.12.1").with_bundled_pages(bundled_pages());
+    let r = tools.call(&some_caller(), "help", json!({})).await;
+    assert!(!is_error(&r), "{r}");
+    let t = text(&r);
+    let row = |name: &str| {
+        t.lines()
+            .find(|line| line.starts_with(&format!("| {name} |")))
+            .unwrap_or_else(|| panic!("no row for {name}: {t}"))
+            .to_owned()
+    };
+    assert!(
+        row("Archive").contains("read-only for this connection"),
+        "{t}"
+    );
+    assert!(!row("Notes").contains("read-only"), "{t}");
 }

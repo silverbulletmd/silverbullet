@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
 use silverbullet_server::auth::mcp::normalize_authority;
@@ -16,6 +16,8 @@ const DISCOVER_VERSION: &str = "2026-07-28";
 /// both are static per authorization context, but `listChanged` is false so
 /// clients have no push signal and must be told when to re-fetch.
 const CACHE_TTL_MS: u64 = 300_000;
+
+const MCP_SESSION_ID: HeaderName = HeaderName::from_static("mcp-session-id");
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -38,6 +40,16 @@ pub trait Authenticate: Send + Sync {
     fn resource_metadata(&self, _headers: &HeaderMap) -> Option<String> {
         None
     }
+    /// A session id to return from `initialize`, given the client's declared
+    /// name. None: stateless.
+    fn begin_session(&self, _client_name: Option<&str>) -> Option<String> {
+        None
+    }
+    /// Called for every request but `initialize`, before it runs, so a host
+    /// can say which app sent it. `client_name` is the request's own
+    /// `_meta` client name, which 2026-07-28-era clients send instead of a
+    /// session.
+    fn identify(&self, _caller: &mut Caller, _headers: &HeaderMap, _client_name: Option<&str>) {}
 }
 
 #[derive(Clone)]
@@ -58,7 +70,7 @@ pub(crate) async fn handle(
     if !origin_allowed(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let caller = match state.auth.authenticate(&headers) {
+    let mut caller = match state.auth.authenticate(&headers) {
         Ok(caller) => caller,
         Err(failure) => return challenge(&*state.auth, &headers, failure),
     };
@@ -109,6 +121,18 @@ pub(crate) async fn handle(
     }
 
     let era = discover_era(&headers, rpc_method);
+    let session = (rpc_method == "initialize")
+        .then(|| {
+            let client_name = params.pointer("/clientInfo/name").and_then(Value::as_str);
+            state.auth.begin_session(client_name)
+        })
+        .flatten();
+    if rpc_method != "initialize" {
+        let client_name = params
+            .pointer("/_meta/io.modelcontextprotocol~1clientInfo/name")
+            .and_then(Value::as_str);
+        state.auth.identify(&mut caller, &headers, client_name);
+    }
     let outcome = match rpc_method {
         "initialize" => Ok(initialize(&*state.tools, &params)),
         "server/discover" => Ok(discover(&*state.tools)),
@@ -122,7 +146,11 @@ pub(crate) async fn handle(
             if era {
                 complete_result(rpc_method, &mut result);
             }
-            axum::Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
+            let body = axum::Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+            match session.and_then(|s| HeaderValue::from_str(&s).ok()) {
+                Some(value) => ([(MCP_SESSION_ID, value)], body).into_response(),
+                None => body.into_response(),
+            }
         }
         Err((code, message)) => rpc_error(StatusCode::OK, id, code, &message),
     }
@@ -436,6 +464,119 @@ mod tests {
         assert_eq!(v["result"]["protocolVersion"], "2025-06-18");
         assert!(v["result"]["capabilities"]["tools"].is_object());
         assert_eq!(v["result"]["instructions"], FakeTools.instructions());
+    }
+
+    #[derive(Default)]
+    struct SessionAuth {
+        named: std::sync::Mutex<Vec<Option<String>>>,
+        identified: std::sync::Mutex<Vec<(Option<String>, Option<String>)>>,
+    }
+
+    impl Authenticate for SessionAuth {
+        fn authenticate(&self, _headers: &HeaderMap) -> Result<Caller, AuthFailure> {
+            Ok(Caller::local("tester"))
+        }
+        fn begin_session(&self, client_name: Option<&str>) -> Option<String> {
+            self.named
+                .lock()
+                .unwrap()
+                .push(client_name.map(str::to_owned));
+            Some("s-1".into())
+        }
+        fn identify(&self, _caller: &mut Caller, headers: &HeaderMap, client_name: Option<&str>) {
+            let session = headers
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            self.identified
+                .lock()
+                .unwrap()
+                .push((session, client_name.map(str::to_owned)));
+        }
+    }
+
+    #[tokio::test]
+    async fn each_request_names_its_app_to_the_host() {
+        let auth = Arc::new(SessionAuth::default());
+        let router = crate::mcp_router(Arc::new(FakeTools), auth.clone());
+        let post = |body: Value, headers: &[(&str, &str)]| {
+            let mut req = Request::builder().method("POST").uri("/.mcp");
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            req.body(Body::from(body.to_string())).unwrap()
+        };
+        let initialize = req(
+            "initialize",
+            json!({"clientInfo": {"name": "Notes Helper", "version": "1.0"}}),
+        );
+        router.clone().oneshot(post(initialize, &[])).await.unwrap();
+        let ping = req("ping", json!({}));
+        router
+            .clone()
+            .oneshot(post(ping, &[("mcp-session-id", "s-1")]))
+            .await
+            .unwrap();
+        let modern_call = req(
+            "tools/call",
+            json!({"name": "echo", "arguments": {"text": "hi"}, "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {"name": "Garden Planner", "version": "2.0"},
+                "io.modelcontextprotocol/clientCapabilities": {},
+            }}),
+        );
+        let res = router
+            .oneshot(post(
+                modern_call,
+                &[
+                    ("mcp-protocol-version", "2026-07-28"),
+                    ("mcp-method", "tools/call"),
+                ],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(
+            *auth.identified.lock().unwrap(),
+            vec![
+                (Some("s-1".to_owned()), None),
+                (None, Some("Garden Planner".to_owned())),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_returns_session_id_when_host_starts_one() {
+        let auth = Arc::new(SessionAuth::default());
+        let router = crate::mcp_router(Arc::new(FakeTools), auth.clone());
+        let post = |body: Value| {
+            Request::builder()
+                .method("POST")
+                .uri("/.mcp")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let res = router
+            .clone()
+            .oneshot(post(req(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "clientInfo": {"name": "Notes Helper", "version": "1.0"},
+                }),
+            )))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.headers()["mcp-session-id"], "s-1");
+        assert_eq!(
+            *auth.named.lock().unwrap(),
+            vec![Some("Notes Helper".to_owned())]
+        );
+
+        let res = router.oneshot(post(req("ping", json!({})))).await.unwrap();
+        assert!(res.headers().get("mcp-session-id").is_none());
+        assert_eq!(auth.named.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

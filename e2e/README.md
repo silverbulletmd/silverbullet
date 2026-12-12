@@ -26,7 +26,7 @@ Each protects a consequence that is expensive or irreversible. Lower-level tests
 | `oidc/*` | Wrong admission, session sharing across hosts, logout that drops device credentials or unsynced encrypted drafts | Needs a real identity provider, TLS and distinct origins |
 | `flows/encryption.test.ts`, `oidc/encryption.test.ts` | Browser-local data is stored readable, or an encrypted space cannot be reopened | Key handling spans IndexedDB, local storage and the sign-in form or popup |
 | `flows/device-authorization.test.ts` | CLI sign-in grants a token to the wrong user or without browser approval | Runs the real `sb` binary against a real browser approval |
-| `flows/mcp-authorization.test.ts` | An MCP client reaches spaces that were not ticked, or keeps access after revoke | Exercises the OAuth redirect flow and the `/.mcp` endpoint with a real token |
+| `flows/mcp-authorization.test.ts` | An MCP client reaches spaces that were not ticked, writes to a space granted read only, keeps access after revoke, or its edits are credited to the person alone when they chose a label | Exercises the OAuth redirect flow, the `/.mcp` endpoint with a real token, and the label reaching an open editor and the revision log |
 | `flows/external-editing.test.ts` | An edit made on disk is not shown in the open editor, so the next save overwrites it | Needs the file watcher, the open editor and its undo history together |
 
 `release/embedded.test.ts` is a packaging check, not a safety exception.

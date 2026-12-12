@@ -16,7 +16,8 @@ use serde_json::json;
 use silverbullet_server_common::SpacePrimitives;
 
 use crate::auth::cookie::set_cookie_value;
-use crate::auth::mcp::grants::{Grant, GrantStore};
+use crate::auth::mcp::grants::{Grant, GrantAttribution, GrantSpace, GrantStore, GrantUpdate};
+use crate::auth::mcp::Grantable;
 use crate::auth::{
     cookie_value, is_secure_request, request_host, scoped_auth_cookie_name, Authenticator,
     CookieOptions, LoginManager,
@@ -137,26 +138,17 @@ async fn handle_logout(State(state): State<Arc<DashboardState>>, headers: Header
     if !crate::auth::browser_sessions::logout_allowed(&headers) {
         return (StatusCode::FORBIDDEN, "Cross-origin logout refused").into_response();
     }
-    let name = scoped_auth_cookie_name(&request_host(&headers), "");
-    if let Some(token) = cookie_value(&headers, &name) {
-        if let Err(error) = state.login.revoke_browser_session(&token) {
+    match state.login.end_browser_session(&headers) {
+        Ok(clear) => (
+            [(header::SET_COOKIE, clear)],
+            Json(json!({ "status": "ok" })),
+        )
+            .into_response(),
+        Err(error) => {
             tracing::error!("could not revoke browser session: {error}");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "Could not sign out").into_response();
+            (StatusCode::INTERNAL_SERVER_ERROR, "Could not sign out").into_response()
         }
     }
-    let options = CookieOptions {
-        path: "/".to_string(),
-        max_age_secs: Some(0),
-        http_only: true,
-        secure: is_secure_request(&headers),
-        same_site: "Lax",
-    };
-    let mut response = Json(json!({ "status": "ok" })).into_response();
-    let name = scoped_auth_cookie_name(&request_host(&headers), "");
-    if let Ok(value) = set_cookie_value(&name, "", &options).parse() {
-        response.headers_mut().append(header::SET_COOKIE, value);
-    }
-    response
 }
 
 fn current_username(state: &DashboardState, headers: &HeaderMap) -> Option<String> {
@@ -251,8 +243,13 @@ fn rfc3339(secs: u64) -> String {
 }
 
 /// The grant list the connected-apps screens read. Space names are resolved
-/// live; ids of spaces that no longer exist are omitted.
-pub(crate) fn grants_json(manager: &MultiManager, grants: Vec<Grant>) -> serde_json::Value {
+/// live; ids of spaces that no longer exist are omitted. `person` is the name
+/// the owner's changes show under, as `EventOrigin::by_actor` picks it.
+pub(crate) fn grants_json(
+    manager: &MultiManager,
+    users: &UserStore,
+    grants: Vec<Grant>,
+) -> serde_json::Value {
     let names = manager.space_names();
     let list: Vec<_> = grants
         .into_iter()
@@ -260,17 +257,27 @@ pub(crate) fn grants_json(manager: &MultiManager, grants: Vec<Grant>) -> serde_j
             let spaces: Vec<_> = grant
                 .spaces
                 .iter()
-                .filter_map(|id| names.get(id).map(|name| json!({ "id": id, "name": name })))
+                .filter_map(|space| {
+                    names
+                        .get(&space.id)
+                        .map(|name| json!({ "id": space.id, "name": name, "access": space.access }))
+                })
                 .collect();
+            let person = users
+                .profile(&grant.username)
+                .and_then(|profile| profile.full_name)
+                .unwrap_or_else(|| grant.username.clone());
             json!({
                 "id": grant.id,
                 "username": grant.username,
+                "person": person,
                 "clientName": grant.client_name,
                 "clientKind": grant.client_kind,
                 "verifiedHost": grant.verified_host,
                 "redirectHost": grant.redirect_host,
                 "spaces": spaces,
                 "scope": grant.scope,
+                "attribution": grant.attribution,
                 "createdAt": rfc3339(grant.created_at),
                 "lastUsedAt": (grant.last_used_at > 0).then(|| rfc3339(grant.last_used_at)),
             })
@@ -290,7 +297,16 @@ async fn handle_list_grants(
         return Json(json!([])).into_response();
     };
     let manager = state.manager.clone();
-    match run_blocking(move || Ok(grants_json(&manager, grants.list_for_user(&username)))).await {
+    let users = state.users.clone();
+    match run_blocking(move || {
+        Ok(grants_json(
+            &manager,
+            &users,
+            grants.list_for_user(&username),
+        ))
+    })
+    .await
+    {
         Ok(list) => Json(list).into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "task failed").into_response(),
     }
@@ -327,6 +343,129 @@ async fn handle_revoke_grant(
             (StatusCode::INTERNAL_SERVER_ERROR, "Could not revoke grant").into_response()
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "task failed").into_response(),
+    }
+}
+
+/// The spaces the signed-in person may put in a grant, for the grant editor:
+/// the same ones consent offers.
+async fn handle_grantable_spaces(
+    State(state): State<Arc<DashboardState>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(username) = current_username(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    };
+    let admin = state.users.is_admin(&username);
+    let list: Vec<_> = state
+        .manager
+        .grantable(&username, admin)
+        .into_iter()
+        .map(|(space, _, level)| {
+            json!({
+                "id": space.id,
+                "name": space.name,
+                "writable": level == crate::auth::AccessLevel::Write,
+            })
+        })
+        .collect();
+    Json(list).into_response()
+}
+
+#[derive(Deserialize)]
+struct GrantChange {
+    spaces: Option<Vec<GrantSpace>>,
+    attribution: Option<AttributionChange>,
+}
+
+#[derive(Deserialize)]
+struct AttributionChange {
+    show: bool,
+    #[serde(default)]
+    label: String,
+}
+
+enum GrantEdit {
+    Updated(Box<Grant>),
+    NotFound,
+    Refused(&'static str),
+}
+
+/// The owner changes a grant's spaces or label. Spaces are checked exactly
+/// as on the consent screen; a grant of someone else answers 404, like
+/// revoke.
+async fn handle_update_grant(
+    State(state): State<Arc<DashboardState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(change): Json<GrantChange>,
+) -> Response {
+    if !crate::auth::browser_sessions::logout_allowed(&headers) {
+        return (StatusCode::FORBIDDEN, "Cross-origin request refused").into_response();
+    }
+    let Some(username) = current_username(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    };
+    let Some(grants) = state.mcp_grants.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let manager = state.manager.clone();
+    let admin = state.users.is_admin(&username);
+    let result = run_blocking(move || {
+        let Some(current) = grants
+            .list_for_user(&username)
+            .into_iter()
+            .find(|grant| grant.id == id)
+        else {
+            return Ok(GrantEdit::NotFound);
+        };
+        let spaces = match change.spaces {
+            Some(spaces) => {
+                let grantable =
+                    Grantable::from_writable(manager.grantable(&username, admin).into_iter().map(
+                        |(space, _, level)| (space.id, level == crate::auth::AccessLevel::Write),
+                    ));
+                match grantable.check(spaces) {
+                    Ok(spaces) => Some(spaces),
+                    Err(message) => return Ok(GrantEdit::Refused(message)),
+                }
+            }
+            None => None,
+        };
+        let attribution = match change.attribution {
+            Some(a) => {
+                match GrantAttribution::choose(a.show, &a.label, current.attribution.label) {
+                    Ok(attribution) => Some(attribution),
+                    Err(message) => return Ok(GrantEdit::Refused(message)),
+                }
+            }
+            None => None,
+        };
+        Ok(
+            match grants.update(
+                &id,
+                &username,
+                GrantUpdate {
+                    spaces,
+                    attribution,
+                },
+            )? {
+                Some(grant) => GrantEdit::Updated(Box::new(grant)),
+                None => GrantEdit::NotFound,
+            },
+        )
+    })
+    .await;
+    match result {
+        Ok(GrantEdit::Updated(grant)) => {
+            let mut list = grants_json(&state.manager, &state.users, vec![*grant]);
+            Json(list[0].take()).into_response()
+        }
+        Ok(GrantEdit::NotFound) => StatusCode::NOT_FOUND.into_response(),
+        Ok(GrantEdit::Refused(message)) => profile_error(message.to_string()),
+        Err(e) => {
+            tracing::error!("could not update MCP grant: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Could not update grant").into_response()
+        }
     }
 }
 
@@ -406,8 +545,9 @@ pub fn build_dashboard_router(state: Arc<DashboardState>, admin_api: Router) -> 
         .route("/api/mcp/grants", get(handle_list_grants))
         .route(
             "/api/mcp/grants/{id}",
-            axum::routing::delete(handle_revoke_grant),
+            axum::routing::delete(handle_revoke_grant).patch(handle_update_grant),
         )
+        .route("/api/mcp/grantable-spaces", get(handle_grantable_spaces))
         // Every other GET is a client-side route (core screens, space ids and
         // whatever a dashboard extension adds); the client renders its own
         // not-found. `/api` paths stay real 404s.
@@ -468,6 +608,18 @@ mod tests {
     }
 
     fn setup_with_grants(session: SessionPolicy) -> (tempfile::TempDir, Router, Arc<GrantStore>) {
+        let (dir, router, grants, _manager) = setup_parts(session);
+        (dir, router, grants)
+    }
+
+    fn setup_parts(
+        session: SessionPolicy,
+    ) -> (
+        tempfile::TempDir,
+        Router,
+        Arc<GrantStore>,
+        Arc<MultiManager>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let users = UserStore::create_empty(dir.path()).unwrap();
         users
@@ -550,8 +702,14 @@ mod tests {
             ),
         );
         let state = Arc::new(
-            DashboardState::new(manager, users, authenticator, session, Box::new(bundle))
-                .with_mcp_grants(grants.clone()),
+            DashboardState::new(
+                manager.clone(),
+                users,
+                authenticator,
+                session,
+                Box::new(bundle),
+            )
+            .with_mcp_grants(grants.clone()),
         );
         (
             dir,
@@ -560,6 +718,7 @@ mod tests {
                 crate::multi::admin_api::build_admin_api_router(admin_state, axum::Router::new()),
             ),
             grants,
+            manager,
         )
     }
 
@@ -1238,7 +1397,9 @@ mod tests {
     }
 
     fn grant_for(grants: &GrantStore, username: &str, spaces: Vec<String>) -> String {
-        use crate::auth::mcp::grants::{ClientKind, NewGrant};
+        use crate::auth::mcp::grants::{
+            ClientKind, GrantAccess, GrantAttribution, GrantSpace, NewGrant,
+        };
         grants
             .create(
                 NewGrant {
@@ -1249,9 +1410,15 @@ mod tests {
                     verified_host: Some("client.example.test".into()),
                     redirect_host: "client.example.test".into(),
                     resource: "http://localhost/.mcp".into(),
-                    spaces,
+                    spaces: spaces
+                        .into_iter()
+                        .map(|id| GrantSpace {
+                            id,
+                            access: GrantAccess::Write,
+                        })
+                        .collect(),
                     scope: "mcp".into(),
-                    access: "write".into(),
+                    attribution: GrantAttribution::default(),
                     credential_version: None,
                 },
                 now(),
@@ -1291,6 +1458,7 @@ mod tests {
         let list = body.as_array().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["username"], "alice");
+        assert_eq!(list[0]["person"], "alice");
         assert_eq!(list[0]["clientName"], "Example client");
         assert_eq!(list[0]["clientKind"], "cimd");
         assert_eq!(list[0]["verifiedHost"], "client.example.test");
@@ -1309,6 +1477,25 @@ mod tests {
         )
         .await;
         assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+        // A full name is what the app's changes show under, so the editor's
+        // preview starts from it.
+        let resp = send(
+            &router,
+            Request::builder()
+                .method("PUT")
+                .uri("/api/profile")
+                .header("host", "localhost")
+                .header("Cookie", &alice)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"fullName":"Alice Smith","email":""}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body =
+            json_body(grants_request(&router, "GET", "/api/mcp/grants", &alice, None).await).await;
+        assert_eq!(body[0]["person"], "Alice Smith");
     }
 
     #[tokio::test]
@@ -1364,6 +1551,231 @@ mod tests {
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
         }
         assert_eq!(grants.list_for_user("alice").len(), 1);
+    }
+
+    async fn patch_grant(
+        router: &Router,
+        uri: &str,
+        cookie: &str,
+        body: serde_json::Value,
+        extra: Option<(&str, &str)>,
+    ) -> Response {
+        let mut request = Request::builder()
+            .method("PATCH")
+            .uri(uri)
+            .header("host", "localhost")
+            .header("cookie", cookie)
+            .header("content-type", "application/json");
+        if let Some((name, value)) = extra {
+            request = request.header(name, value);
+        }
+        send(router, request.body(Body::from(body.to_string())).unwrap()).await
+    }
+
+    /// A space everyone may read and nobody but admins may write.
+    fn reading_space(manager: &MultiManager) -> String {
+        manager
+            .create(
+                config("Reading", "/reading", SpaceAccess::Read, &[]),
+                PreparedStarter::None,
+            )
+            .unwrap()
+            .0
+    }
+
+    fn stored(grants: &GrantStore, username: &str) -> Grant {
+        grants.list_for_user(username).remove(0)
+    }
+
+    #[tokio::test]
+    async fn patch_grant_updates_spaces_and_label() {
+        use crate::auth::mcp::grants::{GrantAccess, GrantAttribution, GrantSpace};
+        let (_dir, router, grants, manager) = setup_parts(SessionPolicy::default());
+        let reading = reading_space(&manager);
+        let alice = login(&router, "alice", "alicepw").await;
+        let own = space_id(&router, &alice, "Alice").await;
+        let public = space_id(&router, &alice, "Public").await;
+        let id = grant_for(&grants, "alice", vec![own.clone()]);
+        let uri = format!("/api/mcp/grants/{id}");
+
+        let response = patch_grant(
+            &router,
+            &uri,
+            &alice,
+            json!({
+                "spaces": [
+                    { "id": own, "access": "read" },
+                    { "id": public, "access": "write" },
+                    { "id": reading, "access": "read" },
+                ],
+                "attribution": { "show": true, "label": "  Notes Helper " },
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["id"], id.as_str());
+        assert_eq!(body["spaces"][0]["access"], "read");
+        assert_eq!(
+            body["attribution"],
+            json!({ "show": true, "label": "Notes Helper" })
+        );
+        let grant = stored(&grants, "alice");
+        assert_eq!(
+            grant.spaces,
+            vec![
+                GrantSpace {
+                    id: own.clone(),
+                    access: GrantAccess::Read
+                },
+                GrantSpace {
+                    id: public.clone(),
+                    access: GrantAccess::Write
+                },
+                GrantSpace {
+                    id: reading.clone(),
+                    access: GrantAccess::Read
+                },
+            ]
+        );
+        assert_eq!(
+            grant.attribution,
+            GrantAttribution {
+                show: true,
+                label: "Notes Helper".into()
+            }
+        );
+
+        let listed =
+            json_body(grants_request(&router, "GET", "/api/mcp/grants", &alice, None).await).await;
+        let spaces = listed[0]["spaces"].as_array().unwrap();
+        assert!(spaces
+            .iter()
+            .any(|s| s["name"] == "Public" && s["access"] == "write"));
+        assert_eq!(listed[0]["attribution"]["label"], "Notes Helper");
+
+        // Hiding the label keeps it, and leaves the spaces alone.
+        let response = patch_grant(
+            &router,
+            &uri,
+            &alice,
+            json!({ "attribution": { "show": false, "label": "" } }),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let grant = stored(&grants, "alice");
+        assert_eq!(
+            grant.attribution,
+            GrantAttribution {
+                show: false,
+                label: "Notes Helper".into()
+            }
+        );
+        assert_eq!(grant.spaces.len(), 3);
+
+        for body in [
+            json!({ "attribution": { "show": true, "label": "   " } }),
+            json!({ "attribution": { "show": true, "label": "x".repeat(41) } }),
+            json!({ "spaces": [{ "id": reading, "access": "write" }] }),
+        ] {
+            let response = patch_grant(&router, &uri, &alice, body, None).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let errors = json_body(response).await;
+            assert!(errors["errors"][0]["message"].as_str().is_some());
+        }
+        assert_eq!(stored(&grants, "alice"), grant);
+    }
+
+    #[tokio::test]
+    async fn patch_foreign_grant_is_404() {
+        let (_dir, router, grants) = setup_with_grants(SessionPolicy::default());
+        let alice = login(&router, "alice", "alicepw").await;
+        let id = grant_for(&grants, "bob", vec![]);
+        let before = stored(&grants, "bob");
+        let change = json!({ "attribution": { "show": true, "label": "Notes Helper" } });
+        let uri = format!("/api/mcp/grants/{id}");
+        let response = patch_grant(&router, &uri, &alice, change.clone(), None).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(stored(&grants, "bob"), before);
+        let missing = patch_grant(&router, "/api/mcp/grants/nope", &alice, change, None).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn patch_refuses_cross_origin() {
+        let (_dir, router, grants) = setup_with_grants(SessionPolicy::default());
+        let alice = login(&router, "alice", "alicepw").await;
+        let id = grant_for(&grants, "alice", vec![]);
+        let before = stored(&grants, "alice");
+        let uri = format!("/api/mcp/grants/{id}");
+        for extra in [
+            ("sec-fetch-site", "cross-site"),
+            ("origin", "https://evil.example.test"),
+        ] {
+            let response = patch_grant(
+                &router,
+                &uri,
+                &alice,
+                json!({ "attribution": { "show": true, "label": "Notes Helper" } }),
+                Some(extra),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        assert_eq!(stored(&grants, "alice"), before);
+    }
+
+    #[tokio::test]
+    async fn patch_rejects_unopenable_space() {
+        let (_dir, router, grants) = setup_with_grants(SessionPolicy::default());
+        let alice = login(&router, "alice", "alicepw").await;
+        let bob = login(&router, "bob", "bobpw").await;
+        let bobs = space_id(&router, &bob, "Bob").await;
+        let id = grant_for(&grants, "alice", vec![]);
+        let before = stored(&grants, "alice");
+        let uri = format!("/api/mcp/grants/{id}");
+        let response = patch_grant(
+            &router,
+            &uri,
+            &alice,
+            json!({ "spaces": [{ "id": bobs, "access": "read" }] }),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(stored(&grants, "alice"), before);
+    }
+
+    #[tokio::test]
+    async fn grantable_spaces_mark_what_can_be_written() {
+        let (_dir, router, _grants, manager) = setup_parts(SessionPolicy::default());
+        reading_space(&manager);
+        let alice = login(&router, "alice", "alicepw").await;
+        let response =
+            grants_request(&router, "GET", "/api/mcp/grantable-spaces", &alice, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        let offered: Vec<(String, bool)> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["name"].as_str().unwrap().to_string(),
+                    s["writable"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            offered,
+            vec![
+                ("Alice".to_string(), true),
+                ("Public".to_string(), true),
+                ("Reading".to_string(), false),
+            ]
+        );
     }
 
     #[tokio::test]

@@ -6,7 +6,7 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value};
-use silverbullet_server::auth::mcp::grants::{ClientKind, NewGrant};
+use silverbullet_server::auth::mcp::grants::{ClientKind, GrantAttribution, NewGrant};
 use silverbullet_server::auth::mcp::McpAccessClaims;
 use silverbullet_server::handlers::mcp_oauth;
 use silverbullet_server::multi::dispatch::build_main_router;
@@ -131,7 +131,7 @@ async fn api_token_is_rejected_at_mcp() {
 }
 
 #[tokio::test]
-async fn oauth_token_lists_only_granted_writable_spaces() {
+async fn oauth_token_lists_only_granted_spaces() {
     let env = env();
     let alpha = writable(&env.fixture, "Alpha", "/alpha");
     writable(&env.fixture, "Beta", "/beta");
@@ -145,7 +145,10 @@ async fn oauth_token_lists_only_granted_writable_spaces() {
     let (token, _) = env
         .fixture
         .grant_caller("writer-one", &[&alpha, &gamma, &read_only]);
-    assert_eq!(env.help_rows(&token).await, ["Alpha", "Gamma"]);
+    assert_eq!(env.help_rows(&token).await, ["Alpha", "Delta", "Gamma"]);
+    let text = env.text(&token, "help", json!({})).await;
+    let delta = text.lines().find(|l| l.starts_with("| Delta |")).unwrap();
+    assert!(delta.contains("read-only for this connection"), "{text}");
 }
 
 #[tokio::test]
@@ -262,7 +265,7 @@ async fn grant_without_mcp_scope_is_403() {
                 resource: RESOURCE.into(),
                 spaces: Vec::new(),
                 scope: "profile".into(),
-                access: "write".into(),
+                attribution: GrantAttribution::default(),
                 credential_version: env.fixture.users.credential_version("writer-one"),
             },
             now,
@@ -293,7 +296,7 @@ async fn grant_without_mcp_scope_is_403() {
 }
 
 #[tokio::test]
-async fn role_downgrade_drops_space_from_grant() {
+async fn role_downgrade_makes_space_read_only_and_removal_drops_it() {
     let env = env();
     let alpha = writable(&env.fixture, "Alpha", "/alpha");
     let beta = writable(&env.fixture, "Beta", "/beta");
@@ -302,6 +305,24 @@ async fn role_downgrade_drops_space_from_grant() {
 
     let mut config = env.fixture.config(&beta);
     config.members = serde_json::from_value(json!({"writer-one": {"role": "read"}})).unwrap();
+    env.fixture.manager.update(&beta, config).unwrap();
+
+    assert_eq!(env.help_rows(&token).await, ["Alpha", "Beta"]);
+    let text = env
+        .text(&token, "read", json!({"space": beta, "page": "index"}))
+        .await;
+    assert!(text.contains("Welcome to your new space"), "{text}");
+    let text = env
+        .text(
+            &token,
+            "write",
+            json!({"space": beta, "page": "Garden", "content": "# Garden"}),
+        )
+        .await;
+    assert!(text.contains("read-only for this connection"), "{text}");
+
+    let mut config = env.fixture.config(&beta);
+    config.members = serde_json::from_value(json!({})).unwrap();
     env.fixture.manager.update(&beta, config).unwrap();
 
     assert_eq!(env.help_rows(&token).await, ["Alpha"]);

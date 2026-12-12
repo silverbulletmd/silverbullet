@@ -22,12 +22,131 @@ pub const MAX_GRANTS_PER_USER: usize = 50;
 /// still holds; within this window that is not treated as theft.
 const REUSE_GRACE_SECS: u64 = 30;
 const TOUCH_PERSIST_SECS: u64 = 3600;
+pub const MAX_LABEL_CHARS: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ClientKind {
     Cimd,
     Dcr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GrantAccess {
+    Read,
+    Write,
+}
+
+impl From<GrantAccess> for crate::auth::AccessLevel {
+    fn from(access: GrantAccess) -> Self {
+        match access {
+            GrantAccess::Read => Self::Read,
+            GrantAccess::Write => Self::Write,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GrantSpace {
+    pub id: String,
+    pub access: GrantAccess,
+}
+
+impl<'de> Deserialize<'de> for GrantSpace {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Grants stored before per-space access listed bare ids, all writable.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Legacy(String),
+            Current { id: String, access: GrantAccess },
+        }
+        Ok(match Stored::deserialize(deserializer)? {
+            Stored::Legacy(id) => Self {
+                id,
+                access: GrantAccess::Write,
+            },
+            Stored::Current { id, access } => Self { id, access },
+        })
+    }
+}
+
+/// Whether changes made with the grant carry a label next to the person's
+/// name. The default (hidden) is what grants stored before labels load as.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct GrantAttribution {
+    pub show: bool,
+    pub label: String,
+}
+
+pub const BAD_LABEL: &str =
+    "The name shown for this app must be 1 to 40 characters, without < or >.";
+
+impl GrantAttribution {
+    /// The person's choice of how changes are shown. A shown label must be
+    /// 1 to 40 characters once trimmed; a hidden one that isn't is replaced
+    /// by `fallback`, so ticking the box later starts from a usable label.
+    pub fn choose(show: bool, label: &str, fallback: String) -> Result<Self, &'static str> {
+        match clean_label(label) {
+            Some(label) => Ok(Self { show, label }),
+            None if show => Err(BAD_LABEL),
+            None => Ok(Self {
+                show,
+                label: fallback,
+            }),
+        }
+    }
+}
+
+/// A change the grant's owner makes after connecting; `None` keeps a field.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GrantUpdate {
+    pub spaces: Option<Vec<GrantSpace>>,
+    pub attribution: Option<GrantAttribution>,
+}
+
+/// A label ends up in a git author name and in `Co-authored-by: name <email>`
+/// trailers: a line break there starts another trailer, `<`/`>` another
+/// address, and the revision log splits its records on control characters.
+fn label_char_allowed(c: char) -> bool {
+    !c.is_control() && c != '<' && c != '>'
+}
+
+/// A label as stored: trimmed, 1 to 40 characters, none of them refused by
+/// [`label_char_allowed`].
+pub fn clean_label(raw: &str) -> Option<String> {
+    let label = raw.trim();
+    let chars = label.chars().count();
+    ((1..=MAX_LABEL_CHARS).contains(&chars) && label.chars().all(label_char_allowed))
+        .then(|| label.to_string())
+}
+
+/// A name an app picked for itself made into a label: refused characters
+/// become spaces, runs of whitespace one space, and it is cut to fit.
+pub fn label_from_name(name: &str) -> Option<String> {
+    let spaced: String = name
+        .chars()
+        .map(|c| if label_char_allowed(c) { c } else { ' ' })
+        .collect();
+    let cut: String = spaced
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_LABEL_CHARS)
+        .collect();
+    clean_label(&cut)
+}
+
+/// What the label of a grant starts as: the app's name, or its verified host
+/// when it has no usable name.
+pub fn default_label(client_name: &str, verified_host: Option<&str>) -> String {
+    [Some(client_name), verified_host]
+        .into_iter()
+        .flatten()
+        .find_map(label_from_name)
+        .unwrap_or_else(|| "MCP app".to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,9 +160,10 @@ pub struct Grant {
     pub verified_host: Option<String>,
     pub redirect_host: String,
     pub resource: String,
-    pub spaces: Vec<String>,
+    pub spaces: Vec<GrantSpace>,
     pub scope: String,
-    pub access: String,
+    #[serde(default)]
+    pub attribution: GrantAttribution,
     pub credential_version: Option<String>,
     pub created_at: u64,
     pub last_used_at: u64,
@@ -61,9 +181,9 @@ pub struct NewGrant {
     pub verified_host: Option<String>,
     pub redirect_host: String,
     pub resource: String,
-    pub spaces: Vec<String>,
+    pub spaces: Vec<GrantSpace>,
     pub scope: String,
-    pub access: String,
+    pub attribution: GrantAttribution,
     pub credential_version: Option<String>,
 }
 
@@ -113,6 +233,14 @@ impl GrantStore {
         };
         let now = now_secs();
         grants.retain(|_, grant| grant.expires_at > now);
+        // Grants stored before labels have none; give them the label a new
+        // grant would start with, so showing it later needs no typing.
+        for grant in grants.values_mut() {
+            if clean_label(&grant.attribution.label).is_none() {
+                grant.attribution.label =
+                    default_label(&grant.client_name, grant.verified_host.as_deref());
+            }
+        }
         persist(&path, &grants)?;
         Ok(Self {
             path,
@@ -139,7 +267,7 @@ impl GrantStore {
             resource: grant.resource,
             spaces: grant.spaces,
             scope: grant.scope,
-            access: grant.access,
+            attribution: grant.attribution,
             credential_version: grant.credential_version,
             created_at: now,
             last_used_at: 0,
@@ -200,6 +328,33 @@ impl GrantStore {
             Ok((Err(RotateError::Reused), true))
         });
         outcome.unwrap_or(Err(RotateError::Unknown))
+    }
+
+    /// Changes only `spaces` and `attribution`, inside the same locked
+    /// read-modify-write as `rotate` and `touch`, so a concurrent refresh
+    /// keeps the edit. `Ok(None)` when the grant is missing, expired or not
+    /// `username`'s. Build `attribution` with [`GrantAttribution::choose`].
+    pub fn update(
+        &self,
+        id: &str,
+        username: &str,
+        update: GrantUpdate,
+    ) -> io::Result<Option<Grant>> {
+        self.mutate(now_secs(), |grants| {
+            let Some(grant) = grants
+                .get_mut(id)
+                .filter(|grant| grant.username == username)
+            else {
+                return Ok((None, false));
+            };
+            if let Some(spaces) = update.spaces {
+                grant.spaces = spaces;
+            }
+            if let Some(attribution) = update.attribution {
+                grant.attribution = attribution;
+            }
+            Ok((Some(grant.clone()), true))
+        })
     }
 
     pub fn touch(&self, id: &str, now: u64) {
@@ -354,326 +509,4 @@ fn now_secs() -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::tempdir;
-
-    fn new_grant(username: &str) -> NewGrant {
-        NewGrant {
-            username: username.into(),
-            client_id: "https://notes-client.example.test/client.json".into(),
-            client_name: "Notes Client".into(),
-            client_kind: ClientKind::Cimd,
-            verified_host: Some("notes-client.example.test".into()),
-            redirect_host: "localhost".into(),
-            resource: "https://notes.example.test/.mcp".into(),
-            spaces: vec!["space-1".into()],
-            scope: "mcp".into(),
-            access: "write".into(),
-            credential_version: Some("v1".into()),
-        }
-    }
-
-    #[test]
-    fn create_get_and_reload() {
-        let dir = tempdir().unwrap();
-        let store = GrantStore::load(dir.path()).unwrap();
-        let now = now_secs();
-        let grant = store.create(new_grant("river"), now).unwrap();
-        assert_eq!(grant.id.len(), 32);
-        assert!(grant.id.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(grant.refresh_gen, 0);
-        assert_eq!(grant.expires_at, now + REFRESH_TTL_SECS);
-        assert_eq!(grant.resource, "https://notes.example.test/.mcp");
-        assert_eq!(store.get_live(&grant.id, now), Some(grant.clone()));
-        let restored = GrantStore::load(dir.path()).unwrap();
-        assert_eq!(restored.get_live(&grant.id, now), Some(grant));
-        let text = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
-        assert!(text.contains("\"clientKind\":\"cimd\""));
-        assert!(text.contains("\"refreshGen\":0"));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.path().join(FILE_NAME))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-    }
-
-    #[test]
-    fn rotate_advances_generation_and_slides_expiry() {
-        let dir = tempdir().unwrap();
-        let store = GrantStore::load(dir.path()).unwrap();
-        let now = now_secs();
-        let grant = store.create(new_grant("river"), now).unwrap();
-        let later = now + 1000;
-        let rotated = store.rotate(&grant.id, 0, later).unwrap();
-        assert_eq!(rotated.refresh_gen, 1);
-        assert_eq!(rotated.rotated_at, later);
-        assert_eq!(rotated.expires_at, later + 7_776_000);
-        let restored = GrantStore::load(dir.path()).unwrap();
-        assert_eq!(restored.get_live(&grant.id, later).unwrap().refresh_gen, 1);
-    }
-
-    #[test]
-    fn previous_generation_within_grace_is_accepted_without_revoking() {
-        let dir = tempdir().unwrap();
-        let store = GrantStore::load(dir.path()).unwrap();
-        let now = now_secs();
-        let grant = store.create(new_grant("river"), now).unwrap();
-        store.rotate(&grant.id, 0, now + 10).unwrap();
-        let retried = store.rotate(&grant.id, 0, now + 40).unwrap();
-        assert_eq!(retried.refresh_gen, 1);
-        assert_eq!(retried.rotated_at, now + 10);
-        assert!(store.get_live(&grant.id, now + 40).is_some());
-        assert_eq!(store.rotate(&grant.id, 1, now + 41).unwrap().refresh_gen, 2);
-    }
-
-    #[test]
-    fn previous_generation_after_grace_revokes() {
-        let dir = tempdir().unwrap();
-        let store = GrantStore::load(dir.path()).unwrap();
-        let now = now_secs();
-        let grant = store.create(new_grant("river"), now).unwrap();
-        store.rotate(&grant.id, 0, now + 10).unwrap();
-        assert!(matches!(
-            store.rotate(&grant.id, 0, now + 41),
-            Err(RotateError::Reused)
-        ));
-        assert!(store.get_live(&grant.id, now + 41).is_none());
-        assert!(matches!(
-            store.rotate(&grant.id, 1, now + 42),
-            Err(RotateError::Unknown)
-        ));
-        let restored = GrantStore::load(dir.path()).unwrap();
-        assert!(restored.get_live(&grant.id, now + 42).is_none());
-    }
-
-    #[test]
-    fn older_generation_revokes_immediately() {
-        let dir = tempdir().unwrap();
-        let store = GrantStore::load(dir.path()).unwrap();
-        let now = now_secs();
-        let grant = store.create(new_grant("river"), now).unwrap();
-        store.rotate(&grant.id, 0, now + 1).unwrap();
-        store.rotate(&grant.id, 1, now + 2).unwrap();
-        assert!(matches!(
-            store.rotate(&grant.id, 0, now + 3),
-            Err(RotateError::Reused)
-        ));
-        assert!(store.get_live(&grant.id, now + 3).is_none());
-
-        let other = store.create(new_grant("river"), now).unwrap();
-        assert!(matches!(
-            store.rotate(&other.id, 5, now + 1),
-            Err(RotateError::Reused)
-        ));
-        assert!(store.get_live(&other.id, now + 1).is_none());
-        assert!(matches!(
-            store.rotate("missing", 0, now),
-            Err(RotateError::Unknown)
-        ));
-    }
-
-    #[test]
-    fn expired_grant_is_not_live() {
-        let dir = tempdir().unwrap();
-        let store = GrantStore::load(dir.path()).unwrap();
-        let now = now_secs();
-        let grant = store.create(new_grant("river"), now).unwrap();
-        assert!(store.get_live(&grant.id, grant.expires_at - 1).is_some());
-        assert!(store.get_live(&grant.id, grant.expires_at).is_none());
-        assert!(!store.has_live_grant_for_client(&grant.client_id, grant.expires_at));
-        assert!(store.has_live_grant_for_client(&grant.client_id, now));
-        assert!(matches!(
-            store.rotate(&grant.id, 0, grant.expires_at),
-            Err(RotateError::Unknown)
-        ));
-
-        let mut stale = grant.clone();
-        stale.id = "0".repeat(32);
-        stale.expires_at = 2;
-        let records = BTreeMap::from([(stale.id.clone(), stale)]);
-        std::fs::write(
-            dir.path().join(FILE_NAME),
-            serde_json::to_vec(&records).unwrap(),
-        )
-        .unwrap();
-        let restored = GrantStore::load(dir.path()).unwrap();
-        assert!(restored.list_all().is_empty());
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap(),
-            "{}"
-        );
-    }
-
-    #[test]
-    fn touch_persists_at_most_hourly() {
-        let dir = tempdir().unwrap();
-        let store = GrantStore::load(dir.path()).unwrap();
-        let now = now_secs();
-        let grant = store.create(new_grant("river"), now).unwrap();
-        let writes = store.writes();
-        // The first use is always recorded.
-        store.touch(&grant.id, now + 60);
-        assert_eq!(store.writes(), writes + 1);
-        assert_eq!(
-            store.get_live(&grant.id, now + 60).unwrap().last_used_at,
-            now + 60
-        );
-        store.touch(&grant.id, now + 3660);
-        assert_eq!(store.writes(), writes + 1);
-        let restored = GrantStore::load(dir.path()).unwrap();
-        assert_eq!(
-            restored.get_live(&grant.id, now).unwrap().last_used_at,
-            now + 60
-        );
-        store.touch(&grant.id, now + 3661);
-        assert_eq!(store.writes(), writes + 2);
-        let restored = GrantStore::load(dir.path()).unwrap();
-        assert_eq!(
-            restored.get_live(&grant.id, now).unwrap().last_used_at,
-            now + 3661
-        );
-        store.touch(&grant.id, now + 3700);
-        store.touch("missing", now + 9000);
-        assert_eq!(store.writes(), writes + 2);
-    }
-
-    #[test]
-    fn revoke_for_user_removes_only_theirs() {
-        let dir = tempdir().unwrap();
-        let store = GrantStore::load(dir.path()).unwrap();
-        let now = now_secs();
-        let first = store.create(new_grant("river"), now).unwrap();
-        let second = store
-            .create(
-                NewGrant {
-                    client_id: "https://other-client.example.test/client.json".into(),
-                    ..new_grant("river")
-                },
-                now,
-            )
-            .unwrap();
-        let other = store.create(new_grant("sky"), now).unwrap();
-        assert_ne!(first.id, second.id);
-        assert_eq!(store.list_for_user("river").len(), 2);
-        assert_eq!(store.revoke_for_user("river").unwrap(), 2);
-        assert!(store.list_for_user("river").is_empty());
-        assert_eq!(store.list_all(), vec![other.clone()]);
-        assert!(store.revoke(&other.id).unwrap());
-        assert!(!store.revoke(&other.id).unwrap());
-        let restored = GrantStore::load(dir.path()).unwrap();
-        assert!(restored.list_all().is_empty());
-    }
-
-    #[test]
-    fn new_grant_has_never_been_used() {
-        let dir = tempdir().unwrap();
-        let store = GrantStore::load(dir.path()).unwrap();
-        let grant = store.create(new_grant("river"), now_secs()).unwrap();
-        assert_eq!(grant.last_used_at, 0);
-    }
-
-    #[test]
-    fn create_replaces_the_same_apps_grant() {
-        let dir = tempdir().unwrap();
-        let store = GrantStore::load(dir.path()).unwrap();
-        let now = now_secs();
-        let first = store.create(new_grant("river"), now).unwrap();
-        let other_resource = store
-            .create(
-                NewGrant {
-                    resource: "https://other.example.test/.mcp".into(),
-                    ..new_grant("river")
-                },
-                now,
-            )
-            .unwrap();
-        let other_client = store
-            .create(
-                NewGrant {
-                    client_id: "https://other-client.example.test/client.json".into(),
-                    ..new_grant("river")
-                },
-                now,
-            )
-            .unwrap();
-        let other_user = store.create(new_grant("sky"), now).unwrap();
-        let second = store.create(new_grant("river"), now + 5).unwrap();
-        assert_ne!(first.id, second.id);
-        assert!(store.get_live(&first.id, now + 5).is_none());
-        for kept in [&second, &other_resource, &other_client, &other_user] {
-            assert!(store.get_live(&kept.id, now + 5).is_some());
-        }
-        assert_eq!(store.list_for_user("river").len(), 3);
-        let restored = GrantStore::load(dir.path()).unwrap();
-        assert!(restored.get_live(&first.id, now + 5).is_none());
-    }
-
-    #[test]
-    fn create_is_capped_per_user() {
-        let dir = tempdir().unwrap();
-        let store = GrantStore::load(dir.path()).unwrap();
-        let now = now_secs();
-        let client = |i: usize| format!("https://client-{i}.example.test/client.json");
-        let for_client = |i: usize| NewGrant {
-            client_id: client(i),
-            ..new_grant("river")
-        };
-        for i in 0..MAX_GRANTS_PER_USER {
-            store.create(for_client(i), now).unwrap();
-        }
-        let resource = "https://notes.example.test/.mcp";
-        assert!(!store.has_room_for("river", &client(MAX_GRANTS_PER_USER), resource, now));
-        let refused = store
-            .create(for_client(MAX_GRANTS_PER_USER), now)
-            .unwrap_err();
-        assert_eq!(refused.kind(), io::ErrorKind::QuotaExceeded);
-        assert_eq!(store.list_for_user("river").len(), MAX_GRANTS_PER_USER);
-        // Re-consenting an app already connected replaces it, so it still fits.
-        assert!(store.has_room_for("river", &client(0), resource, now));
-        store.create(for_client(0), now).unwrap();
-        assert_eq!(store.list_for_user("river").len(), MAX_GRANTS_PER_USER);
-        assert!(store.has_room_for("sky", &client(0), resource, now));
-        store.create(new_grant("sky"), now).unwrap();
-    }
-
-    #[test]
-    fn create_is_capped() {
-        let dir = tempdir().unwrap();
-        let store = GrantStore::load(dir.path()).unwrap();
-        let now = now_secs();
-        let template = store.create(new_grant("river"), now).unwrap();
-        let records: BTreeMap<_, _> = (0..MAX_GRANTS)
-            .map(|i| {
-                let id = format!("{i:032x}");
-                (
-                    id.clone(),
-                    Grant {
-                        id,
-                        username: format!("user-{i}"),
-                        ..template.clone()
-                    },
-                )
-            })
-            .collect();
-        std::fs::write(
-            dir.path().join(FILE_NAME),
-            serde_json::to_vec(&records).unwrap(),
-        )
-        .unwrap();
-        let store = GrantStore::load(dir.path()).unwrap();
-        assert!(store.create(new_grant("river"), now).is_err());
-        assert!(store.get_live(&format!("{:032x}", 0), now).is_some());
-    }
-
-    #[test]
-    fn corrupt_store_fails_closed() {
-        let dir = tempdir().unwrap();
-        std::fs::write(dir.path().join(FILE_NAME), b"invalid json").unwrap();
-        assert!(GrantStore::load(dir.path()).is_err());
-    }
-}
+mod tests;

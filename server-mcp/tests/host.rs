@@ -115,7 +115,7 @@ async fn spaces_keeps_unlisted_spaces_and_marks_them() {
     );
     let granted: Vec<String> = fixture
         .host
-        .writable_spaces("writer-one")
+        .grantable_spaces("writer-one")
         .into_iter()
         .map(|space| space.name)
         .collect();
@@ -135,7 +135,7 @@ async fn admin_with_none_entry_is_not_offered() {
     assert_eq!(names(&fixture, "keeper"), ["Recipes"]);
     let offered: Vec<String> = fixture
         .host
-        .writable_spaces("keeper")
+        .grantable_spaces("keeper")
         .into_iter()
         .map(|space| space.name)
         .collect();
@@ -198,8 +198,14 @@ async fn role_downgrade_takes_effect_next_call() {
     let mut config = fixture.config(&id);
     config.members = serde_json::from_value(json!({"writer-one": {"role": "read"}})).unwrap();
     fixture.manager.update(&id, config).unwrap();
-    let result = fixture.host.request(&user, &id, get("/.fs/index.md")).await;
-    assert!(matches!(result, Err(HostError::NotAvailable(_))));
+    let write = SpaceRequest {
+        method: Method::PUT,
+        path_and_query: "/.fs/Garden.md".into(),
+        body: b"# Garden".to_vec(),
+        headers: Vec::new(),
+    };
+    let result = fixture.host.request(&user, &id, write).await;
+    assert!(matches!(result, Err(HostError::ReadOnly(_))));
 }
 
 #[tokio::test]

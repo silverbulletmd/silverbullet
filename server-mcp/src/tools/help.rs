@@ -197,6 +197,7 @@ impl Tools {
                 runtime: Some(s.runtime),
                 selected: space == Some(s.id.as_str()),
                 description: s.description.clone(),
+                read_only: s.read_only,
             })
             .collect();
         let (data, note) = match space {

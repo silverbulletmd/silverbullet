@@ -38,6 +38,7 @@ impl McpHost for FolderHost {
             runtime: true,
             description: None,
             listed: true,
+            read_only: false,
         }]
     }
 

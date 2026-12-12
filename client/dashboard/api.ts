@@ -304,21 +304,53 @@ export function syncGitNow(spaceId: string): Promise<void> {
   return adminApi("POST", `spaces/${encodeURIComponent(spaceId)}/git/sync`, {});
 }
 
+export type McpGrantAccess = "read" | "write";
+
+export type McpGrantSpace = {
+  id: string;
+  name: string;
+  access: McpGrantAccess;
+};
+
+export type McpGrantAttribution = { show: boolean; label: string };
+
 export type McpGrant = {
   id: string;
   username: string;
+  /** The name the owner's changes show under: full name, else username. */
+  person: string;
   clientName: string;
   clientKind: "cimd" | "dcr";
   verifiedHost: string | null;
   redirectHost: string | null;
-  spaces: { id: string; name: string }[];
+  spaces: McpGrantSpace[];
   scope: string;
+  attribution: McpGrantAttribution;
   createdAt: string;
   lastUsedAt: string | null;
 };
 
+/** A space the signed-in person may put in a grant. */
+export type McpGrantableSpace = { id: string; name: string; writable: boolean };
+
+export type McpGrantChange = {
+  spaces?: { id: string; access: McpGrantAccess }[];
+  attribution?: McpGrantAttribution;
+};
+
 export function listMyGrants(): Promise<McpGrant[]> {
   return api("GET", "api/mcp/grants");
+}
+
+export function listGrantableSpaces(): Promise<McpGrantableSpace[]> {
+  return api("GET", "api/mcp/grantable-spaces");
+}
+
+export function updateMyGrant(
+  id: string,
+  change: McpGrantChange,
+): Promise<McpGrant> {
+  return api("PATCH", `api/mcp/grants/${encodeURIComponent(id)}`, change);
 }
 
 export async function revokeMyGrant(id: string): Promise<void> {

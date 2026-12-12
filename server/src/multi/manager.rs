@@ -910,6 +910,25 @@ impl MultiManager {
         out
     }
 
+    /// The spaces `username` may put in an MCP grant: each one they can open
+    /// and read now, with their own level there. Consent and the dashboard's
+    /// grant editor both offer exactly these.
+    pub fn grantable(
+        &self,
+        username: &str,
+        admin: bool,
+    ) -> Vec<(VisibleSpace, Arc<SpaceInstance>, crate::auth::AccessLevel)> {
+        self.list_openable(username, admin)
+            .into_iter()
+            .filter_map(|space| {
+                let instance = self.instance(&space.id)?;
+                let level =
+                    crate::auth::AccessPolicy::level_for(&*instance.access_policy, Some(username));
+                (level >= crate::auth::AccessLevel::Read).then_some((space, instance, level))
+            })
+            .collect()
+    }
+
     /// JSON view for GET /spaces/{id}; `None` when there is no such space.
     pub fn get(&self, id: &str) -> Option<serde_json::Value> {
         let inner = self.state.lock().unwrap();

@@ -197,6 +197,7 @@ fn spaces(
             runtime: None,
             selected: true,
             description: None,
+            read_only: false,
         };
         return Ok((vec![row], Some(0)));
     }
@@ -220,6 +221,7 @@ fn spaces(
             runtime: None,
             selected: selected.as_deref() == Some(s.id.as_str()),
             description: None,
+            read_only: false,
         })
         .collect();
     let index = rows.iter().position(|row| row.selected);

@@ -2,15 +2,15 @@
 //! and redirect are verified, and who decides. Server asks the signed-in
 //! browser user through a CSRF-checked page; an embedder can approve in-app.
 
-use std::collections::HashSet;
-
 use async_trait::async_trait;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
 use super::clients::McpClient;
-use super::{McpCodeGrant, McpOAuthState};
+pub use super::grants::default_label;
+use super::grants::{GrantAttribution, GrantSpace};
+use super::{Grantable, McpCodeGrant, McpOAuthState};
 use crate::auth::OAuthError;
 
 /// An authorization request whose client and redirect URI have been checked.
@@ -27,7 +27,10 @@ pub struct ConsentRequest {
 pub enum ConsentDecision {
     Approve {
         username: String,
-        spaces: Vec<String>,
+        spaces: Vec<GrantSpace>,
+        /// As chosen; a shown label is checked here, a hidden one falls back
+        /// to the app's name when it isn't a valid label.
+        attribution: GrantAttribution,
     },
     Deny,
 }
@@ -79,8 +82,8 @@ pub const TOO_MANY_APPS: &str =
     "You have too many connected apps. Disconnect one under Connected apps, then connect this app again.";
 
 /// Issues the code for an approval, or the `access_denied` answer, and returns
-/// where to send the browser. The chosen spaces must all be writable by the
-/// user right now.
+/// where to send the browser. Every chosen space must be one the user can
+/// open now, and write access only where they can write.
 pub fn complete_consent(
     st: &McpOAuthState,
     req: &ConsentRequest,
@@ -92,24 +95,20 @@ pub fn complete_consent(
             &[("error", "access_denied")],
             req.state.as_deref(),
         )),
-        ConsentDecision::Approve { username, spaces } => {
-            let writable: HashSet<String> = st
-                .accounts
-                .writable_spaces(&username)
-                .into_iter()
-                .map(|space| space.id)
-                .collect();
-            let mut chosen: Vec<String> = Vec::new();
-            for space in spaces {
-                if !writable.contains(&space) {
-                    return Err(OAuthError::InvalidRequest(
-                        "a chosen space is not one you can change",
-                    ));
-                }
-                if !chosen.contains(&space) {
-                    chosen.push(space);
-                }
-            }
+        ConsentDecision::Approve {
+            username,
+            spaces,
+            attribution,
+        } => {
+            let chosen = Grantable::for_user(st.accounts.as_ref(), &username)
+                .check(spaces)
+                .map_err(OAuthError::InvalidRequest)?;
+            let attribution = GrantAttribution::choose(
+                attribution.show,
+                &attribution.label,
+                default_label(&req.client.display_name(), req.client.verified_host()),
+            )
+            .map_err(OAuthError::InvalidRequest)?;
             let now = (st.now)();
             if !st
                 .grants
@@ -126,6 +125,7 @@ pub fn complete_consent(
                     code_challenge: req.code_challenge.clone(),
                     resource: req.resource.clone(),
                     spaces: chosen,
+                    attribution,
                     credential_version,
                 },
                 now,

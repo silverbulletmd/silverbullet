@@ -494,6 +494,26 @@ body.sb-standalone.sb-page:has(.sb-auth-header) {
   white-space: nowrap;
 }
 
+/* A form opened under a row spans the whole table: it is that row's only
+   cell, so undo the first- and last-cell styles. */
+.sb-standalone .sb-user-table td.sb-row-form-cell {
+  text-align: left;
+  width: auto;
+  white-space: normal;
+  font-weight: normal;
+}
+
+.sb-standalone .sb-grant-editor-space {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.sb-standalone .sb-grant-editor-space .sb-select {
+  width: auto;
+}
+
 /* Short numbers (counts): sized to their content, right-aligned. */
 .sb-standalone .sb-user-table .sb-numeric-cell {
   text-align: right;

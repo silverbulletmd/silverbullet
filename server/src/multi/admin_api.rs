@@ -1153,7 +1153,15 @@ async fn handle_list_mcp_grants(State(state): State<Arc<AdminState>>) -> Respons
         return Json(json!([])).into_response();
     };
     let manager = state.manager.clone();
-    match run_blocking(move || Ok(super::dashboard::grants_json(&manager, grants.list_all()))).await
+    let users = state.users.clone();
+    match run_blocking(move || {
+        Ok(super::dashboard::grants_json(
+            &manager,
+            &users,
+            grants.list_all(),
+        ))
+    })
+    .await
     {
         Ok(list) => Json(list).into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "task failed").into_response(),
