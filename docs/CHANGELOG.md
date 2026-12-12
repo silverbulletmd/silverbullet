@@ -23,6 +23,7 @@ An attempt at documenting the changes/new features introduced in each release.
 * Space members can be unlisted: the space stays accessible but no longer shows in their space list or the [[Integrations/MCP]] overview, useful for shared library spaces ([[Administration/Server/Dashboard#Unlisted spaces]]).
 * Admins' access can now be lowered or removed per space in its access settings; admins keep full access by default ([[Administration/Server/Dashboard#Access]]). An admin who was a member of a space before becoming admin now gets that membership's access there (for example read-only, or no Runtime API); tick the boxes on their row to restore full access.
 * [[Integrations/CLI]]: `sb` reads the token from the `SB_TOKEN` environment variable when `--token` is not given, so secret managers can supply it without exposing it on the command line.
+* [[Single Sign-On]]: Microsoft Entra ID is now a provider choice. Enter your tenant ID and SilverBullet derives the issuer URL; Entra's `xms_edov` claim stands in for `email_verified`.
 
 ## 3.0.1
 * Fix: plugs (`.plug.js` files) now **only** load from `Library/`, following [[Reference/Internals/ADR/012 Space Lua and Style Lives in Library]], move them under `Library/`. This should have been the case before, but wasn't implemented.
