@@ -346,7 +346,6 @@ export class ContentManager {
           console.log("Saving page", path);
           void this.client.dispatchAppEvent("editor:pageSaving", pageName);
           const write = this.writePageText(path, pageName);
-          const writePromise = write.then(({ meta }) => meta);
           // Separate from the promise save() returns: waiters need the base
           // updated, not the events and meta fetch that follow it.
           const baseUpdated = write.then(
@@ -375,10 +374,16 @@ export class ContentManager {
               this.pendingWrite = undefined;
             }
           });
-          writePromise
-            .then(async (meta) => {
+          write
+            .then(async ({ meta, text, mergedText }) => {
               this.saveFailed = false;
-              this.client.ui.viewDispatch({ type: "page-saved" });
+              const writtenText = mergedText ?? text;
+              if (
+                this.client.currentPath() === path &&
+                this.client.editorView.state.sliceDoc(0) === writtenText
+              ) {
+                this.client.ui.viewDispatch({ type: "page-saved" });
+              }
               await this.client.dispatchAppEvent(
                 "editor:pageSaved",
                 this.client.currentName(),

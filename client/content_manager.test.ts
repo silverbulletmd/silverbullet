@@ -2371,3 +2371,74 @@ describe("ContentManager retrying a failed save", () => {
     expect(writes).toEqual(["typed offline"]);
   });
 });
+
+describe("ContentManager edits during in-flight save", () => {
+  afterEach(() => vi.useRealTimers());
+
+  test("preserves unsavedChanges and saves edit made while previous write is in flight", async () => {
+    const writes: string[] = [];
+    let releaseFirstWrite: ((meta: PageMeta) => void) | undefined;
+
+    const client = makeClientStub({
+      initialDoc: "one",
+      readPage: async () => ({
+        text: "one",
+        meta: pageMeta("2026-01-01T00:00:00.000"),
+      }),
+      writePage: (_name: string, text: string) => {
+        writes.push(text);
+        if (writes.length === 1) {
+          return new Promise<PageMeta>((resolve) => {
+            releaseFirstWrite = resolve;
+          });
+        }
+        return Promise.resolve(pageMeta("2026-01-01T00:00:02.000"));
+      },
+    });
+    client.currentPathValue = "index.md";
+    const origDispatch = client.ui.viewDispatch;
+    client.ui.viewDispatch = (action) => {
+      origDispatch(action);
+      if (action.type === "page-saved") {
+        client.viewState.unsavedChanges = false;
+      }
+    };
+    const cm = new ContentManager(client as unknown as Client);
+    await cm.loadPage({ path: "index.md" as any }, false);
+
+    vi.useFakeTimers();
+
+    // First edit triggers autosave
+    client.editorView.dispatch({
+      changes: { from: client.editorView.state.doc.length, insert: "\ntwo" },
+    });
+    client.viewState.unsavedChanges = true;
+    const firstSave = cm.save();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(writes).toEqual(["one\ntwo"]);
+
+    // Second edit arrives while the first write is still in flight
+    client.editorView.dispatch({
+      changes: { from: client.editorView.state.doc.length, insert: "three" },
+    });
+    client.viewState.unsavedChanges = true;
+    const secondSave = cm.save();
+
+    // First write completes: must NOT clear unsavedChanges because editor already changed
+    releaseFirstWrite!(pageMeta("2026-01-01T00:00:01.000"));
+    await firstSave;
+    expect(client.viewState.unsavedChanges).toBe(true);
+    expect(
+      client.viewDispatched.filter((a) => a.type === "page-saved"),
+    ).toHaveLength(0);
+
+    // Scheduled second save runs and writes the newer text, then clears unsavedChanges
+    await vi.advanceTimersByTimeAsync(1000);
+    await secondSave;
+    expect(writes).toEqual(["one\ntwo", "one\ntwothree"]);
+    expect(client.viewState.unsavedChanges).toBe(false);
+    expect(
+      client.viewDispatched.filter((a) => a.type === "page-saved"),
+    ).toHaveLength(1);
+  });
+});
