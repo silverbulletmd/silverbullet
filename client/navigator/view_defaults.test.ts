@@ -15,6 +15,20 @@ test("keeps well-formed entries verbatim", () => {
   });
 });
 
+test("keeps foldersFirst when it is a boolean", () => {
+  expect(
+    normalizeViewDefaults({
+      "std.spaceTree": { foldersFirst: true },
+    }),
+  ).toEqual({ "std.spaceTree": { foldersFirst: true } });
+});
+
+test("drops a non-boolean foldersFirst", () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  expect(normalizeViewDefaults({ a: { foldersFirst: "yes" } })).toEqual({});
+  warn.mockRestore();
+});
+
 test("drops wrong-typed fields but keeps the rest of the entry", () => {
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
   expect(

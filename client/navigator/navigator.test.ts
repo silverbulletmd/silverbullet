@@ -40,6 +40,7 @@ const registry = {
   unregister: vi.fn<(name: string) => void>(),
   register: vi.fn<(data: { meta: unknown }) => void>(),
   selectInFlight: vi.fn<(view: string) => Promise<unknown> | undefined>(),
+  setViewDefaultsTable: vi.fn<(table: unknown) => void>(),
 };
 
 vi.mock("@silverbulletmd/silverbullet/syscalls", () => ({
@@ -597,6 +598,14 @@ test("setViewDefaults feeds dock resolution and is replaced wholesale", async ()
   expect(await nav.resolvedDock("t.view")).toBe("rhs");
   nav.setViewDefaults({});
   expect(await nav.resolvedDock("t.view")).toBe("modal");
+});
+
+test("setViewDefaults pushes the table for meta defaults", async () => {
+  const nav = await freshNavigator();
+  nav.setViewDefaults({ "t.view": { foldersFirst: true } });
+  expect(registry.setViewDefaultsTable).toHaveBeenCalledWith({
+    "t.view": { foldersFirst: true },
+  });
 });
 
 test("only views the space configured open reach boot restore", async () => {

@@ -13,6 +13,7 @@ export type ViewDefaults = {
   dock?: string;
   open?: boolean;
   collapsed?: boolean;
+  foldersFirst?: boolean;
   width?: number;
   height?: number;
 };
@@ -32,7 +33,7 @@ export function normalizeViewDefaults(raw: unknown): ViewDefaultsTable {
       continue;
     }
     const entry: ViewDefaults = {};
-    const { dock, open, collapsed, width, height } = value;
+    const { dock, open, collapsed, foldersFirst, width, height } = value;
     if (dock !== undefined) {
       if (
         typeof dock === "string" &&
@@ -50,6 +51,10 @@ export function normalizeViewDefaults(raw: unknown): ViewDefaultsTable {
     if (collapsed !== undefined) {
       if (typeof collapsed === "boolean") entry.collapsed = collapsed;
       else console.warn(`view.defaults: ignoring collapsed for "${name}"`);
+    }
+    if (foldersFirst !== undefined) {
+      if (typeof foldersFirst === "boolean") entry.foldersFirst = foldersFirst;
+      else console.warn(`view.defaults: ignoring foldersFirst for "${name}"`);
     }
     if (width !== undefined) {
       if (typeof width === "number" && Number.isFinite(width)) {

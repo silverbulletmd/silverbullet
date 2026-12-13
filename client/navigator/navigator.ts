@@ -13,6 +13,7 @@ import {
   resolveMeta,
   selectInFlight,
   unregister,
+  setViewDefaultsTable,
 } from "./registry.ts";
 import { isPageDock, isWindowDock } from "./types.ts";
 import { requestNativeFocus } from "./ui/native_views.ts";
@@ -65,6 +66,7 @@ function supersede(name: string) {
 let viewDefaults: ViewDefaultsTable = {};
 export function setViewDefaults(defaults: ViewDefaultsTable): void {
   viewDefaults = defaults ?? {};
+  setViewDefaultsTable(viewDefaults);
 }
 
 export const dockState = createDockState({

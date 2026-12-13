@@ -59,6 +59,7 @@ const {
   normalizeContent,
   setPanelViews,
   panelView,
+  setViewDefaultsTable,
 } = await import("./registry.ts");
 const { builtinMeta } = await import("./builtins.ts");
 
@@ -138,6 +139,24 @@ test("register upserts a Lua view by name", () => {
 
   registerLua("space.first", INERT, { title: "Redefined" });
   expect(resolveMeta("space.first")!.title).toBe("Redefined");
+});
+
+test("view.defaults foldersFirst overrides the view's declaration", async () => {
+  // The Space tree declares foldersFirst = false; the default says true.
+  expect(resolveMeta("std.spaceTree")!.foldersFirst).toBe(false);
+  setViewDefaultsTable({ "std.spaceTree": { foldersFirst: true } });
+  expect(resolveMeta("std.spaceTree")!.foldersFirst).toBe(true);
+  expect(
+    (await handle({ view: "std.spaceTree", hook: "meta" }))!.foldersFirst,
+  ).toBe(true);
+  // A Lua view can also be overridden.
+  registerLua("space.order", INERT, { foldersFirst: false });
+  expect(resolveMeta("space.order")!.foldersFirst).toBe(false);
+  setViewDefaultsTable({ "space.order": { foldersFirst: true } });
+  expect(resolveMeta("space.order")!.foldersFirst).toBe(true);
+  setViewDefaultsTable({});
+  expect(resolveMeta("std.spaceTree")!.foldersFirst).toBe(false);
+  expect(resolveMeta("space.order")!.foldersFirst).toBe(false);
 });
 
 test('resolveMeta and the "meta" hook resolve nothing for an unknown view', async () => {

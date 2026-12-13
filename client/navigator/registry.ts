@@ -4,6 +4,7 @@ import { luaHandle } from "./lua_views.ts";
 import { type PanelView, panelViewMeta } from "./plug_views.ts";
 import type { NavigatorHook, ViewMeta } from "./types.ts";
 import { RESERVED_PICK_PREFIX, type ViewSpec } from "./view_spec.ts";
+import type { ViewDefaultsTable } from "./view_defaults.ts";
 
 export type LuaView = {
   meta: ViewMeta;
@@ -42,6 +43,27 @@ let luaEnvSource: (() => LuaEnv) | undefined;
 
 export function setLuaEnvSource(source: () => LuaEnv): void {
   luaEnvSource = source;
+}
+
+// The space's `view.defaults` table, pushed in by the navigator (which owns
+// it). Only `foldersFirst` is read here; the dock/open/collapsed/width/height
+// keys are consumed where the view's persisted state is resolved.
+let viewDefaultsTable: ViewDefaultsTable = {};
+
+export function setViewDefaultsTable(table: ViewDefaultsTable): void {
+  viewDefaultsTable = table ?? {};
+}
+
+/** A view's `view.defaults` foldersFirst, when the space set one. */
+function configuredFoldersFirst(name: string): boolean | undefined {
+  return viewDefaultsTable[name]?.foldersFirst;
+}
+
+/** A view's `view.defaults` foldersFirst overrides its own declaration. */
+function withFoldersFirst(name: string, meta: ViewMeta): ViewMeta {
+  const foldersFirst = configuredFoldersFirst(name);
+  if (foldersFirst === undefined) return meta;
+  return { ...meta, foldersFirst };
 }
 
 // supersede waits for an in-flight select rather than nulling it out from under an already-clicked row
@@ -86,9 +108,10 @@ export function allViewNames(): string[] {
 }
 
 export function resolveMeta(name: string): ViewMeta | undefined {
-  return (
-    builtinMeta(name) ?? panelViews.get(name)?.meta ?? luaViews.get(name)?.meta
-  );
+  const meta =
+    builtinMeta(name) ?? panelViews.get(name)?.meta ?? luaViews.get(name)?.meta;
+  if (!meta) return undefined;
+  return withFoldersFirst(name, meta);
 }
 
 export async function handle(data: {
@@ -101,18 +124,18 @@ export async function handle(data: {
   const builtin = builtinMeta(view);
   if (builtin) {
     return hook === "meta"
-      ? builtin
+      ? withFoldersFirst(view, builtin)
       : await builtinHandle(view, hook, args ?? {});
   }
   const panel = panelViews.get(view);
   if (panel) {
-    if (hook === "meta") return panel.meta;
+    if (hook === "meta") return withFoldersFirst(view, panel.meta);
     // No rows and nothing to select: the hosted panel is the whole body
     return hook === "rows" ? [] : undefined;
   }
   const lua = luaViews.get(view);
   if (!lua) return undefined;
-  if (hook === "meta") return lua.meta;
+  if (hook === "meta") return withFoldersFirst(view, lua.meta);
   const dispatched = luaHandle(lua.spec, hook, args ?? {}, luaEnv, lua.onPick);
   if (hook === "select") {
     inFlightSelects.set(view, dispatched);

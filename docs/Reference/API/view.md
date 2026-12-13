@@ -57,7 +57,7 @@ The same function can render an inline `${projectView()}` expression. With `widg
 Each sidebar or bottom slot holds one view. Opening another temporarily displaces the previous one, which returns when the newcomer leaves (one level deep). Below 600px, sidebars become full-width drawers and dismiss on selection. They have no resize handle and skip boot restoration and `openOnStart`. The bottom panel likewise takes the full height, leaving a strip of the editor, and has no resize handle.
 
 ### Saved dock state
-Registered views save their dock, open, collapsed, width and height settings locally. Valid saved values override `view.defaults`, which override the definition. A space can supply defaults:
+Registered views save their dock, open, collapsed, width and height settings locally; `foldersFirst` is not saved. Valid saved values override `view.defaults`, which override the definition. A space can supply defaults:
 
 ```space-lua
 config.set("view.defaults", {
@@ -65,7 +65,7 @@ config.set("view.defaults", {
 })
 ```
 
-`dock` must be in `supportedDocks`. `open` applies except for modals. `collapsed` applies to page docks. `width` applies to sidebars, from 160 to 600 pixels. `height` applies to the bottom panel, from 160 pixels up to the window height minus 200 pixels, which stay free for the editor. `Navigate: Reset All Views` clears saved choices. To set `view.defaults` from the panels you have open, use **Use current layout** under Layout in [[Workbench/Configuration]], or `Navigate: Save Layout as Default`. When two or more docks are supported, a dock menu moves the view immediately. Closing it preserves that preference. Page widgets also remember their folded state.
+`dock` must be in `supportedDocks`. `open` applies except for modals. `collapsed` applies to page docks. `width` applies to sidebars, from 160 to 600 pixels. `height` applies to the bottom panel, from 160 pixels up to the window height minus 200 pixels, which stay free for the editor. `foldersFirst` overrides the view's own `foldersFirst` for tree-mode views. `Navigate: Reset All Views` clears saved choices. To set `view.defaults` from the panels you have open, use **Use current layout** under Layout in [[Workbench/Configuration]], or `Navigate: Save Layout as Default`. When two or more docks are supported, a dock menu moves the view immediately. Closing it preserves that preference. Page widgets also remember their folded state.
 
 Opening a closed panel reloads its source. Reactivating an open panel or revisiting a cached sibling reuses its rows unless `refreshOnOpen = true`. `refreshOn` events refresh loaded views. Views also refresh when anything their `source` or `content` read changes.
 
