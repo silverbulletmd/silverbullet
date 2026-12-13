@@ -1,9 +1,13 @@
 import {
   encodePageURI,
+  getNameFromPath,
   parseToRef,
 } from "@silverbulletmd/silverbullet/lib/ref";
 import { extractHashtag } from "@silverbulletmd/silverbullet/lib/tags";
-import { stripMarkdownLinkBrackets } from "@silverbulletmd/silverbullet/lib/resolve";
+import {
+  isBuiltinPath,
+  stripMarkdownLinkBrackets,
+} from "@silverbulletmd/silverbullet/lib/resolve";
 import {
   parseTransclusion,
   type Transclusion,
@@ -22,7 +26,7 @@ import type { PageMeta } from "@silverbulletmd/silverbullet/type/index";
 import * as TagConstants from "../../plugs/index/constants.ts";
 import { parseHtmlTag } from "../codemirror/syntax/html_element.ts";
 import { iconSvg } from "../../plug-api/ui/icons/registry.ts";
-import { pageByPath } from "../lib/page_meta.ts";
+import { aliasIndex, pageByPath } from "../lib/page_meta.ts";
 import { Fragment, RawHtml, renderHtml, type Tag } from "./html_render.ts";
 import { CustomSyntaxRenderedHtmlType, createMediaElement } from "./inline.ts";
 import { attributeTag, wikiLinkTag } from "./inline_tags.ts";
@@ -976,6 +980,20 @@ export function renderMarkdownToHtml(
                   .join(" ")
                   .replaceAll(/[^a-zA-Z0-9-_ ]/g, "");
             }
+          }
+          // Wiki links built by Lua bypass the editor's link processor, so
+          // mark targets that don't exist as it does for native links. An
+          // empty page list means it is unknown, so nothing is marked.
+          if (
+            !pageMeta &&
+            allPages.length > 0 &&
+            t.attrs!.class === "wiki-link" &&
+            ref.path !== "" &&
+            !isBuiltinPath(ref.path) &&
+            aliasIndex(allPages).targets(ref.path).length === 0
+          ) {
+            t.attrs!.class += " sb-wiki-link-missing";
+            t.attrs!.title = `Create ${getNameFromPath(ref.path)}`;
           }
         }
         if (t.body.length === 0) {

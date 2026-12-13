@@ -36,4 +36,8 @@
     background-color: var(--editor-wiki-link-page-background-color);
     text-decoration: var(--editor-link-text-decoration);
   }
+
+  a.wiki-link.sb-wiki-link-missing {
+    color: var(--editor-wiki-link-page-missing-color);
+  }
 }

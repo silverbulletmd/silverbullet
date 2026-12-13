@@ -184,6 +184,25 @@ test("Wiki links render the target page decoration icon before their label", () 
   expect(html).toMatch(/<svg[\s\S]*<\/svg><\/span>Ada<\/a>/);
 });
 
+test("Wiki links to pages that do not exist are marked missing", () => {
+  const tree = parse(extendedMarkdownLanguage, "[[Missing Page]] [[Existing]]");
+  const html = renderMarkdownToHtml(tree, {}, [
+    {
+      ref: "Existing",
+      tag: "page",
+      tags: [],
+      name: "Existing",
+      perm: "rw",
+      lastModified: "0",
+      created: "0",
+    },
+  ]);
+
+  expect(html).toContain('class="wiki-link sb-wiki-link-missing"');
+  expect(html).toContain('title="Create Missing Page"');
+  expect(html).not.toContain('title="Create Existing"');
+});
+
 test("Wiki link decoration icons never emit unsanitized literal SVG markup", () => {
   const tree = parse(extendedMarkdownLanguage, "[[Safe Page]]");
   const html = renderMarkdownToHtml(tree, {}, [
