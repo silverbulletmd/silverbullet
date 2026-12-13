@@ -15,12 +15,12 @@ Use `event.listen` to subscribe to an event:
 event.listen {
   name = "editor:pageLoaded",
   run = function(e)
-    print("Loaded page: " .. e.data.name)
+    print("Loaded page: " .. e.data[1])
   end
 }
 ```
 
-The `run` callback receives an event object with a `data` field containing event-specific information. To see what data an event provides, add a `print` call and check the [[Log|logs]].
+The `run` callback receives an event table with `name` and `data`. When an event is dispatched with a single payload it is passed as `e.data`; multi-argument core events such as `editor:pageLoaded` pass positional arguments in `e.data` (e.g. `e.data[1]` for the page name). To inspect what data an event provides, add a `print` call and check the [[Log|logs]].
 
 # Dispatching events
 You can dispatch your own custom events:
