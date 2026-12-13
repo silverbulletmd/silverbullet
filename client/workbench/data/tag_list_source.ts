@@ -1,8 +1,28 @@
+import {
+  isLibraryPage,
+  libraryPageLua,
+} from "@silverbulletmd/silverbullet/lib/library_pages";
 import { isMetaTag } from "@silverbulletmd/silverbullet/lib/tags";
 import type { Client } from "../../client.ts";
+import { parseExpressionString } from "../../space_lua/parse.ts";
 import { stdLibPrefix } from "../../spaces/constants.ts";
 import { pinnedTags } from "./pins.ts";
 import { buildTagList, type TagListSections } from "./tag_list.ts";
+
+/**
+ * The count of the `page` entry: content pages only, as the entry's list
+ * shows them (its query reads the content scope). Library pages are not counted.
+ */
+async function contentPageCount(client: Client): Promise<number> {
+  // The library filter runs in the Lua query, so library page names are never
+  // sent back; the JS filter below is a guard on what comes back
+  const names = await client.queryLuaObjects<string>("page", {
+    objectVariable: "o",
+    where: parseExpressionString(`not (${libraryPageLua("o")})`),
+    select: parseExpressionString("o.name"),
+  });
+  return names.filter((n) => typeof n === "string" && !isLibraryPage(n)).length;
+}
 
 /**
  * The Data tab's tag list: tags used outside the standard library (as on
@@ -41,7 +61,10 @@ export async function loadTagSections(
   const counts: Record<string, number> = {};
   await Promise.all(
     [...names].map(async (name) => {
-      counts[name] = await client.objectIndex.countTag(name);
+      counts[name] =
+        name === "page"
+          ? await contentPageCount(client)
+          : await client.objectIndex.countTag(name);
     }),
   );
   return buildTagList({
