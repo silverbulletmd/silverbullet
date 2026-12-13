@@ -27,6 +27,13 @@ test("Test URL resolver", () => {
   expect(resolveMarkdownLink("a/b/page", "./../other")).toEqual("a/other");
 });
 
+test("A bare anchor refers to the current page (#1107)", () => {
+  expect(resolveMarkdownLink("some/folder/File", "#This")).toEqual(
+    "some/folder/File#This",
+  );
+  expect(resolveMarkdownLink("File", "#This")).toEqual("File#This");
+});
+
 test("application protocols are external regardless of URL shape", () => {
   for (const url of [
     "message://example-id",

@@ -42,6 +42,11 @@ export function resolveMarkdownLink(
 ): string {
   relative = stripMarkdownLinkBrackets(relative);
 
+  // A bare anchor (`#Heading`) points into the current page, not its folder
+  if (relative.startsWith("#")) {
+    return `${absolute}${relative}`;
+  }
+
   if (relative.startsWith("/")) {
     return relative.slice(1);
   } else {
