@@ -17,7 +17,7 @@ ${query[[
   select template.new[==[* [[${name}|${name:match("[^/]+$")}]] — ${status}, ${date}, Owner: ${owner}
 ]==](p)
 ]] -->
-* [[ADR/012 Tooling Lives in Library|012 Tooling Lives in Library]] — proposed, 2026-11-09, Owner: [[Zef Hemel]]
+* [[ADR/012 Space Lua and Style Lives in Library|012 Space Lua and Style Lives in Library]] — accepted, 2026-11-09, Owner: [[Zef Hemel]]
 * [[ADR/013 Server-Side Search|013 Server-Side Search]] — accepted, 2026-11-03, Owner: [[Zef Hemel]]
 * [[ADR/011 Link Resolution by Name|011 Link Resolution by Name]] — accepted, 2026-08-24, Owner: [[Zef Hemel]]
 * [[ADR/010 Rust Backend|010 Rust Backend]] — accepted, 2026-06-16, Owner: [[Zef Hemel]]
