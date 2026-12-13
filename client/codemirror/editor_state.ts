@@ -534,6 +534,27 @@ export function forceParseVisibleRegion(view: EditorView, scrollTop?: number) {
   forceParsing(view, Math.min(view.state.doc.length, upto + 2500), 100);
 }
 
+/**
+ * CodeMirror matches a letter with the case written in the binding, so
+ * `Ctrl-Alt-U` only fires when the event key is `U` (Shift or CapsLock). Lower
+ * the letter of every stroke that has a non-Shift modifier, so only the
+ * declared modifiers decide the match. Pure `Shift-K` is left alone: CodeMirror
+ * already matches it with the uppercase letter.
+ */
+function normalizeBindingLetterCase(binding: string): string {
+  return binding
+    .split(/\s+/)
+    .map((stroke) => {
+      const parts = stroke.split(/-(?!$)/);
+      const key = parts[parts.length - 1];
+      const modifiers = parts.slice(0, -1);
+      if (!/^[A-Z]$/.test(key)) return stroke;
+      if (modifiers.every((m) => /^s(hift)?$/i.test(m))) return stroke;
+      return [...modifiers, key.toLowerCase()].join("-");
+    })
+    .join(" ");
+}
+
 export function createCommandKeyBindings(
   client: Client,
   mode = client.contentManager.hostEditorMode,
@@ -591,19 +612,31 @@ export function createCommandKeyBindings(
       if (def.key && (!isMacLike || (isMacLike && !def.mac))) {
         if (Array.isArray(def.key)) {
           for (const key of def.key) {
-            commandKeyBindings.push({ key, run });
+            commandKeyBindings.push({
+              key: normalizeBindingLetterCase(key),
+              run,
+            });
           }
         } else {
-          commandKeyBindings.push({ key: def.key, run });
+          commandKeyBindings.push({
+            key: normalizeBindingLetterCase(def.key),
+            run,
+          });
         }
       }
       if (def.mac && isMacLike) {
         if (Array.isArray(def.mac)) {
           for (const key of def.mac) {
-            commandKeyBindings.push({ mac: key, run });
+            commandKeyBindings.push({
+              mac: normalizeBindingLetterCase(key),
+              run,
+            });
           }
         } else {
-          commandKeyBindings.push({ mac: def.mac, run });
+          commandKeyBindings.push({
+            mac: normalizeBindingLetterCase(def.mac),
+            run,
+          });
         }
       }
     }

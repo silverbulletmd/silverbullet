@@ -309,6 +309,74 @@ test.each(["MediaViewer", "SpecialEditor"])(
   },
 );
 
+test("letter case in a command shortcut does not change its modifiers", () => {
+  const client = clientStub();
+  client.clientSystem.commandHook.buildAllCommands = () =>
+    new Map<string, Command>([
+      [
+        "upper",
+        { name: "upper", key: "Ctrl-Alt-U", run: async () => {} } as Command,
+      ],
+    ]);
+  const state = EditorState.create({
+    extensions: createCommandKeyBindings(client),
+  });
+  const view = { state, dispatch() {} } as unknown as EditorView;
+  const press = (key: string, keyCode: number) =>
+    runScopeHandlers(
+      view,
+      {
+        key,
+        keyCode,
+        ctrlKey: true,
+        altKey: true,
+        metaKey: false,
+        shiftKey: false,
+        preventDefault() {},
+        stopPropagation() {},
+      } as unknown as KeyboardEvent,
+      "editor",
+    );
+  expect(press("u", 85)).toBe(true);
+  expect(press("U", 85)).toBe(true);
+});
+
+test("letter case in a shifted command shortcut keeps its Shift requirement", () => {
+  const client = clientStub();
+  client.clientSystem.commandHook.buildAllCommands = () =>
+    new Map<string, Command>([
+      [
+        "shiftUpper",
+        {
+          name: "shiftUpper",
+          key: "Ctrl-Shift-U",
+          run: async () => {},
+        } as Command,
+      ],
+    ]);
+  const state = EditorState.create({
+    extensions: createCommandKeyBindings(client),
+  });
+  const view = { state, dispatch() {} } as unknown as EditorView;
+  const press = (key: string, keyCode: number, shiftKey: boolean) =>
+    runScopeHandlers(
+      view,
+      {
+        key,
+        keyCode,
+        ctrlKey: true,
+        altKey: false,
+        metaKey: false,
+        shiftKey,
+        preventDefault() {},
+        stopPropagation() {},
+      } as unknown as KeyboardEvent,
+      "editor",
+    );
+  expect(press("U", 85, true)).toBe(true);
+  expect(press("u", 85, false)).toBe(false);
+});
+
 test.each([
   ["CRLF", "first\r\nsecond\r\n"],
   ["LF", "first\nsecond\n"],
