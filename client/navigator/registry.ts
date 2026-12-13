@@ -3,6 +3,7 @@ import { builtinHandle, builtinMeta, builtinViewNames } from "./builtins.ts";
 import { luaHandle } from "./lua_views.ts";
 import { type PanelView, panelViewMeta } from "./plug_views.ts";
 import type { NavigatorHook, ViewMeta } from "./types.ts";
+import { configuredFoldersFirst } from "./view_defaults.ts";
 import { RESERVED_PICK_PREFIX, type ViewSpec } from "./view_spec.ts";
 
 export type LuaView = {
@@ -91,6 +92,13 @@ export function resolveMeta(name: string): ViewMeta | undefined {
   );
 }
 
+// The space's `view.defaults` foldersFirst, laid over a view's own meta. Only
+// what the UI reads through the "meta" hook carries it.
+function withConfiguredFoldersFirst(name: string, meta: ViewMeta): ViewMeta {
+  const foldersFirst = configuredFoldersFirst(name);
+  return foldersFirst === undefined ? meta : { ...meta, foldersFirst };
+}
+
 export async function handle(data: {
   view: string;
   hook: NavigatorHook;
@@ -101,18 +109,18 @@ export async function handle(data: {
   const builtin = builtinMeta(view);
   if (builtin) {
     return hook === "meta"
-      ? builtin
+      ? withConfiguredFoldersFirst(view, builtin)
       : await builtinHandle(view, hook, args ?? {});
   }
   const panel = panelViews.get(view);
   if (panel) {
-    if (hook === "meta") return panel.meta;
+    if (hook === "meta") return withConfiguredFoldersFirst(view, panel.meta);
     // No rows and nothing to select: the hosted panel is the whole body
     return hook === "rows" ? [] : undefined;
   }
   const lua = luaViews.get(view);
   if (!lua) return undefined;
-  if (hook === "meta") return lua.meta;
+  if (hook === "meta") return withConfiguredFoldersFirst(view, lua.meta);
   const dispatched = luaHandle(lua.spec, hook, args ?? {}, luaEnv, lua.onPick);
   if (hook === "select") {
     inFlightSelects.set(view, dispatched);

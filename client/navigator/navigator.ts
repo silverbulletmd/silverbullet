@@ -20,6 +20,7 @@ import { focusedSlot } from "./ui/slots.ts";
 import {
   layoutDefaults,
   normalizeViewDefaults,
+  setConfiguredFoldersFirst,
   type ViewDefaultsTable,
 } from "./view_defaults.ts";
 import {
@@ -65,6 +66,7 @@ function supersede(name: string) {
 let viewDefaults: ViewDefaultsTable = {};
 export function setViewDefaults(defaults: ViewDefaultsTable): void {
   viewDefaults = defaults ?? {};
+  setConfiguredFoldersFirst(viewDefaults);
 }
 
 export const dockState = createDockState({

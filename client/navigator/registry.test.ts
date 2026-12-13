@@ -339,3 +339,19 @@ test("a plug's panel view can't take a built-in's name", () => {
   expect(resolveMeta("std.pages")).toEqual(builtinMeta("std.pages"));
   setPanelViews([]);
 });
+
+test("view.defaults foldersFirst reaches std.spaceTree through the meta hook", async () => {
+  const { setConfiguredFoldersFirst } = await import("./view_defaults.ts");
+  expect(
+    (await handle({ view: "std.spaceTree", hook: "meta" })).foldersFirst,
+  ).toBe(false);
+  setConfiguredFoldersFirst({ "std.spaceTree": { foldersFirst: true } });
+  try {
+    expect(
+      (await handle({ view: "std.spaceTree", hook: "meta" })).foldersFirst,
+    ).toBe(true);
+    expect(resolveMeta("std.spaceTree")?.foldersFirst).toBe(false);
+  } finally {
+    setConfiguredFoldersFirst({});
+  }
+});

@@ -15,9 +15,26 @@ export type ViewDefaults = {
   collapsed?: boolean;
   width?: number;
   height?: number;
+  foldersFirst?: boolean;
 };
 
 export type ViewDefaultsTable = Record<string, ViewDefaults>;
+
+// The space's configured foldersFirst per view, as the navigator's meta reads it
+let foldersFirstByView: Record<string, boolean> = {};
+
+export function setConfiguredFoldersFirst(table: ViewDefaultsTable): void {
+  foldersFirstByView = {};
+  for (const [name, entry] of Object.entries(table)) {
+    if (entry.foldersFirst !== undefined) {
+      foldersFirstByView[name] = entry.foldersFirst;
+    }
+  }
+}
+
+export function configuredFoldersFirst(name: string): boolean | undefined {
+  return foldersFirstByView[name];
+}
 
 function isTable(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -32,7 +49,7 @@ export function normalizeViewDefaults(raw: unknown): ViewDefaultsTable {
       continue;
     }
     const entry: ViewDefaults = {};
-    const { dock, open, collapsed, width, height } = value;
+    const { dock, open, collapsed, width, height, foldersFirst } = value;
     if (dock !== undefined) {
       if (
         typeof dock === "string" &&
@@ -65,6 +82,10 @@ export function normalizeViewDefaults(raw: unknown): ViewDefaultsTable {
       } else {
         console.warn(`view.defaults: ignoring height for "${name}"`);
       }
+    }
+    if (foldersFirst !== undefined) {
+      if (typeof foldersFirst === "boolean") entry.foldersFirst = foldersFirst;
+      else console.warn(`view.defaults: ignoring foldersFirst for "${name}"`);
     }
     if (Object.keys(entry).length > 0) out[name] = entry;
   }
