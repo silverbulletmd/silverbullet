@@ -63,7 +63,7 @@ An attempt at documenting the changes/new features introduced in each release.
   * [[Workbench/Code]]: all the [[Reference/Space Lua]] and [[Reference/Theming/Space Style]] that’s loaded, in what order.
   * [[Workbench/Libraries]]: the Libraries manager, moved from the [[Features/Workbench/Configuration]], with update checks for installed libraries and repositories.
   * [[Workbench/Maintenance]]: find broken links, conflicts, and other problems in your space.
-* **Breaking:** [[Reference/Space Lua]] and [[Reference/Theming/Space Style]] blocks now **only** run from `Library/`. A `space-lua` or `space-style` block on any other page is shown but no longer runs, and gets a lint warning. See [[ADR/012 Tooling Lives in Library]] for the reasons. As part of this:
+* **Breaking:** [[Reference/Space Lua]] and [[Reference/Theming/Space Style]] blocks now **only** run from `Library/`. A `space-lua` or `space-style` block on any other page is shown but no longer runs, and gets a lint warning. See [[ADR/012 Space Lua and Style Lives in Library]] for the reasons. As part of this:
   * The `CONFIG` page moves to `Library/Config`. The server renames an existing `CONFIG.md` to `Library/Config.md` the first time it starts. Every `space-lua` block on `Library/Config` still runs at boot.
   * “Meta pages” are gone as a separate concept: a page under `Library/` is a [[Library Page|Library page]], defined by location only. `index.metaPages` is now `index.libraryPages`, and the `meta` search scope and picker mode are now `library`; the old names keep working.
   * Styles now load in the same order as scripts: by priority, highest first, with no priority counting as `0` (unprioritized styles used to load before all others), then by page name and position on the page.
