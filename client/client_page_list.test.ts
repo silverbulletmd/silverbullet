@@ -14,6 +14,7 @@ vi.mock("./navigator/navigator.ts", async (importOriginal) => ({
 
 const { Client } = await import("./client.ts");
 const { ClientSystem } = await import("./client_system.ts");
+const { refreshEditorAfterIndex } = await import("./client_ui_parts.ts");
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -217,6 +218,7 @@ test("after the index, the decorated page list is adopted before the editor rebu
     client,
     pageScopes: { clear: () => {} },
     refreshAfterIndex: ClientSystem.prototype.refreshAfterIndex,
+    ui: { refreshAfterIndex: () => refreshEditorAfterIndex(client) },
   };
   await ClientSystem.prototype.afterIndexCompleted.call(clientSystem as never);
 

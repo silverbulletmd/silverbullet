@@ -5,7 +5,7 @@ import {
   runDeviceFlow,
 } from "../../auth/device_flow.ts";
 import { sleep } from "../../../plug-api/lib/async.ts";
-import { proxyFetch } from "../../space_lua/stdlib/net.ts";
+import { proxyFetch } from "./net.ts";
 import type { SysCallMapping } from "../system.ts";
 
 export function oauthSyscalls(client: Client): SysCallMapping {
@@ -20,7 +20,7 @@ export function oauthSyscalls(client: Client): SysCallMapping {
                 opts.deviceName ?? `SilverBullet (${globalThis.location.host})`,
             },
             {
-              fetch: proxyFetch,
+              fetch: (url, options) => proxyFetch(client, url, options),
               sleep,
               now: Date.now,
               showCode: (code, cancel) =>

@@ -1,4 +1,5 @@
 import type { Client } from "../client.ts";
+import type { ClientCore } from "../client_core.ts";
 import {
   buildResolveTransclusion,
   buildTranslateUrls,
@@ -22,23 +23,37 @@ export type SandboxOptions = {
   onSandboxMessage?: (message: any, iframe: HTMLIFrameElement) => void;
 };
 
-export function renderHostForClient(
-  client: Client,
-  opts: SandboxOptions = {},
-): RenderHost {
+/** A render host without the DOM: it renders text and mounts nothing. */
+function coreRenderHost(client: ClientCore): RenderHost {
   const resolveTransclusion = buildResolveTransclusion(client);
   return {
     space: client.space,
     sle: client.clientSystem.spaceLuaEnv,
     pageScopes: client.clientSystem.pageScopes,
     syntaxExtensions: client.config.get("syntaxExtensions", {}),
-    allPages: client.ui.viewState.allPages,
+    allPages: [],
     renderOptions: {
       shortWikiLinks: client.config.get("shortWikiLinks", true),
       translateUrls: buildTranslateUrls(client),
       resolveTransclusion,
     },
     resolveTransclusion,
+    viewMarkdown: async (view) => {
+      const { viewRowsMarkdown } = await import(
+        "../navigator/rows_markdown.ts"
+      );
+      return viewRowsMarkdown(view, client.clientSystem.spaceLuaEnv.env);
+    },
+  };
+}
+
+export function renderHostForClient(
+  client: Client,
+  opts: SandboxOptions = {},
+): RenderHost {
+  return {
+    ...coreRenderHost(client),
+    allPages: client.ui.viewState.allPages,
     createSandbox: (widget) => {
       const host = document.createElement("div");
       const html = typeof widget.html === "string" ? widget.html : "";
@@ -95,12 +110,6 @@ export function renderHostForClient(
         unmount?.();
       };
     },
-    viewMarkdown: async (view) => {
-      const { viewRowsMarkdown } = await import(
-        "../navigator/rows_markdown.ts"
-      );
-      return viewRowsMarkdown(view, client.clientSystem.spaceLuaEnv.env);
-    },
   };
 }
 
@@ -146,7 +155,7 @@ export async function expressionToPortableMarkdown(
 }
 
 export function staticContextForClient(
-  client: Client,
+  client: ClientCore,
   renderOptions: MarkdownRenderOptions,
   // Syscall contract: the caller passes the page's text, so "page" unless
   // told otherwise
@@ -154,8 +163,7 @@ export function staticContextForClient(
   hostPageName = client.currentName(),
 ): RenderContext {
   const host: RenderHost = {
-    ...renderHostForClient(client),
-    allPages: [],
+    ...coreRenderHost(client),
     renderOptions,
   };
   return createRenderContext(host, {

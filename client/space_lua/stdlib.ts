@@ -37,7 +37,6 @@ import { encodingApi } from "./stdlib/encoding.ts";
 import { luaToNumberDetailed } from "./tonumber.ts";
 import { luaLoad } from "./stdlib/load.ts";
 import { cryptoApi } from "./stdlib/crypto.ts";
-import { netApi } from "./stdlib/net.ts";
 import { isTaggedFloat, makeLuaFloat } from "./numeric.ts";
 import { isPromise } from "./rp.ts";
 import { isSqlNull } from "./sliq_null.ts";
@@ -751,7 +750,6 @@ export function luaBuildStandardEnv() {
   env.set("spacelua", spaceluaApi);
   env.set("encoding", encodingApi);
   env.set("crypto", cryptoApi);
-  env.set("net", netApi);
   env.set("some", someFunction);
 
   for (const name of env.keys()) {

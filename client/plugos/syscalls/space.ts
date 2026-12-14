@@ -24,7 +24,7 @@ import type {
   SpaceActivity,
   SpaceLog,
 } from "@silverbulletmd/silverbullet/type/revisions";
-import type { Client } from "../../client.ts";
+import type { ClientCore } from "../../client_core.ts";
 import { lintPages, type SpaceLintDiagnostic } from "../../space_lint.ts";
 import { spaceLintDeps } from "../../space_lint_deps.ts";
 import { fileChangedEvent } from "../../space_lua/dependencies.ts";
@@ -41,7 +41,7 @@ function historyPath(path: string): string {
   return encodePageURI(path).replace(/^_/, "%5F");
 }
 
-function revisionsUrl(client: Client, suffix: string): string {
+function revisionsUrl(client: ClientCore, suffix: string): string {
   return `${client.httpSpacePrimitives.url.slice(0, -fsEndpoint.length)}/.revisions/${suffix}`;
 }
 
@@ -102,7 +102,7 @@ export function nextNumberedPageName(
 
 /** A diff from the revisions API, as text. */
 async function fetchRevisionsDiff(
-  client: Client,
+  client: ClientCore,
   suffix: string,
   what: string,
 ): Promise<string> {
@@ -119,7 +119,7 @@ async function fetchRevisionsDiff(
 }
 
 async function fetchRevisionsJson(
-  client: Client,
+  client: ClientCore,
   suffix: string,
   body?: unknown,
 ): Promise<any> {
@@ -163,7 +163,7 @@ async function fetchRevisionsJson(
  * trustworthy once the file list has loaded; before that, ask the space
  * directly rather than reporting everything as missing.
  */
-async function resolutionIndex(client: Client): Promise<BasenameIndex> {
+async function resolutionIndex(client: ClientCore): Promise<BasenameIndex> {
   if (client.clientSystem.knownFilesLoaded) {
     return client.clientSystem.allKnownFiles;
   }
@@ -174,7 +174,7 @@ async function resolutionIndex(client: Client): Promise<BasenameIndex> {
   return listing;
 }
 
-export function spaceReadSyscalls(client: Client): SysCallMapping {
+export function spaceReadSyscalls(client: ClientCore): SysCallMapping {
   return {
     "space.getGitSyncStatus": {
       callback: (): Promise<GitSyncSnapshot> =>
@@ -660,7 +660,7 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
   };
 }
 
-export function spaceWriteSyscalls(editor: Client): SysCallMapping {
+export function spaceWriteSyscalls(editor: ClientCore): SysCallMapping {
   return {
     "space.syncGitNow": {
       callback: () => fetchRevisionsJson(editor, "_sync", {}),

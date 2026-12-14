@@ -1,4 +1,4 @@
-import type { Client } from "./client.ts";
+import type { ClientCore } from "./client_core.ts";
 import { fsEndpoint } from "./spaces/constants.ts";
 import type { Account, ClientProfile } from "../plug-api/types/profile.ts";
 
@@ -56,7 +56,7 @@ let retryAfter = 0;
  * that keeps failing would otherwise be re-fetched several times a second. */
 const RETRY_COOLDOWN_MS = 30000;
 
-export function loadAccounts(client: Client): Promise<Account[]> {
+export function loadAccounts(client: ClientCore): Promise<Account[]> {
   if (!cached) {
     if (Date.now() < retryAfter) {
       return Promise.resolve([]);
@@ -74,11 +74,11 @@ export function loadAccounts(client: Client): Promise<Account[]> {
   return cached;
 }
 
-export async function loadProfile(client: Client): Promise<ClientProfile> {
+export async function loadProfile(client: ClientCore): Promise<ClientProfile> {
   return ownProfile(await loadAccounts(client));
 }
 
-async function fetchAccounts(client: Client): Promise<Account[]> {
+async function fetchAccounts(client: ClientCore): Promise<Account[]> {
   const base = client.httpSpacePrimitives.url.slice(0, -fsEndpoint.length);
   const resp = await client.httpSpacePrimitives.authenticatedFetch(
     `${base}/.accounts`,

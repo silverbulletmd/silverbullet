@@ -1,5 +1,5 @@
 import type { SysCallMapping } from "../system.ts";
-import type { Client } from "../../client.ts";
+import type { ClientCore } from "../../client_core.ts";
 import { version as publicVersion } from "../../../version.json";
 import type { CommandDef } from "@silverbulletmd/silverbullet/type/manifest";
 import type { SyscallMeta } from "@silverbulletmd/silverbullet/type/index";
@@ -11,7 +11,7 @@ import type {
 } from "../../../plug-api/types/profile.ts";
 
 export function systemSyscalls(
-  client: Client,
+  client: ClientCore,
   readOnlyMode: boolean,
 ): SysCallMapping {
   const api: SysCallMapping = {
@@ -265,21 +265,21 @@ export function systemSyscalls(
     },
     "system.getURLPrefix": {
       callback: () => {
-        const url = new URL(document.baseURI);
+        const url = new URL(client.baseUrl);
         return url.pathname;
       },
       description:
         "Returns the configured URL path prefix for this SilverBullet instance.",
     },
     "system.getBaseURI": {
-      callback: () => document.baseURI,
+      callback: () => client.baseUrl,
       description:
         "Returns the browser base URI for this SilverBullet instance.",
     },
     "system.getPublicURI": {
       callback: (): string | null =>
         client.bootConfig.publicUrl === undefined
-          ? document.baseURI
+          ? client.baseUrl
           : client.bootConfig.publicUrl,
       description:
         "Returns the base URI others can reach this space at, for shareable links, or nil when there is none (a Desktop space that doesn't sync with a server). Differs from system.getBaseURI when the space is served locally but synced from a server.",

@@ -14,7 +14,7 @@ import {
   LuaStackFrame,
   type LuaTable,
 } from "../../space_lua/runtime.ts";
-import { markdownSyscalls } from "./markdown.ts";
+import { markdownSyscalls, markdownUiSyscalls } from "./markdown.ts";
 
 async function syscalls() {
   const t = await buildTestEnv();
@@ -25,8 +25,12 @@ async function syscalls() {
     ui: { viewState: { allPages: [] } },
     currentName: () => "Host",
     currentPageMeta: () => ({ name: "Host" }),
+    allPages: () => [],
   } as unknown as Client;
-  const mapping = markdownSyscalls(client) as Record<string, any>;
+  const mapping = {
+    ...markdownSyscalls(client),
+    ...markdownUiSyscalls(client),
+  } as Record<string, any>;
   return (name: string, ...args: unknown[]) =>
     mapping[name].callback({} as any, ...args);
 }
@@ -110,8 +114,12 @@ async function withEnv() {
     ui: { viewState: { allPages: [] } },
     currentName: () => "Host",
     currentPageMeta: () => ({ name: "Host" }),
+    allPages: () => [],
   } as unknown as Client;
-  const mapping = markdownSyscalls(client) as Record<string, any>;
+  const mapping = {
+    ...markdownSyscalls(client),
+    ...markdownUiSyscalls(client),
+  } as Record<string, any>;
   const lua = (src: string) =>
     evalExpression(
       parseExpressionString(src),

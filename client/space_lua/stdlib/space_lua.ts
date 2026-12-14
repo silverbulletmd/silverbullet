@@ -1,3 +1,4 @@
+import { baseUrl } from "../../client_core.ts";
 import { scanLuaDirectiveEnd } from "../directive_scan.ts";
 import { containsWidget, isWidgetValue, makeFragment } from "../fragment.ts";
 import type { LuaFunctionInfo } from "../../../plug-api/types/index.ts";
@@ -560,7 +561,7 @@ export const spaceluaApi = new LuaTable({
   baseUrl: new LuaBuiltinFunction({
     callback: () => {
       // The origin contract excludes a trailing slash.
-      return document.baseURI.replace(/\/*$/, "");
+      return baseUrl().replace(/\/*$/, "");
     },
     description:
       "Returns the SilverBullet instance's base URL, or `nil` when run on the server.",

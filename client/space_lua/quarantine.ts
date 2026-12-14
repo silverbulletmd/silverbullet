@@ -1,3 +1,5 @@
+import { baseUrl } from "../client_core.ts";
+
 export const QUARANTINE_KEY = "spaceLuaQuarantine";
 
 export type QuarantineStore = {
@@ -5,19 +7,25 @@ export type QuarantineStore = {
   setItem(k: string, v: string): void;
 };
 
+const unpersisted = new Map<string, string>();
+// Without localStorage (a headless runtime) quarantine lasts for the process
+const memoryStore: QuarantineStore = {
+  getItem: (k) => unpersisted.get(k) ?? null,
+  setItem: (k, v) => void unpersisted.set(k, v),
+};
+
 function defaultStore(): QuarantineStore {
-  return localStorage;
+  return typeof localStorage !== "undefined" ? localStorage : memoryStore;
 }
 
 /**
  * Dashboard can host multiple spaces on the same origin, sharing
- * localStorage. Namespace by document.baseURI the same way boot.ts's
+ * localStorage. Namespace by the base URL the same way boot.ts's
  * cachedFetch does (and client.ts's deriveDbName), so one space's
  * quarantine entries never collide with or get pruned by another's.
  */
 export function quarantineStorageKey(): string {
-  const namespace = typeof document !== "undefined" ? document.baseURI : "";
-  return `silverbullet.${namespace}.${QUARANTINE_KEY}`;
+  return `silverbullet.${baseUrl()}.${QUARANTINE_KEY}`;
 }
 
 export function hashScript(source: string): string {

@@ -77,17 +77,18 @@ export class SpaceLuaEnvironment {
 
   constructor(
     private system: System<any>,
-    private client?: { ui: BudgetNotifier },
+    private notifier?: () => BudgetNotifier | undefined,
   ) {
     this.env = buildLuaEnv(system);
   }
 
   private offerStop(script: ToolBlock, budget: LuaBudget) {
-    if (!this.client) {
+    const notifier = this.notifier?.();
+    if (!notifier) {
       return;
     }
     offerStopNotification(
-      this.client.ui,
+      notifier,
       `Lua script ${script.ref} has been running for a while`,
       budget,
       () => quarantine(script.ref, script.code),

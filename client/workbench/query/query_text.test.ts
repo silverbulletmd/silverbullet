@@ -1,4 +1,6 @@
 import { beforeAll, describe, expect, test } from "vitest";
+import { setClientConfig } from "../../client_core.ts";
+import { Config } from "../../config.ts";
 import { wikiLink } from "../../lib/wiki_link.ts";
 import { evalExpression } from "../../space_lua/eval.ts";
 import { parseExpressionString } from "../../space_lua/parse.ts";
@@ -227,10 +229,8 @@ async function run(text: string): Promise<any> {
 }
 
 beforeAll(() => {
-  // Aggregates read config through the global client
-  (globalThis as any).client ??= {
-    config: { get: (_k: string, fallback: unknown) => fallback ?? {} },
-  };
+  // Aggregates read the client's config
+  setClientConfig(new Config());
 });
 
 describe("model helpers", () => {

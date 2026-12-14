@@ -36,11 +36,12 @@ import type { SyncState } from "@silverbulletmd/silverbullet/type/revisions";
 import { keyboardHint } from "../plug-api/lib/shortcut.ts";
 import type { ResolveAnchorResult } from "../plugs/index/types.ts";
 import { version as publicVersion } from "../version.json";
+import type { ClientCore } from "./client_core.ts";
 import { ClientSystem } from "./client_system.ts";
+import { registerUiParts } from "./client_ui_parts.ts";
 import { withCompletionInfo } from "./codemirror/editing/completion_info.ts";
 import { createEditorState } from "./codemirror/editor_state.ts";
 import { originLabel } from "./codemirror/external_presence.ts";
-import { registerSaveOnHide } from "./save_on_hide.ts";
 import { reloadAllWidgets } from "./codemirror/widgets/code_widget.ts";
 import {
   awaitRenderSettled,
@@ -48,10 +49,10 @@ import {
 } from "./codemirror/widgets/render_settle.ts";
 import type { Config } from "./config.ts";
 import { ContentManager } from "./content_manager.ts";
+import { openClientKv } from "./data/client_kv.ts";
 import { Augmenter } from "./data/data_augmenter.ts";
 import { DataStore } from "./data/datastore.ts";
 import { EncryptedKvPrimitives } from "./data/encrypted_kv_primitives.ts";
-import { openClientKv } from "./data/client_kv.ts";
 import type { KvPrimitives } from "./data/kv_primitives.ts";
 import { DataStoreMQ } from "./data/mq.datastore.ts";
 import { ObjectIndex } from "./data/object_index.ts";
@@ -89,17 +90,14 @@ import {
   RealtimeEvents,
   type RealtimeFsEventOrigin,
 } from "./realtime_events.ts";
+import { evalRuntimeLua, evalRuntimeLuaExpression } from "./runtime_eval.ts";
 import { broadcastReload } from "./sandbox/widget_sandbox_iframe.ts";
+import { registerSaveOnHide } from "./save_on_hide.ts";
 import { Space } from "./space.ts";
 import { LuaBudgetStopped } from "./space_lua/budget.ts";
-import { evalStatement } from "./space_lua/eval.ts";
-import {
-  parseExpressionString,
-  parseBlock as parseLua,
-} from "./space_lua/parse.ts";
+import { parseExpressionString } from "./space_lua/parse.ts";
 import type { LuaCollectionQuery } from "./space_lua/query_collection.ts";
-import { LuaEnv, LuaRuntimeError, LuaStackFrame } from "./space_lua/runtime.ts";
-import { toRuntimeJSON } from "./space_lua/runtime_json.ts";
+import { LuaRuntimeError } from "./space_lua/runtime.ts";
 import { resolveASTReference } from "./space_lua.ts";
 import { SpaceStyles } from "./space_style.ts";
 import { SpaceTheme } from "./space_theme.ts";
@@ -203,7 +201,7 @@ const SYNC_PROGRESS_MESSAGES = new Set([
 /** Where the client's page list came from, see `Client.pageListSource` */
 export type PageListSource = "none" | "listing" | "index";
 
-export class Client {
+export class Client implements ClientCore {
   eventHook: EventHook;
   // The event names rendered results depend on (see event_interest.ts)
   eventInterest: EventInterest;
@@ -308,6 +306,10 @@ export class Client {
     return this.toolingPayload;
   }
 
+  get baseUrl(): string {
+    return document.baseURI;
+  }
+
   constructor(
     private parent: Element,
     public bootConfig: BootConfig,
@@ -399,6 +401,7 @@ export class Client {
       this.objectIndex,
       this.bootConfig.readOnly,
     );
+    registerUiParts(this.clientSystem, this);
 
     await timedSpan("init-space", () => this.initSpace());
 
@@ -888,6 +891,11 @@ export class Client {
     return this.ui.viewState.current?.meta;
   }
 
+  /** The page list the client shows. */
+  allPages(): PageMeta[] {
+    return this.ui?.viewState.allPages ?? [];
+  }
+
   dispatchAppEvent(name: AppEvent, ...args: any[]): Promise<any[]> {
     return this.eventHook.dispatchEvent(name, ...args);
   }
@@ -1009,27 +1017,10 @@ export class Client {
     console.log("[RuntimeAPI] Headless mode, exposing eval functions");
     const spaceLuaEnv = this.clientSystem.spaceLuaEnv;
 
-    const evalLuaCode = async (code: string) => {
-      const ast = parseLua(code);
-      const scriptEnv = new LuaEnv(spaceLuaEnv.env);
-      const tl = new LuaEnv();
-      tl.setLocal("_GLOBAL", spaceLuaEnv.env);
-      const sf = new LuaStackFrame(tl, ast.ctx);
-      const result = await evalStatement(ast, scriptEnv, sf);
-      const returnValue =
-        result &&
-        typeof result === "object" &&
-        "ctrl" in result &&
-        result.ctrl === "return" &&
-        Array.isArray(result.values)
-          ? result.values[0]
-          : result;
-      return toRuntimeJSON(returnValue, { env: scriptEnv, sf });
-    };
-
     globalThis.sbRuntime.evalLua = (expr: string) =>
-      evalLuaCode(`return ${expr}`);
-    globalThis.sbRuntime.evalLuaScript = evalLuaCode;
+      evalRuntimeLuaExpression(expr, spaceLuaEnv.env);
+    globalThis.sbRuntime.evalLuaScript = (code: string) =>
+      evalRuntimeLua(code, spaceLuaEnv.env);
 
     // Signal readiness once the editor renders from a complete index, so
     // Runtime API calls see complete data and tests don't type into the
