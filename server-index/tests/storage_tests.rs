@@ -439,4 +439,55 @@ fn test_edge_cases_custom_refs_empty_arrays_neg_zero_and_corrupt_bytes() {
     assert!(Roaring::try_read_bytes(&[1, 0, 0, 0, 99], &mut pos).is_err());
     pos = 0;
     assert!(StringPool::try_read_bytes(&[1, 0, 0, 0, 2, 0, 0, 0, 0xFF, 0xFF], &mut pos).is_err());
+    // Regression: n = u32::MAX on a tiny buffer must return Err without integer overflow.
+    pos = 0;
+    assert!(StringPool::try_read_bytes(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0], &mut pos).is_err());
+}
+
+#[test]
+fn test_replace_page_duplicate_canonical_keys_deduplicates_page_docs() {
+    let mut engine = IndexEngine::new();
+    let res = engine.replace_page(
+        "P",
+        &[
+            IndexEntry {
+                object: json!({
+                    "tag": "task",
+                    "ref": "P@10",
+                    "page": "P",
+                    "done": false,
+                    "tags": ["urgent"],
+                }),
+                indexed_tags: vec!["task".into(), "urgent".into()],
+            },
+            IndexEntry {
+                object: json!({
+                    "tag": "task",
+                    "ref": "P@10",
+                    "page": "P",
+                    "done": true,
+                    "tags": ["later"],
+                }),
+                indexed_tags: vec!["task".into(), "later".into()],
+            },
+        ],
+    );
+
+    assert_eq!(engine.stats().live_docs, 1);
+    assert_eq!(engine.page_doc_ids("P").len(), 1);
+    assert!(engine
+        .get_tag_bitmap("urgent")
+        .is_none_or(|bm| bm.is_empty()));
+    assert_eq!(engine.get_tag_bitmap("later").unwrap().len(), 1);
+    let loc = engine.get_by_ref("P", "task", "P@10").unwrap();
+    assert_eq!(engine.get_doc_field_json(loc.doc_id, "done"), json!(true));
+    assert_eq!(res.changed_tags, vec!["later", "task", "urgent"]);
+
+    engine.delete_object("P", "later", "P@10");
+    assert_eq!(engine.stats().live_docs, 1);
+    assert_eq!(engine.page_doc_ids("P").len(), 1);
+
+    engine.clear_page("P");
+    assert_eq!(engine.stats().live_docs, 0);
+    assert!(engine.page_doc_ids("P").is_empty());
 }

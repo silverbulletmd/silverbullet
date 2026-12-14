@@ -162,11 +162,13 @@ impl StringPool {
             .to_owned();
         *pos = bytes_end;
 
-        let offs_end = pos.checked_add(n * 4).ok_or("overflow")?;
+        let offs_bytes = n.checked_mul(4).ok_or("StringPool offset table overflow")?;
+        let offs_end = pos.checked_add(offs_bytes).ok_or("overflow")?;
         let raw_offs = data
             .get(*pos..offs_end)
             .ok_or("unexpected EOF reading StringPool offsets")?;
-        let mut offsets = Vec::with_capacity(n + 1);
+        let offsets_cap = n.checked_add(1).ok_or("overflow")?;
+        let mut offsets = Vec::with_capacity(offsets_cap);
         offsets.push(0);
         let mut prev = 0u32;
         for chunk in raw_offs.chunks_exact(4) {
@@ -182,7 +184,12 @@ impl StringPool {
         }
         *pos = offs_end;
 
-        let bucket_cap = ((n * 10) / 7 + 1).next_power_of_two().max(16);
+        let bucket_cap = n
+            .checked_mul(10)
+            .and_then(|v| (v / 7).checked_add(1))
+            .and_then(usize::checked_next_power_of_two)
+            .ok_or("StringPool bucket capacity overflow")?
+            .max(16);
         let mut pool = Self {
             bytes: bytes_str,
             offsets,

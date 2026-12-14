@@ -387,6 +387,14 @@ impl IndexEngine {
             .map(|fid| &self.fields[fid as usize])
     }
 
+    pub fn page_doc_ids(&self, page: &str) -> &[u32] {
+        self.pool
+            .lookup(page)
+            .and_then(|sym| self.page_docs.get(&sym))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     pub fn get_tag_bitmap(&self, tag: &str) -> Option<&Roaring> {
         let sym = self.pool.lookup(tag)?;
         self.tag_index.get(&sym)
@@ -837,6 +845,20 @@ impl IndexEngine {
         }
     }
 
+    fn insert_entries(
+        &mut self,
+        page: &str,
+        page_sym: u32,
+        entries: &[IndexEntry],
+        changed_tags: &mut FxHashSet<u32>,
+    ) {
+        for entry in entries {
+            if let Some(doc_id) = self.insert_entry(page, page_sym, entry, changed_tags) {
+                self.page_docs.entry(page_sym).or_default().push(doc_id);
+            }
+        }
+    }
+
     pub fn replace_page(&mut self, page: &str, entries: &[IndexEntry]) -> MutationResult {
         let mut changed_tags = FxHashSet::default();
         let page_sym = self.pool.intern(page);
@@ -845,29 +867,14 @@ impl IndexEngine {
                 self.remove_doc(doc_id, &mut changed_tags);
             }
         }
-
-        let mut new_docs = Vec::with_capacity(entries.len());
-        for entry in entries {
-            if let Some(doc_id) = self.insert_entry(page, page_sym, entry, &mut changed_tags) {
-                new_docs.push(doc_id);
-            }
-        }
-        // Keep only surviving live IDs in case duplicate canonical keys appeared in `entries`.
-        new_docs.retain(|&id| self.live_docs.contains(id));
-        if !new_docs.is_empty() {
-            self.page_docs.insert(page_sym, new_docs);
-        }
+        self.insert_entries(page, page_sym, entries, &mut changed_tags);
         self.finish_mutation(changed_tags)
     }
 
     pub fn upsert_page_objects(&mut self, page: &str, entries: &[IndexEntry]) -> MutationResult {
         let mut changed_tags = FxHashSet::default();
         let page_sym = self.pool.intern(page);
-        for entry in entries {
-            if let Some(doc_id) = self.insert_entry(page, page_sym, entry, &mut changed_tags) {
-                self.page_docs.entry(page_sym).or_default().push(doc_id);
-            }
-        }
+        self.insert_entries(page, page_sym, entries, &mut changed_tags);
         self.finish_mutation(changed_tags)
     }
 

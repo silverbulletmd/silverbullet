@@ -687,7 +687,7 @@ impl Roaring {
             .ok_or("unexpected EOF reading chunk count")?;
         let n = u16::from_le_bytes([n_bytes[0], n_bytes[1]]) as usize;
         *pos = end;
-        let mut chunks = Vec::with_capacity(n);
+        let mut chunks = Vec::with_capacity(n.min((data.len() - *pos) / 4));
         for _ in 0..n {
             let h_end = pos.checked_add(2).ok_or("overflow")?;
             let h_bytes = data
