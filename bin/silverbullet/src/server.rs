@@ -12,6 +12,7 @@ pub async fn run(
     port: Option<u16>,
     folder: Option<String>,
     single: bool,
+    product: &'static str,
     extensions: ExtensionsFactory,
 ) -> Result<(), String> {
     if single {
@@ -22,7 +23,10 @@ pub async fn run(
                 .into(),
         );
     }
-    let config = Config::from_env(hostname, port, folder)?;
+    let config = Config {
+        product,
+        ..Config::from_env(hostname, port, folder)?
+    };
     tracing::info!("SilverBullet {}", crate::VERSION);
 
     let shutdown = Shutdown::install();
