@@ -1,9 +1,22 @@
 import { expect, origin, test } from "../fixtures.ts";
 
+type Row = {
+  id: string;
+  spaceId: string;
+  spaceName: string;
+  kind: string;
+  shared: boolean;
+  username: string | null;
+  status: string;
+  cpuPercent: number | null;
+  memoryBytes: number | null;
+  diskBytes: number | null;
+};
+
 test("runtime metrics, stop, reset, and errors refresh the list", async ({
   page,
 }) => {
-  let rows = [
+  let rows: Row[] = [
     {
       id: "runtime-one",
       spaceId: "fieldnotes",
