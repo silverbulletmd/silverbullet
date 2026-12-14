@@ -1614,7 +1614,7 @@ export class LuaRuntimeError extends Error {
     public sf: LuaStackFrame,
     cause?: Error,
   ) {
-    super(message, cause);
+    super(message, cause ? { cause } : undefined);
   }
 
   toPrettyString(code: string): string {
