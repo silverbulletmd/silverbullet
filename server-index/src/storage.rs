@@ -264,7 +264,7 @@ impl FieldIndex {
         }
     }
 
-    pub fn sorted_str_syms(&mut self, pool: &StringPool) -> &[u32] {
+    pub fn ensure_sorted_str_syms(&mut self, pool: &StringPool) {
         if self.sorted_dirty {
             self.sorted_syms.clear();
             self.sorted_syms.extend(self.eq_str.keys().copied());
@@ -272,6 +272,14 @@ impl FieldIndex {
                 .sort_unstable_by(|&a, &b| cmp_utf16(pool.get(a), pool.get(b)));
             self.sorted_dirty = false;
         }
+    }
+
+    pub fn cached_sorted_str_syms(&self) -> &[u32] {
+        &self.sorted_syms
+    }
+
+    pub fn sorted_str_syms(&mut self, pool: &StringPool) -> &[u32] {
+        self.ensure_sorted_str_syms(pool);
         &self.sorted_syms
     }
 
