@@ -149,6 +149,7 @@ type SourceFieldPolicy = {
   source: IndexSourceSpec;
   hasMetatable: boolean;
   allowProseFields: boolean;
+  allowPageField: boolean;
 };
 
 const MAX_NESTED_DEPTH = 3;
@@ -156,7 +157,10 @@ const INTERNAL_SCALAR_ALIAS = "__scalar";
 const ALWAYS_PAYLOAD_ONLY = new Set(["body", "content", "pageDecoration"]);
 const PROSE_ROOT_TAGS = new Set(["task", "item", "paragraph"]);
 const PROSE_FIELDS = new Set(["name", "text"]);
-const METATABLE_SAFE_FIELDS = new Set(["ref", "page", "tag", "tags"]);
+// Only `ref` and `tag` are guaranteed own properties across every indexed object;
+// `page` objects omit `.page` and untagged objects omit `.tags`, so those must
+// stay residual when a tag metatable may implement `__index`.
+const METATABLE_SAFE_FIELDS = new Set(["ref", "tag"]);
 const NON_ARRAY_BUILTIN_FIELDS = new Set(["page", "tag", "ref"]);
 const NUMERIC_BUILTIN_FIELDS = new Set([
   "lastModified",
@@ -447,6 +451,43 @@ function canPushProseFields(source: IndexSourceSpec): boolean {
   }
 }
 
+function canPushPageField(source: IndexSourceSpec): boolean {
+  switch (source.kind) {
+    case "relations":
+    case "tag_records":
+      return true;
+    case "root_tag":
+      return source.rootTag !== "page";
+    case "data":
+      return !source.tag && !source.rootTags?.includes("page");
+    case "all":
+    case "tag":
+    case "content_pages":
+    case "library_pages":
+    case "sub_pages":
+    case "links":
+      return false;
+  }
+}
+
+function isGuaranteedStringField(
+  source: IndexSourceSpec,
+  field: string,
+): boolean {
+  if (field === "ref" || field === "tag") return true;
+  if (field === "page") return canPushPageField(source);
+  if (field === "name") {
+    return (
+      source.kind === "content_pages" ||
+      source.kind === "library_pages" ||
+      source.kind === "sub_pages" ||
+      source.kind === "tag_records" ||
+      (source.kind === "root_tag" && source.rootTag === "page")
+    );
+  }
+  return false;
+}
+
 function buildFieldPolicy(
   source: IndexSourceSpec,
   config: Config,
@@ -455,11 +496,12 @@ function buildFieldPolicy(
     source,
     hasMetatable: sourceHasMetatable(source, config),
     allowProseFields: canPushProseFields(source),
+    allowPageField: canPushPageField(source),
   };
 }
 
 function isPushableField(policy: SourceFieldPolicy, field: string): boolean {
-  if (policy.source.kind === "links") return false;
+  if (policy.source.kind === "links" || policy.source.enricher) return false;
   if (policy.hasMetatable && !METATABLE_SAFE_FIELDS.has(field)) return false;
 
   const segments = field.split(".");
@@ -468,6 +510,7 @@ function isPushableField(policy: SourceFieldPolicy, field: string): boolean {
   }
   const root = segments[0];
   if (ALWAYS_PAYLOAD_ONLY.has(root)) return false;
+  if (root === "page" && !policy.allowPageField) return false;
   if (PROSE_FIELDS.has(root) && !policy.allowProseFields) return false;
   return true;
 }
@@ -971,6 +1014,14 @@ function isCollationConflictField(
   return !NUMERIC_BUILTIN_FIELDS.has(field);
 }
 
+function rootVariableName(expr: LuaExpression): string | undefined {
+  let cur = unwrapParens(expr);
+  while (cur.type === "PropertyAccess" || cur.type === "TableAccess") {
+    cur = unwrapParens(cur.object);
+  }
+  return cur.type === "Variable" ? cur.name : undefined;
+}
+
 function toOrderBySpecs(
   orderBy: LuaOrderBy[],
   extractField: (
@@ -1123,7 +1174,9 @@ async function tryPlanGroupedQuery(
   config: Config,
   collation: QueryCollationConfig | undefined,
 ): Promise<GroupPlanResult | null> {
-  if (source.kind === "links" || policy.hasMetatable) return null;
+  if (source.kind === "links" || source.enricher || policy.hasMetatable) {
+    return null;
+  }
   // Without `select`, Space Lua returns `{ key, group }` containing all item tables.
   if (!query.select) return null;
 
@@ -1386,9 +1439,37 @@ async function tryPlanGroupedQuery(
   // 3. Parse `orderBy`
   let orderBy: OrderBySpec[] = [];
   if (query.orderBy && query.orderBy.length > 0) {
+    const projectedTargets = new Map<string, string>(
+      project.map((p) => [p.alias, p.field]),
+    );
     const specs = toOrderBySpecs(
       query.orderBy,
-      (expr) => resolveGroupRef(expr, projectedLookup),
+      (expr) => {
+        const e = unwrapParens(expr);
+        if (e.type === "Variable" && projectedLookup.has(e.name)) {
+          return projectedLookup.get(e.name)!;
+        }
+        const rootVar = rootVariableName(e);
+        if (rootVar && projectedTargets.has(rootVar)) {
+          return null;
+        }
+        const ref = resolveGroupRef(e);
+        if (!ref) return null;
+        // Rust `lookup_grouped_val` checks `proj_map` before `group_map`; if a
+        // `select` alias shadows the referenced group field with a different
+        // value, keep the grouped query residual to preserve Space Lua scoping.
+        const projTarget = projectedTargets.get(ref.field);
+        if (projTarget !== undefined && projTarget !== ref.field) {
+          const singleKeyEquiv =
+            groupPlan.length === 1 &&
+            (ref.field === "key" || ref.field === groupFields[0]) &&
+            (projTarget === "key" || projTarget === groupFields[0]);
+          if (!singleKeyEquiv) {
+            return null;
+          }
+        }
+        return ref;
+      },
       collation,
     );
     if (!specs) return null;
@@ -1464,20 +1545,22 @@ export async function planSingleQuery(
   const residualConjuncts: LuaExpression[] = [];
   let seenResidual = false;
 
+  const hasPostFilterProjection =
+    source.kind === "links" || Boolean(source.enricher);
+
   if (query.where) {
     const conjuncts = flattenAnd(query.where);
     for (const conjunct of conjuncts) {
-      const compiled =
-        source.kind === "links"
-          ? null
-          : await compileSinglePredicate(
-              conjunct,
-              query.objectVariable,
-              rowVars,
-              policy,
-              env,
-              sf,
-            );
+      const compiled = hasPostFilterProjection
+        ? null
+        : await compileSinglePredicate(
+            conjunct,
+            query.objectVariable,
+            rowVars,
+            policy,
+            env,
+            sf,
+          );
       // Short-circuit parity: potentially-throwing predicates (`<`, `startsWith`)
       // must never run ahead of an earlier unpushable residual conjunct.
       if (compiled && !(seenResidual && compiled.canThrow)) {
@@ -1619,6 +1702,7 @@ export async function planSingleQuery(
   let residualOffset = query.offset;
 
   if (
+    !hasPostFilterProjection &&
     !residualWhere &&
     !residualOrderBy &&
     !residualDistinct &&
@@ -1823,7 +1907,16 @@ function tryExtractJoinEdge(
           sourceIndexByName,
           policies,
         );
-        if (left && right && left.sourceIdx !== right.sourceIdx) {
+        if (
+          left &&
+          right &&
+          left.sourceIdx !== right.sourceIdx &&
+          isGuaranteedStringField(
+            policies[left.sourceIdx].source,
+            left.field,
+          ) &&
+          isGuaranteedStringField(policies[right.sourceIdx].source, right.field)
+        ) {
           return {
             edge: {
               left_source: left.sourceIdx,
@@ -1854,7 +1947,11 @@ export async function planJoinQuery(
   config: Config = new Config(),
 ): Promise<PlannedJoin | null> {
   if (sources.length < 2) return null;
-  if (sources.some((s) => s.source.kind === "links")) return null;
+  if (
+    sources.some((s) => s.source.kind === "links" || Boolean(s.source.enricher))
+  ) {
+    return null;
+  }
 
   const sourceIndexByName = new Map<string, number>();
   for (let i = 0; i < sources.length; i++) {

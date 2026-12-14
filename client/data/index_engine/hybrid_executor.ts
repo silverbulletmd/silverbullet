@@ -422,8 +422,12 @@ export async function executeHybridQuery(
         ? source.rootTags
         : undefined;
 
+  const effectiveSource: IndexSourceSpec = enricher
+    ? { ...source, enricher }
+    : source;
+
   const { plan, residual } = await planSingleQuery(
-    source,
+    effectiveSource,
     query,
     env,
     sf,
@@ -488,11 +492,26 @@ export async function executeHybridQuery(
     }
 
     case "groups":
-      return resp.groups.map((row) =>
-        residual.scalarProjectAlias
-          ? jsToLuaValue(row[residual.scalarProjectAlias] ?? null)
-          : recordToSelectLuaTable(row, residual.multiKeyProjection),
-      );
+      return resp.groups.map((row) => {
+        if (residual.scalarProjectAlias) {
+          const val = row[residual.scalarProjectAlias];
+          if (
+            residual.multiKeyProjection?.aliases.includes(
+              residual.scalarProjectAlias,
+            ) &&
+            val !== null &&
+            typeof val === "object" &&
+            !Array.isArray(val)
+          ) {
+            return buildMultiKeyTable(
+              val as Record<string, any>,
+              residual.multiKeyProjection,
+            );
+          }
+          return jsToLuaValue(val ?? null);
+        }
+        return recordToSelectLuaTable(row, residual.multiKeyProjection);
+      });
 
     case "projected": {
       const out = resp.rows.map((row) =>
