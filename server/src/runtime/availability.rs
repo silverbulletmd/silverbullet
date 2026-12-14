@@ -20,3 +20,19 @@ pub enum RuntimeAvailability {
     /// A browser was found, but the pool could not be created.
     Failed { message: String },
 }
+
+/// Whether the Chrome runtime's browsers run inside Chrome's own sandbox.
+/// Decided by the first browser launch, or up front by
+/// `runtime.chromeNoSandbox` in `server.json`.
+///
+/// Serialized like `RuntimeAvailability`: `{"status": "sandboxed"}` and
+/// `{"status": "unsandboxed", "reason": "..."}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ChromeSandbox {
+    Sandboxed,
+    Unsandboxed { reason: String },
+}
+
+/// Reads the Chrome sandbox as it stands: `None` until it is known.
+pub type ChromeSandboxStatus = std::sync::Arc<dyn Fn() -> Option<ChromeSandbox> + Send + Sync>;

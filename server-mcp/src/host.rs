@@ -6,27 +6,11 @@ use silverbullet_server::auth::McpOrigin;
 use tower::ServiceExt;
 
 pub use server_space_tools::ops::{SpaceRequest, SpaceResponse};
+pub use silverbullet_server::auth::FORWARDED_HEADERS;
 
 use crate::Caller;
 
 const RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
-/// Only headers the `/.fs`, `/.runtime` and `/.search` handlers read.
-/// Anything else (Cookie, Authorization, X-Forwarded-*) could replace the
-/// bearer's identity or origin.
-pub const FORWARDED_HEADERS: &[&str] = &[
-    "content-type",
-    "accept",
-    "if-match",
-    "if-none-match",
-    "if-modified-since",
-    "if-range",
-    "range",
-    "x-timeout",
-    "x-client-id",
-    "x-source",
-    "x-get-meta",
-    "x-await-index",
-];
 
 pub struct SpaceInfo {
     pub id: String,

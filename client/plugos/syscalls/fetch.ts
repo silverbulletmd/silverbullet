@@ -5,14 +5,18 @@ import type {
   ProxyFetchResponse,
   ProxyFetchResponse64,
 } from "../proxy_fetch.ts";
-import type { Client } from "../../client.ts";
+import type { ClientCore } from "../../client_core.ts";
 import {
   base64Decode,
   base64Encode,
 } from "@silverbulletmd/silverbullet/lib/crypto";
-import { fsEndpoint } from "../../spaces/constants.ts";
+import {
+  buildProxyHeaders,
+  buildProxyUrl,
+  extractProxyHeaders,
+} from "./net.ts";
 
-export function sandboxFetchSyscalls(client: Client): SysCallMapping {
+export function sandboxFetchSyscalls(client: ClientCore): SysCallMapping {
   return {
     // For use in Lua
     "http.request": {
@@ -140,34 +144,4 @@ export function sandboxFetchSyscalls(client: Client): SysCallMapping {
       see: "API/http",
     },
   };
-}
-
-function buildProxyUrl(client: Client, url: string) {
-  url = url.replace(/^https?:\/\//, "");
-  return (
-    client.httpSpacePrimitives.url.slice(0, -fsEndpoint.length) +
-    "/.proxy/" +
-    url
-  );
-}
-
-function buildProxyHeaders(headers?: Record<string, any>): Record<string, any> {
-  const newHeaders: Record<string, any> = { "X-Proxy-Request": "true" };
-  if (!headers) {
-    return newHeaders;
-  }
-  for (const [key, value] of Object.entries(headers)) {
-    newHeaders[`X-Proxy-Header-${key}`] = value;
-  }
-  return newHeaders;
-}
-
-function extractProxyHeaders(headers: Headers): Record<string, any> {
-  const newHeaders: Record<string, any> = {};
-  for (const [key, value] of headers.entries()) {
-    if (key.toLowerCase().startsWith("x-proxy-header-")) {
-      newHeaders[key.slice("x-proxy-header-".length)] = value;
-    }
-  }
-  return newHeaders;
 }

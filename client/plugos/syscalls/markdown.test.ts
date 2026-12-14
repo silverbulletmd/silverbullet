@@ -14,10 +14,15 @@ import {
   LuaStackFrame,
   type LuaTable,
 } from "../../space_lua/runtime.ts";
-import { markdownSyscalls } from "./markdown.ts";
+import { WIDGET_PLACEHOLDER } from "../../space_lua/render_lua_markdown.ts";
+import { UiUnavailableError } from "../../space_lua/ui_unavailable.ts";
+import { markdownSyscalls, markdownUiSyscalls } from "./markdown.ts";
 
-async function syscalls() {
+async function syscalls(
+  tweak?: (t: Awaited<ReturnType<typeof buildTestEnv>>) => void,
+) {
   const t = await buildTestEnv();
+  tweak?.(t);
   const client = {
     space: t.space,
     clientSystem: { spaceLuaEnv: t.sle, pageScopes: testHost(t).pageScopes },
@@ -25,8 +30,12 @@ async function syscalls() {
     ui: { viewState: { allPages: [] } },
     currentName: () => "Host",
     currentPageMeta: () => ({ name: "Host" }),
+    allPages: () => [],
   } as unknown as Client;
-  const mapping = markdownSyscalls(client) as Record<string, any>;
+  const mapping = {
+    ...markdownSyscalls(client),
+    ...markdownUiSyscalls(client),
+  } as Record<string, any>;
   return (name: string, ...args: unknown[]) =>
     mapping[name].callback({} as any, ...args);
 }
@@ -51,6 +60,29 @@ test("expandMarkdown lowers html widgets to raw HTML and keeps markdown", async 
   expect(text).toContain("**m**");
   expect(text).toContain("2");
   expect(text).not.toContain("_isWidget");
+});
+
+test("expandMarkdown with widgets = false leaves out widgets without markdown", async () => {
+  const s = await syscalls();
+  const text = await s(
+    "markdown.expandMarkdown",
+    'x ${T.btn("Go")} ${T.md("**m**")} ${1+1}',
+    { widgets: false },
+  );
+  expect(text).toBe(`x ${WIDGET_PLACEHOLDER} **m** 2`);
+});
+
+test("a widget that needs an editor renders as a widget, not an error", async () => {
+  const s = await syscalls((t) =>
+    t.env.setLocal(
+      "board",
+      new LuaBuiltinFunction(() => {
+        throw new UiUnavailableError("dom.div needs an editor");
+      }),
+    ),
+  );
+  const text = await s("markdown.expandMarkdown", "a ${board()} b");
+  expect(text).toBe(`a ${WIDGET_PLACEHOLDER} b`);
 });
 
 test("renderToDom renders a markdown widget live", async () => {
@@ -110,8 +142,12 @@ async function withEnv() {
     ui: { viewState: { allPages: [] } },
     currentName: () => "Host",
     currentPageMeta: () => ({ name: "Host" }),
+    allPages: () => [],
   } as unknown as Client;
-  const mapping = markdownSyscalls(client) as Record<string, any>;
+  const mapping = {
+    ...markdownSyscalls(client),
+    ...markdownUiSyscalls(client),
+  } as Record<string, any>;
   const lua = (src: string) =>
     evalExpression(
       parseExpressionString(src),
@@ -135,7 +171,9 @@ async function withEnv() {
     ),
     LuaStackFrame.lostFrame,
   );
-  return { t, lua, toMarkdown };
+  const expand = (text: string, options: Record<string, unknown>) =>
+    mapping["markdown.expandMarkdown"].callback({} as any, text, options);
+  return { t, lua, toMarkdown, expand };
 }
 
 test("widget.toMarkdown is the value's Copy text", async () => {
@@ -161,6 +199,17 @@ test("widget.toMarkdown of a list view is its rows, as Copy copies", async () =>
   t.env.set("LIST", newView(spec as LuaTable));
   expect(await toMarkdown("LIST")).toBe("* inline");
   expect(await toMarkdown('"Rows:\\n\\n" .. LIST')).toBe("Rows:\n\n* inline");
+});
+
+test("expandMarkdown with widgets = false copies a list view's rows", async () => {
+  const { t, lua, expand } = await withEnv();
+  const spec = await lua(
+    "{ source = function(ctx) return {{ name = ctx.dock }} end }",
+  );
+  t.env.setLocal("LIST", newView(spec as LuaTable));
+  expect(await expand("a\n\n${LIST}", { widgets: false })).toBe(
+    "a\n\n* inline",
+  );
 });
 
 test("renderToDom applies a widget's classes to the node it returns", async () => {

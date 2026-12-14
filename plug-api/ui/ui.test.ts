@@ -4,6 +4,7 @@ import { expect, test } from "vitest";
 import {
   Button,
   Input,
+  Loading,
   Progress,
   SegmentedControl,
   Tabs,
@@ -112,4 +113,10 @@ test("UrlPrefixInput trims a trailing slash off the origin", () => {
     }),
   );
   expect(html).toContain(">https://sb.example.com</span>");
+});
+
+test("Loading renders blank at first so fast loads do not flash", () => {
+  const html = render(h(Loading, { class: "x" }));
+  expect(html).toMatch(/^<p [^>]*class="x"[^>]*><\/p>$/);
+  expect(html).not.toContain("Loading");
 });

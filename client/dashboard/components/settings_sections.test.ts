@@ -8,7 +8,14 @@ test("core settings sections come first, extension sections after", () => {
   const keys = settingsSections({
     settingsSections: [{ key: "extra", label: "Extra", render: Extra }],
   }).map((s) => s.key);
-  expect(keys).toEqual(["server", "authentication", "search", "apis", "extra"]);
+  expect(keys).toEqual([
+    "server",
+    "authentication",
+    "search",
+    "apis",
+    "advanced",
+    "extra",
+  ]);
 });
 
 test("without extensions only the core sections are listed", () => {
@@ -17,5 +24,6 @@ test("without extensions only the core sections are listed", () => {
     "authentication",
     "search",
     "apis",
+    "advanced",
   ]);
 });

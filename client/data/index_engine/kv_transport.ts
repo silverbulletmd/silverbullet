@@ -6,10 +6,11 @@ import {
   applyQuery,
   type LuaCollectionQuery,
   leadingRowsNeeded,
-  matchesWhere,
+  planQuery,
 } from "../../space_lua/query_collection.ts";
 import type { LuaEnv, LuaStackFrame } from "../../space_lua/runtime.ts";
 import type { DataStore } from "../datastore.ts";
+import { TagScanCache } from "../tag_scan_cache.ts";
 import {
   type AggregateOp,
   cleanRefKey,
@@ -41,106 +42,6 @@ export type KvScanLimits = {
   readonly scanMemoMaxRows: number;
   readonly scanYieldEveryMs?: number;
 };
-
-/**
- * Full reads of a tag's index rows, memoized. During boot the page list,
- * widgets, and script loading all read the same tags within a few hundred
- * ms — one read serves them all. A tag with more than `scanMemoMaxRows` rows
- * is never held whole: each reader streams it from the store instead.
- */
-export class TagScanCache {
-  private memo = new Map<string, { rows: KV[]; at: number }>();
-  private inFlight = new Map<string, Promise<KV[] | undefined>>();
-  // Bumped on every invalidation, so a scan that was already running when a
-  // write landed doesn't memoize what it read before the write.
-  private generations = new Map<string, number>();
-  private allGeneration = 0;
-  // Tags last found bigger than `scanMemoMaxRows`. Unlike the memo, writes
-  // and the TTL leave this alone, so each query on a big tag reads it once
-  // instead of first reading `scanMemoMaxRows` rows to find out again. A
-  // full read that finds the tag fits clears it.
-  private oversized = new Set<string>();
-
-  constructor(
-    private readonly read: (tag: string) => AsyncIterable<KV>,
-    private readonly limits: KvScanLimits,
-  ) {}
-
-  /** A tag's rows: from the memo, or from the store when it is too big. */
-  async *rows(tag: string): AsyncIterable<KV> {
-    const memoized = this.oversized.has(tag) ? undefined : await this.scan(tag);
-    if (memoized) {
-      yield* memoized;
-      return;
-    }
-    let count = 0;
-    for await (const row of this.read(tag)) {
-      count++;
-      yield row;
-    }
-    if (count <= this.limits.scanMemoMaxRows) this.oversized.delete(tag);
-  }
-
-  /**
-   * Whether a full scan of `tag` is at hand. One still under way doesn't
-   * count: the first rows come faster than waiting for it.
-   */
-  isMemoized(tag: string): boolean {
-    const memo = this.memo.get(tag);
-    return !!memo && performance.now() - memo.at < this.limits.scanMemoTTLMs;
-  }
-
-  /** Without `tags`, drops every tag's memo. */
-  invalidate(tags?: Iterable<string>): void {
-    if (!tags) {
-      this.allGeneration++;
-      this.memo.clear();
-      this.inFlight.clear();
-      return;
-    }
-    for (const tag of tags) {
-      this.generations.set(tag, (this.generations.get(tag) ?? 0) + 1);
-      this.memo.delete(tag);
-      this.inFlight.delete(tag);
-    }
-  }
-
-  /** Forgets everything, including which tags are too big. */
-  clear(): void {
-    this.invalidate();
-    this.oversized.clear();
-  }
-
-  private generation(tag: string): string {
-    return `${this.allGeneration}:${this.generations.get(tag) ?? 0}`;
-  }
-
-  /** The memoized rows, or undefined once the tag proves too big. */
-  private scan(tag: string): Promise<KV[] | undefined> {
-    if (this.isMemoized(tag)) return Promise.resolve(this.memo.get(tag)!.rows);
-    const inFlight = this.inFlight.get(tag);
-    if (inFlight) return inFlight;
-    const generation = this.generation(tag);
-    const scan = (async () => {
-      const rows: KV[] = [];
-      for await (const row of this.read(tag)) {
-        if (rows.length >= this.limits.scanMemoMaxRows) {
-          this.oversized.add(tag);
-          return undefined;
-        }
-        rows.push(row);
-      }
-      if (this.generation(tag) === generation) {
-        this.memo.set(tag, { rows, at: performance.now() });
-      }
-      return rows;
-    })();
-    this.inFlight.set(tag, scan);
-    return scan.finally(() => {
-      if (this.inFlight.get(tag) === scan) this.inFlight.delete(tag);
-    });
-  }
-}
 
 type KvCandidate = {
   docId: number;
@@ -689,10 +590,9 @@ export class KvIndexTransport implements IndexTransport {
         if (rows.length < n || results.length >= query.limit!) return results;
       }
     }
-    const materialize = (key: KvKey, value: any) => {
-      const item = structuredClone(value);
-      return enricher ? enricher(key, item) : item;
-    };
+    // A select that works row by row runs as rows are read, so a query that
+    // matches most of a big tag keeps only what it selects
+    const plan = planQuery(query, env, sf, config);
     const results: any[] = [];
     const yieldEveryMs = this.limits.scanYieldEveryMs ?? YIELD_EVERY_MS;
     // Each `where` resolves as a microtask, so a scan over tens of thousands
@@ -706,19 +606,16 @@ export class KvIndexTransport implements IndexTransport {
       if (query.where) {
         const probe = enricher ? enricher(key, value) : value;
         if (probe === undefined) continue;
-        if (!(await matchesWhere(probe, query, env, sf))) continue;
+        if (!(await plan.matches(probe))) continue;
       }
-      const item = materialize(key, value);
-      if (item !== undefined) results.push(item);
+      const clone = structuredClone(value);
+      const item = enricher ? enricher(key, clone) : clone;
+      if (item !== undefined) {
+        results.push(plan.select ? await plan.select(item) : item);
+      }
       if (leading !== undefined && results.length >= leading) break;
     }
-    return applyQuery(
-      results,
-      query.where ? { ...query, where: undefined } : query,
-      env,
-      sf,
-      config,
-    );
+    return plan.finish(results);
   }
 
   private async writeInvalidating(

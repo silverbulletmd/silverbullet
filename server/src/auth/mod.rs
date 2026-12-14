@@ -24,7 +24,9 @@ pub mod password;
 
 pub use access::{AccessLevel, AccessPolicy, AnonymousFallbackAuthorizer, AuthorizedPolicy};
 pub use authenticator::{Authenticator, RenewedSession, AUTH_FILE_NAME, MULTI_AUTH_FILE_NAME};
-pub use authorizer::{Actor, AuthContext, AuthOutcome, McpOrigin, RequestAuthorizer};
+pub use authorizer::{
+    Actor, AuthContext, AuthOutcome, McpOrigin, RequestAuthorizer, FORWARDED_HEADERS,
+};
 pub use browser_sessions::{BrowserSessions, SessionInfo};
 pub use config::AuthConfig;
 pub use cookie::{

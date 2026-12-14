@@ -156,9 +156,9 @@ pub(super) fn read_rendered_page(
         rendered.text.clone()
     };
     let mut sections = vec![body];
-    if rendered.had_html {
+    if rendered.had_widgets {
         sections.push(
-            "Widgets are shown as their text; use sb screenshot to see how they look.".to_owned(),
+            "Widgets are left out as [widget]; use sb screenshot to see how they look.".to_owned(),
         );
     }
     sections.push(server_space_tools::lua_text::lint_section(&problems));

@@ -1,4 +1,4 @@
-import { Alert } from "@silverbulletmd/silverbullet/ui";
+import { Alert, Loading } from "@silverbulletmd/silverbullet/ui";
 import { useEffect, useState } from "preact/hooks";
 import { isLoudSyncState } from "../../../sync_notification.ts";
 import { adminApi, apiErrorText, getGitStatus } from "../../api.ts";
@@ -81,7 +81,7 @@ export function SyncStatus({ onUnauthorized }: { onUnauthorized: () => void }) {
   return (
     <div>
       {error && <Alert variant="error">{error}</Alert>}
-      {rows === null && !error && <p>Loading…</p>}
+      {rows === null && !error && <Loading />}
       {rows?.length === 0 && <p>No spaces sync with Git.</p>}
       {rows && rows.length > 0 && (
         <div style={{ overflowX: "auto" }}>

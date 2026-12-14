@@ -23,6 +23,8 @@ export type { IconProps } from "./icon.tsx";
 export { Icon } from "./icon.tsx";
 export type { InputProps } from "./input.tsx";
 export { Input } from "./input.tsx";
+export type { LoadingProps } from "./loading.tsx";
+export { Loading } from "./loading.tsx";
 export type { PasswordInputProps } from "./password_input.tsx";
 export { PasswordInput } from "./password_input.tsx";
 export type { PolledLoad, PolledLoadOptions } from "./polling.ts";

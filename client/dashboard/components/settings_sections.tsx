@@ -2,6 +2,7 @@ import type {
   DashboardExtensions,
   SettingsSectionExtension,
 } from "../extensions.ts";
+import { AdvancedSettings } from "./AdvancedSettings.tsx";
 import { ApisView } from "./ApisView.tsx";
 import { AuthenticationView } from "./AuthenticationView.tsx";
 import { SearchSettings } from "./SearchSettings.tsx";
@@ -16,6 +17,7 @@ const CORE_SECTIONS: SettingsSectionExtension[] = [
   },
   { key: "search", label: "Search", render: SearchSettings },
   { key: "apis", label: "APIs", render: ApisView },
+  { key: "advanced", label: "Advanced", render: AdvancedSettings },
 ];
 
 /** Every Settings section, core first, in sidebar order. */

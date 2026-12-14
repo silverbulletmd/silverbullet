@@ -1,4 +1,4 @@
-import { Alert, SectionNav } from "@silverbulletmd/silverbullet/ui";
+import { Alert, SectionNav, Loading } from "@silverbulletmd/silverbullet/ui";
 import {
   useCallback,
   useEffect,
@@ -138,7 +138,7 @@ export function SpaceEditor({
   );
 
   if (!loaded)
-    return <p class="sb-management-main sb-management-status">Loading…</p>;
+    return <Loading class="sb-management-main sb-management-status" />;
   if (notFound)
     return (
       <div class="sb-management-main sb-management-status">

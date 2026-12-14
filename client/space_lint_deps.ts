@@ -1,4 +1,4 @@
-import type { Client } from "./client.ts";
+import type { ClientCore } from "./client_core.ts";
 import { parseAssignmentDirective } from "./space_lua/assignment_directive.ts";
 import {
   renderLuaCallback,
@@ -6,7 +6,7 @@ import {
 } from "./space_lua/render_widget.ts";
 import type { LintPagesDeps } from "./space_lint.ts";
 
-export function spaceLintDeps(client: Client): LintPagesDeps {
+export function spaceLintDeps(client: ClientCore): LintPagesDeps {
   return {
     listPageNames: async () =>
       (await client.space.fetchPageList()).map((p) => p.name),

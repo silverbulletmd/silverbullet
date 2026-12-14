@@ -40,6 +40,7 @@ enum RuntimeErrorKind {
     NotReady,
     Timeout,
     Eval,
+    Unavailable,
 }
 impl FakeBackend {
     fn returning(value: serde_json::Value) -> Self {
@@ -71,6 +72,9 @@ impl FakeBackend {
             RuntimeErrorKind::NotReady => RuntimeError::NotReady,
             RuntimeErrorKind::Timeout => RuntimeError::Timeout,
             RuntimeErrorKind::Eval => RuntimeError::Eval("attempt to call a nil value".into()),
+            RuntimeErrorKind::Unavailable => {
+                RuntimeError::Unavailable("Runtime API is off: the sandbox is weak".into())
+            }
         }
     }
 }
@@ -233,6 +237,18 @@ async fn eval_error_maps_to_500_with_clean_message() {
     assert!(body.contains("script_error"), "{body}");
     assert!(
         body.contains(r#""error":"attempt to call a nil value""#),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn unavailable_maps_to_503_with_its_message() {
+    let backend = Box::new(FakeBackend::failing(RuntimeErrorKind::Unavailable));
+    let (status, body) = post_lua(state_with_runtime(Some(backend)), "x").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains(r#""code":"unavailable""#), "{body}");
+    assert!(
+        body.contains(r#""error":"Runtime API is off: the sandbox is weak""#),
         "{body}"
     );
 }

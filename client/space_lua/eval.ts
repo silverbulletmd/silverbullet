@@ -1,4 +1,5 @@
-import { concatWithWidgets } from "./fragment.ts";
+import { clientConfig } from "../client_core.ts";
+import { tryExecuteEvaluatedJoin } from "../data/index_engine/hybrid_executor.ts";
 import type {
   ASTCtx,
   LuaBlock,
@@ -10,66 +11,7 @@ import type {
   LuaTableField,
   NumericType,
 } from "./ast.ts";
-import type { Config } from "../config.ts";
 import { LuaAttribute } from "./ast.ts";
-import { budgetTick, LuaBudgetStopped } from "./budget.ts";
-import { evalPromiseValues } from "./util.ts";
-import {
-  getMetatable,
-  type ILuaFunction,
-  type ILuaGettable,
-  isILuaFunction,
-  jsToLuaValue,
-  luaCall,
-  luaCloseFromMark,
-  luaEnsureCloseStack,
-  LuaEnv,
-  luaEquals,
-  luaFormatNumber,
-  LuaFunction,
-  luaGet,
-  luaIndexValue,
-  type LuaLValueContainer,
-  luaMarkToBeClosed,
-  LuaMultiRes,
-  LuaRuntimeError,
-  luaSet,
-  type LuaStackFrame,
-  LuaTable,
-  luaTruthy,
-  type LuaType,
-  luaTypeName,
-  luaTypeOf,
-  type LuaValue,
-  luaValueToJS,
-  singleResult,
-} from "./runtime.ts";
-import {
-  type LuaCollectionQuery,
-  type LuaGroupByEntry,
-  toCollection,
-} from "./query_collection.ts";
-import {
-  coerceNumericPair,
-  coerceToNumber,
-  inferNumericType,
-  isNegativeZero,
-  isTaggedFloat,
-  luaStringCoercionError,
-  makeLuaFloat,
-  makeLuaZero,
-  normalizeArithmeticResult,
-  toInteger,
-  untagNumber,
-} from "./numeric.ts";
-import { isPromise, rpAll, rpThen } from "./rp.ts";
-import {
-  missingMethodHint,
-  nilPrefixError,
-  nonNilForIndex,
-  withHint,
-  withQueryHint,
-} from "./error_hints.ts";
 import {
   asAssignment,
   asBinary,
@@ -99,16 +41,69 @@ import {
   asVariable,
   asWhile,
 } from "./ast_narrow.ts";
+import { budgetTick, LuaBudgetStopped } from "./budget.ts";
+import {
+  missingMethodHint,
+  nilPrefixError,
+  nonNilForIndex,
+  withHint,
+  withQueryHint,
+} from "./error_hints.ts";
+import { concatWithWidgets } from "./fragment.ts";
 import { getBlockGotoMeta } from "./labels.ts";
+import {
+  coerceNumericPair,
+  coerceToNumber,
+  inferNumericType,
+  isNegativeZero,
+  isTaggedFloat,
+  luaStringCoercionError,
+  makeLuaFloat,
+  makeLuaZero,
+  normalizeArithmeticResult,
+  toInteger,
+  untagNumber,
+} from "./numeric.ts";
+import {
+  type LuaCollectionQuery,
+  type LuaGroupByEntry,
+  toCollection,
+} from "./query_collection.ts";
 import { memoizeRowInvariants } from "./query_memo.ts";
-import { tryExecuteEvaluatedJoin } from "../data/index_engine/hybrid_executor.ts";
+import { isPromise, rpAll, rpThen } from "./rp.ts";
+import {
+  getMetatable,
+  type ILuaFunction,
+  type ILuaGettable,
+  isILuaFunction,
+  jsToLuaValue,
+  LuaEnv,
+  LuaFunction,
+  type LuaLValueContainer,
+  LuaMultiRes,
+  LuaRuntimeError,
+  type LuaStackFrame,
+  LuaTable,
+  type LuaType,
+  type LuaValue,
+  luaCall,
+  luaCloseFromMark,
+  luaEnsureCloseStack,
+  luaEquals,
+  luaFormatNumber,
+  luaGet,
+  luaIndexValue,
+  luaMarkToBeClosed,
+  luaSet,
+  luaTruthy,
+  luaTypeName,
+  luaTypeOf,
+  luaValueToJS,
+  singleResult,
+} from "./runtime.ts";
+import { evalPromiseValues } from "./util.ts";
 
 const astNumberKindCache = new WeakMap<LuaExpression, NumericType>();
-
-function getClientConfig(): Config | undefined {
-  return (globalThis as typeof globalThis & { client?: { config: Config } })
-    .client?.config;
-}
 
 function astNumberKind(e: LuaExpression | undefined): NumericType | undefined {
   if (!e) return undefined;
@@ -1205,7 +1200,7 @@ export function evalExpression(
               env,
               sf,
             );
-            const config = getClientConfig();
+            const config = clientConfig();
 
             return tryExecuteEvaluatedJoin(evaluated, query, env, sf, config)
               .then((joinResults) => {
@@ -1264,7 +1259,7 @@ export function evalExpression(
             );
 
             return (collection as any)
-              .query(query, env, sf, getClientConfig())
+              .query(query, env, sf, clientConfig())
               .then(jsToLuaValue, (err: unknown) => {
                 throw withQueryHint(
                   err,

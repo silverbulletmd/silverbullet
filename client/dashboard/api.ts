@@ -6,6 +6,7 @@ import type {
   SpaceSearchInfo,
 } from "@silverbulletmd/silverbullet/type/search_admin";
 import type {
+  ChromeSandbox,
   McpAvailability,
   RuntimeAvailability,
 } from "./runtime_availability.ts";
@@ -14,6 +15,7 @@ import type {
   GitStatus,
   GitDraft,
   ProfileInfo,
+  ProxyConfig,
   UserInfo,
   SpaceInfo,
   SpaceBinding,
@@ -89,6 +91,7 @@ export function apiErrorText(
 export function getServerInfo(): Promise<{
   runtimeApi: RuntimeAvailability;
   runtimeApiEnabled: boolean;
+  chromeSandbox?: ChromeSandbox | null;
   mcp: McpAvailability;
   mcpEnabled: boolean;
   primaryUrl?: string | null;
@@ -96,6 +99,22 @@ export function getServerInfo(): Promise<{
   updateCheck: UpdateCheckAnswer;
 }> {
   return adminApi("GET", "server-info");
+}
+
+/** The hosts `/.proxy` may reach even though they are internal. */
+export async function getProxyAllowHosts(): Promise<string[]> {
+  const config = await adminApi("GET", "server-config");
+  return (config.proxy as ProxyConfig | undefined)?.allowHosts ?? [];
+}
+
+/** Replaces the list; the Server validates every entry and applies it at once. */
+export async function setProxyAllowHosts(
+  allowHosts: string[],
+): Promise<string[]> {
+  const config = await adminApi("PUT", "server-config", {
+    proxy: { allowHosts },
+  });
+  return (config.proxy as ProxyConfig).allowHosts;
 }
 
 export function getSearchOverview(): Promise<SearchOverview> {

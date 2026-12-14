@@ -746,7 +746,8 @@ a.sb-tab.sb-active { color: var(--ui-accent-text-color); }
 
 .sb-section-select { position: relative; }
 .sb-section-select .sb-select { width: 100%; padding-right: 2.25rem; }
-.sb-section-select > svg { position: absolute; right: 0.75rem; top: 50%; transform: translateY(-50%); pointer-events: none; }
+// <Icon> wraps its svg in a span
+.sb-section-select > .sb-icon-wrap { position: absolute; right: 0.75rem; top: 50%; transform: translateY(-50%); display: flex; pointer-events: none; }
 @media (max-width: 640px) {
   .sb-section-nav:not(.sb-section-nav-responsive) .sb-section-links { display: flex; flex-wrap: wrap; gap: 4px; }
 }

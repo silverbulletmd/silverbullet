@@ -6,6 +6,7 @@ import {
 import * as TagConstants from "../../../plugs/index/constants.ts";
 import { bakeSectionsInText } from "../../baked_sections/bake.ts";
 import type { Client } from "../../client.ts";
+import type { ClientCore } from "../../client_core.ts";
 import { aliasIndex } from "../../lib/page_meta.ts";
 import { wikiLink } from "../../lib/wiki_link.ts";
 import { parse } from "../../markdown_parser/parse_tree.ts";
@@ -39,7 +40,7 @@ import { isWidgetValue } from "../../space_lua/fragment.ts";
 import { jsToLuaValue } from "../../space_lua/runtime.ts";
 import type { SysCallMapping } from "../system.ts";
 
-export function markdownSyscalls(client: Client): SysCallMapping {
+export function markdownSyscalls(client: ClientCore): SysCallMapping {
   return {
     "markdown.parseMarkdown": {
       callback: (_ctx, text: string): ParseTree => {
@@ -115,7 +116,7 @@ export function markdownSyscalls(client: Client): SysCallMapping {
           name: "options",
           type: "table",
           description:
-            "Expansion switches: expandTransclusions, expandLuaDirectives, and rewriteTasks. All default to true. pageName: the page the text comes from, which directives run as (default: the open page).",
+            "Expansion switches: expandTransclusions, expandLuaDirectives, and rewriteTasks. All default to true. widgets = false writes a widget without Markdown as `[widget]` instead of HTML. pageName: the page the text comes from, which directives run as (default: the open page).",
           optional: true,
         },
       ],
@@ -139,7 +140,7 @@ export function markdownSyscalls(client: Client): SysCallMapping {
           {
             page: options.sourcePage ?? client.currentName(),
             files: client.clientSystem.allKnownFiles,
-            aliases: aliasIndex(client.ui.viewState.allPages),
+            aliases: aliasIndex(client.allPages()),
             language: markdownLanguageWithUserExtensions(client),
           },
           options.maxChars === undefined || !Number.isFinite(options.maxChars)
@@ -166,49 +167,6 @@ export function markdownSyscalls(client: Client): SysCallMapping {
         },
       ],
       returns: [{ type: "table", description: "An inline widget." }],
-    },
-    "lua:widget.toMarkdown": {
-      callback: async (ctx, w: unknown): Promise<string> => {
-        if (typeof w !== "string" && !isWidgetValue(w)) return "";
-        const render = liveContextForClient(client);
-        // Called while rendering: nest inside that render, so a widget that
-        // converts itself stops at the depth limit and shares the Lua budget
-        const thread = ctx.sf?.threadState;
-        const result = await portableMarkdown(
-          w,
-          thread?.renderDepth === undefined
-            ? render
-            : {
-                ...render,
-                depth: thread.renderDepth + 1,
-                budget: thread.budget ?? render.budget,
-              },
-        );
-        return result.ok ? result.markdown : "";
-      },
-      description:
-        'Returns a widget\'s Markdown: the text Copy as Markdown and Bake into page use. HTML-only widgets give "".',
-      parameters: [
-        { name: "w", type: "any", description: "A widget or string." },
-      ],
-      returns: [{ type: "string" }],
-    },
-    "markdown.renderToDom": {
-      callback: async (_ctx, value: unknown): Promise<HTMLElement> => {
-        const rendered = await renderValue(value, liveContextForClient(client));
-        applyChrome(rendered.node, rendered.chrome);
-        return rendered.node;
-      },
-      description:
-        "Renders a Markdown string or a widget to a live DOM node (Space Lua only).",
-      parameters: [
-        {
-          name: "value",
-          type: "any",
-          description: "Markdown string or widget.",
-        },
-      ],
-      returns: [{ type: "any", description: "DOM node." }],
     },
     "markdown.markdownToHtml": {
       callback: async (
@@ -250,41 +208,6 @@ export function markdownSyscalls(client: Client): SysCallMapping {
       ],
       returns: [{ type: "string", description: "Rendered HTML." }],
       examples: [{ code: 'local html = markdown.markdownToHtml("# Title")' }],
-    },
-    // Re-bake every baked section (`<!--#lua EXPR -->` … `<!--/lua-->`) in
-    // `text` and return the updated markdown. Pure transform (no editor) — the
-    // text-level counterpart of the "Baked Sections: Update" command. `pageName`
-    // sets the `currentPage` context for the evaluated expressions.
-    "markdown.bakeSections": {
-      callback: (_ctx, text: string, pageName?: string): Promise<string> => {
-        return bakeSectionsInText(client, text, pageName);
-      },
-      description:
-        "Re-evaluates all baked Lua sections in Markdown text. Sections that error or only render as HTML are left unchanged.",
-      parameters: [
-        {
-          name: "text",
-          type: "string",
-          description: "Markdown containing baked sections.",
-        },
-        {
-          name: "pageName",
-          type: "string",
-          description: "Page used as currentPage during evaluation.",
-          optional: true,
-        },
-      ],
-      returns: [
-        {
-          type: "string",
-          description: "Markdown with updated baked section bodies.",
-        },
-      ],
-      examples: [
-        {
-          code: 'local text = "Total: <!--#lua 1 + 2 -->\\nold\\n<!--/lua-->"\nprint(markdown.bakeSections(text))',
-        },
-      ],
     },
     "markdown.link": {
       callback: (_ctx, target: unknown, alias?: string) =>
@@ -341,7 +264,91 @@ export function markdownSyscalls(client: Client): SysCallMapping {
   };
 }
 
-function markdownLanguageWithUserExtensions(client: Client) {
+/** The Markdown syscalls that render in the live editor's context. */
+export function markdownUiSyscalls(client: Client): SysCallMapping {
+  return {
+    "lua:widget.toMarkdown": {
+      callback: async (ctx, w: unknown): Promise<string> => {
+        if (typeof w !== "string" && !isWidgetValue(w)) return "";
+        const render = liveContextForClient(client);
+        // Called while rendering: nest inside that render, so a widget that
+        // converts itself stops at the depth limit and shares the Lua budget
+        const thread = ctx.sf?.threadState;
+        const result = await portableMarkdown(
+          w,
+          thread?.renderDepth === undefined
+            ? render
+            : {
+                ...render,
+                depth: thread.renderDepth + 1,
+                budget: thread.budget ?? render.budget,
+              },
+        );
+        return result.ok ? result.markdown : "";
+      },
+      description:
+        'Returns a widget\'s Markdown: the text Copy as Markdown and Bake into page use. HTML-only widgets give "".',
+      parameters: [
+        { name: "w", type: "any", description: "A widget or string." },
+      ],
+      returns: [{ type: "string" }],
+    },
+    "markdown.renderToDom": {
+      callback: async (_ctx, value: unknown): Promise<HTMLElement> => {
+        const rendered = await renderValue(value, liveContextForClient(client));
+        applyChrome(rendered.node, rendered.chrome);
+        return rendered.node;
+      },
+      description:
+        "Renders a Markdown string or a widget to a live DOM node (Space Lua only).",
+      parameters: [
+        {
+          name: "value",
+          type: "any",
+          description: "Markdown string or widget.",
+        },
+      ],
+      returns: [{ type: "any", description: "DOM node." }],
+    },
+    // Re-bake every baked section (`<!--#lua EXPR -->` … `<!--/lua-->`) in
+    // `text` and return the updated markdown. Pure transform (no editor) — the
+    // text-level counterpart of the "Baked Sections: Update" command. `pageName`
+    // sets the `currentPage` context for the evaluated expressions.
+    "markdown.bakeSections": {
+      callback: (_ctx, text: string, pageName?: string): Promise<string> => {
+        return bakeSectionsInText(client, text, pageName);
+      },
+      description:
+        "Re-evaluates all baked Lua sections in Markdown text. Sections that error or only render as HTML are left unchanged.",
+      parameters: [
+        {
+          name: "text",
+          type: "string",
+          description: "Markdown containing baked sections.",
+        },
+        {
+          name: "pageName",
+          type: "string",
+          description: "Page used as currentPage during evaluation.",
+          optional: true,
+        },
+      ],
+      returns: [
+        {
+          type: "string",
+          description: "Markdown with updated baked section bodies.",
+        },
+      ],
+      examples: [
+        {
+          code: 'local text = "Total: <!--#lua 1 + 2 -->\\nold\\n<!--/lua-->"\nprint(markdown.bakeSections(text))',
+        },
+      ],
+    },
+  };
+}
+
+function markdownLanguageWithUserExtensions(client: ClientCore) {
   return buildExtendedMarkdownLanguage(
     client.config.get("syntaxExtensions", {}),
   );
@@ -352,11 +359,12 @@ type SyscallExpandOptions = {
   expandTransclusions?: boolean;
   expandLuaDirectives?: boolean;
   rewriteTasks?: boolean;
+  widgets?: boolean;
   pageName?: string;
 };
 
 function expandMarkdownWithClient(
-  client: Client,
+  client: ClientCore,
   tree: ParseTree,
   options: MarkdownExpandOptions,
   pageName = client.currentName(),

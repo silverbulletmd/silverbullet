@@ -6,15 +6,38 @@ import { fileName } from "@silverbulletmd/silverbullet/lib/resolve";
 import { AliasIndex } from "@silverbulletmd/silverbullet/lib/resolve_path";
 import type { AliasEntry } from "../../plug-api/lib/aliases.ts";
 import { index, lua, mq, space } from "@silverbulletmd/silverbullet/syscalls";
-import {
-  getTextualBackRelationsToAny,
-  type RelationObject,
-} from "./relation.ts";
+import { getTextualLinkSources, type RelationObject } from "./relation.ts";
 
 const pendingPaths = new Set<string>();
 const pendingAliases = new Map<string, AliasEntry[]>();
 const pendingPages = new Set<string>();
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
+
+/**
+ * Counts file appearances and deletions scheduled for invalidation. A page
+ * whose indexing started after the last of a batch was scheduled already
+ * resolved its links against a file list that reflects all of them (the
+ * client updates its list before announcing the file), so it needs no
+ * re-indexing for that batch. Without this, a fresh index, whose first listing
+ * reports every file as new, re-queued every page indexed before the flush.
+ */
+let scheduleSeq = 0;
+let lastPathSeq = 0;
+/** The `scheduleSeq` at which each page's last successful indexing started. */
+const indexedFrom = new Map<string, number>();
+
+/** Taken when a page's indexing starts; pass it to `noteIndexed` once done. */
+export function invalidationSeq(): number {
+  return scheduleSeq;
+}
+
+/**
+ * Records that `page` was fully indexed by a run that started at `seq`. Only
+ * successful runs count, so a page whose indexing failed is still re-queued.
+ */
+export function noteIndexed(page: string, seq: number): void {
+  indexedFrom.set(page, Math.max(seq, indexedFrom.get(page) ?? -1));
+}
 
 const toName = (path: string) => getNameFromPath(path as Path);
 
@@ -53,15 +76,9 @@ export async function collectPagesToReindex(
     wanted.has(toName(fileName(String(name))).toLowerCase());
 
   const pages = new Set<string>();
-  const relations = await getTextualBackRelationsToAny(targets, {
-    includeAliasLinks: true,
-  });
-  for (const relation of relations) {
-    if (
-      targets.has(relation.to) ||
-      (relation.toAlias !== undefined && matchesName(relation.toAlias))
-    ) {
-      pages.add(relation.page);
+  for (const link of await getTextualLinkSources(targets)) {
+    if (link.toTarget || (link.toAlias != null && matchesName(link.toAlias))) {
+      pages.add(link.page);
     }
   }
 
@@ -165,8 +182,16 @@ export async function collectPagesForAliases(
  * inside a compound operation like a rename (see `EventedSpacePrimitives`,
  * which suppresses events and defers `fetchFileList` while one is in flight).
  */
-async function flushPending(): Promise<void> {
+export async function flushPending(): Promise<void> {
+  if (flushTimer !== undefined) {
+    clearTimeout(flushTimer);
+    flushTimer = undefined;
+  }
   const paths = [...pendingPaths];
+  const pathSeq = lastPathSeq;
+  // Pages indexed from here on started after every path below was scheduled
+  const freshlyIndexed = new Map(indexedFrom);
+  indexedFrom.clear();
   const aliases = new Map(pendingAliases);
   const pages = new Set(pendingPages);
   pendingPaths.clear();
@@ -175,6 +200,7 @@ async function flushPending(): Promise<void> {
 
   if (paths.length > 0) {
     for (const page of await collectPagesToReindex(paths)) {
+      if ((freshlyIndexed.get(page) ?? -1) >= pathSeq) continue;
       pages.add(page);
     }
   }
@@ -200,6 +226,7 @@ async function flushPending(): Promise<void> {
  */
 function scheduleInvalidation(path: string) {
   pendingPaths.add(path);
+  lastPathSeq = ++scheduleSeq;
   armFlushTimer();
 }
 

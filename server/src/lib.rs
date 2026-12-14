@@ -88,6 +88,7 @@ mod test_support {
             anonymous_writable: false,
             access_policy: std::sync::Arc::new(crate::auth::AuthorizedPolicy),
             login: None,
+            egress: Default::default(),
             shell: crate::shell::ShellConfig {
                 enabled: true,
                 whitelist: vec![],

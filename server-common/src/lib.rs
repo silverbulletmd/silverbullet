@@ -3,6 +3,7 @@
 //! associated data types.
 
 pub mod crypto;
+pub mod egress;
 pub mod git_starting_point;
 pub mod http_client;
 pub mod reconcile;

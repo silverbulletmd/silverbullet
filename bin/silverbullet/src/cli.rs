@@ -13,6 +13,9 @@ use crate::{server, VERSION};
 pub struct Product {
     /// The executable's name, as shown in `--help`.
     pub name: &'static str,
+    /// How the update check names this product to silverbullet.md, which
+    /// answers with that product's own releases (`server` for this one).
+    pub id: &'static str,
     pub about: &'static str,
     /// How `upgrade` finds this binary's releases; `None` when the build is
     /// not upgraded in place.
@@ -25,6 +28,7 @@ pub struct Product {
 pub fn standalone() -> Product {
     Product {
         name: "silverbullet",
+        id: "server",
         about: "Run the SilverBullet server",
         upgrade: Some(UpgradeSpec {
             asset: "silverbullet-server",
@@ -162,6 +166,7 @@ pub fn main(product: Product) -> std::process::ExitCode {
                     cli.port,
                     cli.folder,
                     cli.single,
+                    product.id,
                     product.extensions,
                 )
                 .await
@@ -324,6 +329,7 @@ mod tests {
     fn help_uses_the_products_name_and_about() {
         let product = Product {
             name: "example-server",
+            id: "server",
             about: "Run the example server",
             upgrade: None,
             extensions: crate::multi::no_extensions(),

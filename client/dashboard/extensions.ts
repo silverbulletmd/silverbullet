@@ -29,6 +29,15 @@ export type SettingsSectionExtension = {
 };
 
 /**
+ * A group an extension adds to Settings → Advanced, below the core
+ * settings. It loads and saves its own settings.
+ */
+export type AdvancedSettingsExtension = {
+  key: string;
+  render: ComponentType<{ onUnauthorized: () => void }>;
+};
+
+/**
  * Settings an extension keeps for a space or a user, held by the screen that
  * edits it. `load` reads the value for the space or user with id `id`
  * (undefined while creating one), `save` writes it (once it exists), and
@@ -117,6 +126,7 @@ export function spaceSectionSlot<T>(
 export type DashboardExtensions = {
   navItems?: DashboardNavExtension[];
   settingsSections?: SettingsSectionExtension[];
+  advancedSettings?: AdvancedSettingsExtension[];
   spaceAccessSlot?: SpaceFormSlot<unknown>;
   spaceSections?: SpaceSectionExtension[];
   userAccessSlot?: UserFormSlot<unknown>;

@@ -1,5 +1,6 @@
 import type { ObjectValue } from "@silverbulletmd/silverbullet/type/index";
 import { afterEach, describe, expect, test } from "vitest";
+import { clientConfig, setClientConfig } from "../../client_core.ts";
 import { Config } from "../../config.ts";
 import { EventHook } from "../../plugos/hooks/event.ts";
 import { evalExpression } from "../../space_lua/eval.ts";
@@ -217,7 +218,7 @@ async function createParityHarness(opts?: {
   const wasmEnv = buildLuaEnvWithIndex(wasmIndex, opts?.envExtras);
   const sf = LuaStackFrame.createWithGlobalEnv(kvEnv);
 
-  const prevClient = (globalThis as any).client;
+  const prevConfig = clientConfig();
 
   const toSerializableError = (err: unknown, expr: string): Error => {
     if (err instanceof LuaRuntimeError) {
@@ -240,7 +241,7 @@ async function createParityHarness(opts?: {
     env: LuaEnv,
     cfg: Config,
   ): Promise<unknown> => {
-    (globalThis as any).client = { config: cfg };
+    setClientConfig(cfg);
     try {
       const ast = parseExpressionString(expr);
       const val = await evalExpression(
@@ -252,7 +253,7 @@ async function createParityHarness(opts?: {
     } catch (err) {
       throw toSerializableError(err, expr);
     } finally {
-      (globalThis as any).client = prevClient;
+      if (prevConfig) setClientConfig(prevConfig);
     }
   };
 

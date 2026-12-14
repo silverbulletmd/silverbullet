@@ -8,6 +8,8 @@ The `net` namespace provides network and URI access.
 ## Proxy request behavior
 `net.proxyFetch` sends HTTP requests through the SilverBullet server to avoid browser CORS restrictions. See [[Integrations/HTTP API]]. Its options table supports `method` (GET by default), `headers`, `body`, and `responseEncoding`. A table body is JSON-encoded automatically.
 
+The server refuses internal addresses (localhost, your LAN, cloud metadata), also when a name resolves to one or a redirect leads to one: the call then returns `ok = false`, `status = 403` and a `body` naming the setting. An administrator can allow a local or LAN service by listing its host, or a range of addresses such as `192.168.1.0/24`, under **Allowed internal hosts** (a loopback host such as `localhost` needs a port, for example `localhost:11434`) in the dashboard’s Settings → Advanced (`proxy.allowHosts` in `server.json`). Listed hosts are fetched over `http://`, all others over `https://`. See [[Administration/Server/Security#Capability endpoints]].
+
 The response table contains `ok` (true for a 2xx status), `status` (the remote server’s), `headers`, and `body`. JSON responses are parsed into Lua-compatible values, text and XML responses become strings, other content becomes a byte buffer, and an empty body becomes `nil`.
 
 ## URI services

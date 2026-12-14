@@ -1,6 +1,7 @@
 An attempt at documenting the changes/new features introduced in each release.
 
 ## Edge
+* **Breaking:** For security reasons, the HTTP proxy (`/.proxy`, `net.proxyFetch`) now refuses internal addresses (localhost, your LAN, cloud metadata) by default. Proxying to a local or LAN service needs its host listed under **Allowed internal hosts** in the admin dashboard's **Settings → Advanced** .
 * New command **Revision: Recent Changes** (`Ctrl-Alt-u`, `Ctrl-Alt-h` on Mac) lists recently changed pages with the headings touched and what was added, folding edits made within an hour into one entry ([[Features/Revisions#Recent changes]]).
 * Schema support:
   * Enum values can now be styled: give each value an `icon`, `color`, `label` or `cssClass`.
@@ -13,6 +14,7 @@ An attempt at documenting the changes/new features introduced in each release.
   * new `schema.dateTime()` (with optional `allowDate = true`) and `widgets.dateTimeInput` ([[API/widgets]]) store RFC 3339 timestamps with the local UTC offset and display and edit them in the viewer's local timezone across frontmatter/data forms.
   * New [[API/date]] functions for queries and scripts: `date.now`, `date.parse`, `date.format`, `date.add` (years to minutes), `date.diffDays`, `date.startOf`/`date.endOf` (week, month, year), `date.week` (ISO), `date.relative` ("3 days ago"), `date.isDate`/`date.isDateTime` and `date.fromParts`.
   * Fix: `date.tomorrow()` and `date.yesterday()` gave the wrong day late in the evening around a daylight saving change.
+* **Security:** the [[Integrations/Runtime API]]'s headless Chrome now runs in Chrome's own sandbox when it can, and falls back to running without it when it cannot, such as in Docker's default seccomp profile. In the Docker image Chrome no longer runs as root, unless the data folder does not allow its own user.
 * Convenience APIs: [[API/dom]] helpers: `dom.trackPointer` follows a pointer drag (frame-coalesced moves, drag cursor, cancel on Escape), and `dom.onConnected` runs code once an element is on screen.
 * `view.define` takes a `priority` to order views that share a page dock: higher draws first, so a library can put its own page-bottom view above Linked Mentions ([[API/view]]).
 * Links, URLs and bookmarks to a page's `aliases` now open that page ([[Frontmatter]]), and renaming a page that read-only pages link to offers to keep the old name as an alias (new [[API/editor|editor.choose]] dialog).
@@ -63,7 +65,7 @@ An attempt at documenting the changes/new features introduced in each release.
   * [[Workbench/Code]]: all the [[Reference/Space Lua]] and [[Reference/Theming/Space Style]] that’s loaded, in what order.
   * [[Workbench/Libraries]]: the Libraries manager, moved from the [[Features/Workbench/Configuration]], with update checks for installed libraries and repositories.
   * [[Workbench/Maintenance]]: find broken links, conflicts, and other problems in your space.
-* **Breaking:** [[Reference/Space Lua]] and [[Reference/Theming/Space Style]] blocks now **only** run from `Library/`. A `space-lua` or `space-style` block on any other page is shown but no longer runs, and gets a lint warning. See [[ADR/012 Tooling Lives in Library]] for the reasons. As part of this:
+* **Breaking:** [[Reference/Space Lua]] and [[Reference/Theming/Space Style]] blocks now **only** run from `Library/`. A `space-lua` or `space-style` block on any other page is shown but no longer runs, and gets a lint warning. See [[ADR/012 Space Lua and Style Lives in Library]] for the reasons. As part of this:
   * The `CONFIG` page moves to `Library/Config`. The server renames an existing `CONFIG.md` to `Library/Config.md` the first time it starts. Every `space-lua` block on `Library/Config` still runs at boot.
   * “Meta pages” are gone as a separate concept: a page under `Library/` is a [[Library Page|Library page]], defined by location only. `index.metaPages` is now `index.libraryPages`, and the `meta` search scope and picker mode are now `library`; the old names keep working.
   * Styles now load in the same order as scripts: by priority, highest first, with no priority counting as `0` (unprioritized styles used to load before all others), then by page name and position on the page.

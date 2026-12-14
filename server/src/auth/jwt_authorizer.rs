@@ -107,13 +107,15 @@ impl RequestAuthorizer for JwtAuthorizer {
     }
 }
 
-/// Extract the `Authorization: Bearer <token>` value.
+/// Extract the `Authorization: Bearer <token>` value. The scheme is matched
+/// case-insensitively (RFC 7235).
 fn bearer_token(headers: &HeaderMap) -> Option<String> {
     headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::to_string)
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.to_string())
 }
 
 #[cfg(test)]
@@ -159,6 +161,16 @@ mod tests {
         );
         let outcome = authz().authorize(&ctx(&h)).expect("should authorize");
         assert_eq!(outcome.grant, Some(crate::auth::AccessLevel::Write));
+    }
+
+    /// RFC 7235: the auth scheme is case-insensitive.
+    #[test]
+    fn accepts_bearer_scheme_in_any_case() {
+        for value in ["bearer secret-token", "BEARER secret-token"] {
+            let mut h = HeaderMap::new();
+            h.insert("authorization", HeaderValue::from_static(value));
+            assert!(authz().is_authorized(&ctx(&h)), "{value}");
+        }
     }
 
     #[test]

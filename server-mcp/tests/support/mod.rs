@@ -360,6 +360,7 @@ impl Fixture {
             search: silverbullet_server::search::SpaceSearch::in_memory(),
             access_extension,
             mount_directory: Default::default(),
+            runtime_provider: None,
         };
         let manager = MultiManager::boot(
             dir.path().into(),

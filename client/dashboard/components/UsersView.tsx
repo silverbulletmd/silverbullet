@@ -9,6 +9,7 @@ import {
   SectionNav,
   Select,
   Icon,
+  Loading,
 } from "@silverbulletmd/silverbullet/ui";
 import { useEffect, useState } from "preact/hooks";
 import {
@@ -73,7 +74,7 @@ export function UserList({
       </header>
       <SaveConfirmation scope="users" />
       {error && <Alert variant="error">{error}</Alert>}
-      {!loaded && <p>Loading…</p>}
+      {!loaded && <Loading />}
       {loaded && Object.keys(users).length === 0 && <p>No users yet.</p>}
       {loaded && Object.keys(users).length > 0 && (
         <table class="sb-user-table">
@@ -398,7 +399,7 @@ export function UserDetail({
     }
   }
 
-  if (!loaded) return <p>Loading…</p>;
+  if (!loaded) return <Loading />;
   if (notFound) {
     return (
       <div>

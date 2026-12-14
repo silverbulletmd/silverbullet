@@ -4,6 +4,7 @@ import {
   CheckboxField,
   Field,
   Input,
+  Loading,
 } from "@silverbulletmd/silverbullet/ui";
 import { useEffect, useState } from "preact/hooks";
 import { adminApi, apiErrorText, getServerInfo } from "../api.ts";
@@ -78,7 +79,7 @@ export function ApisView({ onUnauthorized }: { onUnauthorized: () => void }) {
   return (
     <div>
       {error && <Alert variant="error">{error}</Alert>}
-      {!saved && !error && <p>Loading settings…</p>}
+      {!saved && !error && <Loading>Loading settings…</Loading>}
       {saved && (
         <form
           onSubmit={(event) => {

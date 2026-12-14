@@ -660,6 +660,7 @@ mod tests {
             search: crate::search::SpaceSearch::in_memory(),
             access_extension: std::sync::Arc::new(crate::multi::policy::MountsOn),
             mount_directory: Default::default(),
+            runtime_provider: None,
         };
         let manager =
             MultiManager::boot(dir.path().to_path_buf(), deps, users.usernames()).unwrap();
@@ -1815,6 +1816,7 @@ mod tests {
             search: crate::search::SpaceSearch::in_memory(),
             access_extension: std::sync::Arc::new(crate::multi::policy::MountsOn),
             mount_directory: Default::default(),
+            runtime_provider: None,
         };
         let manager =
             MultiManager::boot(dir.path().to_path_buf(), deps, users.usernames()).unwrap();

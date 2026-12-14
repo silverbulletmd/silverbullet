@@ -9,6 +9,7 @@ import {
 } from "@silverbulletmd/silverbullet/lib/transclusion";
 import { identityId } from "../../../plugs/index/identity_id.ts";
 import type { Client } from "../../client.ts";
+import type { ClientCore } from "../../client_core.ts";
 import { aliasIndex } from "../../lib/page_meta.ts";
 import { revealSource } from "../util.ts";
 
@@ -18,18 +19,20 @@ import { revealSource } from "../util.ts";
  * the way a `[[link]]` would.
  */
 export function buildResolveTransclusion(
-  client: Client,
+  client: ClientCore,
 ): (t: Transclusion, fromPage?: string) => void {
   return (t, fromPage) =>
     resolveTransclusionUrl(
       t,
       (fromPage ? `${fromPage}.md` : client.currentPath()) as Path,
       client.clientSystem.allKnownFiles,
-      aliasIndex(client.ui.viewState.allPages),
+      aliasIndex(client.allPages()),
     );
 }
 
-export function buildTranslateUrls(client: Client): (url: string) => string {
+export function buildTranslateUrls(
+  client: ClientCore,
+): (url: string) => string {
   return (url: string) => {
     if (isLocalURL(url)) {
       return resolveMarkdownLink(client.currentName(), decodeURI(url));

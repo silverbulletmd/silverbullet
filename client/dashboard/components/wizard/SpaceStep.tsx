@@ -7,6 +7,7 @@ import {
   type KitInfo,
   Select,
   StarterGallery,
+  Loading,
 } from "@silverbulletmd/silverbullet/ui";
 import {
   FolderInput,
@@ -95,7 +96,7 @@ export function SpaceStep({
       {kitsFailed ? (
         <Alert variant="error">Could not load the starter kits.</Alert>
       ) : !kits ? (
-        <p>Loading…</p>
+        <Loading />
       ) : (
         <StarterGallery
           showGit

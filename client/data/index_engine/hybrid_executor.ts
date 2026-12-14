@@ -4,7 +4,7 @@ import { evalExpression } from "../../space_lua/eval.ts";
 import {
   applyQuery,
   type LuaCollectionQuery,
-  matchesWhere,
+  planQuery,
 } from "../../space_lua/query_collection.ts";
 import {
   jsToLuaValue,
@@ -242,7 +242,7 @@ async function fallbackErrorBailout(
   );
   if (offendingDocs.length > 0 && query.where) {
     // Re-running Space Lua's `where` on the single offending doc throws the exact LuaRuntimeError with AST context.
-    await matchesWhere(offendingDocs[0], query, env, sf);
+    await planQuery(query, env, sf).matches(offendingDocs[0]);
   }
 
   // If `where` didn't throw (e.g., error occurred in `having` or `min`/`max`), evaluate full query in Space Lua.
@@ -277,9 +277,10 @@ async function filterDocsWithWhere(
   if (!query.where) {
     return maxPass !== undefined ? docs.slice(0, maxPass) : docs;
   }
+  const { matches } = planQuery(query, env, sf);
   const out: any[] = [];
   for (const doc of docs) {
-    if (await matchesWhere(doc, query, env, sf)) {
+    if (await matches(doc)) {
       out.push(doc);
       if (maxPass !== undefined && out.length >= maxPass) {
         break;
@@ -660,7 +661,7 @@ async function executePlannedJoin(
           enrichIndexObject(rawDocs[0], sources[i].source, config),
         );
       }
-      await matchesWhere(dummy, { where: query.where }, env, sf);
+      await planQuery({ where: query.where }, env, sf).matches(dummy);
     }
     throw new Error(`Join execution error bailout: ${resp.reason}`);
   }

@@ -4,7 +4,7 @@ import {
 } from "@silverbulletmd/silverbullet/constants";
 import { isValidPath } from "@silverbulletmd/silverbullet/lib/ref";
 import type { CaptureInvocationContext } from "../../capture/invocation.ts";
-import type { Client } from "../../client.ts";
+import type { ClientCore } from "../../client_core.ts";
 import type { SysCallMapping } from "../system.ts";
 
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
@@ -13,7 +13,7 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
 
 export function captureSyscalls(
   context: () => CaptureInvocationContext | undefined,
-  client: Client,
+  client: ClientCore,
 ): SysCallMapping {
   const active = (): CaptureInvocationContext => {
     const current = context();

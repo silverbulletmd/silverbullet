@@ -231,15 +231,21 @@ impl Drop for OwnedBrowser {
     }
 }
 
+/// Starts a browser on `profile`, inside Chrome's sandbox when `sandbox`
+/// (see `SandboxChoice`, which decides).
 pub(crate) async fn launch_browser(
     config: &ChromeConfig,
     profile: &std::path::Path,
+    sandbox: bool,
 ) -> Result<OwnedBrowser, String> {
     let mut builder = BrowserConfig::builder()
         .chrome_executable(&config.chrome_path)
         .user_data_dir(profile)
-        .window_size(800, 600)
-        .no_sandbox()
+        .window_size(800, 600);
+    if !sandbox {
+        builder = builder.no_sandbox();
+    }
+    builder = builder
         .arg(("host-resolver-rules", "MAP *.runtime.localhost 127.0.0.1"))
         .args([
             "disable-dev-shm-usage",

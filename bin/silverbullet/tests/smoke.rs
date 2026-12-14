@@ -26,6 +26,7 @@ async fn boots_and_serves_ping_config_and_bundle() {
             Some(port),
             Some(folder),
             false,
+            "server",
             silverbullet::multi::no_extensions(),
         )
         .await;

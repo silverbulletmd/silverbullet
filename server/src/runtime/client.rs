@@ -429,6 +429,7 @@ mod tests {
                     RuntimeError::Eval(s) => RuntimeError::Eval(s.clone()),
                     RuntimeError::SelectorNotFound(s) => RuntimeError::SelectorNotFound(s.clone()),
                     RuntimeError::InvalidSelector(s) => RuntimeError::InvalidSelector(s.clone()),
+                    RuntimeError::Unavailable(s) => RuntimeError::Unavailable(s.clone()),
                 })
         }
         fn wait_ready(&self, _timeout: Duration) -> Result<(), RuntimeError> {
@@ -445,6 +446,7 @@ mod tests {
                 Err(RuntimeError::InvalidSelector(s)) => {
                     Err(RuntimeError::InvalidSelector(s.clone()))
                 }
+                Err(RuntimeError::Unavailable(s)) => Err(RuntimeError::Unavailable(s.clone())),
             }
         }
         fn is_ready(&self) -> bool {

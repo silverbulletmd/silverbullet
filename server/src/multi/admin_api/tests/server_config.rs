@@ -146,7 +146,7 @@ async fn server_config_is_admin_gated_and_reports_validation_errors() {
     let response = authed(&router, "GET", "/api/server-config", "", &cookie).await;
     assert_eq!(
         body_json(response).await,
-        json!({ "primaryUrl": null, "serverName": "SilverBullet", "runtimeApi": true, "runtimeIdleTimeout": 30, "mcp": false })
+        json!({ "primaryUrl": null, "serverName": "SilverBullet", "runtimeApi": true, "runtimeIdleTimeout": 30, "mcp": false, "proxy": { "allowHosts": [] } })
     );
     let response = authed(
         &router,
@@ -199,7 +199,7 @@ async fn server_name_updates_preserve_primary_url_and_omitted_name() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         body_json(response).await,
-        json!({"primaryUrl":"https://manager.example.test", "serverName":"Notebook Server", "runtimeApi":true, "runtimeIdleTimeout":30, "mcp":false})
+        json!({"primaryUrl":"https://manager.example.test", "serverName":"Notebook Server", "runtimeApi":true, "runtimeIdleTimeout":30, "mcp":false, "proxy":{"allowHosts":[]}})
     );
     let response = authed(
         &router,
@@ -246,13 +246,13 @@ async fn server_info_reports_runtime_availability_and_is_admin_gated() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
         body_json(resp).await,
-        serde_json::json!({ "runtimeApi": { "status": "no_chrome" }, "runtimeApiEnabled": true, "mcp": { "status": "available" }, "mcpEnabled": false, "primaryUrl": null, "searchModel": null, "updateCheck": { "update": null, "security": [] } }),
+        serde_json::json!({ "runtimeApi": { "status": "no_chrome" }, "runtimeApiEnabled": true, "chromeSandbox": null, "mcp": { "status": "available" }, "mcpEnabled": false, "primaryUrl": null, "searchModel": null, "updateCheck": { "update": null, "security": [] } }),
     );
 }
 
-fn router_with_update_check(
+fn router_with_state(
     dir: &tempfile::TempDir,
-    update_check: Arc<crate::update_check::UpdateCheck>,
+    with: impl FnOnce(AdminState) -> AdminState,
 ) -> (axum::Router, Arc<UserStore>) {
     let users = UserStore::create_empty(dir.path()).unwrap();
     users
@@ -265,15 +265,12 @@ fn router_with_update_check(
         std::collections::BTreeSet::new(),
     )
     .unwrap();
-    let state = Arc::new(
-        AdminState::new(
-            manager,
-            users.clone(),
-            authenticator,
-            crate::runtime::RuntimeAvailability::Available,
-        )
-        .with_update_check(update_check),
-    );
+    let state = Arc::new(with(AdminState::new(
+        manager,
+        users.clone(),
+        authenticator,
+        crate::runtime::RuntimeAvailability::Available,
+    )));
     (
         axum::Router::new().nest("/api", build_admin_api_router(state, axum::Router::new())),
         users,
@@ -314,13 +311,39 @@ async fn server_info_reports_stored_update() {
         "2.8.0-0-g4d5eac537-2026-11-02T07-41-34Z",
         "http://127.0.0.1:1/unused".into(),
         "binary".into(),
+        "server".into(),
     );
-    let (router, users) = router_with_update_check(&dir, update_check);
+    let (router, users) = router_with_state(&dir, |state| state.with_update_check(update_check));
     let cookie = session_cookie(&users, "admin");
     let resp = authed(&router, "GET", "/api/server-info", "", &cookie).await;
     let info = body_json(resp).await["updateCheck"].clone();
     assert_eq!(info["update"]["version"], "2.9.0");
     assert_eq!(info["security"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn server_info_reports_the_chrome_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let sandbox = Arc::new(std::sync::Mutex::new(None));
+    let status = sandbox.clone();
+    let (router, users) = router_with_state(&dir, |state| {
+        state.with_chrome_sandbox(Arc::new(move || status.lock().unwrap().clone()))
+    });
+    let cookie = session_cookie(&users, "admin");
+    let info = |router: axum::Router, cookie: String| async move {
+        body_json(authed(&router, "GET", "/api/server-info", "", &cookie).await).await
+    };
+    assert_eq!(
+        info(router.clone(), cookie.clone()).await["chromeSandbox"],
+        serde_json::Value::Null
+    );
+    *sandbox.lock().unwrap() = Some(crate::runtime::ChromeSandbox::Unsandboxed {
+        reason: "Chrome runs as root".into(),
+    });
+    assert_eq!(
+        info(router, cookie).await["chromeSandbox"],
+        serde_json::json!({ "status": "unsandboxed", "reason": "Chrome runs as root" })
+    );
 }
 
 #[tokio::test]
@@ -364,4 +387,144 @@ async fn a_rejected_field_saves_nothing_else_from_the_same_request() {
     let stored =
         crate::multi::server_config::ServerConfig::load(&dir.path().join("server.json")).unwrap();
     assert_eq!(stored.server_name, "SilverBullet");
+}
+
+#[tokio::test]
+async fn proxy_allow_hosts_persist_apply_live_and_reject_bad_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let (router, manager, users) = admin_router(&dir);
+    let cookie = session_cookie(&users, "admin");
+    let policy = silverbullet_server_common::egress::EgressPolicy::process();
+    assert!(manager.proxy_allow_hosts().is_empty());
+
+    let response = authed(
+        &router,
+        "PUT",
+        "/api/server-config",
+        r#"{"proxy":{"allowHosts":["Admin-Nas.test:8123","10.9.8.7","192.168.7.9/24"]}}"#,
+        &cookie,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await["proxy"]["allowHosts"],
+        serde_json::json!(["admin-nas.test:8123", "10.9.8.7", "192.168.7.0/24"])
+    );
+    assert!(
+        policy.allows("admin-nas.test:8123"),
+        "applies without a restart"
+    );
+    assert!(policy.allows("192.168.7.50:80"), "a range applies too");
+    let stored =
+        crate::multi::server_config::ServerConfig::load(&dir.path().join("server.json")).unwrap();
+    assert_eq!(
+        stored.proxy.allow_hosts,
+        ["admin-nas.test:8123", "10.9.8.7", "192.168.7.0/24"]
+    );
+
+    // A request that leaves `proxy` out keeps the list.
+    let response = authed(
+        &router,
+        "PUT",
+        "/api/server-config",
+        r#"{"mcp":true}"#,
+        &cookie,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(manager.proxy_allow_hosts().len(), 3);
+
+    let response = authed(
+        &router,
+        "PUT",
+        "/api/server-config",
+        r#"{"proxy":{"allowHosts":[]}}"#,
+        &cookie,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!policy.allows("admin-nas.test:8123"));
+}
+
+fn policy_allows_loopback() -> bool {
+    silverbullet_server_common::egress::EgressPolicy::process()
+        .check("x.test", "127.0.0.1".parse().unwrap())
+        .is_ok()
+}
+
+#[tokio::test]
+async fn a_loopback_allow_host_without_a_port_is_rejected_with_the_fix() {
+    let dir = tempfile::tempdir().unwrap();
+    let (router, manager, users) = admin_router(&dir);
+    let cookie = session_cookie(&users, "admin");
+    for bare in [
+        "localhost",
+        "127.0.0.1",
+        "[::1]",
+        "app.localhost",
+        "127.0.0.0/8",
+    ] {
+        let body = serde_json::json!({"proxy": {"allowHosts": [bare]}});
+        let response = authed(
+            &router,
+            "PUT",
+            "/api/server-config",
+            &body.to_string(),
+            &cookie,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bare}");
+        let text = body_json(response).await.to_string();
+        assert!(text.contains("proxy.allowHosts"), "{text}");
+        assert!(text.contains("every local port"), "{text}");
+        assert!(text.contains("localhost:11434"), "{text}");
+    }
+    assert!(!policy_allows_loopback(), "a refused range is not applied");
+    assert!(manager.proxy_allow_hosts().is_empty(), "nothing saved");
+    let response = authed(
+        &router,
+        "PUT",
+        "/api/server-config",
+        r#"{"proxy":{"allowHosts":["localhost:11434","nas.local"]}}"#,
+        &cookie,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn invalid_allow_host_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let (router, manager, users) = admin_router(&dir);
+    let cookie = session_cookie(&users, "admin");
+    for bad in ["http://x", "x/y", ""] {
+        let body =
+            serde_json::json!({"serverName": "Changed", "proxy": {"allowHosts": ["ok.test", bad]}});
+        let response = authed(
+            &router,
+            "PUT",
+            "/api/server-config",
+            &body.to_string(),
+            &cookie,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad:?}");
+        let text = body_json(response).await.to_string();
+        assert!(text.contains("proxy.allowHosts"), "{text}");
+        assert!(
+            text.contains(&format!("{bad:?}").replace('"', "\\\"")) || text.contains(bad),
+            "{text}"
+        );
+    }
+    assert!(manager.proxy_allow_hosts().is_empty(), "nothing saved");
+    assert_eq!(manager.server_name(), "SilverBullet");
+    let response = authed(
+        &router,
+        "PUT",
+        "/api/server-config",
+        r#"{"proxy":{"allowHosts":"nas.test"}}"#,
+        &cookie,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }

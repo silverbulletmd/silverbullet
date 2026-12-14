@@ -186,3 +186,4 @@ Headless Chrome spawns several processes (browser, network, storage, and rendere
 
 ## Managing runtimes
 Server administrators can open **Status → Runtimes** in the [[Dashboard]] to see each instantiated runtime's space, user, status, CPU, estimated memory, and profile disk usage. The list refreshes while visible and includes stopped runtimes with retained profiles. Viewing it does not start Chrome.
+

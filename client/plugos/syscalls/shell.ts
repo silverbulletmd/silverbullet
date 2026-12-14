@@ -1,8 +1,8 @@
 import type { SysCallMapping } from "../system.ts";
-import type { Client } from "../../client.ts";
+import type { ClientCore } from "../../client_core.ts";
 import { fsEndpoint } from "../../spaces/constants.ts";
 
-export function shellSyscalls(client: Client): SysCallMapping {
+export function shellSyscalls(client: ClientCore): SysCallMapping {
   return {
     "shell.run": {
       callback: async (
@@ -61,6 +61,6 @@ export function shellSyscalls(client: Client): SysCallMapping {
   };
 }
 
-function buildShellUrl(client: Client) {
+function buildShellUrl(client: ClientCore) {
   return `${client.httpSpacePrimitives.url.slice(0, -fsEndpoint.length)}/.shell`;
 }

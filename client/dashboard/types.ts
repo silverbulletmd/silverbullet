@@ -203,3 +203,9 @@ export type GitDraft = {
     unrelated: boolean;
   };
 };
+
+/** `/server-config`'s `proxy` block (`ProxyConfig` on the Server). */
+export type ProxyConfig = {
+  /** Internal hosts `/.proxy` may reach: `host` or `host:port`. */
+  allowHosts: string[];
+};
