@@ -1,0 +1,368 @@
+import "fake-indexeddb/auto";
+import { deriveCTRKeyFromPassword } from "@silverbulletmd/silverbullet/lib/crypto";
+import { openDB } from "idb";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import {
+  INDEX_STORE_FORMAT_VERSION,
+  IndexedDBStore,
+  InMemoryPayloadStore,
+} from "./idb_store.ts";
+import type { IndexEntry } from "./query_plan.ts";
+
+let dbSeq = 0;
+function uniqueDbName(prefix: string): string {
+  dbSeq += 1;
+  return `${prefix}_${Date.now()}_${dbSeq}`;
+}
+
+function makePageEntry(page: string, extra?: Record<string, any>): IndexEntry {
+  return {
+    object: {
+      ref: page,
+      tag: "page",
+      name: page,
+      ...extra,
+    },
+    indexed_tags: ["page"],
+  };
+}
+
+function makeTaskEntry(
+  page: string,
+  pos: number,
+  name: string,
+  tags: string[] = [],
+): IndexEntry {
+  return {
+    object: {
+      ref: `${page}@${pos}`,
+      tag: "task",
+      page,
+      name,
+      done: false,
+      tags,
+      itags: ["task", ...tags],
+    },
+    indexed_tags: ["task", ...tags],
+  };
+}
+
+function collectRawStrings(val: unknown): string[] {
+  const out: string[] = [];
+  if (typeof val === "string") {
+    out.push(val);
+  } else if (val instanceof Uint8Array) {
+    out.push(new TextDecoder().decode(val));
+  } else if (ArrayBuffer.isView(val)) {
+    out.push(
+      new TextDecoder().decode(
+        new Uint8Array(val.buffer, val.byteOffset, val.byteLength),
+      ),
+    );
+  } else if (Array.isArray(val)) {
+    for (const item of val) out.push(...collectRawStrings(item));
+  } else if (val && typeof val === "object") {
+    for (const [k, v] of Object.entries(val)) {
+      out.push(k, ...collectRawStrings(v));
+    }
+  }
+  return out;
+}
+
+describe("IndexedDBStore", () => {
+  const openStores: IndexedDBStore[] = [];
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    for (const store of openStores.splice(0)) {
+      await store.close();
+    }
+  });
+
+  test("persists pages, merges upserts, handles root vs secondary deleteObject, and compacts WAL", async () => {
+    const dbName = uniqueDbName("idb_crud");
+    const store = new IndexedDBStore(dbName);
+    openStores.push(store);
+    await store.init();
+
+    const page = "Projects/Alpha";
+    const taskAt10 = makeTaskEntry(page, 10, "Ship storage layer", ["urgent"]);
+    const anchorAt10: IndexEntry = {
+      object: {
+        ref: `${page}@10`,
+        tag: "anchor",
+        page,
+        name: "alpha-anchor",
+      },
+      indexed_tags: ["anchor"],
+    };
+
+    await store.writePageMutation(page, "replace", [taskAt10], 1, {
+      op: "replace_page",
+      page,
+      entries: [taskAt10],
+    });
+    await store.writePageMutation(page, "upsert", [anchorAt10], 2, {
+      op: "upsert_page_objects",
+      page,
+      entries: [anchorAt10],
+    });
+
+    let pages = await store.getPages([page]);
+    expect(pages.get(page)).toHaveLength(2);
+
+    // Secondary-tag delete leaves the host task intact while unlinking "urgent".
+    await store.writePageMutation(
+      page,
+      "delete",
+      { tag: "urgent", ref: `${page}@10` },
+      3,
+      {
+        op: "delete_object",
+        page,
+        tag: "urgent",
+        ref: `${page}@10`,
+      },
+    );
+    pages = await store.getPages([page]);
+    const entriesAfterSecDel = pages.get(page)!;
+    expect(entriesAfterSecDel).toHaveLength(2);
+    const taskEntry = entriesAfterSecDel.find((e) => e.object.tag === "task")!;
+    expect(taskEntry.indexed_tags).toEqual(["task"]);
+
+    // Root-tag delete removes only the anchor, leaving the colliding task at @10.
+    await store.writePageMutation(
+      page,
+      "delete",
+      { tag: "anchor", ref: `${page}@10` },
+      4,
+      {
+        op: "delete_object",
+        page,
+        tag: "anchor",
+        ref: `${page}@10`,
+      },
+    );
+    pages = await store.getPages([page]);
+    expect(pages.get(page)).toHaveLength(1);
+    expect(pages.get(page)![0].object.tag).toBe("task");
+
+    const walAfter2 = await store.readWalAfter(2);
+    expect(walAfter2.map((w) => w.generation)).toEqual([3, 4]);
+
+    await store.writeCompactedSnapshot(
+      [
+        { index: 0, bytes: new Uint8Array([1, 2, 3]) },
+        { index: 1, bytes: new Uint8Array([4, 5, 6]) },
+      ],
+      2,
+      3,
+    );
+    const cold = await store.readColdBootData();
+    expect(cold.meta?.formatVersion).toBe(INDEX_STORE_FORMAT_VERSION);
+    expect(cold.meta?.snapshotGen).toBe(3);
+    expect(cold.sections).toHaveLength(2);
+    expect(cold.walTail.map((w) => w.generation)).toEqual([4]);
+  });
+
+  test("test_e2ee_encryption_roundtrip: zero plaintext leaks in raw IDB and decrypts on reload", async () => {
+    const dbName = uniqueDbName("idb_e2ee");
+    const secretPage = "Secret/QuarterlyPlan";
+    const secretTitle = "TopSecretProjectPhoenix";
+    const secretNote = "ClassifiedLaunchMilestone";
+
+    const key = await deriveCTRKeyFromPassword(
+      "hunter2-passphrase",
+      new Uint8Array(32).fill(7),
+    );
+    const store = new IndexedDBStore(dbName, { encryptionKey: key });
+    openStores.push(store);
+    await store.init();
+
+    const entries = [
+      makePageEntry(secretPage, { summary: secretTitle }),
+      makeTaskEntry(secretPage, 42, secretNote),
+    ];
+    await store.writePageMutation(secretPage, "replace", entries, 1, {
+      op: "replace_page",
+      page: secretPage,
+      entries,
+    });
+    await store.writeCompactedSnapshot(
+      [
+        {
+          index: 0,
+          bytes: new TextEncoder().encode(
+            `${secretPage}:${secretTitle}:${secretNote}`,
+          ),
+        },
+      ],
+      1,
+      1,
+    );
+    await store.writePageMutation(secretPage, "upsert", entries, 2, {
+      op: "upsert_page_objects",
+      page: secretPage,
+      entries,
+    });
+    await store.updateMeta((cur) => ({
+      formatVersion: cur?.formatVersion ?? INDEX_STORE_FORMAT_VERSION,
+      indexVersion: 16,
+      snapshotGen: cur?.snapshotGen ?? 1,
+      sectionCount: cur?.sectionCount ?? 1,
+      reindexInProgress: false,
+    }));
+
+    // Inspect raw IndexedDB contents directly without any decryption key.
+    const rawDb = await openDB(dbName, 1);
+    try {
+      for (const storeName of [
+        "pages",
+        "index_sections",
+        "wal",
+        "meta",
+      ] as const) {
+        const tx = rawDb.transaction(storeName, "readonly");
+        const keys = await tx.store.getAllKeys();
+        const vals = await tx.store.getAll();
+        await tx.done;
+        const dump = [
+          ...keys.flatMap(collectRawStrings),
+          ...vals.flatMap(collectRawStrings),
+        ].join("\n");
+        expect(dump).not.toContain(secretPage);
+        expect(dump).not.toContain(secretTitle);
+        expect(dump).not.toContain(secretNote);
+      }
+    } finally {
+      rawDb.close();
+    }
+
+    await store.close();
+
+    const reopened = new IndexedDBStore(dbName, { encryptionKey: key });
+    openStores.push(reopened);
+    await reopened.init();
+    const loadedPages = await reopened.getPages([secretPage]);
+    expect(loadedPages.get(secretPage)).toHaveLength(2);
+    expect(loadedPages.get(secretPage)![0].object.summary).toBe(secretTitle);
+
+    const cold = await reopened.readColdBootData();
+    expect(cold.meta?.indexVersion).toBe(16);
+    expect(cold.sections).toHaveLength(1);
+    expect(cold.walTail).toHaveLength(1);
+    expect(cold.walTail[0].generation).toBe(2);
+  });
+
+  test("test_ios_idb_handle_recovery: recovers transparently on InvalidStateError / AbortError / UnknownError", async () => {
+    const dbName = uniqueDbName("idb_ios_recover");
+    const store = new IndexedDBStore(dbName);
+    openStores.push(store);
+    await store.init();
+
+    const page = "Notes/MobileDraft";
+    const entry = makePageEntry(page);
+    await store.writePageMutation(page, "replace", [entry], 1, {
+      op: "replace_page",
+      page,
+      entries: [entry],
+    });
+
+    // 1. Simulate iOS closing the underlying IDBDatabase handle while backgrounded.
+    const rawHandle = store.getRawDb();
+    expect(rawHandle).toBeDefined();
+    rawHandle!.close();
+
+    // Read should catch InvalidStateError, reopen, and succeed.
+    const recoveredRead = await store.getPages([page]);
+    expect(recoveredRead.get(page)).toHaveLength(1);
+
+    // 2. Simulate AbortError and UnknownError on transaction() once each.
+    for (const errName of ["AbortError", "UnknownError"] as const) {
+      const db = store.getRawDb()!;
+      const origTx = db.transaction.bind(db);
+      let injected = false;
+      vi.spyOn(db, "transaction").mockImplementation(((...args: any[]) => {
+        if (!injected) {
+          injected = true;
+          throw new DOMException(`Simulated ${errName}`, errName);
+        }
+        return (origTx as any)(...args);
+      }) as typeof db.transaction);
+
+      const nextPage = `Notes/${errName}`;
+      const nextEntry = makePageEntry(nextPage);
+      await store.writePageMutation(
+        nextPage,
+        "replace",
+        [nextEntry],
+        errName === "AbortError" ? 2 : 3,
+        {
+          op: "replace_page",
+          page: nextPage,
+          entries: [nextEntry],
+        },
+      );
+      const check = await store.getPages([nextPage]);
+      expect(check.get(nextPage)).toHaveLength(1);
+    }
+
+    // 3. Proactive recovery on visibilitychange (visible) & pageshow.
+    const visListeners: Array<() => void> = [];
+    const pageShowListeners: Array<() => void> = [];
+    vi.stubGlobal("document", {
+      visibilityState: "visible",
+      addEventListener: (ev: string, fn: () => void) => {
+        if (ev === "visibilitychange") visListeners.push(fn);
+      },
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal("window", {
+      addEventListener: (ev: string, fn: () => void) => {
+        if (ev === "pageshow") pageShowListeners.push(fn);
+      },
+      removeEventListener: vi.fn(),
+    });
+
+    const lifecycleStore = new IndexedDBStore(dbName);
+    openStores.push(lifecycleStore);
+    await lifecycleStore.init();
+    const closedHandle = lifecycleStore.getRawDb()!;
+    closedHandle.close();
+
+    expect(visListeners.length).toBeGreaterThan(0);
+    visListeners[0]();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(lifecycleStore.getRawDb()).toBeDefined();
+    expect(lifecycleStore.getRawDb()).not.toBe(closedHandle);
+
+    const closedHandle2 = lifecycleStore.getRawDb()!;
+    closedHandle2.close();
+    pageShowListeners[0]();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(lifecycleStore.getRawDb()).toBeDefined();
+    expect(lifecycleStore.getRawDb()).not.toBe(closedHandle2);
+  });
+
+  test("InMemoryPayloadStore performs zero IDB operations", async () => {
+    const openSpy = vi.spyOn(globalThis.indexedDB, "open");
+    const store = new InMemoryPayloadStore("ephemeral_mem");
+    expect(store.isPersistent).toBe(false);
+    await store.init();
+
+    const entry = makePageEntry("Notes/Ephemeral");
+    await store.writePageMutation("Notes/Ephemeral", "replace", [entry], 1, {
+      op: "replace_page",
+      page: "Notes/Ephemeral",
+      entries: [entry],
+    });
+
+    const pages = await store.getPages(["Notes/Ephemeral"]);
+    expect(pages.get("Notes/Ephemeral")).toHaveLength(1);
+    expect(openSpy).not.toHaveBeenCalled();
+
+    await store.clearAll();
+    expect((await store.getPages(["Notes/Ephemeral"])).size).toBe(0);
+    await store.close();
+  });
+});

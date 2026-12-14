@@ -1,0 +1,782 @@
+import "fake-indexeddb/auto";
+import { deriveCTRKeyFromPassword } from "@silverbulletmd/silverbullet/lib/crypto";
+import { openDB } from "idb";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import {
+  INDEX_STORE_FORMAT_VERSION,
+  IndexedDBStore,
+  InMemoryPayloadStore,
+} from "./idb_store.ts";
+import type { IndexEntry } from "./query_plan.ts";
+import {
+  type BroadcastChannelLike,
+  LocalWasmTransport,
+} from "./wasm_transport.ts";
+
+let seq = 0;
+function uniqueDbName(prefix: string): string {
+  seq += 1;
+  return `${prefix}_${Date.now()}_${seq}`;
+}
+
+function pageEntry(page: string, extra?: Record<string, any>): IndexEntry {
+  return {
+    object: {
+      ref: page,
+      tag: "page",
+      name: page,
+      ...extra,
+    },
+    indexed_tags: ["page"],
+  };
+}
+
+function taskEntry(
+  page: string,
+  pos: number,
+  name: string,
+  opts?: { done?: boolean; priority?: number; tags?: string[] },
+): IndexEntry {
+  const tags = opts?.tags ?? [];
+  return {
+    object: {
+      ref: `${page}@${pos}`,
+      tag: "task",
+      page,
+      name,
+      done: opts?.done ?? false,
+      priority: opts?.priority ?? 1,
+      tags,
+      itags: ["task", ...tags],
+    },
+    indexed_tags: ["task", ...tags],
+  };
+}
+
+function createMockBroadcastHub() {
+  type ChannelRecord = {
+    name: string;
+    paused: boolean;
+    queue: unknown[];
+    onmessage: ((ev: { data: unknown }) => void) | null;
+    closed: boolean;
+  };
+  const channels = new Set<ChannelRecord>();
+
+  const createChannel = (
+    name: string,
+  ): BroadcastChannelLike & {
+    pause: () => void;
+    resumeAndFlush: () => void;
+  } => {
+    const rec: ChannelRecord = {
+      name,
+      paused: false,
+      queue: [],
+      onmessage: null,
+      closed: false,
+    };
+    channels.add(rec);
+
+    const deliver = (data: unknown) => {
+      const cloned = structuredClone(data);
+      if (rec.paused) {
+        rec.queue.push(cloned);
+      } else {
+        rec.onmessage?.({ data: cloned });
+      }
+    };
+
+    return {
+      get onmessage() {
+        return rec.onmessage;
+      },
+      set onmessage(fn: ((ev: { data: unknown }) => void) | null) {
+        rec.onmessage = fn;
+      },
+      postMessage(data: unknown) {
+        for (const peer of channels) {
+          if (peer !== rec && !peer.closed && peer.name === rec.name) {
+            if (peer.paused) {
+              peer.queue.push(structuredClone(data));
+            } else {
+              peer.onmessage?.({ data: structuredClone(data) });
+            }
+          }
+        }
+      },
+      close() {
+        rec.closed = true;
+        channels.delete(rec);
+      },
+      pause() {
+        rec.paused = true;
+      },
+      resumeAndFlush() {
+        rec.paused = false;
+        const pending = rec.queue.splice(0);
+        for (const item of pending) {
+          deliver(item);
+        }
+      },
+      dropQueued() {
+        rec.queue.length = 0;
+      },
+    } as BroadcastChannelLike & {
+      pause: () => void;
+      resumeAndFlush: () => void;
+      dropQueued: () => void;
+    };
+  };
+
+  return { createChannel };
+}
+
+describe("LocalWasmTransport", () => {
+  const openTransports: LocalWasmTransport[] = [];
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    for (const t of openTransports.splice(0)) {
+      await t.close();
+    }
+  });
+
+  test("test_cold_boot_snapshot_plus_wal_replay", async () => {
+    const dbName = uniqueDbName("cold_boot_wal");
+    const storeA = new IndexedDBStore(dbName);
+    const tabA = new LocalWasmTransport(storeA, { autoCompact: false });
+    openTransports.push(tabA);
+    await tabA.init();
+
+    // Persist 10 mutations (generations 1..10) and compact snapshot at gen 10.
+    for (let i = 1; i <= 10; i++) {
+      await tabA.replacePage(`Notes/P${i}`, [
+        pageEntry(`Notes/P${i}`, { num: i }),
+      ]);
+    }
+    expect(tabA.generation()).toBe(10);
+    const compactRes = await tabA.compact();
+    expect(compactRes.compacted).toBe(true);
+    expect(compactRes.snapshotGen).toBe(10);
+    await tabA.markFullIndexComplete();
+
+    // Append WAL deltas 11..13 without compacting.
+    await tabA.replacePage("Notes/P11", [
+      pageEntry("Notes/P11", { num: 11 }),
+      taskEntry("Notes/P11", 5, "Delta task 11", { done: false }),
+    ]);
+    await tabA.upsertPageObjects("Notes/P1", [
+      taskEntry("Notes/P1", 12, "Upserted task", { done: false }),
+    ]);
+    await tabA.clearPage("Notes/P2");
+    expect(tabA.generation()).toBe(13);
+
+    await tabA.close();
+
+    // Cold-boot a fresh LocalWasmTransport on the same DB.
+    const storeB = new IndexedDBStore(dbName);
+    const tabB = new LocalWasmTransport(storeB, { autoCompact: false });
+    openTransports.push(tabB);
+    await tabB.init();
+
+    expect(tabB.generation()).toBe(13);
+    expect(await tabB.isAvailable()).toBe(true);
+    expect(await tabB.hasFullIndexCompleted()).toBe(true);
+
+    const pageRes = await tabB.execute({
+      kind: "single",
+      pred: { kind: "root_tag", tag: "page" },
+      order_by: [{ field: "num", desc: false }],
+    });
+    expect(pageRes.kind).toBe("locators");
+    if (pageRes.kind === "locators") {
+      const names = pageRes.docs.map((d) => d.page);
+      expect(names).not.toContain("Notes/P2");
+      expect(names).toContain("Notes/P11");
+      expect(names).toHaveLength(10); // P1, P3..P11
+    }
+
+    const taskRes = await tabB.execute({
+      kind: "single",
+      pred: { kind: "tag", tag: "task" },
+    });
+    expect(taskRes.kind).toBe("locators");
+    if (taskRes.kind === "locators") {
+      const hydrated = await tabB.hydrateLocators(taskRes.docs);
+      expect(hydrated.map((o) => o.name).sort()).toEqual([
+        "Delta task 11",
+        "Upserted task",
+      ]);
+    }
+  });
+
+  test("test_idle_wal_compaction_dirty_sections_only", async () => {
+    const dbName = uniqueDbName("wal_compact_dirty");
+    const store = new IndexedDBStore(dbName);
+    const transport = new LocalWasmTransport(store, {
+      walCompactionThreshold: 3,
+      autoCompact: false,
+    });
+    openTransports.push(transport);
+    await transport.init();
+
+    // Seed 3 pages with distinct fields so multiple field sections exist.
+    await transport.replacePage("Alpha", [
+      pageEntry("Alpha", { alphaOnly: "a1", shared: "s1" }),
+    ]);
+    await transport.replacePage("Beta", [
+      pageEntry("Beta", { betaOnly: "b1", shared: "s2" }),
+    ]);
+    await transport.replacePage("Gamma", [
+      pageEntry("Gamma", { gammaOnly: "g1", shared: "s3" }),
+    ]);
+
+    const initialCompact = await transport.compact();
+    expect(initialCompact.compacted).toBe(true);
+
+    const writeSpy = vi.spyOn(store, "writeCompactedSnapshot");
+
+    // Mutate only Alpha (3 edits to exceed walCompactionThreshold = 3)
+    // without touching betaOnly or gammaOnly.
+    await transport.replacePage("Alpha", [
+      pageEntry("Alpha", { alphaOnly: "a2", shared: "s1" }),
+    ]);
+    await transport.replacePage("Alpha", [
+      pageEntry("Alpha", { alphaOnly: "a3", shared: "s1" }),
+    ]);
+    await transport.replacePage("Alpha", [
+      pageEntry("Alpha", { alphaOnly: "a4", shared: "s4" }),
+    ]);
+
+    const res = await transport.compact();
+    expect(res.compacted).toBe(true);
+    expect(res.snapshotGen).toBe(6);
+
+    expect(writeSpy).toHaveBeenCalledTimes(1);
+    const [writtenSections] = writeSpy.mock.calls[0];
+    // Total sections > written dirty sections (betaOnly and gammaOnly were untouched).
+    const rawDb = await openDB(dbName, 1);
+    try {
+      const totalStoredSections = await rawDb.count("index_sections");
+      expect(writtenSections.length).toBeGreaterThan(0);
+      expect(writtenSections.length).toBeLessThan(totalStoredSections);
+      // WAL entries <= snapshotGen must be pruned.
+      expect(await rawDb.count("wal")).toBe(0);
+    } finally {
+      rawDb.close();
+    }
+
+    const meta = await store.getMeta();
+    expect(meta?.snapshotGen).toBe(6);
+
+    await transport.close();
+
+    // Fresh cold boot verifies compacted state matches.
+    const fresh = new LocalWasmTransport(new IndexedDBStore(dbName), {
+      autoCompact: false,
+    });
+    openTransports.push(fresh);
+    await fresh.init();
+    expect(fresh.generation()).toBe(6);
+    const alphaObj = await fresh.getByRef("Alpha", "page", "Alpha");
+    expect(alphaObj?.alphaOnly).toBe("a4");
+    const betaObj = await fresh.getByRef("Beta", "page", "Beta");
+    expect(betaObj?.betaOnly).toBe("b1");
+  });
+
+  test("test_e2ee_encryption_roundtrip", async () => {
+    const dbName = uniqueDbName("wasm_e2ee");
+    const key = await deriveCTRKeyFromPassword(
+      "e2ee-secret-pass",
+      new Uint8Array(32).fill(19),
+    );
+    const storeA = new IndexedDBStore(dbName, { encryptionKey: key });
+    const tabA = new LocalWasmTransport(storeA, { autoCompact: false });
+    openTransports.push(tabA);
+    await tabA.init();
+
+    await tabA.replacePage("Vault/SecretNote", [
+      pageEntry("Vault/SecretNote", { code: "ORCHID-99" }),
+      taskEntry("Vault/SecretNote", 10, "Encrypt everything"),
+    ]);
+    await tabA.compact();
+    await tabA.replacePage("Vault/WalNote", [
+      pageEntry("Vault/WalNote", { code: "LOTUS-77" }),
+    ]);
+    await tabA.markFullIndexComplete();
+    await tabA.close();
+
+    // Verify raw IDB has no plaintext leakage.
+    const rawDb = await openDB(dbName, 1);
+    try {
+      const decoder = new TextDecoder();
+      for (const storeName of [
+        "pages",
+        "index_sections",
+        "wal",
+        "meta",
+      ] as const) {
+        const tx = rawDb.transaction(storeName, "readonly");
+        const allKeys = await tx.store.getAllKeys();
+        const allVals = await tx.store.getAll();
+        await tx.done;
+        const text = [
+          ...allKeys.map((k) => String(k)),
+          ...allVals.map((v) =>
+            v instanceof Uint8Array ? decoder.decode(v) : JSON.stringify(v),
+          ),
+        ].join("\n");
+        expect(text).not.toContain("SecretNote");
+        expect(text).not.toContain("ORCHID-99");
+        expect(text).not.toContain("Encrypt everything");
+        expect(text).not.toContain("WalNote");
+        expect(text).not.toContain("LOTUS-77");
+      }
+    } finally {
+      rawDb.close();
+    }
+
+    const storeB = new IndexedDBStore(dbName, { encryptionKey: key });
+    const tabB = new LocalWasmTransport(storeB, { autoCompact: false });
+    openTransports.push(tabB);
+    await tabB.init();
+
+    expect(tabB.generation()).toBe(2);
+    expect(await tabB.isAvailable()).toBe(true);
+    expect(await tabB.countTag("task")).toBe(1);
+
+    const q = await tabB.execute({
+      kind: "single",
+      pred: { kind: "eq", field: "code", value: "LOTUS-77" },
+    });
+    expect(q.kind).toBe("locators");
+    if (q.kind === "locators") {
+      expect(q.docs).toHaveLength(1);
+      const hydrated = await tabB.hydrateLocators(q.docs);
+      expect(hydrated[0].name).toBe("Vault/WalNote");
+    }
+  });
+
+  test("test_ios_idb_handle_recovery_and_corrupt_snapshot_fallback", async () => {
+    const dbName = uniqueDbName("ios_corrupt_fallback");
+    const storeA = new IndexedDBStore(dbName);
+    const tabA = new LocalWasmTransport(storeA, { autoCompact: false });
+    openTransports.push(tabA);
+    await tabA.init();
+
+    await tabA.replacePage("Journal/Day1", [pageEntry("Journal/Day1")]);
+    await tabA.compact();
+    await tabA.markFullIndexComplete();
+
+    // Simulate iOS backgrounding killing the IDB handle mid-session.
+    storeA.getRawDb()!.close();
+    await tabA.replacePage("Journal/Day2", [pageEntry("Journal/Day2")]);
+    expect(
+      (await tabA.getByRef("Journal/Day2", "page", "Journal/Day2"))?.name,
+    ).toBe("Journal/Day2");
+    await tabA.compact();
+    await tabA.close();
+
+    // Corrupt snapshot section 1 directly in IDB.
+    const rawDb = await openDB(dbName, 1);
+    try {
+      await rawDb.put(
+        "index_sections",
+        new Uint8Array([9, 9, 9, 9]),
+        "sec-000001",
+      );
+    } finally {
+      rawDb.close();
+    }
+
+    const storeB = new IndexedDBStore(dbName);
+    const tabB = new LocalWasmTransport(storeB, { autoCompact: false });
+    openTransports.push(tabB);
+
+    // init() must NOT throw on SnapshotError.
+    await expect(tabB.init()).resolves.toBeUndefined();
+    expect(await tabB.isAvailable()).toBe(false);
+    expect(await tabB.hasFullIndexCompleted()).toBe(false);
+    expect(await tabB.isReindexInProgress()).toBe(true);
+    expect(tabB.generation()).toBe(0);
+
+    // Corrupt sections & WAL must have been cleared.
+    const verifyDb = await openDB(dbName, 1);
+    try {
+      expect(await verifyDb.count("index_sections")).toBe(0);
+      expect(await verifyDb.count("wal")).toBe(0);
+    } finally {
+      verifyDb.close();
+    }
+  });
+
+  test("test_ephemeral_mode_zero_idb_writes", async () => {
+    const openSpy = vi.spyOn(globalThis.indexedDB, "open");
+    const store = new InMemoryPayloadStore("ephemeral_space");
+    const transport = new LocalWasmTransport(store);
+    openTransports.push(transport);
+    await transport.init();
+
+    await transport.replacePage("Scratch/One", [
+      pageEntry("Scratch/One", { tag: "page" }),
+      taskEntry("Scratch/One", 12, "Ephemeral task"),
+    ]);
+    await transport.markFullIndexComplete();
+    expect(await transport.isAvailable()).toBe(true);
+    expect(await transport.countTag("task")).toBe(1);
+
+    const res = await transport.execute({
+      kind: "single",
+      pred: { kind: "tag", tag: "task" },
+    });
+    expect(res.kind).toBe("locators");
+    if (res.kind === "locators") {
+      const hydrated = await transport.hydrateLocators(res.docs);
+      expect(hydrated[0].name).toBe("Ephemeral task");
+    }
+
+    expect(openSpy).not.toHaveBeenCalled();
+  });
+
+  test("test_multitab_broadcast_sync_and_compacted_gap_reload", async () => {
+    const dbName = uniqueDbName("multitab_sync");
+    const hub = createMockBroadcastHub();
+    const channels = new Map<string, ReturnType<typeof hub.createChannel>>();
+    const factoryForTab = (label: string) => (name: string) => {
+      const ch = hub.createChannel(name);
+      channels.set(label, ch);
+      return ch;
+    };
+
+    const storeA = new IndexedDBStore(dbName);
+    const storeB = new IndexedDBStore(dbName);
+    const tabA = new LocalWasmTransport(storeA, {
+      autoCompact: false,
+      createBroadcastChannel: factoryForTab("A"),
+    });
+    const tabB = new LocalWasmTransport(storeB, {
+      autoCompact: false,
+      createBroadcastChannel: factoryForTab("B"),
+    });
+    openTransports.push(tabA, tabB);
+
+    await tabA.init();
+    await tabB.init();
+
+    const tabBEvents: Array<{ generation: number; changedTags: string[] }> = [];
+    tabB.onChanged((ev) => {
+      tabBEvents.push({
+        generation: ev.generation,
+        changedTags: ev.changedTags,
+      });
+    });
+
+    // (a) Normal gen = local + 1 delivery applies in-memory with ZERO IDB reads on Tab B.
+    const walSpy = vi.spyOn(storeB, "readWalAfter");
+    const bootSpy = vi.spyOn(storeB, "readColdBootData");
+    const pagesSpy = vi.spyOn(storeB, "getPages");
+
+    await tabA.replacePage("Notes/SyncOne", [
+      pageEntry("Notes/SyncOne", { rev: 1 }),
+      taskEntry("Notes/SyncOne", 10, "Initial synced task"),
+    ]);
+
+    // Flush microtasks so Tab B finishes applying the broadcast.
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(tabB.generation()).toBe(1);
+    expect(walSpy).not.toHaveBeenCalled();
+    expect(bootSpy).not.toHaveBeenCalled();
+    expect(pagesSpy).not.toHaveBeenCalled();
+    expect(tabBEvents).toHaveLength(1);
+    expect(tabBEvents[0].changedTags).toContain("task");
+
+    // Populate Tab B's LRU with Notes/SyncOne rev=1 before pausing.
+    const initialObj = await tabB.getByRef(
+      "Notes/SyncOne",
+      "page",
+      "Notes/SyncOne",
+    );
+    expect(initialObj?.rev).toBe(1);
+
+    // (b) Pause delivery to Tab B while Tab A updates Notes/SyncOne + 4 more pages and compacts WAL.
+    const chB = channels.get("B")!;
+    chB.pause();
+
+    await tabA.replacePage("Notes/SyncOne", [
+      pageEntry("Notes/SyncOne", { rev: 2 }),
+    ]);
+    for (let i = 1; i <= 4; i++) {
+      await tabA.replacePage(`Notes/Gap${i}`, [
+        pageEntry(`Notes/Gap${i}`, { gap: i }),
+      ]);
+    }
+    await tabA.compact();
+    // Drop the intermediate paused broadcasts so Tab B only receives the next post-compaction message
+    // (simulating a missed gap where msg.generation > local + 1).
+    (chB as unknown as { dropQueued: () => void }).dropQueued();
+
+    await tabA.replacePage("Notes/GapTail", [
+      pageEntry("Notes/GapTail", { gap: 99 }),
+    ]);
+    expect(tabA.generation()).toBe(7);
+
+    chB.resumeAndFlush();
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(tabB.generation()).toBe(7);
+    expect(bootSpy).toHaveBeenCalled();
+
+    // Stale LRU entry for Notes/SyncOne must have been invalidated & refreshed to rev 2.
+    const updatedSyncOne = await tabB.getByRef(
+      "Notes/SyncOne",
+      "page",
+      "Notes/SyncOne",
+    );
+    expect(updatedSyncOne?.rev).toBe(2);
+
+    const allPages = await tabB.execute({
+      kind: "single",
+      pred: { kind: "root_tag", tag: "page" },
+    });
+    expect(allPages.kind).toBe("locators");
+    if (allPages.kind === "locators") {
+      expect(allPages.docs.map((d) => d.page).sort()).toEqual([
+        "Notes/Gap1",
+        "Notes/Gap2",
+        "Notes/Gap3",
+        "Notes/Gap4",
+        "Notes/GapTail",
+        "Notes/SyncOne",
+      ]);
+    }
+  });
+
+  test("test_lru_byte_cap_and_clone_isolation", async () => {
+    const dbName = uniqueDbName("lru_cap_clone");
+    const transport = new LocalWasmTransport(new IndexedDBStore(dbName), {
+      maxCacheBytes: 4096,
+      autoCompact: false,
+    });
+    openTransports.push(transport);
+    await transport.init();
+
+    const longBody = "x".repeat(300);
+    for (let i = 1; i <= 20; i++) {
+      await transport.replacePage(`Pages/P${i}`, [
+        pageEntry(`Pages/P${i}`, {
+          body: longBody,
+          tags: ["note"],
+          nested: { count: i },
+        }),
+      ]);
+      expect(transport.cacheBytes()).toBeLessThanOrEqual(4096);
+    }
+
+    const res = await transport.execute({
+      kind: "single",
+      pred: { kind: "root_tag", tag: "page" },
+    });
+    expect(res.kind).toBe("locators");
+    if (res.kind === "locators") {
+      const hydrated = await transport.hydrateLocators(res.docs);
+      expect(hydrated).toHaveLength(20);
+      expect(transport.cacheBytes()).toBeLessThanOrEqual(4096);
+      expect(transport.cacheEntryCount()).toBeLessThan(20);
+
+      // Mutate returned objects and verify subsequent queries/hydrations stay isolated.
+      for (const obj of hydrated) {
+        obj.body = "MUTATED";
+        obj.tags.push("POISON");
+        obj.nested.count = -999;
+      }
+
+      const refCheck = await transport.getByRef(
+        "Pages/P20",
+        "page",
+        "Pages/P20",
+      );
+      expect(refCheck?.body).toBe(longBody);
+      expect(refCheck?.tags).toEqual(["note"]);
+      expect(refCheck?.nested.count).toBe(20);
+    }
+  });
+
+  test("disambiguates colliding (page, ref) objects and handles secondary tag deleteObject", async () => {
+    const dbName = uniqueDbName("colliding_ref");
+    const transport = new LocalWasmTransport(new IndexedDBStore(dbName), {
+      autoCompact: false,
+    });
+    openTransports.push(transport);
+    await transport.init();
+
+    await transport.replacePage("Projects/Alpha", [
+      {
+        object: {
+          ref: "Projects/Alpha@100",
+          tag: "task",
+          page: "Projects/Alpha",
+          name: "Task at 100",
+          done: false,
+        },
+        indexed_tags: ["task"],
+      },
+      {
+        object: {
+          ref: "Projects/Alpha@100",
+          tag: "anchor",
+          page: "Projects/Alpha",
+          name: "Anchor at 100",
+        },
+        indexed_tags: ["anchor"],
+      },
+      {
+        object: {
+          ref: "Projects/Alpha@200",
+          tag: "item",
+          page: "Projects/Alpha",
+          name: "Item with secondary tag",
+          tags: ["urgent"],
+        },
+        indexed_tags: ["item", "urgent"],
+      },
+    ]);
+
+    const taskObj = await transport.getByRef(
+      "Projects/Alpha",
+      "task",
+      "Projects/Alpha@100",
+    );
+    const anchorObj = await transport.getByRef(
+      "Projects/Alpha",
+      "anchor",
+      "Projects/Alpha@100",
+    );
+    expect(taskObj?.tag).toBe("task");
+    expect(taskObj?.name).toBe("Task at 100");
+    expect(anchorObj?.tag).toBe("anchor");
+    expect(anchorObj?.name).toBe("Anchor at 100");
+
+    // Delete secondary tag "urgent" on @200 -> item remains, urgent count drops to 0.
+    await transport.deleteObject(
+      "Projects/Alpha",
+      "urgent",
+      "Projects/Alpha@200",
+    );
+    expect(await transport.countTag("urgent")).toBe(0);
+    expect(await transport.countTag("item")).toBe(1);
+    expect(
+      await transport.getByRef(
+        "Projects/Alpha",
+        "urgent",
+        "Projects/Alpha@200",
+      ),
+    ).toBeUndefined();
+    expect(
+      (await transport.getByRef("Projects/Alpha", "item", "Projects/Alpha@200"))
+        ?.name,
+    ).toBe("Item with secondary tag");
+
+    // Delete root tag "anchor" at @100 -> task at @100 survives.
+    await transport.deleteObject(
+      "Projects/Alpha",
+      "anchor",
+      "Projects/Alpha@100",
+    );
+    expect(
+      await transport.getByRef(
+        "Projects/Alpha",
+        "anchor",
+        "Projects/Alpha@100",
+      ),
+    ).toBeUndefined();
+    expect(
+      (await transport.getByRef("Projects/Alpha", "task", "Projects/Alpha@100"))
+        ?.name,
+    ).toBe("Task at 100");
+  });
+
+  test("auto-compacts on WAL threshold, handles format version mismatch, and supports tagNames + minGeneration", async () => {
+    const dbName = uniqueDbName("auto_compact_meta");
+    const tabA = new LocalWasmTransport(new IndexedDBStore(dbName), {
+      walCompactionThreshold: 3,
+      autoCompact: true,
+      compactionIdleDelayMs: 10,
+    });
+    openTransports.push(tabA);
+    await tabA.init();
+
+    await tabA.replacePage("Tags/Defs", [
+      {
+        object: { ref: "tag:zebra", tag: "tag", name: "zebra" },
+        indexed_tags: ["tag"],
+      },
+      {
+        object: { ref: "tag:alpha", tag: "tag", name: "alpha" },
+        indexed_tags: ["tag"],
+      },
+    ]);
+    await tabA.replacePage("Notes/Two", [pageEntry("Notes/Two")]);
+    await tabA.replacePage("Notes/Three", [pageEntry("Notes/Three")]);
+    await tabA.markFullIndexComplete();
+
+    // Wait for idle auto-compaction timer to prune WAL.
+    await new Promise((r) => setTimeout(r, 60));
+    const rawDb = await openDB(dbName, 1);
+    try {
+      expect(await rawDb.count("wal")).toBe(0);
+      expect(await rawDb.count("index_sections")).toBeGreaterThanOrEqual(2);
+    } finally {
+      rawDb.close();
+    }
+
+    expect(await tabA.tagNames()).toEqual(["alpha", "zebra"]);
+
+    // Second transport with no BroadcastChannel catches up via minGeneration.
+    const tabB = new LocalWasmTransport(new IndexedDBStore(dbName), {
+      autoCompact: false,
+    });
+    openTransports.push(tabB);
+    await tabB.init();
+    expect(tabB.generation()).toBe(3);
+
+    await tabA.replacePage("Notes/Four", [pageEntry("Notes/Four")]);
+    const minGenResp = await tabB.execute(
+      {
+        kind: "single",
+        pred: { kind: "eq", field: "name", value: "Notes/Four" },
+      },
+      { minGeneration: 4 },
+    );
+    expect(minGenResp.kind).toBe("locators");
+    if (minGenResp.kind === "locators") {
+      expect(minGenResp.docs).toHaveLength(1);
+    }
+
+    await tabA.close();
+    await tabB.close();
+
+    // Simulate incompatible formatVersion -> init() resets cleanly with isAvailable() === false.
+    const rawUpgrade = await openDB(dbName, 1);
+    try {
+      const curMeta = await rawUpgrade.get("meta", "meta");
+      await rawUpgrade.put(
+        "meta",
+        { ...curMeta, formatVersion: INDEX_STORE_FORMAT_VERSION + 99 },
+        "meta",
+      );
+    } finally {
+      rawUpgrade.close();
+    }
+
+    const tabC = new LocalWasmTransport(new IndexedDBStore(dbName), {
+      autoCompact: false,
+    });
+    openTransports.push(tabC);
+    await tabC.init();
+    expect(await tabC.isAvailable()).toBe(false);
+    expect(await tabC.isReindexInProgress()).toBe(true);
+    expect(tabC.generation()).toBe(0);
+  });
+});
