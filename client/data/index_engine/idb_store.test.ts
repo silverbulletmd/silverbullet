@@ -365,4 +365,67 @@ describe("IndexedDBStore", () => {
     expect((await store.getPages(["Notes/Ephemeral"])).size).toBe(0);
     await store.close();
   });
+
+  test("attaches tx.done handlers so mid-transaction aborts cause zero unhandled rejections", async () => {
+    const dbName = uniqueDbName("idb_tx_done_abort");
+    const store = new IndexedDBStore(dbName);
+    openStores.push(store);
+    await store.init();
+
+    const page = "Notes/TxAbort";
+    const entry = makePageEntry(page);
+    await store.writePageMutation(page, "replace", [entry], 1, {
+      op: "replace_page",
+      page,
+      entries: [entry],
+    });
+    await store.setMeta({
+      formatVersion: INDEX_STORE_FORMAT_VERSION,
+      indexVersion: 16,
+      snapshotGen: 0,
+      sectionCount: 0,
+      reindexInProgress: false,
+    });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const origTx = IDBDatabase.prototype.transaction;
+    let abortNext = true;
+    let abortCount = 0;
+    try {
+      vi.spyOn(IDBDatabase.prototype, "transaction").mockImplementation(
+        function (this: IDBDatabase, ...args: any[]) {
+          const tx = origTx.apply(this, args as any);
+          if (abortNext) {
+            abortNext = false;
+            abortCount += 1;
+            // Simulate a mid-transaction AbortError where both request and tx.done reject.
+            queueMicrotask(() => {
+              try {
+                tx.abort();
+              } catch {
+                // Ignore if already finished.
+              }
+            });
+          }
+          return tx;
+        },
+      );
+
+      const meta = await store.getMeta();
+      expect(meta?.indexVersion).toBe(16);
+
+      // Repeat for getPages() on the reopened handle.
+      abortNext = true;
+      const pages = await store.getPages([page]);
+      expect(pages.get(page)).toHaveLength(1);
+      expect(abortCount).toBe(2);
+
+      await new Promise((r) => setTimeout(r, 10));
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });

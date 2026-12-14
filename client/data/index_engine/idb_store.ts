@@ -289,8 +289,7 @@ export class IndexedDBStore implements IndexStore {
     if (this.closed) return;
     await this.withRecovery(async (db) => {
       const tx = db.transaction(META_STORE, "readonly");
-      await tx.store.get(META_KEY);
-      await tx.done;
+      await Promise.all([tx.store.get(META_KEY), tx.done]);
     });
   }
 
@@ -421,8 +420,7 @@ export class IndexedDBStore implements IndexStore {
   async getMeta(): Promise<IndexStoreMeta | undefined> {
     const raw = await this.withRecovery(async (db) => {
       const tx = db.transaction(META_STORE, "readonly");
-      const val = await tx.store.get(META_KEY);
-      await tx.done;
+      const [val] = await Promise.all([tx.store.get(META_KEY), tx.done]);
       return val;
     });
     return this.decodeValue<IndexStoreMeta>(raw);
@@ -432,8 +430,7 @@ export class IndexedDBStore implements IndexStore {
     const encoded = await this.encodeValue(meta);
     await this.withRecovery(async (db) => {
       const tx = db.transaction(META_STORE, "readwrite");
-      await tx.store.put(encoded, META_KEY);
-      await tx.done;
+      await Promise.all([tx.store.put(encoded, META_KEY), tx.done]);
     });
   }
 
@@ -486,8 +483,8 @@ export class IndexedDBStore implements IndexStore {
             secStore.getAll(),
             walStore.getAllKeys(),
             walStore.getAll(),
+            tx.done,
           ]);
-        await tx.done;
         return {
           rawMeta: rawMetaVal,
           secKeys: allSecKeys,
@@ -559,8 +556,10 @@ export class IndexedDBStore implements IndexStore {
 
     const rawValues = await this.withRecovery(async (db) => {
       const tx = db.transaction(PAGES_STORE, "readonly");
-      const vals = await Promise.all(encodedKeys.map((k) => tx.store.get(k)));
-      await tx.done;
+      const [vals] = await Promise.all([
+        Promise.all(encodedKeys.map((k) => tx.store.get(k))),
+        tx.done,
+      ]);
       return vals;
     });
 
@@ -664,8 +663,8 @@ export class IndexedDBStore implements IndexStore {
       const [allKeys, allVals] = await Promise.all([
         tx.store.getAllKeys(range),
         tx.store.getAll(range),
+        tx.done,
       ]);
-      await tx.done;
       return { keys: allKeys, vals: allVals };
     });
 

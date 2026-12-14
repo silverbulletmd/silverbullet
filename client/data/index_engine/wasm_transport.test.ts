@@ -779,4 +779,116 @@ describe("LocalWasmTransport", () => {
     expect(await tabC.isReindexInProgress()).toBe(true);
     expect(tabC.generation()).toBe(0);
   });
+
+  test("preserves generation and subsequent writes across cold boot after compacting a no-op mutation", async () => {
+    const dbName = uniqueDbName("noop_compact_desync");
+    const storeA = new IndexedDBStore(dbName);
+    const tabA = new LocalWasmTransport(storeA, { autoCompact: false });
+    openTransports.push(tabA);
+    await tabA.init();
+
+    await tabA.replacePage("Notes/Base", [pageEntry("Notes/Base", { v: 1 })]);
+    const c1 = await tabA.compact();
+    expect(c1.compacted).toBe(true);
+    expect(c1.snapshotGen).toBe(1);
+
+    // No-op clearPage bumps generation to 2 without dirtying any section.
+    await tabA.clearPage("Notes/DoesNotExist");
+    expect(tabA.generation()).toBe(2);
+
+    const c2 = await tabA.compact();
+    expect(c2.compacted).toBe(true);
+    expect(c2.snapshotGen).toBe(2);
+    expect(c2.sectionsWritten).toContain(0);
+    await tabA.close();
+
+    // Cold boot must restore generation == 2 (not stale 1), so gen 3 WAL replays properly.
+    const storeB = new IndexedDBStore(dbName);
+    const tabB = new LocalWasmTransport(storeB, { autoCompact: false });
+    openTransports.push(tabB);
+    await tabB.init();
+    expect(tabB.generation()).toBe(2);
+
+    await tabB.replacePage("Notes/AfterNoop", [
+      pageEntry("Notes/AfterNoop", { v: 3 }),
+    ]);
+    expect(tabB.generation()).toBe(3);
+    await tabB.close();
+
+    const storeC = new IndexedDBStore(dbName);
+    const tabC = new LocalWasmTransport(storeC, { autoCompact: false });
+    openTransports.push(tabC);
+    await tabC.init();
+    expect(tabC.generation()).toBe(3);
+    const afterObj = await tabC.getByRef(
+      "Notes/AfterNoop",
+      "page",
+      "Notes/AfterNoop",
+    );
+    expect(afterObj?.v).toBe(3);
+  });
+
+  test("does not poison LRU cache when concurrent write lands during cache-miss hydration", async () => {
+    const dbName = uniqueDbName("lru_hydration_race");
+    const storeA = new IndexedDBStore(dbName);
+    const tabA = new LocalWasmTransport(storeA, { autoCompact: false });
+    openTransports.push(tabA);
+    await tabA.init();
+
+    await tabA.replacePage("Notes/RacePage", [
+      pageEntry("Notes/RacePage", { rev: 1 }),
+    ]);
+    await tabA.compact();
+    await tabA.close();
+
+    // Reopen fresh transport so LRU starts cold (cache miss on Notes/RacePage).
+    const storeB = new IndexedDBStore(dbName);
+    const tabB = new LocalWasmTransport(storeB, { autoCompact: false });
+    openTransports.push(tabB);
+    await tabB.init();
+
+    const q = await tabB.execute({
+      kind: "single",
+      pred: { kind: "eq", field: "name", value: "Notes/RacePage" },
+    });
+    expect(q.kind).toBe("locators");
+    if (q.kind !== "locators") return;
+
+    const origGetPages = storeB.getPages.bind(storeB);
+    let releaseGetPages!: () => void;
+    let getPagesStarted!: () => void;
+    const startedPromise = new Promise<void>((r) => {
+      getPagesStarted = r;
+    });
+    const gatePromise = new Promise<void>((r) => {
+      releaseGetPages = r;
+    });
+    vi.spyOn(storeB, "getPages").mockImplementationOnce(async (pages) => {
+      const staleResult = await origGetPages(pages);
+      getPagesStarted();
+      await gatePromise;
+      return staleResult;
+    });
+
+    // Start hydrating rev=1 (pauses inside getPages).
+    const hydratePromise = tabB.hydrateLocators(q.docs);
+    await startedPromise;
+
+    // Concurrent write updates Notes/RacePage to rev=2 and populates LRU with rev=2.
+    await tabB.replacePage("Notes/RacePage", [
+      pageEntry("Notes/RacePage", { rev: 2 }),
+    ]);
+
+    // Release stale getPages read (rev=1); it must NOT overwrite LRU with rev=1.
+    releaseGetPages();
+    const hydrated = await hydratePromise;
+    expect(hydrated[0].rev).toBe(1);
+
+    const latest = await tabB.getByRef(
+      "Notes/RacePage",
+      "page",
+      "Notes/RacePage",
+    );
+    expect(latest?.rev).toBe(2);
+  });
 });

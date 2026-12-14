@@ -1060,6 +1060,16 @@ export class LocalWasmTransport implements IndexTransport {
           };
         }
 
+        // No-op mutations bump engine generation without dirtying any section.
+        // Persist section 0 (`SEC_META_POOL`) so its header matches `snapshotGen`
+        // on next cold boot; otherwise WAL entries up to `snapshotGen` would be lost.
+        if (
+          sectionsWritten.length === 0 &&
+          this.currentGeneration !== this.lastSnapshotGen
+        ) {
+          sectionsWritten.push(0);
+        }
+
         const dirtySections = sectionsWritten.map((index) => ({
           index,
           bytes: wasm.saveSnapshotSection(index),
@@ -1338,12 +1348,17 @@ export class LocalWasmTransport implements IndexTransport {
     }
 
     if (missPages.length > 0) {
+      const genBefore = this.currentGeneration;
       const fetched = await this.store.getPages(missPages);
       for (const page of missPages) {
         const entries = fetched.get(page);
         if (entries) {
-          const cached = this.lru.set(page, entries);
-          resolved.set(page, cached.byKey);
+          if (!this.closed && this.currentGeneration === genBefore) {
+            const cached = this.lru.set(page, entries);
+            resolved.set(page, cached.byKey);
+          } else {
+            resolved.set(page, buildEntryLookup(page, entries));
+          }
         }
       }
     }
