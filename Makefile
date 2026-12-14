@@ -16,6 +16,7 @@ build-e2e:
 setup:
 	npm install
 	npx playwright install
+	rustup target add wasm32-unknown-unknown
 
 # cargo install puts stable release binaries on PATH; set CARGO_INSTALL_ROOT
 # to override the default ~/.cargo location.

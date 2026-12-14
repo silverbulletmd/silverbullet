@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
@@ -5,6 +6,7 @@ import * as sass from "sass";
 
 import { patchBundledJS } from "../client/plugos/plug_compile.ts";
 import { writeIconAssets } from "./build_icons.ts";
+import { buildWasm, WASM_DIST_PATH } from "./build_wasm.ts";
 
 export async function buildClient(): Promise<void> {
   // esbuild never prunes its outdir: without this, every build's content-hashed
@@ -140,6 +142,10 @@ export async function buildClient(): Promise<void> {
 
 async function copyAssets(dist: string) {
   await mkdir(dist, { recursive: true });
+  if (!existsSync(WASM_DIST_PATH)) {
+    await buildWasm();
+  }
+  await cp(WASM_DIST_PATH, `${dist}/silverbullet_index.wasm`);
   await writeIconAssets(dist);
   await cp("client/fonts", dist, { recursive: true });
   await cp("client/html", dist, { recursive: true });

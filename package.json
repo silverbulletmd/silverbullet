@@ -67,7 +67,8 @@
     "dist/plug-compile.js"
   ],
   "scripts": {
-    "build": "npm run build:plugs && npm run build:client",
+    "build": "npm run build:wasm && npm run build:plugs && npm run build:client",
+    "build:wasm": "tsx build/build_wasm.ts",
     "build:plugs": "tsx build/build_plugs.ts",
     "build:client": "tsx build/build_client.ts",
     "build:plug-compile": "tsx build/build_plug_compile.ts",

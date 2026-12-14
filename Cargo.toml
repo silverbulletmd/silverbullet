@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["server-common", "server", "server-mcp", "server-space-tools", "server-search", "server-runtime-chrome", "server-merge", "server-index", "bin/silverbullet", "bin/sb"]
+members = ["server-common", "server", "server-mcp", "server-space-tools", "server-search", "server-runtime-chrome", "server-merge", "server-index", "server-index-wasm", "bin/silverbullet", "bin/sb"]
 # Make bare `cargo run` / `cargo build` target the silverbullet server binary.
 # CI's quality gates (clippy/test) pass `--workspace` explicitly, so they still
 # cover every member regardless of this default.
@@ -73,3 +73,13 @@ rayon = "1"
 # one-time dependency rebuild is paid once.
 [profile.dev.package."*"]
 opt-level = 2
+
+# Dedicated size-optimized profile for the browser Wasm build so native server
+# binaries keep default `[profile.release]` unwind/speed settings.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

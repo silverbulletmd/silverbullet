@@ -11,3 +11,8 @@ test("source maps and server-level entry points are not precached", () => {
   const list = precacheList(["client.js", "client.js.map", "dashboard.js"]);
   expect(list).toEqual(["/", "/.client/client.js"]);
 });
+
+test("index Wasm binary is precached", () => {
+  const list = precacheList(["client.js", "silverbullet_index.wasm"]);
+  expect(list).toContain("/.client/silverbullet_index.wasm");
+});

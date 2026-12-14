@@ -1,0 +1,16 @@
+[package]
+name = "silverbullet-index-wasm"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+silverbullet-index = { path = "../server-index" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

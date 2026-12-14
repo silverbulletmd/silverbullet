@@ -29,10 +29,10 @@ jobs:
         with:
           node-version-file: ".nvmrc"
 
-      - name: Setup Rust (linux musl + windows-gnu + freebsd targets)
+      - name: Setup Rust (linux musl + windows-gnu + freebsd + wasm32 targets)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,armv7-unknown-linux-musleabihf,x86_64-pc-windows-gnu,x86_64-unknown-freebsd
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,armv7-unknown-linux-musleabihf,x86_64-pc-windows-gnu,x86_64-unknown-freebsd,wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -179,6 +179,8 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
         with:

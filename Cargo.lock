@@ -4085,6 +4085,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "silverbullet-index-wasm"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "silverbullet-index",
+]
+
+[[package]]
 name = "silverbullet-server"
 version = "0.0.0"
 dependencies = [
