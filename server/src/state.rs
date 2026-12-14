@@ -120,6 +120,10 @@ pub struct ServerState {
     /// `authorizer == None` (an open server). Shares the `Authenticator` with
     /// the `authorizer` via `Arc`.
     pub login: Option<Arc<crate::auth::LoginManager>>,
+    /// What `/.proxy` may reach: refuses internal addresses unless the host is
+    /// in `proxy.allowHosts`. Shared by every space of a multi-space server so a
+    /// change to the allow list applies at once.
+    pub egress: Arc<silverbullet_server_common::egress::EgressPolicy>,
     /// Shell-execution policy for `/.shell`.
     pub shell: ShellConfig,
     /// Request metrics. `None` disables counting and `/metrics`.

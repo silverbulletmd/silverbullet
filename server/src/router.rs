@@ -1637,6 +1637,7 @@ mod metrics_tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let (state, metrics) = state_with_metrics();
+        state.egress.set_allow_hosts(&[format!("127.0.0.1:{port}")]);
         let before = metrics.proxy_requests.get();
         let resp = crate::build_router(state)
             .oneshot(

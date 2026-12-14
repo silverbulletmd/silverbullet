@@ -5,22 +5,46 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 
+use silverbullet_server_common::egress::{EgressError, EgressPolicy};
+
 use crate::state::ServerState;
 
-/// Derive the proxy target URL: `http://` for localhost-ish hosts, `https://`
-/// otherwise, with the original query string appended.
-pub(crate) fn proxy_target_url(path: &str, query: Option<&str>) -> String {
-    use std::sync::LazyLock;
-    static LOCALHOST: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"^(localhost|127\.0\.0\.1|\d+\.\d+\.\d+\.\d+|host\.docker\.internal)")
-            .unwrap()
-    });
+/// Derive the proxy target URL: `https://` unless the host is in the
+/// `proxy.allowHosts` list, which keeps `http://` (local services rarely have a
+/// certificate). The original query string is appended.
+pub(crate) fn proxy_target_url(
+    policy: &EgressPolicy,
+    path: &str,
+    query: Option<&str>,
+) -> Result<reqwest::Url, EgressError> {
     let q = query.map(|q| format!("?{q}")).unwrap_or_default();
-    if LOCALHOST.is_match(path) {
-        format!("http://{path}{q}")
-    } else {
-        format!("https://{path}{q}")
+    let mut url = reqwest::Url::parse(&format!("https://{path}{q}"))
+        .map_err(|e| EgressError::InvalidUrl(e.to_string()))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| EgressError::InvalidUrl("no host".into()))?;
+    // Match the port as written: the url crate drops `:443` from an https URL
+    // (and `:80` from an http one), so read it from both parses. A bare host is
+    // matched without a port, so `nas.test:443` does not turn `nas.test/x`
+    // into http on port 80.
+    let written_port = url.port().or_else(|| {
+        reqwest::Url::parse(&format!("http://{path}"))
+            .ok()
+            .and_then(|u| u.port())
+    });
+    let authority = match written_port {
+        Some(port) => format!("{host}:{port}"),
+        None => host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string(),
+    };
+    if policy.keeps_http(&authority) {
+        let _ = url.set_scheme("http");
+        // `set_scheme` keeps only a non-default port; restore `:443`.
+        let _ = url.set_port(written_port);
     }
+    Ok(url)
 }
 
 pub async fn handle_proxy(
@@ -42,7 +66,10 @@ pub async fn handle_proxy(
         return (StatusCode::BAD_REQUEST, "No URI provided").into_response();
     }
 
-    let target = proxy_target_url(&path, raw_query.as_deref());
+    let target = match proxy_target_url(&state.egress, &path, raw_query.as_deref()) {
+        Ok(url) => url,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
 
     let mut fwd_headers: Vec<(String, String)> = Vec::new();
     let mut has_ua = false;
@@ -62,30 +89,17 @@ pub async fn handle_proxy(
 
     tracing::info!("Proxying to {target}");
 
-    // The proxy is pure network I/O at the edge (no business logic), so it uses
-    // async `reqwest` directly rather than the sync-core `spawn_blocking` seam.
-    // One process-wide client so repeated fetches to the same host reuse
-    // pooled connections and TLS sessions (`Client` is an `Arc` internally).
-    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
-        silverbullet_server_common::http_client::client_builder()
-            .build()
-            .expect("proxy HTTP client")
-    });
-    let client = &*CLIENT;
     let rmethod =
         reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
-    let mut rb = client.request(rmethod, &target);
-    for (k, v) in fwd_headers {
-        rb = rb.header(k, v);
-    }
     // Forward the request body as a stream (so large uploads aren't buffered in
     // memory). GET/HEAD carry no body, so none is attached there — avoiding a
     // spurious chunked body on a bodyless request.
-    if !matches!(method, Method::GET | Method::HEAD) {
-        rb = rb.body(reqwest::Body::wrap_stream(body.into_data_stream()));
-    }
+    let body = (!matches!(method, Method::GET | Method::HEAD))
+        .then(|| reqwest::Body::wrap_stream(body.into_data_stream()));
 
-    match rb.send().await {
+    // The egress policy resolves, checks and connects to the target, and
+    // follows redirects itself so every hop is checked.
+    match state.egress.send(rmethod, target, &fwd_headers, body).await {
         Ok(resp) => {
             // Count only requests that reached upstream and returned a response
             // (increment after a successful proxy).
@@ -120,6 +134,10 @@ pub async fn handle_proxy(
                 .body(Body::from_stream(resp.bytes_stream()))
                 .unwrap()
         }
+        Err(EgressError::Refused(refused)) => {
+            tracing::warn!("Proxy refused: {refused}");
+            (StatusCode::FORBIDDEN, refused.to_string()).into_response()
+        }
         Err(e) => {
             tracing::error!("Proxy error: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
@@ -134,38 +152,260 @@ mod tests {
     use crate::test_support::test_state;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use silverbullet_server_common::egress::{EgressPolicy, Resolver};
     use std::sync::Arc;
     use tower::ServiceExt;
 
     #[test]
-    fn localhost_uses_http_others_https() {
-        for host in [
-            "localhost:8080/api",
-            "127.0.0.1:8080/api",
-            "192.168.1.1:8080/api",
-            "host.docker.internal:11434/api",
-        ] {
-            assert!(
-                proxy_target_url(host, None).starts_with("http://"),
-                "{host} should use http"
-            );
+    fn allowed_hosts_keep_http_others_https() {
+        let policy = EgressPolicy::new(vec!["nas.test".into(), "10.0.0.5:11434".into()]);
+        for host in ["nas.test:8080/api", "nas.test/x", "10.0.0.5:11434/api"] {
+            let url = proxy_target_url(&policy, host, None).unwrap();
+            assert_eq!(url.scheme(), "http", "{host}");
         }
-        for host in ["api.openai.com/v1", "example.com:8443/api"] {
-            assert!(
-                proxy_target_url(host, None).starts_with("https://"),
-                "{host} should use https"
-            );
+        // Localhost-ish names get no special treatment any more.
+        for host in [
+            "api.example.test/v1",
+            "example.test:8443/api",
+            "127.0.0.1:8080/api",
+            "10.0.0.5:9999/api",
+        ] {
+            let url = proxy_target_url(&policy, host, None).unwrap();
+            assert_eq!(url.scheme(), "https", "{host}");
         }
         assert_eq!(
-            proxy_target_url("127.0.0.1/y", Some("a=1")),
-            "http://127.0.0.1/y?a=1"
+            proxy_target_url(&policy, "nas.test/y", Some("a=1"))
+                .unwrap()
+                .as_str(),
+            "http://nas.test/y?a=1"
         );
+    }
+
+    #[test]
+    fn entries_on_a_default_port_keep_http_on_that_port() {
+        let policy = EgressPolicy::new(vec!["nas.test:80".into(), "10.0.0.5:443".into()]);
+        for (target, expected) in [
+            ("nas.test:80/x", "http://nas.test/x"),
+            ("10.0.0.5:443/x", "http://10.0.0.5:443/x"),
+            // A bare host is not the listed port: it stays https.
+            ("nas.test/x", "https://nas.test/x"),
+            ("10.0.0.5/x", "https://10.0.0.5/x"),
+        ] {
+            let url = proxy_target_url(&policy, target, None).unwrap();
+            assert_eq!(url.as_str(), expected, "{target}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listed_host_on_port_80_is_not_refused() {
+        let mut s = test_state();
+        s.egress = Arc::new(EgressPolicy::with_resolver(
+            vec!["nas.test:80".into()],
+            resolving_to("10.255.255.1"),
+        ));
+        let policy = s.egress.clone();
+        let url = proxy_target_url(&policy, "nas.test:80/status", None).unwrap();
+        // Nothing listens there; only the policy decision matters.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            policy.send(reqwest::Method::GET, url, &[], None),
+        )
+        .await;
+        assert!(
+            !matches!(
+                result,
+                Ok(Err(
+                    silverbullet_server_common::egress::EgressError::Refused(_)
+                ))
+            ),
+            "refused a listed host"
+        );
+        let (status, _) = proxy_get(Arc::new(s), "nas.test:81/status").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn userinfo_cannot_smuggle_an_allowed_host() {
+        let policy = EgressPolicy::new(vec!["nas.test".into()]);
+        let url = proxy_target_url(&policy, "nas.test@127.0.0.1/x", None).unwrap();
+        assert_eq!(url.scheme(), "https");
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
     }
 
     fn state_read_only(read_only: bool) -> Arc<ServerState> {
         let mut s = test_state();
         s.boot_config.read_only = read_only;
         Arc::new(s)
+    }
+
+    fn state_allowing(hosts: &[&str]) -> Arc<ServerState> {
+        let mut s = test_state();
+        s.egress = Arc::new(EgressPolicy::new(
+            hosts.iter().map(|h| h.to_string()).collect(),
+        ));
+        Arc::new(s)
+    }
+
+    /// Resolves every name to `addr`, so tests need no DNS.
+    fn resolving_to(addr: &'static str) -> Resolver {
+        Arc::new(move |_| Box::pin(async move { Ok(vec![addr.parse().unwrap()]) }))
+    }
+
+    async fn serve(app: axum::Router) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        port
+    }
+
+    async fn proxy_get(state: Arc<ServerState>, target: &str) -> (StatusCode, String) {
+        let resp = crate::build_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/.proxy/{target}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn proxy_refuses_loopback() {
+        let port =
+            serve(axum::Router::new().route("/x", axum::routing::get(|| async { "secret" }))).await;
+        for target in [format!("127.0.0.1:{port}/x"), format!("localhost:{port}/x")] {
+            let (status, body) = proxy_get(state_allowing(&[]), &target).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{target}");
+            assert!(!body.contains("secret"), "{target}");
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_refuses_private_ranges() {
+        for target in [
+            "10.0.0.1/x",
+            "192.168.1.1/x",
+            "169.254.169.254/latest/meta-data",
+            "[::ffff:127.0.0.1]/x",
+        ] {
+            let (status, _) = proxy_get(state_allowing(&[]), target).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{target}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_resolving_to_loopback_is_refused() {
+        let port =
+            serve(axum::Router::new().route("/x", axum::routing::get(|| async { "secret" }))).await;
+        let mut s = test_state();
+        s.egress = Arc::new(EgressPolicy::with_resolver(
+            vec![],
+            resolving_to("127.0.0.1"),
+        ));
+        let (status, body) = proxy_get(Arc::new(s), &format!("rebind.example.test:{port}/x")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!body.contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn proxy_refuses_a_redirect_to_loopback() {
+        let hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = hit.clone();
+        let secret = serve(axum::Router::new().route(
+            "/secret",
+            axum::routing::get(move || {
+                let seen = seen.clone();
+                async move {
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    "secret"
+                }
+            }),
+        ))
+        .await;
+        let target = format!("http://127.0.0.1:{secret}/secret");
+        let front = serve(axum::Router::new().route(
+            "/go",
+            axum::routing::get(move || {
+                let target = target.clone();
+                async move { axum::response::Redirect::temporary(&target) }
+            }),
+        ))
+        .await;
+        // The first hop is allowed by its port; the redirect target is not.
+        let state = state_allowing(&[&format!("127.0.0.1:{front}")]);
+        let (status, body) = proxy_get(state, &format!("127.0.0.1:{front}/go")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("internal address refused"), "{body}");
+        assert!(!hit.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn refusal_names_the_setting() {
+        let (status, body) = proxy_get(state_allowing(&[]), "10.0.0.1/x").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("internal address refused"), "{body}");
+        assert!(body.contains("proxy.allowHosts"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn allow_hosts_admits_a_listed_internal_host() {
+        let port =
+            serve(axum::Router::new().route("/x", axum::routing::get(|| async { "hello" }))).await;
+        // By IP literal and port.
+        let (status, body) = proxy_get(
+            state_allowing(&[&format!("127.0.0.1:{port}")]),
+            &format!("127.0.0.1:{port}/x"),
+        )
+        .await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "hello"));
+        // By name: the resolved (loopback) address is the one connected to.
+        let mut s = test_state();
+        s.egress = Arc::new(EgressPolicy::with_resolver(
+            vec!["nas.test".into()],
+            resolving_to("127.0.0.1"),
+        ));
+        let (status, body) = proxy_get(Arc::new(s), &format!("nas.test:{port}/x")).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "hello"));
+        // A different port of the same IP stays refused.
+        let (status, _) = proxy_get(
+            state_allowing(&[&format!("127.0.0.1:{port}")]),
+            &format!("127.0.0.1:{}/x", port.wrapping_add(1)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn allow_hosts_change_applies_without_restart() {
+        let port =
+            serve(axum::Router::new().route("/x", axum::routing::get(|| async { "hello" }))).await;
+        let state = state_allowing(&[]);
+        let router = crate::build_router(state.clone());
+        let get = |router: axum::Router| async move {
+            router
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/.proxy/127.0.0.1:{port}/x"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        };
+        assert_eq!(get(router.clone()).await, StatusCode::FORBIDDEN);
+        state.egress.set_allow_hosts(&[format!("127.0.0.1:{port}")]);
+        assert_eq!(get(router.clone()).await, StatusCode::OK);
+        state.egress.set_allow_hosts(&[]);
+        assert_eq!(get(router).await, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -225,7 +465,7 @@ mod tests {
             axum::serve(listener, upstream).await.unwrap();
         });
 
-        let resp = crate::build_router(state_read_only(false))
+        let resp = crate::build_router(state_allowing(&[&format!("127.0.0.1:{port}")]))
             .oneshot(
                 Request::builder()
                     .uri(format!("/.proxy/127.0.0.1:{port}/echo"))
@@ -266,7 +506,7 @@ mod tests {
             axum::serve(listener, upstream).await.unwrap();
         });
 
-        let resp = crate::build_router(state_read_only(false))
+        let resp = crate::build_router(state_allowing(&[&format!("127.0.0.1:{port}")]))
             .oneshot(
                 Request::builder()
                     .method("POST")
