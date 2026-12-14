@@ -1,0 +1,2013 @@
+import type { ObjectValue } from "@silverbulletmd/silverbullet/type/index";
+import type { QueryCollationConfig } from "../../../plug-api/types/config.ts";
+import { relationToLink } from "../../../plugs/index/link.ts";
+import { Config } from "../../config.ts";
+import { getAggregateSpec } from "../../space_lua/aggregates.ts";
+import type {
+  LuaBinaryExpression,
+  LuaExpression,
+  LuaFunctionCallExpression,
+  LuaMemoExpression,
+  LuaTableAccessExpression,
+  LuaUnaryExpression,
+} from "../../space_lua/ast.ts";
+import { evalExpression } from "../../space_lua/eval.ts";
+import { isTaggedFloat, untagNumber } from "../../space_lua/numeric.ts";
+import type {
+  LuaCollectionQuery,
+  LuaGroupByEntry,
+  LuaOrderBy,
+  LuaQueryCollection,
+} from "../../space_lua/query_collection.ts";
+import {
+  jsToLuaValue,
+  LuaBuiltinFunction,
+  type LuaEnv,
+  type LuaStackFrame,
+  LuaTable,
+  type LuaValue,
+  singleResult,
+} from "../../space_lua/runtime.ts";
+import type {
+  AggregateOp,
+  AggregateSelect,
+  CompareOp,
+  HavingPredicate,
+  IndexTransport,
+  JoinEdge,
+  JoinMode,
+  JoinQuery,
+  JoinSource,
+  OrderBySpec,
+  Predicate,
+  ProjectField,
+  SingleQuery,
+} from "./query_plan.ts";
+
+export type IndexEnricher = (obj: ObjectValue) => any;
+
+export type IndexSourceSpec =
+  | {
+      kind: "all";
+      transport?: IndexTransport;
+      enricher?: IndexEnricher;
+    }
+  | {
+      kind: "tag";
+      tag: string;
+      transport?: IndexTransport;
+      enricher?: IndexEnricher;
+    }
+  | {
+      kind: "root_tag";
+      rootTag: string;
+      tag?: string;
+      transport?: IndexTransport;
+      enricher?: IndexEnricher;
+    }
+  | {
+      kind: "content_pages";
+      tag?: string;
+      transport?: IndexTransport;
+      enricher?: IndexEnricher;
+    }
+  | {
+      kind: "library_pages";
+      tag?: string;
+      transport?: IndexTransport;
+      enricher?: IndexEnricher;
+    }
+  | {
+      kind: "sub_pages";
+      page: string;
+      transport?: IndexTransport;
+      enricher?: IndexEnricher;
+    }
+  | {
+      kind: "relations";
+      relationKind?: string;
+      transport?: IndexTransport;
+      enricher?: IndexEnricher;
+    }
+  | {
+      kind: "links";
+      transport?: IndexTransport;
+      enricher?: IndexEnricher;
+    }
+  | {
+      kind: "tag_records";
+      transport?: IndexTransport;
+      enricher?: IndexEnricher;
+    }
+  | {
+      kind: "data";
+      tag?: string;
+      rootTags?: string[];
+      transport?: IndexTransport;
+      enricher?: IndexEnricher;
+    };
+
+export type IndexQueryCollection = LuaQueryCollection & {
+  readonly indexSource: IndexSourceSpec;
+  readonly transport?: IndexTransport;
+  readonly enricher?: IndexEnricher;
+};
+
+export type MultiKeyProjectionInfo = {
+  aliases: string[];
+  keyNames: string[];
+  rustFields: string[];
+};
+
+export type ResidualPlan = {
+  where?: LuaExpression;
+  orderBy?: LuaOrderBy[];
+  groupBy?: LuaGroupByEntry[];
+  having?: LuaExpression;
+  select?: LuaExpression;
+  limit?: number;
+  offset?: number;
+  distinct: boolean;
+  isEmpty: boolean;
+  scalarProjectAlias?: string;
+  multiKeyProjection?: MultiKeyProjectionInfo;
+};
+
+export type PlannedJoin = {
+  plan: JoinQuery;
+  residual: ResidualPlan;
+};
+
+type PushableLiteral = string | number | boolean | null;
+
+type CompiledPredicate = {
+  pred: Predicate;
+  canThrow: boolean;
+};
+
+type SourceFieldPolicy = {
+  source: IndexSourceSpec;
+  hasMetatable: boolean;
+  allowProseFields: boolean;
+};
+
+const MAX_NESTED_DEPTH = 3;
+const INTERNAL_SCALAR_ALIAS = "__scalar";
+const ALWAYS_PAYLOAD_ONLY = new Set(["body", "content", "pageDecoration"]);
+const PROSE_ROOT_TAGS = new Set(["task", "item", "paragraph"]);
+const PROSE_FIELDS = new Set(["name", "text"]);
+const METATABLE_SAFE_FIELDS = new Set(["ref", "page", "tag", "tags"]);
+const NON_ARRAY_BUILTIN_FIELDS = new Set(["page", "tag", "ref"]);
+const NUMERIC_BUILTIN_FIELDS = new Set([
+  "lastModified",
+  "created",
+  "size",
+  "pos",
+  "level",
+]);
+const NUMERIC_AGGREGATES = new Set<AggregateOp>(["count", "sum", "avg"]);
+const SUPPORTED_AGGREGATES = new Set<AggregateOp>([
+  "count",
+  "sum",
+  "min",
+  "max",
+  "avg",
+]);
+
+export function isIndexQueryCollection(
+  val: unknown,
+): val is IndexQueryCollection {
+  return (
+    typeof val === "object" &&
+    val !== null &&
+    !(val instanceof LuaTable) &&
+    "indexSource" in val &&
+    typeof (val as { indexSource?: unknown }).indexSource === "object" &&
+    (val as { indexSource?: unknown }).indexSource !== null &&
+    "query" in val &&
+    typeof (val as { query?: unknown }).query === "function"
+  );
+}
+
+export function getCollectionTransport(
+  col: IndexQueryCollection,
+): IndexTransport | undefined {
+  return col.transport ?? col.indexSource.transport;
+}
+
+export function hasResidualStages(residual: ResidualPlan): boolean {
+  return !residual.isEmpty;
+}
+
+/** Build the base Rust `Predicate` representing an `IndexSourceSpec`. */
+export function buildSourcePredicate(
+  source: IndexSourceSpec,
+  resolvedDataRootTags?: string[],
+): Predicate {
+  switch (source.kind) {
+    case "all":
+      return { kind: "all" };
+    case "tag":
+      return { kind: "tag", tag: source.tag };
+    case "root_tag":
+      return source.tag
+        ? {
+            kind: "and",
+            preds: [
+              { kind: "tag", tag: source.tag },
+              { kind: "root_tag", tag: source.rootTag },
+            ],
+          }
+        : { kind: "tag", tag: source.rootTag };
+    case "content_pages":
+      return source.tag
+        ? {
+            kind: "and",
+            preds: [
+              { kind: "tag", tag: source.tag },
+              { kind: "root_tag", tag: "page" },
+              {
+                kind: "not",
+                pred: { kind: "prefix", field: "name", prefix: "Library/" },
+              },
+            ],
+          }
+        : {
+            kind: "and",
+            preds: [
+              { kind: "tag", tag: "page" },
+              {
+                kind: "not",
+                pred: { kind: "prefix", field: "name", prefix: "Library/" },
+              },
+            ],
+          };
+    case "library_pages":
+      return source.tag
+        ? {
+            kind: "and",
+            preds: [
+              { kind: "tag", tag: source.tag },
+              { kind: "root_tag", tag: "page" },
+              { kind: "prefix", field: "name", prefix: "Library/" },
+            ],
+          }
+        : {
+            kind: "and",
+            preds: [
+              { kind: "tag", tag: "page" },
+              { kind: "prefix", field: "name", prefix: "Library/" },
+            ],
+          };
+    case "sub_pages":
+      return {
+        kind: "and",
+        preds: [
+          { kind: "tag", tag: "page" },
+          { kind: "prefix", field: "name", prefix: `${source.page}/` },
+        ],
+      };
+    case "relations":
+      return source.relationKind
+        ? {
+            kind: "and",
+            preds: [
+              { kind: "root_tag", tag: "relation" },
+              { kind: "eq", field: "kind", value: source.relationKind },
+            ],
+          }
+        : { kind: "tag", tag: "relation" };
+    case "links":
+      return {
+        kind: "and",
+        preds: [
+          { kind: "root_tag", tag: "relation" },
+          { kind: "ne", field: "kind", value: "co-mention" },
+        ],
+      };
+    case "tag_records":
+      return {
+        kind: "and",
+        preds: [
+          { kind: "tag", tag: "tag" },
+          { kind: "root_tag", tag: "tag" },
+        ],
+      };
+    case "data": {
+      if (source.tag) {
+        return {
+          kind: "and",
+          preds: [
+            { kind: "tag", tag: source.tag },
+            { kind: "includes", field: "itags", value: "data" },
+          ],
+        };
+      }
+      const rootTags = resolvedDataRootTags ?? source.rootTags;
+      if (rootTags && rootTags.length > 0) {
+        const rootPreds: Predicate[] = rootTags.map((rt) => ({
+          kind: "and",
+          preds: [
+            { kind: "tag", tag: rt },
+            { kind: "root_tag", tag: rt },
+          ],
+        }));
+        const rootPred: Predicate =
+          rootPreds.length === 1
+            ? rootPreds[0]
+            : { kind: "or", preds: rootPreds };
+        return {
+          kind: "and",
+          preds: [
+            rootPred,
+            { kind: "includes", field: "itags", value: "data" },
+          ],
+        };
+      }
+      return { kind: "includes", field: "itags", value: "data" };
+    }
+  }
+}
+
+export function getCollectionMetatableTag(
+  source: IndexSourceSpec,
+  obj?: ObjectValue,
+): string | undefined {
+  switch (source.kind) {
+    case "all":
+      return obj?.tag;
+    case "tag":
+      return source.tag;
+    case "root_tag":
+      return source.tag ?? source.rootTag;
+    case "content_pages":
+    case "library_pages":
+      return source.tag ?? "page";
+    case "sub_pages":
+      return "page";
+    case "relations":
+    case "links":
+      return "relation";
+    case "tag_records":
+      return "tag";
+    case "data":
+      return source.tag ?? obj?.tag;
+  }
+}
+
+export function enrichIndexObject(
+  obj: ObjectValue,
+  source: IndexSourceSpec,
+  config: Config,
+  enricher?: IndexEnricher,
+): any {
+  const projected = source.kind === "links" ? relationToLink(obj) : obj;
+  if (projected === undefined) return undefined;
+
+  const effectiveEnricher = enricher ?? source.enricher;
+  if (effectiveEnricher) {
+    return effectiveEnricher(projected);
+  }
+
+  const mtTag = getCollectionMetatableTag(source, obj);
+  const mt = mtTag
+    ? config.get<LuaTable | undefined>(["tags", mtTag, "metatable"], undefined)
+    : undefined;
+  if (!mt) {
+    return projected;
+  }
+  const luaVal = jsToLuaValue(projected);
+  if (luaVal instanceof LuaTable) {
+    luaVal.metatable = mt;
+  }
+  return luaVal;
+}
+
+function sourceHasMetatable(source: IndexSourceSpec, config: Config): boolean {
+  const tagsConfig = config.get<Record<string, any>>("tags", {});
+  if (!tagsConfig || typeof tagsConfig !== "object") return false;
+
+  const hasMt = (tag: string | undefined): boolean =>
+    Boolean(
+      tag && config.get(["tags", tag, "metatable"], undefined) !== undefined,
+    );
+
+  switch (source.kind) {
+    case "all":
+      return Object.values(tagsConfig).some(
+        (entry) => entry && entry.metatable !== undefined,
+      );
+    case "tag":
+      return hasMt(source.tag);
+    case "root_tag":
+      return hasMt(source.tag) || hasMt(source.rootTag);
+    case "content_pages":
+    case "library_pages":
+      return hasMt(source.tag) || hasMt("page");
+    case "sub_pages":
+      return hasMt("page");
+    case "relations":
+      return hasMt("relation");
+    case "links":
+      return hasMt("relation") || hasMt("link");
+    case "tag_records":
+      return hasMt("tag");
+    case "data": {
+      if (hasMt(source.tag) || hasMt("data")) return true;
+      if (source.rootTags) {
+        return source.rootTags.some((rt) => hasMt(rt));
+      }
+      return Object.values(tagsConfig).some(
+        (entry) => entry && entry.metatable !== undefined,
+      );
+    }
+  }
+}
+
+function canPushProseFields(source: IndexSourceSpec): boolean {
+  switch (source.kind) {
+    case "content_pages":
+    case "library_pages":
+    case "sub_pages":
+    case "relations":
+    case "tag_records":
+      return true;
+    case "root_tag":
+      return !PROSE_ROOT_TAGS.has(source.rootTag);
+    case "data":
+      return (
+        !source.tag &&
+        (!source.rootTags ||
+          source.rootTags.every((rt) => !PROSE_ROOT_TAGS.has(rt)))
+      );
+    case "all":
+    case "tag":
+    case "links":
+      return false;
+  }
+}
+
+function buildFieldPolicy(
+  source: IndexSourceSpec,
+  config: Config,
+): SourceFieldPolicy {
+  return {
+    source,
+    hasMetatable: sourceHasMetatable(source, config),
+    allowProseFields: canPushProseFields(source),
+  };
+}
+
+function isPushableField(policy: SourceFieldPolicy, field: string): boolean {
+  if (policy.source.kind === "links") return false;
+  if (policy.hasMetatable && !METATABLE_SAFE_FIELDS.has(field)) return false;
+
+  const segments = field.split(".");
+  if (segments.length === 0 || segments.length > MAX_NESTED_DEPTH) {
+    return false;
+  }
+  const root = segments[0];
+  if (ALWAYS_PAYLOAD_ONLY.has(root)) return false;
+  if (PROSE_FIELDS.has(root) && !policy.allowProseFields) return false;
+  return true;
+}
+
+function unwrapParens(expr: LuaExpression): LuaExpression {
+  let cur = expr;
+  while (cur.type === "Parenthesized") {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+/**
+ * Extract a dotted field path for `sourceVar` (or bare/underscore fields when
+ * `sourceVar` is undefined). Returns `null` for non-field expressions, dynamic
+ * or numeric table indexing, or unbound identifiers present in `env`.
+ */
+function extractFieldPath(
+  expr: LuaExpression,
+  sourceVar: string | undefined,
+  env: LuaEnv,
+  enforceUnboundScope = true,
+): string | null {
+  const segments: string[] = [];
+  let cur = unwrapParens(expr);
+
+  while (true) {
+    if (cur.type === "PropertyAccess") {
+      segments.push(cur.property);
+      cur = unwrapParens(cur.object);
+      continue;
+    }
+    if (cur.type === "TableAccess") {
+      const key = unwrapParens((cur as LuaTableAccessExpression).key);
+      if (key.type !== "String" || key.value.includes(".")) {
+        return null;
+      }
+      segments.push(key.value);
+      cur = unwrapParens(cur.object);
+      continue;
+    }
+    if (cur.type === "Variable") {
+      if (sourceVar !== undefined) {
+        if (cur.name !== sourceVar || segments.length === 0) {
+          return null;
+        }
+        return segments.reverse().join(".");
+      }
+      if (cur.name === "_") {
+        if (segments.length === 0) return null;
+        return segments.reverse().join(".");
+      }
+      // Without `objectVariable`, `buildItemEnvLocal` shadows globals only when
+      // a doc has that property; fall back to residual if `name` is bound in `env`.
+      if (enforceUnboundScope && env.has(cur.name)) {
+        const envVal = env.get(cur.name);
+        if (envVal !== null && envVal !== undefined) {
+          return null;
+        }
+      }
+      segments.push(cur.name);
+      return segments.reverse().join(".");
+    }
+    return null;
+  }
+}
+
+function extractPushableField(
+  expr: LuaExpression,
+  sourceVar: string | undefined,
+  policy: SourceFieldPolicy,
+  env: LuaEnv,
+): string | null {
+  const field = extractFieldPath(expr, sourceVar, env);
+  if (!field) return null;
+  return isPushableField(policy, field) ? field : null;
+}
+
+function containsUnsafeNode(
+  node: unknown,
+  rowVars: ReadonlySet<string>,
+  allowFunctionsAndVars: boolean,
+): boolean {
+  if (node === null || typeof node !== "object") return false;
+  if (Array.isArray(node)) {
+    return node.some((item) =>
+      containsUnsafeNode(item, rowVars, allowFunctionsAndVars),
+    );
+  }
+  const n = node as Record<string, any>;
+  if (typeof n.type === "string") {
+    switch (n.type) {
+      case "Variable":
+        if (!allowFunctionsAndVars) return true;
+        return rowVars.has(n.name);
+      case "FunctionDefinition":
+      case "FunctionBody":
+      case "Query":
+        return true;
+      case "FunctionCall": {
+        if (!allowFunctionsAndVars) return true;
+        const fc = n as LuaFunctionCallExpression;
+        if (
+          !fc.name &&
+          fc.prefix.type === "PropertyAccess" &&
+          fc.prefix.property === "random" &&
+          fc.prefix.object.type === "Variable" &&
+          fc.prefix.object.name === "math"
+        ) {
+          return true;
+        }
+        break;
+      }
+      case "FilteredCall":
+      case "AggregateCall":
+        return true;
+    }
+  }
+  for (const key of Object.keys(n)) {
+    if (key === "ctx" || key === "cell") continue;
+    if (containsUnsafeNode(n[key], rowVars, allowFunctionsAndVars)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isRowInvariantExpr(
+  expr: LuaExpression,
+  rowVars: ReadonlySet<string>,
+): boolean {
+  const unwrapped = unwrapParens(expr);
+  if (unwrapped.type === "Memo") {
+    return true;
+  }
+  // When `rowVars` is empty (unbound collection query), bare identifiers may
+  // resolve per-row against item fields, so only variable-free constants count.
+  const allowFunctionsAndVars = rowVars.size > 0;
+  return !containsUnsafeNode(unwrapped, rowVars, allowFunctionsAndVars);
+}
+
+function normalizeLiteralValue(
+  raw: LuaValue,
+): { ok: true; value: PushableLiteral } | { ok: false } {
+  const val = singleResult(raw);
+  if (val === null || val === undefined) {
+    return { ok: true, value: null };
+  }
+  if (typeof val === "boolean" || typeof val === "string") {
+    return { ok: true, value: val };
+  }
+  const num = isTaggedFloat(val) ? untagNumber(val) : val;
+  if (typeof num === "number" && Number.isFinite(num)) {
+    return { ok: true, value: Object.is(num, -0) ? 0 : num };
+  }
+  return { ok: false };
+}
+
+async function evalPushableLiteral(
+  expr: LuaExpression,
+  rowVars: ReadonlySet<string>,
+  env: LuaEnv,
+  sf: LuaStackFrame,
+): Promise<{ ok: true; value: PushableLiteral } | { ok: false }> {
+  const unwrapped = unwrapParens(expr);
+  if (unwrapped.type === "Memo") {
+    const memo = unwrapped as LuaMemoExpression;
+    if (memo.cell.state === "value") {
+      return normalizeLiteralValue(memo.cell.value);
+    }
+    if (memo.cell.state === "error") {
+      return { ok: false };
+    }
+    try {
+      const value = singleResult(
+        await evalExpression(memo.expression, env, sf),
+      );
+      memo.cell = { state: "value", value };
+      return normalizeLiteralValue(value);
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  if (!isRowInvariantExpr(unwrapped, rowVars)) {
+    return { ok: false };
+  }
+
+  try {
+    const raw = await evalExpression(unwrapped, env, sf);
+    return normalizeLiteralValue(raw);
+  } catch {
+    return { ok: false };
+  }
+}
+
+function isBuiltinTableIncludes(env: LuaEnv): boolean {
+  const tbl = env.get("table");
+  if (tbl === undefined || tbl === null) return true;
+  if (!(tbl instanceof LuaTable) || tbl.metatable) return false;
+  const fn = tbl.rawGet("includes");
+  return (
+    fn instanceof LuaBuiltinFunction &&
+    fn.info?.description ===
+      "Returns whether any table value is Lua-equal to a requested value."
+  );
+}
+
+function isBuiltinStringStartsWith(env: LuaEnv): boolean {
+  const str = env.get("string");
+  if (str === undefined || str === null) return true;
+  if (!(str instanceof LuaTable) || str.metatable) return false;
+  const fn = str.rawGet("startsWith");
+  return (
+    fn instanceof LuaBuiltinFunction &&
+    fn.info?.description ===
+      "Returns whether a string starts with a literal prefix."
+  );
+}
+
+function flattenAnd(
+  expr: LuaExpression,
+  out: LuaExpression[] = [],
+): LuaExpression[] {
+  const unwrapped = unwrapParens(expr);
+  if (unwrapped.type === "Binary" && unwrapped.operator === "and") {
+    flattenAnd(unwrapped.left, out);
+    flattenAnd(unwrapped.right, out);
+  } else {
+    out.push(expr);
+  }
+  return out;
+}
+
+function rebuildAnd(exprs: LuaExpression[]): LuaExpression | undefined {
+  if (exprs.length === 0) return undefined;
+  let cur = exprs[0];
+  for (let i = 1; i < exprs.length; i++) {
+    cur = {
+      type: "Binary",
+      operator: "and",
+      left: cur,
+      right: exprs[i],
+      ctx: cur.ctx,
+    };
+  }
+  return cur;
+}
+
+function flipComparisonOp(op: string): string {
+  switch (op) {
+    case "<":
+      return ">";
+    case "<=":
+      return ">=";
+    case ">":
+      return "<";
+    case ">=":
+      return "<=";
+    default:
+      return op;
+  }
+}
+
+function rangePredicate(
+  field: string,
+  op: string,
+  val: string | number,
+): CompiledPredicate {
+  switch (op) {
+    case "<":
+      return {
+        pred: { kind: "range", field, max: { value: val, inclusive: false } },
+        canThrow: true,
+      };
+    case "<=":
+      return {
+        pred: { kind: "range", field, max: { value: val, inclusive: true } },
+        canThrow: true,
+      };
+    case ">":
+      return {
+        pred: { kind: "range", field, min: { value: val, inclusive: false } },
+        canThrow: true,
+      };
+    case ">=":
+      return {
+        pred: { kind: "range", field, min: { value: val, inclusive: true } },
+        canThrow: true,
+      };
+    default:
+      throw new Error(`Unsupported range operator: ${op}`);
+  }
+}
+
+async function compileSinglePredicate(
+  expr: LuaExpression,
+  objectVariable: string | undefined,
+  rowVars: ReadonlySet<string>,
+  policy: SourceFieldPolicy,
+  env: LuaEnv,
+  sf: LuaStackFrame,
+): Promise<CompiledPredicate | null> {
+  const e = unwrapParens(expr);
+
+  if (e.type === "Unary" && (e as LuaUnaryExpression).operator === "not") {
+    const arg = (e as LuaUnaryExpression).argument;
+    const bareField = extractPushableField(arg, objectVariable, policy, env);
+    if (bareField) {
+      return { pred: { kind: "falsy", field: bareField }, canThrow: false };
+    }
+    const inner = await compileSinglePredicate(
+      arg,
+      objectVariable,
+      rowVars,
+      policy,
+      env,
+      sf,
+    );
+    if (!inner) return null;
+    return {
+      pred: { kind: "not", pred: inner.pred },
+      canThrow: inner.canThrow,
+    };
+  }
+
+  if (e.type === "Binary") {
+    const bin = e as LuaBinaryExpression;
+    if (bin.operator === "and" || bin.operator === "or") {
+      const left = await compileSinglePredicate(
+        bin.left,
+        objectVariable,
+        rowVars,
+        policy,
+        env,
+        sf,
+      );
+      if (!left) return null;
+      const right = await compileSinglePredicate(
+        bin.right,
+        objectVariable,
+        rowVars,
+        policy,
+        env,
+        sf,
+      );
+      if (!right) return null;
+      return {
+        pred: {
+          kind: bin.operator,
+          preds: [left.pred, right.pred],
+        },
+        canThrow: left.canThrow || right.canThrow,
+      };
+    }
+
+    const op = bin.operator === "!=" ? "~=" : bin.operator;
+    if (
+      op === "==" ||
+      op === "~=" ||
+      op === "<" ||
+      op === "<=" ||
+      op === ">" ||
+      op === ">="
+    ) {
+      let field = extractPushableField(bin.left, objectVariable, policy, env);
+      let litExpr = bin.right;
+      let effectiveOp = op;
+
+      if (!field) {
+        field = extractPushableField(bin.right, objectVariable, policy, env);
+        litExpr = bin.left;
+        effectiveOp = flipComparisonOp(op);
+      }
+
+      if (!field) return null;
+
+      const lit = await evalPushableLiteral(litExpr, rowVars, env, sf);
+      if (!lit.ok) return null;
+
+      if (effectiveOp === "==") {
+        return {
+          pred: { kind: "eq", field, value: lit.value },
+          canThrow: false,
+        };
+      }
+      if (effectiveOp === "~=") {
+        return {
+          pred: { kind: "ne", field, value: lit.value },
+          canThrow: false,
+        };
+      }
+      if (typeof lit.value !== "string" && typeof lit.value !== "number") {
+        return null;
+      }
+      return rangePredicate(field, effectiveOp, lit.value);
+    }
+
+    return null;
+  }
+
+  if (e.type === "FunctionCall") {
+    const fc = e as LuaFunctionCallExpression;
+    if (fc.orderBy && fc.orderBy.length > 0) return null;
+
+    // table.includes(field, stringLit)
+    if (!fc.name && fc.args.length === 2 && isBuiltinTableIncludes(env)) {
+      const prefix = unwrapParens(fc.prefix);
+      if (
+        prefix.type === "PropertyAccess" &&
+        prefix.property === "includes" &&
+        unwrapParens(prefix.object).type === "Variable" &&
+        (unwrapParens(prefix.object) as { name: string }).name === "table"
+      ) {
+        const field = extractPushableField(
+          fc.args[0],
+          objectVariable,
+          policy,
+          env,
+        );
+        if (field && !NON_ARRAY_BUILTIN_FIELDS.has(field)) {
+          const lit = await evalPushableLiteral(fc.args[1], rowVars, env, sf);
+          if (lit.ok && typeof lit.value === "string") {
+            return {
+              pred: { kind: "includes", field, value: lit.value },
+              canThrow: false,
+            };
+          }
+        }
+      }
+    }
+
+    // string.startsWith(field, stringPrefix) or field:startsWith(stringPrefix)
+    if (isBuiltinStringStartsWith(env)) {
+      let subjectExpr: LuaExpression | undefined;
+      let prefixExpr: LuaExpression | undefined;
+
+      if (!fc.name && fc.args.length === 2) {
+        const prefix = unwrapParens(fc.prefix);
+        if (
+          prefix.type === "PropertyAccess" &&
+          prefix.property === "startsWith" &&
+          unwrapParens(prefix.object).type === "Variable" &&
+          (unwrapParens(prefix.object) as { name: string }).name === "string"
+        ) {
+          subjectExpr = fc.args[0];
+          prefixExpr = fc.args[1];
+        }
+      } else if (fc.name === "startsWith" && fc.args.length === 1) {
+        subjectExpr = fc.prefix;
+        prefixExpr = fc.args[0];
+      }
+
+      if (subjectExpr && prefixExpr) {
+        const field = extractPushableField(
+          subjectExpr,
+          objectVariable,
+          policy,
+          env,
+        );
+        if (field) {
+          const lit = await evalPushableLiteral(prefixExpr, rowVars, env, sf);
+          if (lit.ok && typeof lit.value === "string") {
+            return {
+              pred: { kind: "prefix", field, prefix: lit.value },
+              canThrow: true,
+            };
+          }
+        }
+      }
+    }
+
+    return null;
+  }
+
+  // Bare truthy field check: `where p.active` or `where active`
+  const bareField = extractPushableField(e, objectVariable, policy, env);
+  if (bareField) {
+    return { pred: { kind: "truthy", field: bareField }, canThrow: false };
+  }
+
+  return null;
+}
+
+function combinePredicates(base: Predicate, extra: Predicate[]): Predicate {
+  if (extra.length === 0) return base;
+  if (base.kind === "all") {
+    return extra.length === 1 ? extra[0] : { kind: "and", preds: extra };
+  }
+  if (base.kind === "and") {
+    return { kind: "and", preds: [...base.preds, ...extra] };
+  }
+  return { kind: "and", preds: [base, ...extra] };
+}
+
+function isCollationConflictField(
+  field: string,
+  collation: QueryCollationConfig | undefined,
+): boolean {
+  if (!collation?.enabled) return false;
+  return !NUMERIC_BUILTIN_FIELDS.has(field);
+}
+
+function toOrderBySpecs(
+  orderBy: LuaOrderBy[],
+  extractField: (
+    expr: LuaExpression,
+  ) => { field: string; isNumeric: boolean } | null,
+  collation: QueryCollationConfig | undefined,
+): OrderBySpec[] | null {
+  if (orderBy.length === 0) return [];
+  const specs: OrderBySpec[] = [];
+  for (const ob of orderBy) {
+    if (ob.using !== undefined) return null;
+    const resolved = extractField(ob.expr);
+    if (!resolved) return null;
+    if (collation?.enabled && !resolved.isNumeric) return null;
+    const nullsFirst =
+      ob.nulls === "first" ? true : ob.nulls === "last" ? false : ob.desc;
+    specs.push({
+      field: resolved.field,
+      desc: ob.desc,
+      nulls_first: nullsFirst,
+    });
+  }
+  return specs;
+}
+
+function hasBuiltinAggregateOverride(name: string, config: Config): boolean {
+  return config.get(`aggregates.${name}`, null) !== null;
+}
+
+function containsAggregateAst(expr: LuaExpression, config: Config): boolean {
+  const e = unwrapParens(expr);
+  switch (e.type) {
+    case "FilteredCall":
+    case "AggregateCall":
+      return true;
+    case "FunctionCall": {
+      const fc = e as LuaFunctionCallExpression;
+      if (
+        !fc.name &&
+        fc.prefix.type === "Variable" &&
+        getAggregateSpec(fc.prefix.name, config)
+      ) {
+        return true;
+      }
+      return fc.args.some((a) => containsAggregateAst(a, config));
+    }
+    case "Binary": {
+      const bin = e as LuaBinaryExpression;
+      return (
+        containsAggregateAst(bin.left, config) ||
+        containsAggregateAst(bin.right, config)
+      );
+    }
+    case "Unary":
+      return containsAggregateAst((e as LuaUnaryExpression).argument, config);
+    case "TableConstructor":
+      return e.fields.some((f) => {
+        if (f.type === "PropField" || f.type === "ExpressionField") {
+          return containsAggregateAst(f.value, config);
+        }
+        return (
+          containsAggregateAst(f.key, config) ||
+          containsAggregateAst(f.value, config)
+        );
+      });
+    default:
+      return false;
+  }
+}
+
+type GroupEntryPlan = {
+  rustField: string;
+  luaName?: string;
+};
+
+type GroupPlanResult = {
+  groupBy: string[];
+  aggregates: AggregateSelect[];
+  having: HavingPredicate[] | null;
+  project: ProjectField[];
+  orderBy: OrderBySpec[];
+  scalarProjectAlias?: string;
+  multiKeyProjection?: MultiKeyProjectionInfo;
+};
+
+function parseBuiltinAggCall(
+  expr: LuaExpression,
+  objectVariable: string | undefined,
+  policy: SourceFieldPolicy,
+  env: LuaEnv,
+  config: Config,
+  hasExplicitGroupVar: boolean,
+): { op: AggregateOp; field: string | null } | null {
+  const e = unwrapParens(expr);
+
+  // `#group` counts rows in the current group
+  if (
+    hasExplicitGroupVar &&
+    e.type === "Unary" &&
+    (e as LuaUnaryExpression).operator === "#" &&
+    unwrapParens((e as LuaUnaryExpression).argument).type === "Variable" &&
+    (unwrapParens((e as LuaUnaryExpression).argument) as { name: string })
+      .name === "group"
+  ) {
+    return { op: "count", field: null };
+  }
+
+  if (e.type === "FilteredCall" || e.type === "AggregateCall") {
+    return null;
+  }
+  if (e.type !== "FunctionCall") return null;
+
+  const fc = e as LuaFunctionCallExpression;
+  if (fc.orderBy && fc.orderBy.length > 0) return null;
+  if (fc.name || fc.prefix.type !== "Variable") return null;
+
+  const name = fc.prefix.name;
+  if (!SUPPORTED_AGGREGATES.has(name as AggregateOp)) return null;
+  if (hasBuiltinAggregateOverride(name, config)) return null;
+
+  const op = name as AggregateOp;
+  if (op === "count") {
+    if (fc.args.length === 0) {
+      return { op: "count", field: null };
+    }
+    if (fc.args.length !== 1) return null;
+    const arg = unwrapParens(fc.args[0]);
+    if (
+      arg.type === "Number" ||
+      arg.type === "Boolean" ||
+      arg.type === "String"
+    ) {
+      return { op: "count", field: null };
+    }
+    const field = extractPushableField(arg, objectVariable, policy, env);
+    return field ? { op: "count", field } : null;
+  }
+
+  if (fc.args.length !== 1) return null;
+  const field = extractPushableField(fc.args[0], objectVariable, policy, env);
+  return field ? { op, field } : null;
+}
+
+async function tryPlanGroupedQuery(
+  source: IndexSourceSpec,
+  policy: SourceFieldPolicy,
+  query: LuaCollectionQuery,
+  env: LuaEnv,
+  sf: LuaStackFrame,
+  config: Config,
+  collation: QueryCollationConfig | undefined,
+): Promise<GroupPlanResult | null> {
+  if (source.kind === "links" || policy.hasMetatable) return null;
+  // Without `select`, Space Lua returns `{ key, group }` containing all item tables.
+  if (!query.select) return null;
+
+  const entries = query.groupBy ?? [];
+  const groupPlan: GroupEntryPlan[] = [];
+  const seenFields = new Set<string>();
+  const reservedAliases = new Set<string>(["key"]);
+
+  for (const entry of entries) {
+    const field = extractPushableField(
+      entry.expr,
+      query.objectVariable,
+      policy,
+      env,
+    );
+    if (!field || seenFields.has(field)) return null;
+    seenFields.add(field);
+    reservedAliases.add(field);
+
+    const unwrapped = unwrapParens(entry.expr);
+    const derivedName =
+      entry.alias ??
+      (unwrapped.type === "Variable"
+        ? unwrapped.name
+        : unwrapped.type === "PropertyAccess"
+          ? unwrapped.property
+          : undefined);
+    groupPlan.push({ rustField: field, luaName: derivedName });
+  }
+
+  const groupFields = groupPlan.map((g) => g.rustField);
+  const aggregates: AggregateSelect[] = [];
+  const aggKeyMap = new Map<string, { alias: string; op: AggregateOp }>();
+
+  let nextAggIdx = 0;
+  const internAggregate = (op: AggregateOp, field: string | null): string => {
+    const k = `${op}:${field ?? "*"}`;
+    const existing = aggKeyMap.get(k);
+    if (existing) return existing.alias;
+    let alias = `__agg_${nextAggIdx++}`;
+    while (reservedAliases.has(alias)) {
+      alias = `__agg_${nextAggIdx++}`;
+    }
+    reservedAliases.add(alias);
+    aggregates.push({ alias, op, field });
+    aggKeyMap.set(k, { alias, op });
+    return alias;
+  };
+
+  const resolveGroupRef = (
+    expr: LuaExpression,
+    projectedLookup?: Map<string, { field: string; isNumeric: boolean }>,
+  ): {
+    field: string;
+    isMultiKeyWhole?: boolean;
+    isNumeric: boolean;
+  } | null => {
+    const e = unwrapParens(expr);
+
+    if (e.type === "Variable" && projectedLookup?.has(e.name)) {
+      return projectedLookup.get(e.name)!;
+    }
+
+    const agg = parseBuiltinAggCall(
+      e,
+      query.objectVariable,
+      policy,
+      env,
+      config,
+      true,
+    );
+    if (agg) {
+      const alias = internAggregate(agg.op, agg.field);
+      return {
+        field: alias,
+        isNumeric: NUMERIC_AGGREGATES.has(agg.op),
+      };
+    }
+
+    if (e.type === "Variable" && e.name === "key") {
+      if (groupPlan.length === 1) {
+        return {
+          field: "key",
+          isNumeric: NUMERIC_BUILTIN_FIELDS.has(groupPlan[0].rustField),
+        };
+      }
+      return {
+        field: "key",
+        isMultiKeyWhole: groupPlan.length > 1,
+        isNumeric: false,
+      };
+    }
+
+    if (
+      e.type === "TableAccess" &&
+      unwrapParens(e.object).type === "Variable" &&
+      (unwrapParens(e.object) as { name: string }).name === "key"
+    ) {
+      const kExpr = unwrapParens(e.key);
+      if (
+        kExpr.type === "Number" &&
+        Number.isInteger(kExpr.value) &&
+        kExpr.value >= 1 &&
+        kExpr.value <= groupPlan.length
+      ) {
+        const g = groupPlan[kExpr.value - 1];
+        return {
+          field: g.rustField,
+          isNumeric: NUMERIC_BUILTIN_FIELDS.has(g.rustField),
+        };
+      }
+      if (kExpr.type === "String") {
+        const matched = groupPlan.find((g) => g.luaName === kExpr.value);
+        if (matched) {
+          return {
+            field: matched.rustField,
+            isNumeric: NUMERIC_BUILTIN_FIELDS.has(matched.rustField),
+          };
+        }
+      }
+      return null;
+    }
+
+    if (
+      e.type === "PropertyAccess" &&
+      unwrapParens(e.object).type === "Variable" &&
+      (unwrapParens(e.object) as { name: string }).name === "key"
+    ) {
+      const matched = groupPlan.find((g) => g.luaName === e.property);
+      if (matched) {
+        return {
+          field: matched.rustField,
+          isNumeric: NUMERIC_BUILTIN_FIELDS.has(matched.rustField),
+        };
+      }
+      return null;
+    }
+
+    if (e.type === "Variable") {
+      const matched = groupPlan.find((g) => g.luaName === e.name);
+      if (matched) {
+        return {
+          field: matched.rustField,
+          isNumeric: NUMERIC_BUILTIN_FIELDS.has(matched.rustField),
+        };
+      }
+    }
+
+    // Qualified `p.status` inside grouped select/having resolves to firstItem[status]
+    // which equals the group field if and only if `status` is one of `groupFields`.
+    const itemField = extractFieldPath(e, query.objectVariable, env, false);
+    if (itemField && seenFields.has(itemField)) {
+      return {
+        field: itemField,
+        isNumeric: NUMERIC_BUILTIN_FIELDS.has(itemField),
+      };
+    }
+
+    return null;
+  };
+
+  // 1. Parse `having`
+  let having: HavingPredicate[] | null = null;
+  if (query.having) {
+    const conjuncts = flattenAnd(query.having);
+    having = [];
+    for (const c of conjuncts) {
+      const uc = unwrapParens(c);
+      if (uc.type !== "Binary") return null;
+      const bin = uc as LuaBinaryExpression;
+      const rawOp = bin.operator === "!=" ? "~=" : bin.operator;
+      const opMap: Record<string, CompareOp> = {
+        "==": "eq",
+        "~=": "ne",
+        "<": "lt",
+        "<=": "le",
+        ">": "gt",
+        ">=": "ge",
+      };
+      if (!(rawOp in opMap)) return null;
+
+      let ref = resolveGroupRef(bin.left);
+      let litExpr = bin.right;
+      let effectiveOp = rawOp;
+
+      if (!ref || ref.isMultiKeyWhole) {
+        ref = resolveGroupRef(bin.right);
+        litExpr = bin.left;
+        effectiveOp = flipComparisonOp(rawOp);
+      }
+      if (!ref || ref.isMultiKeyWhole) return null;
+
+      const rowVars = new Set(
+        query.objectVariable
+          ? [query.objectVariable, "key", "group"]
+          : ["key", "group"],
+      );
+      for (const g of groupPlan) {
+        if (g.luaName) rowVars.add(g.luaName);
+      }
+      const lit = await evalPushableLiteral(litExpr, rowVars, env, sf);
+      if (!lit.ok) return null;
+      if (
+        (effectiveOp === "<" ||
+          effectiveOp === "<=" ||
+          effectiveOp === ">" ||
+          effectiveOp === ">=") &&
+        typeof lit.value !== "string" &&
+        typeof lit.value !== "number"
+      ) {
+        return null;
+      }
+
+      having.push({
+        alias: ref.field,
+        op: opMap[effectiveOp],
+        value: lit.value,
+      });
+    }
+  }
+
+  // 2. Parse `select`
+  const project: ProjectField[] = [];
+  let scalarProjectAlias: string | undefined;
+  const multiKeyAliases: string[] = [];
+  const projectedLookup = new Map<
+    string,
+    { field: string; isNumeric: boolean }
+  >();
+
+  const sel = unwrapParens(query.select);
+  if (sel.type === "TableConstructor") {
+    const seenAliases = new Set<string>();
+    for (const field of sel.fields) {
+      if (field.type !== "PropField") return null;
+      if (seenAliases.has(field.key)) return null;
+      seenAliases.add(field.key);
+
+      const ref = resolveGroupRef(field.value);
+      if (!ref) return null;
+      if (ref.isMultiKeyWhole) {
+        multiKeyAliases.push(field.key);
+      }
+      project.push({ alias: field.key, field: ref.field });
+      projectedLookup.set(field.key, {
+        field: field.key,
+        isNumeric: ref.isNumeric,
+      });
+    }
+  } else {
+    const ref = resolveGroupRef(sel);
+    if (!ref) return null;
+    if (ref.isMultiKeyWhole) {
+      multiKeyAliases.push(INTERNAL_SCALAR_ALIAS);
+    }
+    scalarProjectAlias = INTERNAL_SCALAR_ALIAS;
+    project.push({ alias: INTERNAL_SCALAR_ALIAS, field: ref.field });
+  }
+
+  // 3. Parse `orderBy`
+  let orderBy: OrderBySpec[] = [];
+  if (query.orderBy && query.orderBy.length > 0) {
+    const specs = toOrderBySpecs(
+      query.orderBy,
+      (expr) => resolveGroupRef(expr, projectedLookup),
+      collation,
+    );
+    if (!specs) return null;
+    orderBy = specs;
+  }
+
+  const multiKeyProjection: MultiKeyProjectionInfo | undefined =
+    multiKeyAliases.length > 0 && groupPlan.length > 1
+      ? {
+          aliases: multiKeyAliases,
+          keyNames: groupPlan.map((g) => g.luaName ?? ""),
+          rustFields: groupFields,
+        }
+      : undefined;
+
+  return {
+    groupBy: groupFields,
+    aggregates,
+    having,
+    project,
+    orderBy,
+    scalarProjectAlias,
+    multiKeyProjection,
+  };
+}
+
+function tryPlanSelectFields(
+  selectExpr: LuaExpression,
+  objectVariable: string | undefined,
+  policy: SourceFieldPolicy,
+  env: LuaEnv,
+): { project: ProjectField[]; scalarProjectAlias?: string } | null {
+  const sel = unwrapParens(selectExpr);
+  if (sel.type === "TableConstructor") {
+    const seenKeys = new Set<string>();
+    const project: ProjectField[] = [];
+    for (const f of sel.fields) {
+      if (f.type !== "PropField") return null;
+      if (seenKeys.has(f.key)) return null;
+      seenKeys.add(f.key);
+      const field = extractPushableField(f.value, objectVariable, policy, env);
+      if (!field) return null;
+      project.push({ alias: f.key, field });
+    }
+    return { project };
+  }
+
+  const singleField = extractPushableField(sel, objectVariable, policy, env);
+  if (singleField) {
+    return {
+      project: [{ alias: INTERNAL_SCALAR_ALIAS, field: singleField }],
+      scalarProjectAlias: INTERNAL_SCALAR_ALIAS,
+    };
+  }
+  return null;
+}
+
+export async function planSingleQuery(
+  source: IndexSourceSpec,
+  query: LuaCollectionQuery,
+  env: LuaEnv,
+  sf: LuaStackFrame,
+  config: Config = new Config(),
+  resolvedDataRootTags?: string[],
+): Promise<{ plan: SingleQuery; residual: ResidualPlan }> {
+  const policy = buildFieldPolicy(source, config);
+  const collation = config.get<QueryCollationConfig>("queryCollation", {});
+  const rowVars = new Set<string>(
+    query.objectVariable ? [query.objectVariable] : [],
+  );
+
+  const pushedPreds: Predicate[] = [];
+  const residualConjuncts: LuaExpression[] = [];
+  let seenResidual = false;
+
+  if (query.where) {
+    const conjuncts = flattenAnd(query.where);
+    for (const conjunct of conjuncts) {
+      const compiled =
+        source.kind === "links"
+          ? null
+          : await compileSinglePredicate(
+              conjunct,
+              query.objectVariable,
+              rowVars,
+              policy,
+              env,
+              sf,
+            );
+      // Short-circuit parity: potentially-throwing predicates (`<`, `startsWith`)
+      // must never run ahead of an earlier unpushable residual conjunct.
+      if (compiled && !(seenResidual && compiled.canThrow)) {
+        pushedPreds.push(compiled.pred);
+      } else {
+        seenResidual = true;
+        residualConjuncts.push(conjunct);
+      }
+    }
+  }
+
+  const residualWhere = rebuildAnd(residualConjuncts);
+  const basePred = buildSourcePredicate(source, resolvedDataRootTags);
+  const combinedPred = combinePredicates(basePred, pushedPreds);
+
+  const isGrouped =
+    Boolean(query.groupBy) ||
+    (query.select !== undefined &&
+      containsAggregateAst(query.select, config)) ||
+    (query.having !== undefined && containsAggregateAst(query.having, config));
+
+  if (isGrouped) {
+    const grouped = !residualWhere
+      ? await tryPlanGroupedQuery(
+          source,
+          policy,
+          query,
+          env,
+          sf,
+          config,
+          collation,
+        )
+      : null;
+
+    if (grouped) {
+      const plan: SingleQuery = {
+        pred: combinedPred,
+        group_by: grouped.groupBy,
+        aggregates: grouped.aggregates,
+        having: grouped.having,
+        project: grouped.project,
+        order_by: grouped.orderBy,
+        distinct: query.distinct ?? false,
+        limit: query.limit ?? null,
+        offset: query.offset ?? 0,
+        strict_errors: true,
+      };
+      return {
+        plan,
+        residual: {
+          distinct: false,
+          isEmpty: true,
+          scalarProjectAlias: grouped.scalarProjectAlias,
+          multiKeyProjection: grouped.multiKeyProjection,
+        },
+      };
+    }
+
+    const residual: ResidualPlan = {
+      where: residualWhere,
+      groupBy: query.groupBy,
+      having: query.having,
+      orderBy: query.orderBy,
+      select: query.select,
+      limit: query.limit,
+      offset: query.offset,
+      distinct: query.distinct ?? false,
+      isEmpty: false,
+    };
+    return {
+      plan: { pred: combinedPred, strict_errors: true },
+      residual,
+    };
+  }
+
+  // Non-grouped query: `orderBy`
+  let pushedOrderBy: OrderBySpec[] | undefined;
+  let residualOrderBy = query.orderBy;
+
+  if (!residualWhere && query.orderBy && query.orderBy.length > 0) {
+    const specs = toOrderBySpecs(
+      query.orderBy,
+      (expr) => {
+        const field = extractPushableField(
+          expr,
+          query.objectVariable,
+          policy,
+          env,
+        );
+        if (!field) return null;
+        return {
+          field,
+          isNumeric: !isCollationConflictField(field, collation),
+        };
+      },
+      collation,
+    );
+    if (specs) {
+      pushedOrderBy = specs;
+      residualOrderBy = undefined;
+    }
+  } else if (!query.orderBy || query.orderBy.length === 0) {
+    residualOrderBy = undefined;
+  }
+
+  // Non-grouped `select` & `distinct`
+  let pushedProject: ProjectField[] | null | undefined;
+  let residualSelect = query.select;
+  let scalarProjectAlias: string | undefined;
+  let pushedDistinct = false;
+  let residualDistinct = false;
+
+  if (query.select) {
+    // Ungrouped `orderBy` runs before `select` on full rows; if `orderBy` or
+    // `where` stays residual, keep `select` residual too.
+    if (!residualWhere && !residualOrderBy) {
+      const selPlan = tryPlanSelectFields(
+        query.select,
+        query.objectVariable,
+        policy,
+        env,
+      );
+      if (selPlan) {
+        pushedProject = selPlan.project;
+        scalarProjectAlias = selPlan.scalarProjectAlias;
+        residualSelect = undefined;
+        pushedDistinct = query.distinct ?? false;
+      }
+    }
+    if (residualSelect) {
+      residualDistinct = query.distinct ?? false;
+    }
+  }
+
+  // `limit` / `offset` can only push when no residual stage alters cardinality or order.
+  let pushedLimit: number | null | undefined;
+  let pushedOffset = 0;
+  let residualLimit = query.limit;
+  let residualOffset = query.offset;
+
+  if (
+    !residualWhere &&
+    !residualOrderBy &&
+    !residualDistinct &&
+    (!residualSelect || !pushedDistinct)
+  ) {
+    if (!residualSelect || residualDistinct === false) {
+      pushedLimit = query.limit ?? null;
+      pushedOffset = query.offset ?? 0;
+      residualLimit = undefined;
+      residualOffset = undefined;
+    }
+  }
+
+  const residual: ResidualPlan = {
+    where: residualWhere,
+    orderBy: residualOrderBy,
+    select: residualSelect,
+    limit: residualLimit,
+    offset: residualOffset,
+    distinct: residualDistinct,
+    isEmpty:
+      !residualWhere &&
+      !residualOrderBy &&
+      !residualSelect &&
+      residualLimit === undefined &&
+      residualOffset === undefined &&
+      !residualDistinct,
+    scalarProjectAlias,
+  };
+
+  const plan: SingleQuery = {
+    pred: combinedPred,
+    ...(pushedOrderBy ? { order_by: pushedOrderBy } : {}),
+    limit: pushedLimit,
+    offset: pushedOffset,
+    distinct: pushedDistinct,
+    ...(pushedProject ? { project: pushedProject } : {}),
+    strict_errors: true,
+  };
+
+  return { plan, residual };
+}
+
+function extractQualifiedSourceField(
+  expr: LuaExpression,
+  sourceIndexByName: Map<string, number>,
+  policies: SourceFieldPolicy[],
+): { sourceIdx: number; field: string } | null {
+  const segments: string[] = [];
+  let cur = unwrapParens(expr);
+
+  while (true) {
+    if (cur.type === "PropertyAccess") {
+      segments.push(cur.property);
+      cur = unwrapParens(cur.object);
+      continue;
+    }
+    if (cur.type === "TableAccess") {
+      const key = unwrapParens((cur as LuaTableAccessExpression).key);
+      if (key.type !== "String" || key.value.includes(".")) return null;
+      segments.push(key.value);
+      cur = unwrapParens(cur.object);
+      continue;
+    }
+    if (cur.type === "Variable") {
+      const sourceIdx = sourceIndexByName.get(cur.name);
+      if (sourceIdx === undefined || segments.length === 0) return null;
+      const field = segments.reverse().join(".");
+      if (!isPushableField(policies[sourceIdx], field)) return null;
+      return { sourceIdx, field };
+    }
+    return null;
+  }
+}
+
+function collectReferencedJoinSources(
+  node: unknown,
+  sourceIndexByName: Map<string, number>,
+  out = new Set<number>(),
+): Set<number> {
+  if (node === null || typeof node !== "object") return out;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectReferencedJoinSources(item, sourceIndexByName, out);
+    }
+    return out;
+  }
+  const n = node as Record<string, any>;
+  if (n.type === "Variable" && typeof n.name === "string") {
+    const idx = sourceIndexByName.get(n.name);
+    if (idx !== undefined) out.add(idx);
+  }
+  for (const key of Object.keys(n)) {
+    if (key === "ctx" || key === "cell") continue;
+    collectReferencedJoinSources(n[key], sourceIndexByName, out);
+  }
+  return out;
+}
+
+function tryExtractJoinEdge(
+  expr: LuaExpression,
+  sourceIndexByName: Map<string, number>,
+  policies: SourceFieldPolicy[],
+  env: LuaEnv,
+): { edge: JoinEdge; canThrow: boolean } | null {
+  const e = unwrapParens(expr);
+
+  if (e.type === "Binary" && e.operator === "==") {
+    const left = extractQualifiedSourceField(
+      e.left,
+      sourceIndexByName,
+      policies,
+    );
+    const right = extractQualifiedSourceField(
+      e.right,
+      sourceIndexByName,
+      policies,
+    );
+    if (left && right && left.sourceIdx !== right.sourceIdx) {
+      return {
+        edge: {
+          left_source: left.sourceIdx,
+          left_field: left.field,
+          right_source: right.sourceIdx,
+          right_field: right.field,
+          mode: "eq" as JoinMode,
+        },
+        canThrow: false,
+      };
+    }
+  }
+
+  if (e.type === "FunctionCall" && (!e.orderBy || e.orderBy.length === 0)) {
+    // table.includes(a.arr, b.f)
+    if (!e.name && e.args.length === 2 && isBuiltinTableIncludes(env)) {
+      const prefix = unwrapParens(e.prefix);
+      if (
+        prefix.type === "PropertyAccess" &&
+        prefix.property === "includes" &&
+        unwrapParens(prefix.object).type === "Variable" &&
+        (unwrapParens(prefix.object) as { name: string }).name === "table"
+      ) {
+        const arrRef = extractQualifiedSourceField(
+          e.args[0],
+          sourceIndexByName,
+          policies,
+        );
+        const valRef = extractQualifiedSourceField(
+          e.args[1],
+          sourceIndexByName,
+          policies,
+        );
+        if (
+          arrRef &&
+          valRef &&
+          arrRef.sourceIdx !== valRef.sourceIdx &&
+          !NON_ARRAY_BUILTIN_FIELDS.has(arrRef.field)
+        ) {
+          return {
+            edge: {
+              left_source: arrRef.sourceIdx,
+              left_field: arrRef.field,
+              right_source: valRef.sourceIdx,
+              right_field: valRef.field,
+              mode: "left_includes_right",
+            },
+            canThrow: false,
+          };
+        }
+      }
+    }
+
+    // string.startsWith(a.f, b.g) or a.f:startsWith(b.g)
+    if (isBuiltinStringStartsWith(env)) {
+      let subjectExpr: LuaExpression | undefined;
+      let prefixExpr: LuaExpression | undefined;
+
+      if (!e.name && e.args.length === 2) {
+        const prefix = unwrapParens(e.prefix);
+        if (
+          prefix.type === "PropertyAccess" &&
+          prefix.property === "startsWith" &&
+          unwrapParens(prefix.object).type === "Variable" &&
+          (unwrapParens(prefix.object) as { name: string }).name === "string"
+        ) {
+          subjectExpr = e.args[0];
+          prefixExpr = e.args[1];
+        }
+      } else if (e.name === "startsWith" && e.args.length === 1) {
+        subjectExpr = e.prefix;
+        prefixExpr = e.args[0];
+      }
+
+      if (subjectExpr && prefixExpr) {
+        const left = extractQualifiedSourceField(
+          subjectExpr,
+          sourceIndexByName,
+          policies,
+        );
+        const right = extractQualifiedSourceField(
+          prefixExpr,
+          sourceIndexByName,
+          policies,
+        );
+        if (left && right && left.sourceIdx !== right.sourceIdx) {
+          return {
+            edge: {
+              left_source: left.sourceIdx,
+              left_field: left.field,
+              right_source: right.sourceIdx,
+              right_field: right.field,
+              mode: "left_prefix_right",
+            },
+            canThrow: true,
+          };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+export async function planJoinQuery(
+  sources: {
+    name: string;
+    source: IndexSourceSpec;
+    resolvedDataRootTags?: string[];
+  }[],
+  query: LuaCollectionQuery,
+  env: LuaEnv,
+  sf: LuaStackFrame,
+  config: Config = new Config(),
+): Promise<PlannedJoin | null> {
+  if (sources.length < 2) return null;
+  if (sources.some((s) => s.source.kind === "links")) return null;
+
+  const sourceIndexByName = new Map<string, number>();
+  for (let i = 0; i < sources.length; i++) {
+    if (sourceIndexByName.has(sources[i].name)) {
+      return null;
+    }
+    sourceIndexByName.set(sources[i].name, i);
+  }
+
+  const rowVars = new Set(sources.map((s) => s.name));
+  const policies = sources.map((s) => buildFieldPolicy(s.source, config));
+  const perSourcePreds: Predicate[][] = sources.map(() => []);
+  const edges: JoinEdge[] = [];
+  const residualConjuncts: LuaExpression[] = [];
+  let seenResidual = false;
+
+  if (query.where) {
+    const conjuncts = flattenAnd(query.where);
+    for (const conjunct of conjuncts) {
+      const edgeMatch = tryExtractJoinEdge(
+        conjunct,
+        sourceIndexByName,
+        policies,
+        env,
+      );
+      if (edgeMatch) {
+        if (seenResidual && edgeMatch.canThrow) {
+          residualConjuncts.push(conjunct);
+        } else {
+          edges.push(edgeMatch.edge);
+        }
+        continue;
+      }
+
+      const refs = collectReferencedJoinSources(conjunct, sourceIndexByName);
+      if (refs.size === 1) {
+        const [srcIdx] = [...refs];
+        const compiled = await compileSinglePredicate(
+          conjunct,
+          sources[srcIdx].name,
+          rowVars,
+          policies[srcIdx],
+          env,
+          sf,
+        );
+        // `execute_join` evaluates per-source predicates with `strict_errors = false`,
+        // so only non-throwing single-source predicates push to `JoinSource.pred`.
+        if (compiled && !compiled.canThrow) {
+          perSourcePreds[srcIdx].push(compiled.pred);
+          continue;
+        }
+      }
+
+      seenResidual = true;
+      residualConjuncts.push(conjunct);
+    }
+  }
+
+  if (edges.length === 0) return null;
+
+  const joinSources: JoinSource[] = sources.map((s, idx) => ({
+    alias: s.name,
+    pred: combinePredicates(
+      buildSourcePredicate(s.source, s.resolvedDataRootTags),
+      perSourcePreds[idx],
+    ),
+  }));
+
+  const residualWhere = rebuildAnd(residualConjuncts);
+  const collation = config.get<QueryCollationConfig>("queryCollation", {});
+  const isGrouped =
+    Boolean(query.groupBy) ||
+    (query.select !== undefined &&
+      containsAggregateAst(query.select, config)) ||
+    (query.having !== undefined && containsAggregateAst(query.having, config));
+
+  let pushedOrderBy: OrderBySpec[] = [];
+  let residualOrderBy = query.orderBy;
+
+  if (
+    !residualWhere &&
+    !isGrouped &&
+    query.orderBy &&
+    query.orderBy.length > 0
+  ) {
+    const specs = toOrderBySpecs(
+      query.orderBy,
+      (expr) => {
+        const ref = extractQualifiedSourceField(
+          expr,
+          sourceIndexByName,
+          policies,
+        );
+        if (!ref) return null;
+        return {
+          field: `${sources[ref.sourceIdx].name}.${ref.field}`,
+          isNumeric: !isCollationConflictField(ref.field, collation),
+        };
+      },
+      collation,
+    );
+    if (specs) {
+      pushedOrderBy = specs;
+      residualOrderBy = undefined;
+    }
+  }
+
+  const residualDistinct = Boolean(query.select) && (query.distinct ?? false);
+  let pushedLimit: number | null = null;
+  let pushedOffset = 0;
+  let residualLimit = query.limit;
+  let residualOffset = query.offset;
+
+  if (
+    !residualWhere &&
+    !residualOrderBy &&
+    !isGrouped &&
+    !residualDistinct &&
+    !query.select
+  ) {
+    pushedLimit = query.limit ?? null;
+    pushedOffset = query.offset ?? 0;
+    residualLimit = undefined;
+    residualOffset = undefined;
+  }
+
+  const plan: JoinQuery = {
+    sources: joinSources,
+    edges,
+    order_by: pushedOrderBy,
+    limit: pushedLimit,
+    offset: pushedOffset,
+  };
+
+  const residual: ResidualPlan = {
+    where: residualWhere,
+    orderBy: residualOrderBy,
+    groupBy: query.groupBy,
+    having: query.having,
+    select: query.select,
+    limit: residualLimit,
+    offset: residualOffset,
+    distinct: residualDistinct,
+    isEmpty:
+      !residualWhere &&
+      !residualOrderBy &&
+      !query.groupBy &&
+      !query.having &&
+      !query.select &&
+      residualLimit === undefined &&
+      residualOffset === undefined &&
+      !residualDistinct,
+  };
+
+  return { plan, residual };
+}

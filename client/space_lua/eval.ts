@@ -5,6 +5,7 @@ import type {
   LuaExpression,
   LuaLValue,
   LuaMemoExpression,
+  LuaQueryExpression,
   LuaStatement,
   LuaTableField,
   NumericType,
@@ -100,6 +101,7 @@ import {
 } from "./ast_narrow.ts";
 import { getBlockGotoMeta } from "./labels.ts";
 import { memoizeRowInvariants } from "./query_memo.ts";
+import { tryExecuteEvaluatedJoin } from "../data/index_engine/hybrid_executor.ts";
 
 const astNumberKindCache = new WeakMap<LuaExpression, NumericType>();
 
@@ -828,13 +830,13 @@ async function normalizeToArray(
   return Array.isArray(jsVal) ? jsVal : [jsVal];
 }
 
-async function evalCrossJoinSources(
+async function evaluateCrossJoinSources(
   sources: { name: string; expression: LuaExpression }[],
   env: LuaEnv,
   sf: LuaStackFrame,
   ctx: ASTCtx,
-): Promise<LuaTable[]> {
-  const arrays: { name: string; items: any[] }[] = [];
+): Promise<{ name: string; value: LuaValue }[]> {
+  const evaluated: { name: string; value: LuaValue }[] = [];
   for (const src of sources) {
     const val = await evalExpression(src.expression, env, sf);
     if (val === null || val === undefined) {
@@ -843,8 +845,19 @@ async function evalCrossJoinSources(
         sf.withCtx(ctx),
       );
     }
-    const items = await normalizeToArray(val, sf);
-    arrays.push({ name: src.name, items });
+    evaluated.push({ name: src.name, value: val });
+  }
+  return evaluated;
+}
+
+async function evalCrossJoinSources(
+  evaluated: { name: string; value: LuaValue }[],
+  sf: LuaStackFrame,
+): Promise<LuaTable[]> {
+  const arrays: { name: string; items: any[] }[] = [];
+  for (const { name, value } of evaluated) {
+    const items = await normalizeToArray(value, sf);
+    arrays.push({ name, items });
   }
 
   let product: Record<string, any>[] = [{}];
@@ -865,6 +878,65 @@ async function evalCrossJoinSources(
     }
     return row;
   });
+}
+
+async function buildCollectionQuery(
+  clauses: LuaQueryExpression["clauses"],
+  objectVariable: string | undefined,
+  env: LuaEnv,
+  sf: LuaStackFrame,
+): Promise<LuaCollectionQuery> {
+  const query: LuaCollectionQuery = {
+    objectVariable,
+    distinct: true,
+  };
+
+  for (const clause of clauses) {
+    switch (clause.type) {
+      case "Where": {
+        query.where = objectVariable
+          ? memoizeRowInvariants(clause.expression, objectVariable)
+          : clause.expression;
+        break;
+      }
+      case "OrderBy": {
+        query.orderBy = clause.orderBy.map((o) => ({
+          expr: o.expression,
+          desc: o.direction === "desc",
+          nulls: o.nulls,
+          using: o.using,
+        }));
+        break;
+      }
+      case "Select": {
+        query.select = fieldsToExpression(clause.fields, clause.ctx);
+        break;
+      }
+      case "Limit": {
+        const limitVal = await evalExpression(clause.limit, env, sf);
+        query.limit = Number(limitVal);
+        if (clause.offset) {
+          const offsetVal = await evalExpression(clause.offset, env, sf);
+          query.offset = Number(offsetVal);
+        }
+        break;
+      }
+      case "Offset": {
+        const offsetVal = await evalExpression(clause.offset, env, sf);
+        query.offset = Number(offsetVal);
+        break;
+      }
+      case "GroupBy": {
+        query.groupBy = fieldsToGroupByEntries(clause.fields);
+        break;
+      }
+      case "Having": {
+        query.having = clause.expression;
+        break;
+      }
+    }
+  }
+  return query;
 }
 
 export function evalExpression(
@@ -1121,73 +1193,29 @@ export function evalExpression(
 
         if (fromSource.kind === "cross") {
           return (async () => {
-            const rows = await evalCrossJoinSources(
+            const evaluated = await evaluateCrossJoinSources(
               fromSource.sources,
               env,
               sf,
               findFromClause.ctx,
             );
-            const collection: any = toCollection(rows);
+            const query = await buildCollectionQuery(
+              q.clauses,
+              undefined,
+              env,
+              sf,
+            );
+            const config = getClientConfig();
 
-            const query: LuaCollectionQuery = {
-              objectVariable: undefined,
-              distinct: true,
-            };
-
-            for (const clause of q.clauses) {
-              switch (clause.type) {
-                case "Where": {
-                  query.where = clause.expression;
-                  break;
+            return tryExecuteEvaluatedJoin(evaluated, query, env, sf, config)
+              .then((joinResults) => {
+                if (joinResults !== null) {
+                  return joinResults;
                 }
-                case "OrderBy": {
-                  query.orderBy = clause.orderBy.map((o) => ({
-                    expr: o.expression,
-                    desc: o.direction === "desc",
-                    nulls: o.nulls,
-                    using: o.using,
-                  }));
-                  break;
-                }
-                case "Select": {
-                  query.select = fieldsToExpression(clause.fields, clause.ctx);
-                  break;
-                }
-                case "Limit": {
-                  const limitVal = await evalExpression(clause.limit, env, sf);
-                  query.limit = Number(limitVal);
-                  if (clause.offset) {
-                    const offsetVal = await evalExpression(
-                      clause.offset,
-                      env,
-                      sf,
-                    );
-                    query.offset = Number(offsetVal);
-                  }
-                  break;
-                }
-                case "Offset": {
-                  const offsetVal = await evalExpression(
-                    clause.offset,
-                    env,
-                    sf,
-                  );
-                  query.offset = Number(offsetVal);
-                  break;
-                }
-                case "GroupBy": {
-                  query.groupBy = fieldsToGroupByEntries(clause.fields);
-                  break;
-                }
-                case "Having": {
-                  query.having = clause.expression;
-                  break;
-                }
-              }
-            }
-
-            return (collection as any)
-              .query(query, env, sf, getClientConfig())
+                return evalCrossJoinSources(evaluated, sf).then((rows) =>
+                  (toCollection(rows) as any).query(query, env, sf, config),
+                );
+              })
               .then(jsToLuaValue, (err: unknown) => {
                 throw withQueryHint(
                   err,
@@ -1228,64 +1256,12 @@ export function evalExpression(
               collection = toCollection(luaValueToJS(collection, sf));
             }
 
-            const query: LuaCollectionQuery = {
+            const query = await buildCollectionQuery(
+              q.clauses,
               objectVariable,
-              distinct: true,
-            };
-
-            for (const clause of q.clauses) {
-              switch (clause.type) {
-                case "Where": {
-                  query.where = objectVariable
-                    ? memoizeRowInvariants(clause.expression, objectVariable)
-                    : clause.expression;
-                  break;
-                }
-                case "OrderBy": {
-                  query.orderBy = clause.orderBy.map((o) => ({
-                    expr: o.expression,
-                    desc: o.direction === "desc",
-                    nulls: o.nulls,
-                    using: o.using,
-                  }));
-                  break;
-                }
-                case "Select": {
-                  query.select = fieldsToExpression(clause.fields, clause.ctx);
-                  break;
-                }
-                case "Limit": {
-                  const limitVal = await evalExpression(clause.limit, env, sf);
-                  query.limit = Number(limitVal);
-                  if (clause.offset) {
-                    const offsetVal = await evalExpression(
-                      clause.offset,
-                      env,
-                      sf,
-                    );
-                    query.offset = Number(offsetVal);
-                  }
-                  break;
-                }
-                case "Offset": {
-                  const offsetVal = await evalExpression(
-                    clause.offset,
-                    env,
-                    sf,
-                  );
-                  query.offset = Number(offsetVal);
-                  break;
-                }
-                case "GroupBy": {
-                  query.groupBy = fieldsToGroupByEntries(clause.fields);
-                  break;
-                }
-                case "Having": {
-                  query.having = clause.expression;
-                  break;
-                }
-              }
-            }
+              env,
+              sf,
+            );
 
             return (collection as any)
               .query(query, env, sf, getClientConfig())
