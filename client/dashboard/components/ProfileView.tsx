@@ -1,4 +1,4 @@
-import { Alert, Button, Input, Field } from "@silverbulletmd/silverbullet/ui";
+import { Alert, Button, Input, Field, Loading } from "@silverbulletmd/silverbullet/ui";
 import { useEffect, useState } from "preact/hooks";
 import { formatApiError, getProfile, setProfile } from "../api.ts";
 import { SaveConfirmation, useNotification } from "../notifications.tsx";
@@ -53,7 +53,7 @@ export function ProfileView({
         <header class="sb-management-heading">
           <h1>Profile</h1>
         </header>
-        <p>Loading…</p>
+        <Loading />
       </>
     );
   if (!profile)

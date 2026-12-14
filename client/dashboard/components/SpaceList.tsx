@@ -7,6 +7,7 @@ import {
   SearchBadge,
   Icon,
   usePolledLoad,
+  Loading,
 } from "@silverbulletmd/silverbullet/ui";
 import { useEffect, useState } from "preact/hooks";
 import { api, formatApiError, getSearchOverview } from "../api.ts";
@@ -170,7 +171,7 @@ export function SpaceList({
         onKeyDown={handleKey}
       />
       {error && <Alert variant="error">{error}</Alert>}
-      {!loaded && <p>Loading…</p>}
+      {!loaded && <Loading />}
       {loaded && spaces.length === 0 && (
         <p>
           {admin

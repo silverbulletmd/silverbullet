@@ -1,3 +1,4 @@
+import { Loading } from "@silverbulletmd/silverbullet/ui";
 import { AuthHeader } from "./AuthHeader.tsx";
 import { useEffect, useState } from "preact/hooks";
 import { redirectToCentral } from "../central_redirect.ts";
@@ -180,7 +181,7 @@ export function SpaceLogin({ config }: { config: AuthConfig }) {
   if (checking)
     return (
       <div class="center">
-        <p role="status">Loading sign-in…</p>
+        <Loading role="status">Loading sign-in…</Loading>
       </div>
     );
 

@@ -1,4 +1,4 @@
-import { Alert, Button } from "@silverbulletmd/silverbullet/ui";
+import { Alert, Button, Loading } from "@silverbulletmd/silverbullet/ui";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { adminApi, formatApiError, getServerInfo } from "../../api.ts";
 import { chromeSandboxLabel } from "../../runtime_availability.ts";
@@ -128,7 +128,7 @@ export function RuntimesStatus({
       {sandbox && <p class="sb-help-text">{sandbox}</p>}
 
       {loadError && <Alert variant="error">{loadError}</Alert>}
-      {rows === null && !loadError && <p>Loading…</p>}
+      {rows === null && !loadError && <Loading />}
       {rows?.length === 0 && <p>No runtimes have been started.</p>}
       {rows && rows.length > 0 && (
         <div style={{ overflowX: "auto" }}>

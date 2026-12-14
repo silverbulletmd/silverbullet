@@ -1,4 +1,4 @@
-import { Alert, Button, Field, Input } from "@silverbulletmd/silverbullet/ui";
+import { Alert, Button, Field, Input, Loading } from "@silverbulletmd/silverbullet/ui";
 import { useEffect, useState } from "preact/hooks";
 import {
   apiErrorText,
@@ -76,7 +76,7 @@ export function AdvancedSettings({
   return (
     <div>
       {error && <Alert variant="error">{error}</Alert>}
-      {!hosts && !error && <p>Loading settings…</p>}
+      {!hosts && !error && <Loading>Loading settings…</Loading>}
       {hosts && (
         <form
           onSubmit={(event) => {

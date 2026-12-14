@@ -5,6 +5,7 @@ import {
   Field,
   Input,
   Select,
+  Loading,
 } from "@silverbulletmd/silverbullet/ui";
 import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
@@ -100,7 +101,7 @@ function GrantEditor({
       }}
     >
       {error && <Alert variant="error">{error}</Alert>}
-      {state === null && !error && <p>Loading…</p>}
+      {state === null && !error && <Loading />}
       {state && (
         <>
           <fieldset>
@@ -227,7 +228,7 @@ export function ConnectedApps({
   return (
     <div>
       {error && <Alert variant="error">{error}</Alert>}
-      {grants === null && !error && <p>Loading…</p>}
+      {grants === null && !error && <Loading />}
       {grants?.length === 0 && <p>No apps are connected.</p>}
       {grants && grants.length > 0 && (
         <div style={{ overflowX: "auto" }}>

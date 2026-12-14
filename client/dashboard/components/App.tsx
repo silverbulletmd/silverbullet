@@ -8,7 +8,7 @@ import {
 import { useServerName } from "../server_name.ts";
 import type { ComponentType } from "preact";
 import { useEffect, useState } from "preact/hooks";
-import { Alert, Button, SectionNav } from "@silverbulletmd/silverbullet/ui";
+import { Alert, Button, SectionNav, Loading } from "@silverbulletmd/silverbullet/ui";
 import { formatApiError, getSession } from "../api.ts";
 import { useDashboardExtensions } from "../extensions.ts";
 import type { DashboardExtensions } from "../extensions.ts";
@@ -237,7 +237,7 @@ export function App() {
       });
   }, []);
 
-  if (auth.phase === "loading") return <p>Loading…</p>;
+  if (auth.phase === "loading") return <Loading />;
   if (auth.phase === "error") {
     return <Alert variant="error">{auth.message}</Alert>;
   }

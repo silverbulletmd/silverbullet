@@ -1,3 +1,4 @@
+import { Loading } from "@silverbulletmd/silverbullet/ui";
 import type { KitInfo } from "@silverbulletmd/silverbullet/ui";
 import { useEffect, useState } from "preact/hooks";
 import { api } from "../api.ts";
@@ -129,7 +130,7 @@ export function Wizard() {
     }
   }
 
-  if (!loaded) return <p>Loading…</p>;
+  if (!loaded) return <Loading />;
 
   switch (step) {
     case "admin":

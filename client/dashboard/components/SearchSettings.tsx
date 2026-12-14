@@ -5,6 +5,7 @@ import {
   modelChangeConfirmText,
   SearchModelPicker,
   useSearchModel,
+  Loading,
 } from "@silverbulletmd/silverbullet/ui";
 import {
   apiErrorText,
@@ -47,7 +48,7 @@ export function SearchSettings({
   return (
     <div class="sb-search-settings">
       {model.error && <Alert variant="error">{model.error}</Alert>}
-      {!overview && !model.error && <p>Loading…</p>}
+      {!overview && !model.error && <Loading />}
       {overview && (
         <>
           <SearchModelPicker

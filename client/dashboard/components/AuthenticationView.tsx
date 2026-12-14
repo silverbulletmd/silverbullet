@@ -1,4 +1,4 @@
-import { Alert, Button } from "@silverbulletmd/silverbullet/ui";
+import { Alert, Button, Loading } from "@silverbulletmd/silverbullet/ui";
 import { useEffect, useState } from "preact/hooks";
 import { adminApi, formatApiError } from "../api.ts";
 import { SaveConfirmation, useNotification } from "../notifications.tsx";
@@ -60,7 +60,7 @@ export function AuthenticationView({
     <div>
       <SaveConfirmation scope="authentication" />
       {error && <Alert variant="error">{error}</Alert>}
-      {!status && !error && <p>Loading…</p>}
+      {!status && !error && <Loading />}
       {status &&
         (editing ? (
           <OidcWizard
