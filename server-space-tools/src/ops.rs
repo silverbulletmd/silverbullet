@@ -423,9 +423,13 @@ fn script_ref(page_name: &str) -> String {
 }
 
 fn is_no_runtime(response: &SpaceResponse) -> bool {
+    let switched_off = || {
+        String::from_utf8_lossy(&response.body).contains("not enabled")
+            || serde_json::from_slice::<Value>(&response.body)
+                .is_ok_and(|body| body["code"] == "unavailable")
+    };
     response.status == StatusCode::FORBIDDEN
-        || (response.status == StatusCode::SERVICE_UNAVAILABLE
-            && String::from_utf8_lossy(&response.body).contains("not enabled"))
+        || (response.status == StatusCode::SERVICE_UNAVAILABLE && switched_off())
 }
 
 /// After a write to page `page_name` with Space Lua or Space Style: reloads

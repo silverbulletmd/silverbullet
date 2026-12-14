@@ -60,23 +60,51 @@ impl AuthOutcome {
 
 /// A host forwarding a request in-process vouches for `username`: the
 /// receiving space grades it with its own policy, like a signed-in user. Only
-/// this crate can build one, and it never carries a grant, so no other
-/// extension on a request can stand in for the authorizer.
+/// this crate can build one, so no other extension on a request can stand in
+/// for the authorizer.
 #[derive(Debug, Clone)]
-pub(crate) struct Forwarded(Option<String>);
+pub(crate) struct Forwarded(AuthOutcome);
 
 impl Forwarded {
     pub(crate) fn new(username: Option<String>) -> Self {
-        Self(username)
+        Self(AuthOutcome {
+            username,
+            ..AuthOutcome::default()
+        })
+    }
+
+    /// The server reading its own space for a runtime's index: no person,
+    /// and never more than Read whatever the space's policy says.
+    pub(crate) fn internal_read() -> Self {
+        Self(AuthOutcome {
+            grant: Some(AccessLevel::Read),
+            ..AuthOutcome::default()
+        })
     }
 
     pub(crate) fn outcome(&self) -> AuthOutcome {
-        AuthOutcome {
-            username: self.0.clone(),
-            ..AuthOutcome::default()
-        }
+        self.0.clone()
     }
 }
+
+/// Only headers the `/.fs`, `/.runtime` and `/.search` handlers read, the
+/// only ones an in-process forward (MCP, a runtime's fetch) passes on.
+/// Anything else (Cookie, Authorization, X-Forwarded-*) could replace the
+/// forwarder's identity or origin.
+pub const FORWARDED_HEADERS: &[&str] = &[
+    "content-type",
+    "accept",
+    "if-match",
+    "if-none-match",
+    "if-modified-since",
+    "if-range",
+    "range",
+    "x-timeout",
+    "x-client-id",
+    "x-source",
+    "x-get-meta",
+    "x-await-index",
+];
 
 pub trait RequestAuthorizer: Send + Sync {
     fn authorize(&self, ctx: &AuthContext) -> Option<AuthOutcome>;

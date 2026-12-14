@@ -342,6 +342,23 @@ async fn reload_without_runtime_is_no_runtime() {
 }
 
 #[tokio::test]
+async fn reload_with_the_runtime_off_is_no_runtime() {
+    let api = FakeApi::with(vec![SpaceResponse {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        headers: HeaderMap::new(),
+        body: serde_json::to_vec(&json!({
+            "error": "Runtime API is off: the sandbox is minimal (macOS); see Security",
+            "code": "unavailable",
+        }))
+        .unwrap(),
+    }]);
+    assert_eq!(
+        reload_after_write(&api, "Tools", OPTS).await,
+        ReloadReport::NoRuntime
+    );
+}
+
+#[tokio::test]
 async fn rendered_read_compacts_html_and_returns_lint() {
     let api = FakeApi::with(vec![result(json!({
         "text": "# Standings\n<div class=\"sb-lua-directive\"><b>Blue</b> 3</div>",

@@ -5,7 +5,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use super::{LogEntry, RuntimeBackend, RuntimeError, RuntimeInstance};
+use super::{LogEntry, RuntimeBackend, RuntimeDoor, RuntimeError, RuntimeInstance};
 use crate::auth::{AccessLevel, AccessPolicy, Actor, AuthContext, AuthOutcome, RequestAuthorizer};
 use crate::multi::{
     instance::{RuntimeFactory, RuntimeRequest},
@@ -16,8 +16,7 @@ pub struct ScopedRuntime {
     space_id: String,
     server_url: String,
     factory: RuntimeFactory,
-    policy: Arc<dyn AccessPolicy>,
-    users: Option<Arc<UserStore>>,
+    door: RuntimeDoor,
     enabled: Arc<AtomicBool>,
     /// Seconds without a request after which a runtime is stopped, keeping
     /// its profile; `0` never stops it.
@@ -34,8 +33,7 @@ struct RuntimeLease {
     username: Option<String>,
     version: Option<String>,
     token: String,
-    policy: Arc<dyn AccessPolicy>,
-    users: Option<Arc<UserStore>>,
+    door: RuntimeDoor,
     enabled: Arc<AtomicBool>,
     active: AtomicBool,
     last_used: Mutex<Instant>,
@@ -74,13 +72,15 @@ impl RuntimeLease {
     fn permitted(&self) -> bool {
         let valid = !self.terminated.load(Ordering::SeqCst)
             && self.enabled.load(Ordering::SeqCst)
-            && self.policy.runtime_allowed(self.username.as_deref())
-            && match (&self.users, &self.username) {
-                (Some(users), Some(username)) => users
-                    .credential_version(username)
-                    .is_some_and(|v| Some(v) == self.version),
-                _ => true,
-            };
+            && self
+                .door
+                .admit(&Actor {
+                    username: self.username.clone(),
+                    credential_version: self.version.clone(),
+                    level: AccessLevel::Write,
+                    ..Default::default()
+                })
+                .is_ok();
         if !valid {
             self.shutdown();
         }
@@ -164,8 +164,7 @@ impl ScopedRuntime {
             space_id,
             server_url,
             factory,
-            policy,
-            users,
+            door: RuntimeDoor::new(policy, users),
             enabled,
             idle_timeout,
             stopped: AtomicBool::new(false),
@@ -304,25 +303,8 @@ impl RuntimeBackend for ScopedRuntime {
             if self.stopped.load(Ordering::SeqCst) || !self.enabled.load(Ordering::SeqCst) {
                 return Err(RuntimeError::NotReady);
             }
-            if actor.level != AccessLevel::Write
-                || !self.policy.runtime_allowed(actor.username.as_deref())
-            {
-                return Err(RuntimeError::Forbidden);
-            }
-            let version = match (&self.users, &actor.username) {
-                (Some(users), Some(username)) => Some(
-                    users
-                        .credential_version(username)
-                        .ok_or(RuntimeError::Forbidden)?,
-                ),
-                _ => None,
-            };
-            if self.users.is_some()
-                && actor.username.is_some()
-                && actor.credential_version != version
-            {
-                return Err(RuntimeError::Forbidden);
-            }
+            self.door.admit(actor)?;
+            let version = self.door.admitted_version(actor);
 
             if let Some(entry) = &previous {
                 if entry.reset_pending.load(Ordering::SeqCst) {
@@ -359,8 +341,7 @@ impl RuntimeBackend for ScopedRuntime {
                 username: actor.username.clone(),
                 version,
                 token,
-                policy: self.policy.clone(),
-                users: self.users.clone(),
+                door: self.door.clone(),
                 enabled: self.enabled.clone(),
                 active: AtomicBool::new(true),
                 last_used: Mutex::new(Instant::now()),
@@ -756,7 +737,8 @@ mod tests {
             )
             .unwrap();
         let mut runtime = runtime(Arc::new(AtomicBool::new(true)));
-        Arc::get_mut(&mut runtime).unwrap().users = Some(users.clone());
+        Arc::get_mut(&mut runtime).unwrap().door =
+            RuntimeDoor::new(Arc::new(AuthorizedPolicy), Some(users.clone()));
         let mut queued = actor("writer-one");
         queued.credential_version = users.credential_version("writer-one");
         assert!(runtime.for_actor(&queued).is_ok());

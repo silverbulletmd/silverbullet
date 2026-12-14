@@ -36,6 +36,8 @@ use common::free_port;
 
 #[path = "multi_space/mcp.rs"]
 mod mcp;
+#[path = "multi_space/provider.rs"]
+mod provider;
 
 /// Provision `root` the same way an operator scripting a deployment would:
 /// by running the real `silverbullet setup` subcommand as a subprocess

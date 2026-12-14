@@ -25,6 +25,12 @@ pub struct ServerConfig {
     /// Omitted on save when unset, so saving never writes the defaults into `server.json`.
     #[serde(default, skip_serializing_if = "SearchConfig::is_default")]
     pub search: SearchConfig,
+    /// Omitted on save when unset, like `search`.
+    #[serde(default, skip_serializing_if = "ProxyConfig::is_default")]
+    pub proxy: ProxyConfig,
+    /// Omitted on save when unset, like `search`.
+    #[serde(default, skip_serializing_if = "RuntimeConfig::is_default")]
+    pub runtime: RuntimeConfig,
     /// Settings this version does not know, kept on save. A `defaultFont`
     /// from versions with a server-wide default font lands here, ignored.
     #[serde(flatten)]
@@ -51,6 +57,44 @@ impl SearchConfig {
     }
 }
 
+/// `proxy` block of `server.json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyConfig {
+    /// Internal hosts `/.proxy` may reach (`host` or `host:port`, IP literals
+    /// allowed). Everything internal is refused unless listed here.
+    #[serde(default)]
+    pub allow_hosts: Vec<String>,
+    /// Kept so settings this version does not know survive a save.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl ProxyConfig {
+    fn is_default(&self) -> bool {
+        self.allow_hosts.is_empty() && self.extra.is_empty()
+    }
+}
+
+/// `runtime` block of `server.json`: set by hand, read when the server starts.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeConfig {
+    /// Starts headless Chrome without its sandbox, for setups where a
+    /// sandboxed launch does not fail but the sandbox does not work either.
+    #[serde(default)]
+    pub chrome_no_sandbox: bool,
+    /// Kept so settings this version does not know survive a save.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl RuntimeConfig {
+    fn is_default(&self) -> bool {
+        !self.chrome_no_sandbox && self.extra.is_empty()
+    }
+}
+
 /// A change to some server settings: each field left `None` stays as it is.
 #[derive(Debug, Default)]
 pub struct ServerConfigPatch {
@@ -59,6 +103,7 @@ pub struct ServerConfigPatch {
     pub runtime_api: Option<bool>,
     pub mcp: Option<bool>,
     pub runtime_idle_timeout: Option<u64>,
+    pub proxy_allow_hosts: Option<Vec<String>>,
 }
 
 fn default_true() -> bool {
@@ -86,6 +131,8 @@ impl Default for ServerConfig {
             runtime_idle_timeout: DEFAULT_RUNTIME_IDLE_TIMEOUT,
             mcp: false,
             search: SearchConfig::default(),
+            proxy: ProxyConfig::default(),
+            runtime: RuntimeConfig::default(),
             extra: BTreeMap::new(),
         }
     }
@@ -112,6 +159,21 @@ impl ServerConfig {
         }
     }
 
+    /// Removes `proxy.allowHosts` entries that fail validation, logging each
+    /// as an error naming the fix. For a config read at startup, so a stored
+    /// entry that is no longer acceptable does not keep the server down.
+    pub fn drop_invalid_allow_hosts(&mut self) {
+        self.proxy.allow_hosts.retain(|entry| {
+            match silverbullet_server_common::egress::validate_allow_host(entry) {
+                Ok(_) => true,
+                Err(error) => {
+                    tracing::error!("ignoring proxy.allowHosts entry in server.json: {error}");
+                    false
+                }
+            }
+        });
+    }
+
     pub fn validate(&mut self, _spaces: &MultiConfig) -> Result<(), Vec<FieldError>> {
         self.server_name = self.server_name.trim().to_owned();
         if self.server_name.is_empty() || self.server_name.chars().count() > 100 {
@@ -120,6 +182,24 @@ impl ServerConfig {
                 message: "server name must contain between 1 and 100 characters".into(),
             }]);
         }
+        let mut errors = Vec::new();
+        let mut allow_hosts = Vec::new();
+        for entry in &self.proxy.allow_hosts {
+            match silverbullet_server_common::egress::validate_allow_host(entry) {
+                Ok(normalized) if !allow_hosts.contains(&normalized) => {
+                    allow_hosts.push(normalized)
+                }
+                Ok(_) => {}
+                Err(error) => errors.push(FieldError {
+                    field: "proxy.allowHosts".into(),
+                    message: error.to_string(),
+                }),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        self.proxy.allow_hosts = allow_hosts;
         let Some(value) = &self.primary_url else {
             return Ok(());
         };
@@ -206,6 +286,18 @@ mod tests {
     }
 
     #[test]
+    fn invalid_allow_hosts_are_dropped_on_load_but_refused_by_validate() {
+        let mut config: ServerConfig = serde_json::from_str(
+            r#"{"proxy":{"allowHosts":["localhost","localhost:11434","nas.local","x/y"]}}"#,
+        )
+        .unwrap();
+        assert!(config.clone().validate(&MultiConfig::default()).is_err());
+        config.drop_invalid_allow_hosts();
+        assert_eq!(config.proxy.allow_hosts, ["localhost:11434", "nas.local"]);
+        config.validate(&MultiConfig::default()).unwrap();
+    }
+
+    #[test]
     fn runtime_defaults_enabled_and_preserves_opt_out() {
         let config: ServerConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(serde_json::to_value(config).unwrap()["runtimeApi"], true);
@@ -250,6 +342,24 @@ mod tests {
         ] {
             assert!(canonical_origin(value).is_err(), "{value}");
         }
+    }
+
+    #[test]
+    fn chrome_no_sandbox_is_off_unless_set_and_kept_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.json");
+        assert!(!ServerConfig::default().runtime.chrome_no_sandbox);
+        std::fs::write(&path, r#"{"runtime":{"chromeNoSandbox":true}}"#).unwrap();
+        let config = ServerConfig::load(&path).unwrap();
+        assert!(config.runtime.chrome_no_sandbox);
+        config.save(&path).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["runtime"]["chromeNoSandbox"], true, "{saved}");
+        ServerConfig::default().save(&path).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved.get("runtime").is_none(), "{saved}");
     }
 
     #[test]

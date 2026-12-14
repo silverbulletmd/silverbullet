@@ -80,6 +80,9 @@ pub struct InstanceDeps {
     pub access_extension: Arc<dyn AccessExtension>,
     /// The running instances, where a host space finds the spaces it mounts.
     pub mount_directory: Arc<crate::multi::mounts::MountDirectory>,
+    /// Supplies writable spaces' runtimes in place of the Chrome-backed
+    /// default, which it may fall back to; `None` for the standalone Server.
+    pub runtime_provider: Option<Arc<dyn crate::runtime::RuntimeProvider>>,
 }
 
 /// An account-managed multi-space server shares one user store, JWT signing
@@ -247,6 +250,7 @@ pub fn build_instance(id: &str, config: &SpaceConfig, deps: &InstanceDeps) -> Sp
     match result {
         Ok(BuiltParts {
             state,
+            forwarder,
             pages,
             source_view,
             own_events,
@@ -258,6 +262,11 @@ pub fn build_instance(id: &str, config: &SpaceConfig, deps: &InstanceDeps) -> Sp
                 && tokio::runtime::Handle::try_current().is_ok()
             {
                 state.page_watch.catalog();
+            }
+            let state = Arc::new(state);
+            let router = crate::build_router(state.clone());
+            if let Some(forwarder) = &forwarder {
+                forwarder.attach(router.clone(), state.clone(), &retired);
             }
             SpaceInstance {
                 id: id.to_string(),
@@ -277,7 +286,7 @@ pub fn build_instance(id: &str, config: &SpaceConfig, deps: &InstanceDeps) -> Sp
                 own_events: Some(own_events),
                 mounts: state.mounts.clone(),
                 retired: Some(retired),
-                router: Some(crate::build_router(Arc::new(state))),
+                router: Some(router),
             }
         }
         Err(reason) => {
@@ -327,6 +336,8 @@ fn try_build_state(
 /// names.
 struct BuiltParts {
     state: ServerState,
+    /// Serves a provider's runtime once the router is built.
+    forwarder: Option<Arc<crate::runtime::provider::RouterForwarder>>,
     pages: crate::search::PageSource,
     source_view: Arc<crate::multi::mounts::SourceView>,
     own_events: tokio::sync::broadcast::Sender<crate::watcher::FsEvent>,
@@ -450,20 +461,20 @@ fn try_build_parts(
         .for_space(id),
     ));
 
-    let runtime = if !config.read_only
+    let server_url = match &config.binding {
+        Binding::Prefix { .. } => format!("http://127.0.0.1:{}{prefix}", deps.main_port),
+        Binding::Host { .. } => format!(
+            "http://{}:{}{prefix}",
+            crate::multi::registry::runtime_host(id),
+            deps.main_port
+        ),
+    };
+    let chrome = if !config.read_only
         && deps.runtime_availability == crate::runtime::RuntimeAvailability::Available
     {
-        let server_url = match &config.binding {
-            Binding::Prefix { .. } => format!("http://127.0.0.1:{}{prefix}", deps.main_port),
-            Binding::Host { .. } => format!(
-                "http://{}:{}{prefix}",
-                crate::multi::registry::runtime_host(id),
-                deps.main_port
-            ),
-        };
         Some(crate::runtime::scoped::ScopedRuntime::new(
             id.into(),
-            server_url,
+            server_url.clone(),
             deps.runtime.clone(),
             access_policy.clone(),
             Some(account_store.clone()),
@@ -474,7 +485,9 @@ fn try_build_parts(
         None
     };
     let enable_client_encryption = authorizer.is_some() && config.access() == SpaceAccess::None;
-    let authorizer = match &runtime {
+    // Chrome's runtimes sign in with their headless cookie whichever backend
+    // serves the space, since a provider may fall back to them.
+    let authorizer = match &chrome {
         Some(runtime) => Some(Arc::new(crate::runtime::scoped::ScopedRuntimeAuthorizer {
             inner: authorizer,
             cookie_name: headless_cookie_name(id),
@@ -485,7 +498,45 @@ fn try_build_parts(
             cookie_name: headless_cookie_name(id),
         }) as Arc<dyn RequestAuthorizer>),
     };
-    let runtime = runtime.map(|runtime| runtime as Arc<dyn crate::runtime::RuntimeBackend>);
+    let chrome = chrome.map(|runtime| runtime as Arc<dyn crate::runtime::RuntimeBackend>);
+    // A provider keeps its state under the data root, which an in-memory
+    // server does not have.
+    let (runtime, forwarder) = match (&deps.runtime_provider, root) {
+        (Some(provider), Some(data_root)) if !config.read_only => {
+            let authority = server_url
+                .strip_prefix("http://")
+                .and_then(|rest| rest.split('/').next())
+                .unwrap_or("localhost")
+                .to_string();
+            let forwarder = Arc::new(crate::runtime::provider::RouterForwarder::new(
+                id,
+                authority,
+                authenticator.clone(),
+            ));
+            let space = crate::runtime::RuntimeSpace {
+                space_id: id.to_string(),
+                data_root: data_root.to_path_buf(),
+                door: crate::runtime::RuntimeDoor::new(
+                    access_policy.clone(),
+                    Some(account_store.clone()),
+                ),
+                forwarder: forwarder.clone(),
+                chrome: chrome.clone(),
+            };
+            match provider.runtime_for(space) {
+                Some(runtime) => (
+                    Some(Arc::new(crate::runtime::provider::Switchable::new(
+                        runtime,
+                        deps.runtime_enabled.clone(),
+                    ))
+                        as Arc<dyn crate::runtime::RuntimeBackend>),
+                    Some(forwarder),
+                ),
+                None => (chrome, None),
+            }
+        }
+        _ => (chrome, None),
+    };
 
     let shell_enabled = config.shell.enabled && !config.read_only && !deps.shell_disabled;
     let fs_guard = Arc::new(crate::fs_guard::FsGuard::default());
@@ -668,6 +719,7 @@ fn try_build_parts(
         anonymous_writable,
         access_policy: access_policy.clone(),
         login,
+        egress: silverbullet_server_common::egress::EgressPolicy::process(),
         shell: ShellConfig {
             enabled: shell_enabled,
             whitelist: config.shell.whitelist.clone(),
@@ -690,6 +742,7 @@ fn try_build_parts(
     };
     Ok(BuiltParts {
         state,
+        forwarder,
         pages,
         source_view,
         own_events,
@@ -698,7 +751,7 @@ fn try_build_parts(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::multi::config::{Binding, MemberEntry, ShellSettings, SpaceConfig};
     use crate::multi::users::Profile;
@@ -708,7 +761,7 @@ mod tests {
 
     mod search;
 
-    fn test_deps(root: &std::path::Path) -> InstanceDeps {
+    pub(crate) fn test_deps(root: &std::path::Path) -> InstanceDeps {
         InstanceDeps {
             root: Some(root.to_path_buf()),
             assets: AssetFactories {
@@ -733,6 +786,7 @@ mod tests {
             search: crate::search::SpaceSearch::in_memory(),
             access_extension: std::sync::Arc::new(crate::multi::policy::MountsOn),
             mount_directory: Default::default(),
+            runtime_provider: None,
         }
     }
 
@@ -974,6 +1028,80 @@ mod tests {
                 serde_json::json!({ "error": "Runtime API is not enabled" })
             );
         }
+    }
+
+    #[tokio::test]
+    async fn provider_runtime_is_used_without_chrome() {
+        use crate::runtime::{LogEntry, RuntimeBackend, RuntimeError, RuntimeProvider};
+        use tower::ServiceExt;
+
+        struct Stub;
+        impl RuntimeBackend for Stub {
+            fn eval_global(
+                &self,
+                _fn_name: &str,
+                _arg: &str,
+                _timeout: std::time::Duration,
+            ) -> Result<serde_json::Value, RuntimeError> {
+                Ok(serde_json::json!({ "result": "from the provider" }))
+            }
+            fn logs(&self, _limit: usize, _since: Option<i64>) -> Vec<LogEntry> {
+                Vec::new()
+            }
+            fn ready(&self) -> bool {
+                true
+            }
+        }
+        /// Records whether it was handed a Chrome runtime.
+        #[derive(Default)]
+        struct Provider(std::sync::Mutex<Option<bool>>);
+        impl RuntimeProvider for Provider {
+            fn runtime_for(
+                &self,
+                space: crate::runtime::RuntimeSpace,
+            ) -> Option<Arc<dyn RuntimeBackend>> {
+                *self.0.lock().unwrap() = Some(space.chrome.is_some());
+                Some(Arc::new(Stub))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(Provider::default());
+        let deps = InstanceDeps {
+            runtime_availability: crate::runtime::RuntimeAvailability::NoChrome,
+            runtime_provider: Some(provider.clone()),
+            ..test_deps(dir.path())
+        };
+        let folder = dir.path().join("spaces/x");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut cfg = space(
+            Binding::Prefix {
+                prefix: "/work".into(),
+            },
+            folder.to_str().unwrap(),
+        );
+        cfg.access = Some(SpaceAccess::Write);
+        let bearer = admin_bearer(&deps);
+        let instance = build_instance("x", &cfg, &deps);
+        assert_eq!(*provider.0.lock().unwrap(), Some(false));
+        let response = instance
+            .router
+            .unwrap()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/.runtime/lua")
+                    .header("authorization", bearer)
+                    .body(Body::from("1 + 1"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("from the provider"));
     }
 
     #[tokio::test]
@@ -1689,7 +1817,12 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.path().join("note.md"), "visible").unwrap();
-        for directory in ["git-keys", "git-drafts", "git-connections"] {
+        for directory in [
+            "git-keys",
+            "git-drafts",
+            "git-connections",
+            "nodejs-runtime",
+        ] {
             std::fs::create_dir(dir.path().join(directory)).unwrap();
             std::fs::write(dir.path().join(directory).join("sample"), "private state").unwrap();
         }
@@ -1745,6 +1878,7 @@ mod tests {
             "/.fs/git-keys/sample",
             "/.fs/git-drafts/sample",
             "/.fs/git-connections/sample",
+            "/.fs/nodejs-runtime/sample",
             "/.revisions/_sync",
             "/.fs/authentication.json",
             "/.fs/authentication.11111111-1111-4111-8111-111111111111.tmp",

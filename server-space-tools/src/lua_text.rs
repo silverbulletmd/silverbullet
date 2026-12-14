@@ -120,6 +120,8 @@ pub fn runtime_failure(
         (_, "bridge_unavailable") => {
             "The runtime is starting or unavailable; retry shortly.".to_owned()
         }
+        // Off until an administrator acts; the message says why.
+        (_, "unavailable") => format!("{message}; {still_usable}."),
         (StatusCode::SERVICE_UNAVAILABLE, _) if message.contains("not enabled") => {
             format!("The runtime API is disabled for this space; {still_usable}.")
         }
@@ -293,6 +295,14 @@ mod tests {
                 503,
                 json!({"error": "Runtime API is not enabled"}),
                 "disabled for this space; you can still use read",
+            ),
+            (
+                503,
+                json!({
+                    "error": "Runtime API is off: the sandbox is minimal (macOS); see Security",
+                    "code": "unavailable",
+                }),
+                "Runtime API is off: the sandbox is minimal (macOS); see Security; you can still use read",
             ),
             (
                 403,

@@ -162,6 +162,9 @@ impl MultiManager {
         deps: InstanceDeps,
         known_users: BTreeSet<String>,
     ) -> Result<Arc<Self>, String> {
+        // A stored allowHosts entry that is no longer valid (a loopback host
+        // without a port) is dropped, not fatal: the server must still start.
+        server_config.drop_invalid_allow_hosts();
         server_config
             .validate(&config)
             .map_err(|errors| format!("invalid server.json: {errors:?}"))?;
@@ -208,6 +211,8 @@ impl MultiManager {
             server_config.runtime_idle_timeout.saturating_mul(60),
             std::sync::atomic::Ordering::SeqCst,
         );
+        silverbullet_server_common::egress::EgressPolicy::process()
+            .set_allow_hosts(&server_config.proxy.allow_hosts);
         // Before any instance opens its index (see `search_policy::boot`).
         let deps = InstanceDeps {
             search: search_policy::boot(deps.search, &server_config, &config, sweep_search),
@@ -269,6 +274,16 @@ impl MultiManager {
         self.state.lock().unwrap().server_config.mcp
     }
 
+    pub fn proxy_allow_hosts(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .server_config
+            .proxy
+            .allow_hosts
+            .clone()
+    }
+
     pub fn server_name(&self) -> String {
         self.state.lock().unwrap().server_config.server_name.clone()
     }
@@ -315,6 +330,9 @@ impl MultiManager {
             }
             config.runtime_idle_timeout = minutes;
         }
+        if let Some(hosts) = patch.proxy_allow_hosts {
+            config.proxy.allow_hosts = hosts;
+        }
         config
             .validate(&inner.config)
             .map_err(ApiError::Validation)?;
@@ -349,6 +367,8 @@ impl MultiManager {
             config.runtime_idle_timeout * 60,
             std::sync::atomic::Ordering::SeqCst,
         );
+        silverbullet_server_common::egress::EgressPolicy::process()
+            .set_allow_hosts(&config.proxy.allow_hosts);
         if !config.runtime_api {
             for instance in inner.instances.values() {
                 if let Some(runtime) = &instance.runtime {
@@ -1114,6 +1134,7 @@ pub(crate) mod tests {
             search: crate::search::SpaceSearch::in_memory(),
             access_extension: std::sync::Arc::new(crate::multi::policy::MountsOn),
             mount_directory: Default::default(),
+            runtime_provider: None,
         }
     }
 
@@ -1397,6 +1418,18 @@ pub(crate) mod tests {
         );
         let persisted = ServerConfig::load(&dir.path().join("server.json")).unwrap();
         assert_eq!(persisted.extra["future"], true);
+    }
+
+    #[tokio::test]
+    async fn a_stored_loopback_allow_host_without_a_port_does_not_stop_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("server.json"),
+            r#"{"proxy":{"allowHosts":["localhost","localhost:11434"]}}"#,
+        )
+        .unwrap();
+        let m = boot(dir.path());
+        assert_eq!(m.proxy_allow_hosts(), ["localhost:11434"]);
     }
 
     #[tokio::test]

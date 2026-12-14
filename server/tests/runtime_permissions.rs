@@ -159,6 +159,7 @@ impl Fixture {
                 silverbullet_server::multi::policy::NoAccessExtension,
             ),
             mount_directory: Default::default(),
+            runtime_provider: None,
         };
         let manager = MultiManager::boot(
             dir.path().into(),

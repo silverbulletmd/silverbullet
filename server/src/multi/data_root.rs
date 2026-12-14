@@ -14,12 +14,18 @@ use crate::multi::config::MultiConfig;
 use crate::multi::instance::resolve_folder;
 use crate::multi::setup::canonicalize_best_effort;
 use crate::multi::validate::FieldError;
+use crate::runtime::RUNTIME_PROVIDER_DIR;
 use crate::search::SEARCH_DIR;
 
 /// The data root's own top-level directories, which [`ServerControlFileFilter`]
 /// hides from a space rooted there.
-pub(crate) const DATA_ROOT_DIRS: [&str; 4] =
-    ["git-keys", "git-drafts", "git-connections", SEARCH_DIR];
+pub(crate) const DATA_ROOT_DIRS: [&str; 5] = [
+    "git-keys",
+    "git-drafts",
+    "git-connections",
+    SEARCH_DIR,
+    RUNTIME_PROVIDER_DIR,
+];
 
 /// The reserved directory that `name`, one top-level path component, names:
 /// compared ASCII case-insensitively, as case-insensitive filesystems do.
@@ -427,6 +433,18 @@ mod tests {
     }
 
     #[test]
+    fn the_runtime_provider_directory_is_reserved_at_the_data_root() {
+        for path in [
+            "nodejs-runtime",
+            "NodeJS-Runtime/spaces/main/store.redb",
+            "nodejs-runtime/host/0123/runtime_host.js",
+        ] {
+            assert!(reserved(path), "{path}");
+        }
+        assert!(!reserved("notes/nodejs-runtime/x.md"));
+    }
+
+    #[test]
     fn folders_overlapping_reserved_data_dirs_conflict() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("data");
@@ -443,6 +461,7 @@ mod tests {
             "git-keys".to_string(),
             "Git-Drafts/nested".to_string(),
             "git-connections".to_string(),
+            "NodeJS-Runtime/spaces".to_string(),
             inside("search"),
             inside("Search/indexes"),
         ] {
@@ -490,7 +509,8 @@ mod tests {
         assert_eq!(
             watcher_ignore("*.tmp"),
             "*.tmp\n/[gG][iI][tT]-[kK][eE][yY][sS]/\n/[gG][iI][tT]-[dD][rR][aA][fF][tT][sS]/\
-             \n/[gG][iI][tT]-[cC][oO][nN][nN][eE][cC][tT][iI][oO][nN][sS]/\n/[sS][eE][aA][rR][cC][hH]/"
+             \n/[gG][iI][tT]-[cC][oO][nN][nN][eE][cC][tT][iI][oO][nN][sS]/\n/[sS][eE][aA][rR][cC][hH]/\
+             \n/[nN][oO][dD][eE][jJ][sS]-[rR][uU][nN][tT][iI][mM][eE]/"
         );
     }
 
@@ -506,6 +526,7 @@ mod tests {
             "Git-Keys/private",
             "git-drafts/x.md",
             "GIT-CONNECTIONS/x.json",
+            "NodeJS-Runtime/spaces/main/store.redb",
         ] {
             assert!(ignore.is_ignored(path, false), "{path}");
             assert!(reserved(path), "{path}");

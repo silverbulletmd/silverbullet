@@ -8,14 +8,15 @@ use std::time::Duration;
 
 use chromiumoxide::page::Page;
 use serde_json::Value;
-use silverbullet_server::runtime::{CaptureRect, ClientTransport, LogBuffer, RuntimeError};
+use silverbullet_server::runtime::{
+    CaptureRect, ChromeSandbox, ClientTransport, LogBuffer, RuntimeError,
+};
 use tokio::runtime::Runtime;
 use tokio::sync::{watch, Mutex, Notify};
 
 use crate::config::{ChromeConfig, SpacePage};
-use crate::supervisor::{
-    capture_on_page, eval_on_bridge, launch_browser, supervise_space, OwnedBrowser,
-};
+use crate::sandbox::SandboxChoice;
+use crate::supervisor::{capture_on_page, eval_on_bridge, supervise_space, OwnedBrowser};
 
 struct Registration {
     supervisor: tokio::task::JoinHandle<()>,
@@ -33,8 +34,10 @@ pub struct ChromePool {
     rt: Option<Runtime>,
     config: ChromeConfig,
     spaces: StdMutex<HashMap<u64, Registration>>,
+    cleanup: watch::Sender<()>,
     next_id: AtomicU64,
     profile_locks: ProfileLocks,
+    pub(crate) sandbox: Arc<SandboxChoice>,
 }
 
 pub(crate) struct Profile {
@@ -60,7 +63,7 @@ impl Profile {
 /// a container that has since been replaced) leaves them behind, and Chrome
 /// then refuses the profile. The profile lock already guarantees no other
 /// browser of ours is using it.
-fn clear_singleton_markers(profile: &Path) {
+pub(crate) fn clear_singleton_markers(profile: &Path) {
     for name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
         let _ = std::fs::remove_file(profile.join(name));
     }
@@ -97,6 +100,7 @@ pub(crate) struct BrowserOwner<B = OwnedBrowser> {
     stopped: watch::Sender<bool>,
     profile_path: PathBuf,
     profile_locks: ProfileLocks,
+    sandbox: Arc<SandboxChoice>,
     profile: Mutex<Option<Profile>>,
     metrics: StdMutex<crate::metrics::Metrics>,
     status: AtomicU8,
@@ -116,7 +120,12 @@ fn clear_if_generation<T>(slot: &mut Option<(u64, T)>, generation: u64) -> bool 
 }
 
 impl<B> BrowserOwner<B> {
-    fn new(config: ChromeConfig, profile_path: PathBuf, profile_locks: ProfileLocks) -> Arc<Self> {
+    fn new(
+        config: ChromeConfig,
+        profile_path: PathBuf,
+        profile_locks: ProfileLocks,
+        sandbox: Arc<SandboxChoice>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             config,
             browser: Mutex::new(None),
@@ -125,6 +134,7 @@ impl<B> BrowserOwner<B> {
             stopped: watch::channel(false).0,
             profile_path,
             profile_locks,
+            sandbox,
             profile: Mutex::new(None),
             metrics: StdMutex::new(crate::metrics::Metrics::default()),
             status: AtomicU8::new(0),
@@ -189,7 +199,7 @@ impl BrowserOwner {
                 }
                 let profile_path = profile.as_ref().unwrap().path().to_path_buf();
                 drop(profile);
-                let browser = tokio::time::timeout(LAUNCH_TIMEOUT, launch_browser(&self.config, &profile_path))
+                let browser = tokio::time::timeout(LAUNCH_TIMEOUT, self.sandbox.launch(&self.config, &profile_path))
                     .await
                     .map_err(|_| format!("browser launch timed out after {}s", LAUNCH_TIMEOUT.as_secs()))??;
                 let browser = Arc::new(browser);
@@ -211,8 +221,10 @@ impl ChromePool {
         remove_legacy_profiles(Path::new(&config.user_data_dir));
         Ok(Arc::new(Self {
             rt: Some(rt),
+            sandbox: Arc::new(SandboxChoice::new(&config)),
             config,
             spaces: StdMutex::new(HashMap::new()),
+            cleanup: watch::channel(()).0,
             next_id: AtomicU64::new(0),
             profile_locks: ProfileLocks::default(),
         }))
@@ -224,6 +236,12 @@ impl ChromePool {
 
     pub fn config(&self) -> &ChromeConfig {
         &self.config
+    }
+
+    /// Whether browsers run inside Chrome's sandbox: `None` until the first
+    /// launch, unless `runtime.chromeNoSandbox` decided it up front.
+    pub fn sandbox(&self) -> Option<ChromeSandbox> {
+        self.sandbox.get()
     }
 
     pub fn registered_spaces(&self) -> usize {
@@ -244,6 +262,7 @@ impl ChromePool {
             self.config.clone(),
             Path::new(&self.config.user_data_dir).join(&page.profile),
             self.profile_locks.clone(),
+            self.sandbox.clone(),
         )
     }
 
@@ -293,7 +312,9 @@ impl Drop for ChromePool {
             reg.supervisor.abort();
         }
         if let Some(rt) = self.rt.take() {
-            // The last reference may be released by a cleanup task on this runtime.
+            // Each terminal cleanup holds a receiver until it releases its browser
+            // and profile. The server may exit as soon as this pool is dropped.
+            futures::executor::block_on(self.cleanup.closed());
             rt.shutdown_background();
         }
     }
@@ -527,7 +548,7 @@ impl SharedChromeTransport {
             .remove(&self.id);
         let live = self.live.clone();
         let owner = self.owner.clone();
-        let pool = self.pool.clone();
+        let cleanup = self.pool.cleanup.subscribe();
         self.pool.rt().spawn(async move {
             if let Some(reg) = reg {
                 reg.supervisor.abort();
@@ -553,7 +574,7 @@ impl SharedChromeTransport {
                 }
             }
             owner.status.store(2, Ordering::Release);
-            drop(pool);
+            drop(cleanup);
         });
     }
 }
@@ -574,6 +595,7 @@ mod tests {
             user_data_dir: "/tmp/sb-pool-test".into(),
             show: false,
             log_console: false,
+            no_sandbox: false,
         }
     }
 
@@ -591,6 +613,7 @@ mod tests {
             config(),
             PathBuf::from("/tmp/sb-pool-test/profile-a"),
             ProfileLocks::default(),
+            Arc::new(SandboxChoice::new(&config())),
         )
     }
 
@@ -617,11 +640,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("profile-a");
         let locks = ProfileLocks::default();
-        let first = BrowserOwner::<()>::new(config(), path.clone(), locks.clone());
+        let sandbox = Arc::new(SandboxChoice::new(&config()));
+        let first = BrowserOwner::<()>::new(config(), path.clone(), locks.clone(), sandbox.clone());
         let profile = first.acquire_profile().await.unwrap();
         std::fs::write(path.join("index"), "kept").unwrap();
         std::fs::write(path.join("SingletonLock"), "stale").unwrap();
-        let second = BrowserOwner::<()>::new(config(), path.clone(), locks);
+        let second = BrowserOwner::<()>::new(config(), path.clone(), locks, sandbox);
         let waiting = tokio::spawn(async move { second.acquire_profile().await });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
@@ -653,17 +677,9 @@ mod tests {
         transport.shutdown_keep_profile();
         transport.shutdown();
         drop(transport);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            // The lock is free once the first transport's cleanup has finished.
-            let locks = pool.profile_locks.lock().unwrap();
-            if locks[&path].try_lock().is_ok() {
-                break;
-            }
-            drop(locks);
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let locks = pool.profile_locks.clone();
+        drop(pool);
+        assert!(locks.lock().unwrap()[&path].try_lock().is_ok());
         assert!(path.exists());
     }
 

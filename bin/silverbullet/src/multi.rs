@@ -30,7 +30,7 @@ use silverbullet_server::multi::policy::{AccessExtension, NoAccessExtension};
 use silverbullet_server::multi::server_config::ServerConfig;
 use silverbullet_server::multi::session_renewal::{with_session_renewal, SessionRenewal};
 use silverbullet_server::multi::users::UserStore;
-use silverbullet_server::runtime::RuntimeAvailability;
+use silverbullet_server::runtime::{ChromeSandboxStatus, RuntimeAvailability, RuntimeProvider};
 use silverbullet_server::update_check::UpdateCheck;
 use silverbullet_server_common::space::{FallthroughSpacePrimitives, BUNDLED_COPY_ON_WRITE};
 use silverbullet_server_common::SpacePrimitives;
@@ -63,6 +63,8 @@ pub(crate) const IGNORED_IN_MULTI: &[&str] = &[
 ];
 
 /// Where the multi-space stack's configuration and state come from.
+// Built once per server start, so the in-memory variant's size does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum StackSource {
     /// A provisioned data folder: `spaces.json`, `users.json`, `server.json`
     /// and the server's own state (sessions, search indexes, MCP grants).
@@ -100,6 +102,11 @@ pub trait MultiStackExtension: Send + Sync {
     /// Files served in front of the bundled dashboard assets, e.g. a
     /// replacement dashboard bundle.
     fn dashboard_overlay(&self) -> Option<Box<dyn SpacePrimitives>> {
+        None
+    }
+    /// Supplies the runtime of each writable space on a data root, in place
+    /// of the Chrome-backed one, even when the server has no Chrome.
+    fn runtime_provider(&self) -> Option<Arc<dyn RuntimeProvider>> {
         None
     }
 }
@@ -172,7 +179,7 @@ pub async fn build_multi_stack(
 
     let metrics = config.metrics_port.map(|_| Arc::new(Metrics::new()));
     let started = std::time::Instant::now();
-    let (runtime, runtime_availability) = match &root {
+    let (runtime, runtime_availability, chrome_sandbox) = match &root {
         Some(root) => space_runtime_factory(root),
         None => no_runtime(),
     };
@@ -214,6 +221,7 @@ pub async fn build_multi_stack(
         },
         access_extension: extension.access(),
         mount_directory: Default::default(),
+        runtime_provider: extension.runtime_provider(),
     };
 
     let known_users = store.usernames();
@@ -288,9 +296,12 @@ pub async fn build_multi_stack(
         runtime_availability,
     )
     .with_provider_store(providers.clone());
+    if let Some(status) = chrome_sandbox {
+        admin_state = admin_state.with_chrome_sandbox(status);
+    }
     if let Some(update_check) = root
         .as_deref()
-        .and_then(|root| UpdateCheck::from_env(root, crate::VERSION))
+        .and_then(|root| UpdateCheck::from_env(root, crate::VERSION, config.product))
     {
         tracing::info!("Update check enabled (daily, anonymous; set SB_UPDATE_CHECK=0 to disable)");
         // Without a shutdown signal (tests) the state is still reported but
@@ -495,12 +506,17 @@ fn open_accounts(root: &Path) -> Result<(Arc<UserStore>, Arc<Authenticator>), St
 
 /// No browser for any space: an in-memory server never starts Chrome, whose
 /// profiles live on disk.
-fn no_runtime() -> (RuntimeFactory, RuntimeAvailability) {
+fn no_runtime() -> (
+    RuntimeFactory,
+    RuntimeAvailability,
+    Option<ChromeSandboxStatus>,
+) {
     (
         Arc::new(|_: &RuntimeRequest| None),
         RuntimeAvailability::Failed {
             message: "the Runtime API is not available on this server".into(),
         },
+        None,
     )
 }
 
@@ -596,37 +612,58 @@ pub(crate) async fn run_multi(
 #[cfg(not(feature = "runtime-chrome"))]
 pub(crate) fn space_runtime_factory(
     _server_root: &std::path::Path,
-) -> (RuntimeFactory, RuntimeAvailability) {
+) -> (
+    RuntimeFactory,
+    RuntimeAvailability,
+    Option<ChromeSandboxStatus>,
+) {
     tracing::info!("runtime API disabled: built without the runtime-chrome feature");
     let factory: RuntimeFactory = Arc::new(|_: &RuntimeRequest| None);
-    (factory, RuntimeAvailability::NoChrome)
+    (factory, RuntimeAvailability::NoChrome, None)
 }
 
 #[cfg(feature = "runtime-chrome")]
 pub(crate) fn space_runtime_factory(
     server_root: &std::path::Path,
-) -> (RuntimeFactory, RuntimeAvailability) {
+) -> (
+    RuntimeFactory,
+    RuntimeAvailability,
+    Option<ChromeSandboxStatus>,
+) {
     use silverbullet_server_runtime_chrome::RuntimeUnavailable;
 
     let (pool, availability) =
         match silverbullet_server_runtime_chrome::ChromeConfig::from_env_for_multi(server_root) {
-            Ok(config) => match silverbullet_server_runtime_chrome::ChromePool::new(config) {
-                Ok(pool) => (Some(pool), RuntimeAvailability::Available),
-                Err(e) => {
-                    tracing::warn!("runtime API disabled: could not create the Chrome pool: {e}");
-                    (
-                        None,
-                        RuntimeAvailability::Failed {
-                            message: e.to_string(),
-                        },
-                    )
+            Ok(mut config) => {
+                // Read once, here: the pool decides the sandbox for its lifetime.
+                config.no_sandbox = ServerConfig::load(&server_root.join("server.json"))
+                    .is_ok_and(|server| server.runtime.chrome_no_sandbox);
+                match silverbullet_server_runtime_chrome::ChromePool::new(config) {
+                    Ok(pool) => (Some(pool), RuntimeAvailability::Available),
+                    Err(e) => {
+                        tracing::warn!(
+                            "runtime API disabled: could not create the Chrome pool: {e}"
+                        );
+                        (
+                            None,
+                            RuntimeAvailability::Failed {
+                                message: e.to_string(),
+                            },
+                        )
+                    }
                 }
-            },
+            }
             Err(RuntimeUnavailable::NoChrome) => {
                 tracing::info!("runtime API disabled: no Chrome or Chromium found");
                 (None, RuntimeAvailability::NoChrome)
             }
         };
+    let chrome_sandbox = pool.as_ref().map(|pool| {
+        let pool = Arc::downgrade(pool);
+        let status: ChromeSandboxStatus =
+            Arc::new(move || pool.upgrade().and_then(|pool| pool.sandbox()));
+        status
+    });
     let profile_root = std::fs::canonicalize(server_root).unwrap_or_else(|_| server_root.into());
     let factory: RuntimeFactory = Arc::new(move |req: &RuntimeRequest| {
         let pool = pool.as_ref()?;
@@ -649,7 +686,7 @@ pub(crate) fn space_runtime_factory(
             transport, logs,
         )))
     });
-    (factory, availability)
+    (factory, availability, chrome_sandbox)
 }
 
 #[cfg(unix)]

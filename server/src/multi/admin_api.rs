@@ -44,6 +44,9 @@ pub struct AdminState {
     pub mcp_grants: Option<Arc<GrantStore>>,
     pub mcp_availability: McpAvailability,
     pub update_check: Option<Arc<crate::update_check::UpdateCheck>>,
+    /// Whether the Chrome runtime's browsers are sandboxed; `None` without
+    /// a Chrome runtime.
+    pub chrome_sandbox: Option<crate::runtime::ChromeSandboxStatus>,
     /// Seam so tests can avoid the network; always `prepare` in production.
     pub prepare_starter: fn(&Starter) -> Result<PreparedStarter, StarterError>,
 }
@@ -122,8 +125,14 @@ impl AdminState {
             mcp_grants: None,
             mcp_availability: McpAvailability::Available,
             update_check: None,
+            chrome_sandbox: None,
             prepare_starter: prepare,
         }
+    }
+
+    pub fn with_chrome_sandbox(mut self, status: crate::runtime::ChromeSandboxStatus) -> Self {
+        self.chrome_sandbox = Some(status);
+        self
     }
 
     pub fn with_update_check(
@@ -235,7 +244,7 @@ async fn manage_runtime(state: Arc<AdminState>, id: String, reset: bool) -> Resp
 }
 
 async fn handle_server_config(State(state): State<Arc<AdminState>>) -> Response {
-    Json(json!({ "primaryUrl": state.manager.primary_url(), "serverName": state.manager.server_name(), "runtimeApi": state.manager.runtime_enabled(), "runtimeIdleTimeout": state.manager.runtime_idle_timeout(), "mcp": state.manager.mcp_enabled() })).into_response()
+    Json(json!({ "primaryUrl": state.manager.primary_url(), "serverName": state.manager.server_name(), "runtimeApi": state.manager.runtime_enabled(), "runtimeIdleTimeout": state.manager.runtime_idle_timeout(), "mcp": state.manager.mcp_enabled(), "proxy": { "allowHosts": state.manager.proxy_allow_hosts() } })).into_response()
 }
 
 /// One field of a server-config update: absent is `None`; present but not
@@ -255,6 +264,30 @@ fn patch_field<T>(
                 message: message(),
             }),
     }
+}
+
+/// `proxy.allowHosts` from a server-config update. Each entry is checked when
+/// the config is validated; here it only has to be a list of strings.
+fn proxy_allow_hosts(
+    body: &serde_json::Value,
+) -> Result<Option<Vec<String>>, crate::multi::validate::FieldError> {
+    let invalid = || crate::multi::validate::FieldError {
+        field: "proxy.allowHosts".into(),
+        message: "proxy.allowHosts must be a list of hosts".into(),
+    };
+    let Some(proxy) = body.get("proxy") else {
+        return Ok(None);
+    };
+    let Some(hosts) = proxy.get("allowHosts") else {
+        return Ok(None);
+    };
+    hosts
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|host| host.as_str().map(str::to_owned).ok_or_else(invalid))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
 }
 
 fn server_config_patch(
@@ -281,6 +314,7 @@ fn server_config_patch(
         mcp: patch_field(body, "mcp", serde_json::Value::as_bool, || {
             "mcp must be a boolean".into()
         })?,
+        proxy_allow_hosts: proxy_allow_hosts(body)?,
         runtime_idle_timeout: patch_field(
             body,
             "runtimeIdleTimeout",
@@ -1199,6 +1233,8 @@ async fn handle_server_info(State(state): State<Arc<AdminState>>) -> Response {
     Json(json!({
         "runtimeApi": state.runtime_availability,
         "runtimeApiEnabled": state.manager.runtime_enabled(),
+        // Null until the first browser launch decides it, or without Chrome.
+        "chromeSandbox": state.chrome_sandbox.as_ref().and_then(|status| status()),
         "mcp": state.mcp_availability.clone(),
         "mcpEnabled": state.manager.mcp_enabled(),
         "primaryUrl": state.manager.primary_url(),
@@ -1413,6 +1449,7 @@ pub(crate) mod tests {
             search: SpaceSearch::in_memory(),
             access_extension: std::sync::Arc::new(crate::multi::policy::MountsOn),
             mount_directory: Default::default(),
+            runtime_provider: None,
         }
     }
 
