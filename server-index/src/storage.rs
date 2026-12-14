@@ -1,4 +1,5 @@
 use crate::roaring::Roaring;
+use crate::snapshot::{SectionDesc, DOC_CHUNK_SIZE, SEC_META_POOL, SEC_TAGS_LIVEDOCS};
 use crate::strings::{cmp_utf16, StringPool};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -120,7 +121,9 @@ pub struct FieldIndex {
     pub(crate) overflow_docs: Roaring,
     pub(crate) bool_true: Roaring,
     pub(crate) bool_false: Roaring,
-    pub(crate) eq_str: FxHashMap<u32, Roaring>,
+    pub(crate) cold_str: Vec<(u32, Roaring)>,
+    pub(crate) delta_str: FxHashMap<u32, Option<Roaring>>,
+    pub(crate) str_unique_count: usize,
     pub(crate) nums: BTreeMap<OrderedF64, Roaring>,
     pub(crate) demoted_forward_only: bool,
     pub(crate) sorted_syms: Vec<u32>,
@@ -160,16 +163,41 @@ impl FieldIndex {
         self.demoted_forward_only
     }
 
+    pub fn cold_str_len(&self) -> usize {
+        self.cold_str.len()
+    }
+
+    pub fn delta_str_len(&self) -> usize {
+        self.delta_str.len()
+    }
+
     pub fn get_str_bitmap(&self, sym: u32) -> Option<&Roaring> {
-        self.eq_str.get(&sym)
+        if let Some(overlay) = self.delta_str.get(&sym) {
+            return overlay.as_ref();
+        }
+        self.cold_str
+            .binary_search_by_key(&sym, |&(s, _)| s)
+            .ok()
+            .map(|idx| &self.cold_str[idx].1)
     }
 
     pub fn has_str_postings(&self) -> bool {
-        !self.eq_str.is_empty()
+        self.str_unique_count > 0
     }
 
     pub fn iter_str_postings(&self) -> impl Iterator<Item = (u32, &Roaring)> {
-        self.eq_str.iter().map(|(&sym, bm)| (sym, bm))
+        let cold_iter = self.cold_str.iter().filter_map(|(sym, bm)| {
+            if self.delta_str.contains_key(sym) {
+                None
+            } else {
+                Some((*sym, bm))
+            }
+        });
+        let delta_iter = self
+            .delta_str
+            .iter()
+            .filter_map(|(&sym, opt)| opt.as_ref().map(|bm| (sym, bm)));
+        cold_iter.chain(delta_iter)
     }
 
     pub fn get_num_bitmap(&self, val: f64) -> Option<&Roaring> {
@@ -185,21 +213,129 @@ impl FieldIndex {
         if self.demoted_forward_only {
             return;
         }
-        let entry = self.eq_str.entry(sym);
-        if matches!(entry, std::collections::hash_map::Entry::Vacant(_)) {
-            self.sorted_dirty = true;
+        match self.delta_str.entry(sym) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => match occ.get_mut() {
+                Some(bm) => {
+                    bm.insert(doc_id);
+                }
+                slot @ None => {
+                    let mut bm = Roaring::new();
+                    bm.insert(doc_id);
+                    *slot = Some(bm);
+                    self.str_unique_count += 1;
+                    self.sorted_dirty = true;
+                }
+            },
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                if let Ok(idx) = self.cold_str.binary_search_by_key(&sym, |&(s, _)| s) {
+                    if !self.cold_str[idx].1.contains(doc_id) {
+                        let mut bm = self.cold_str[idx].1.clone();
+                        bm.insert(doc_id);
+                        vac.insert(Some(bm));
+                    }
+                } else {
+                    let mut bm = Roaring::new();
+                    bm.insert(doc_id);
+                    vac.insert(Some(bm));
+                    self.str_unique_count += 1;
+                    self.sorted_dirty = true;
+                }
+            }
         }
-        entry.or_default().insert(doc_id);
     }
 
     pub(crate) fn remove_str(&mut self, sym: u32, doc_id: u32) {
-        if let Some(bm) = self.eq_str.get_mut(&sym) {
-            bm.remove(doc_id);
-            if bm.is_empty() {
-                self.eq_str.remove(&sym);
-                self.sorted_dirty = true;
+        let in_cold = self.cold_str.binary_search_by_key(&sym, |&(s, _)| s).ok();
+        match self.delta_str.entry(sym) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                if let Some(bm) = occ.get_mut() {
+                    bm.remove(doc_id);
+                    if bm.is_empty() {
+                        if in_cold.is_some() {
+                            *occ.get_mut() = None;
+                        } else {
+                            occ.remove();
+                        }
+                        self.str_unique_count -= 1;
+                        self.sorted_dirty = true;
+                    }
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                if let Some(idx) = in_cold {
+                    if self.cold_str[idx].1.contains(doc_id) {
+                        if self.cold_str[idx].1.len() == 1 {
+                            vac.insert(None);
+                            self.str_unique_count -= 1;
+                            self.sorted_dirty = true;
+                        } else {
+                            let mut bm = self.cold_str[idx].1.clone();
+                            bm.remove(doc_id);
+                            vac.insert(Some(bm));
+                        }
+                    }
+                }
             }
         }
+    }
+
+    pub(crate) fn merge_delta_to_cold(&mut self) -> bool {
+        if self.delta_str.is_empty() {
+            return false;
+        }
+        let delta_map = std::mem::take(&mut self.delta_str);
+        let mut delta_sorted: Vec<(u32, Option<Roaring>)> = delta_map.into_iter().collect();
+        delta_sorted.sort_unstable_by_key(|&(sym, _)| sym);
+
+        let old_cold = std::mem::take(&mut self.cold_str);
+        let mut merged = Vec::with_capacity(self.str_unique_count);
+
+        let mut cold_iter = old_cold.into_iter().peekable();
+        let mut delta_iter = delta_sorted.into_iter().peekable();
+
+        loop {
+            match (cold_iter.peek(), delta_iter.peek()) {
+                (Some((cs, _)), Some((ds, _))) => {
+                    if cs < ds {
+                        merged.push(cold_iter.next().unwrap());
+                    } else if cs == ds {
+                        let _ = cold_iter.next().unwrap();
+                        let (sym, opt) = delta_iter.next().unwrap();
+                        if let Some(bm) = opt {
+                            if !bm.is_empty() {
+                                merged.push((sym, bm));
+                            }
+                        }
+                    } else {
+                        let (sym, opt) = delta_iter.next().unwrap();
+                        if let Some(bm) = opt {
+                            if !bm.is_empty() {
+                                merged.push((sym, bm));
+                            }
+                        }
+                    }
+                }
+                (Some(_), None) => {
+                    merged.extend(cold_iter);
+                    break;
+                }
+                (None, Some(_)) => {
+                    for (sym, opt) in delta_iter {
+                        if let Some(bm) = opt {
+                            if !bm.is_empty() {
+                                merged.push((sym, bm));
+                            }
+                        }
+                    }
+                    break;
+                }
+                (None, None) => break,
+            }
+        }
+        merged.shrink_to_fit();
+        self.cold_str = merged;
+        self.str_unique_count = self.cold_str.len();
+        true
     }
 
     pub(crate) fn insert_bool(&mut self, val: bool, doc_id: u32) {
@@ -253,10 +389,12 @@ impl FieldIndex {
         }
         let doc_count = self.exists.len() as usize;
         if doc_count > DEMOTION_MIN_DOCS {
-            let unique = self.eq_str.len() + self.nums.len();
+            let unique = self.str_unique_count + self.nums.len();
             if unique * 2 > doc_count {
                 self.demoted_forward_only = true;
-                self.eq_str = FxHashMap::default();
+                self.cold_str = Vec::new();
+                self.delta_str = FxHashMap::default();
+                self.str_unique_count = 0;
                 self.nums.clear();
                 self.sorted_syms = Vec::new();
                 self.sorted_dirty = false;
@@ -267,7 +405,16 @@ impl FieldIndex {
     pub fn ensure_sorted_str_syms(&mut self, pool: &StringPool) {
         if self.sorted_dirty {
             self.sorted_syms.clear();
-            self.sorted_syms.extend(self.eq_str.keys().copied());
+            for (sym, _) in &self.cold_str {
+                if !self.delta_str.contains_key(sym) {
+                    self.sorted_syms.push(*sym);
+                }
+            }
+            for (&sym, opt) in &self.delta_str {
+                if opt.is_some() {
+                    self.sorted_syms.push(sym);
+                }
+            }
             self.sorted_syms
                 .sort_unstable_by(|&a, &b| cmp_utf16(pool.get(a), pool.get(b)));
             self.sorted_dirty = false;
@@ -291,8 +438,21 @@ impl FieldIndex {
             + self.overflow_docs.heap_bytes()
             + self.bool_true.heap_bytes()
             + self.bool_false.heap_bytes()
-            + self.eq_str.values().map(|b| b.heap_bytes()).sum::<usize>()
+            + self.cold_str.capacity() * std::mem::size_of::<(u32, Roaring)>()
+            + self
+                .cold_str
+                .iter()
+                .map(|(_, b)| b.heap_bytes())
+                .sum::<usize>()
+            + self.delta_str.capacity() * std::mem::size_of::<(u32, Option<Roaring>)>()
+            + self
+                .delta_str
+                .values()
+                .filter_map(|opt| opt.as_ref())
+                .map(|b| b.heap_bytes())
+                .sum::<usize>()
             + self.nums.values().map(|b| b.heap_bytes()).sum::<usize>()
+            + self.sorted_syms.capacity() * std::mem::size_of::<u32>()
     }
 }
 
@@ -340,6 +500,13 @@ pub struct IndexEngine {
 
     pub(crate) f_page: u16,
     pub(crate) f_tag: u16,
+
+    pub(crate) section_directory: Vec<SectionDesc>,
+    pub(crate) doc_chunk_sections: Vec<usize>,
+    pub(crate) field_sections: Vec<usize>,
+    pub(crate) dirty_flags: Vec<bool>,
+    pub(crate) header_loaded: bool,
+    pub(crate) chunk_loaded: Vec<bool>,
 }
 
 impl Default for IndexEngine {
@@ -376,9 +543,16 @@ impl IndexEngine {
             dead_tag_slots: 0,
             f_page: 0,
             f_tag: 0,
+            section_directory: vec![SectionDesc::MetaAndPool, SectionDesc::TagsAndLiveDocs],
+            doc_chunk_sections: Vec::new(),
+            field_sections: Vec::new(),
+            dirty_flags: vec![false, false],
+            header_loaded: false,
+            chunk_loaded: vec![false, false],
         };
         engine.f_page = engine.intern_field("page");
         engine.f_tag = engine.intern_field("tag");
+        engine.dirty_flags.fill(false);
         engine
     }
 
@@ -388,6 +562,37 @@ impl IndexEngine {
 
     pub fn pool(&self) -> &StringPool {
         &self.pool
+    }
+
+    pub fn scalar_field_len(&self) -> usize {
+        self.scalar_field.len()
+    }
+
+    pub fn arr_field_len(&self) -> usize {
+        self.arr_field.len()
+    }
+
+    pub fn doc_tag_syms_len(&self) -> usize {
+        self.doc_tag_syms.len()
+    }
+
+    pub(crate) fn mark_section_dirty(&mut self, section_idx: usize) {
+        if let Some(flag) = self.dirty_flags.get_mut(section_idx) {
+            *flag = true;
+        }
+    }
+
+    pub(crate) fn mark_doc_dirty(&mut self, doc_id: u32) {
+        let chunk_idx = (doc_id as usize) / DOC_CHUNK_SIZE;
+        if let Some(&sec_idx) = self.doc_chunk_sections.get(chunk_idx) {
+            self.mark_section_dirty(sec_idx);
+        }
+    }
+
+    pub(crate) fn mark_field_dirty(&mut self, fid: u16) {
+        if let Some(&sec_idx) = self.field_sections.get(fid as usize) {
+            self.mark_section_dirty(sec_idx);
+        }
     }
 
     pub fn field_index(&self, name: &str) -> Option<&FieldIndex> {
@@ -426,6 +631,12 @@ impl IndexEngine {
             ..FieldIndex::default()
         };
         self.fields.push(fi);
+        let sec_idx = self.section_directory.len();
+        self.section_directory.push(SectionDesc::Field { fid: id });
+        self.field_sections.push(sec_idx);
+        self.dirty_flags.push(true);
+        self.chunk_loaded.push(false);
+        self.mark_section_dirty(SEC_META_POOL);
         id
     }
 
@@ -449,6 +660,18 @@ impl IndexEngine {
                 tag_start: 0,
                 tag_len: TAG_IS_ROOT,
             });
+            let chunk_idx = (id as usize) / DOC_CHUNK_SIZE;
+            if chunk_idx >= self.doc_chunk_sections.len() {
+                let start_doc = (chunk_idx * DOC_CHUNK_SIZE) as u32;
+                let end_doc = start_doc + DOC_CHUNK_SIZE as u32;
+                let sec_idx = self.section_directory.len();
+                self.section_directory
+                    .push(SectionDesc::DocChunk { start_doc, end_doc });
+                self.doc_chunk_sections.push(sec_idx);
+                self.dirty_flags.push(true);
+                self.chunk_loaded.push(false);
+                self.mark_section_dirty(SEC_META_POOL);
+            }
             id
         }
     }
@@ -493,7 +716,7 @@ impl IndexEngine {
         }
     }
 
-    fn doc_ref_key<'a>(&'a self, doc_id: u32, buf: &'a mut String) -> &'a str {
+    pub(crate) fn doc_ref_key<'a>(&'a self, doc_id: u32, buf: &'a mut String) -> &'a str {
         let hdr = self.docs[doc_id as usize];
         let page = self.pool.get(hdr.page_sym);
         match hdr.ref_pos {
@@ -568,14 +791,18 @@ impl IndexEngine {
             }
             self.dead_tag_slots += hdr.tag_len as usize;
         }
+        self.mark_section_dirty(SEC_TAGS_LIVEDOCS);
+        self.mark_doc_dirty(doc_id);
 
         self.fields[self.f_page as usize].remove_str(hdr.page_sym, doc_id);
         self.fields[self.f_page as usize].exists.remove(doc_id);
         self.fields[self.f_page as usize].str_docs.remove(doc_id);
+        self.mark_field_dirty(self.f_page);
 
         self.fields[self.f_tag as usize].remove_str(hdr.root_tag_sym, doc_id);
         self.fields[self.f_tag as usize].exists.remove(doc_id);
         self.fields[self.f_tag as usize].str_docs.remove(doc_id);
+        self.mark_field_dirty(self.f_tag);
 
         let s_start = hdr.scalar_start as usize;
         let s_end = s_start + hdr.scalar_len as usize;
@@ -612,6 +839,7 @@ impl IndexEngine {
                 }
                 _ => {}
             }
+            self.mark_field_dirty(fid as u16);
         }
         self.dead_scalar_slots += hdr.scalar_len as usize;
 
@@ -623,6 +851,7 @@ impl IndexEngine {
             let fi = &mut self.fields[fid];
             fi.remove_str(sym, doc_id);
             fi.exists.remove(doc_id);
+            self.mark_field_dirty(fid as u16);
         }
         self.dead_arr_slots += hdr.arr_len as usize;
 
@@ -634,6 +863,7 @@ impl IndexEngine {
 
     fn record_overflow(&mut self, fid: u16, doc_id: u32) {
         self.fields[fid as usize].insert_overflow(doc_id);
+        self.mark_field_dirty(fid);
         self.scalar_field.push(fid);
         self.scalar_tag.push(VAL_OVERFLOW);
         self.scalar_val.push(0);
@@ -663,6 +893,7 @@ impl IndexEngine {
             Value::Null => {}
             Value::Bool(b) => {
                 self.fields[fid as usize].insert_bool(*b, doc_id);
+                self.mark_field_dirty(fid);
                 self.scalar_field.push(fid);
                 self.scalar_tag.push(if *b { VAL_TRUE } else { VAL_FALSE });
                 self.scalar_val.push(0);
@@ -673,6 +904,7 @@ impl IndexEngine {
                         let fi = &mut self.fields[fid as usize];
                         fi.insert_num(i as f64, doc_id);
                         fi.maybe_demote(exempt);
+                        self.mark_field_dirty(fid);
                         self.scalar_field.push(fid);
                         self.scalar_tag.push(VAL_I32);
                         self.scalar_val.push(i as i32 as u32);
@@ -683,6 +915,7 @@ impl IndexEngine {
                     let fi = &mut self.fields[fid as usize];
                     fi.insert_num(f, doc_id);
                     fi.maybe_demote(exempt);
+                    self.mark_field_dirty(fid);
                     let idx = self.floats.len() as u32;
                     self.floats.push(f);
                     self.scalar_field.push(fid);
@@ -700,6 +933,7 @@ impl IndexEngine {
                 fi.str_docs.insert(doc_id);
                 fi.insert_str(sym, doc_id);
                 fi.maybe_demote(exempt);
+                self.mark_field_dirty(fid);
                 self.scalar_field.push(fid);
                 self.scalar_tag.push(VAL_STR);
                 self.scalar_val.push(sym);
@@ -719,6 +953,7 @@ impl IndexEngine {
                 }
                 if items.is_empty() {
                     self.fields[fid as usize].exists.insert(doc_id);
+                    self.mark_field_dirty(fid);
                     self.scalar_field.push(fid);
                     self.scalar_tag.push(VAL_EMPTY_ARR);
                     self.scalar_val.push(0);
@@ -734,6 +969,7 @@ impl IndexEngine {
                     }
                 }
                 self.fields[fid as usize].maybe_demote(exempt);
+                self.mark_field_dirty(fid);
             }
             Value::Object(map) => {
                 self.record_overflow(fid, doc_id);
@@ -809,10 +1045,12 @@ impl IndexEngine {
         let f_page = &mut self.fields[self.f_page as usize];
         f_page.str_docs.insert(doc_id);
         f_page.insert_str(page_sym, doc_id);
+        self.mark_field_dirty(self.f_page);
 
         let f_tag = &mut self.fields[self.f_tag as usize];
         f_tag.str_docs.insert(doc_id);
         f_tag.insert_str(root_tag_sym, doc_id);
+        self.mark_field_dirty(self.f_tag);
 
         let scalar_start = self.scalar_field.len() as u32;
         let arr_start = self.arr_field.len() as u32;
@@ -837,10 +1075,19 @@ impl IndexEngine {
             tag_start,
             tag_len,
         };
+        self.mark_section_dirty(SEC_TAGS_LIVEDOCS);
+        self.mark_doc_dirty(doc_id);
         Some(doc_id)
     }
 
-    fn finish_mutation(&mut self, changed_tags: FxHashSet<u32>) -> MutationResult {
+    fn finish_mutation(
+        &mut self,
+        old_pool_len: usize,
+        changed_tags: FxHashSet<u32>,
+    ) -> MutationResult {
+        if self.pool.len() != old_pool_len {
+            self.mark_section_dirty(SEC_META_POOL);
+        }
         self.generation += 1;
         let mut names: Vec<String> = changed_tags
             .into_iter()
@@ -868,6 +1115,7 @@ impl IndexEngine {
     }
 
     pub fn replace_page(&mut self, page: &str, entries: &[IndexEntry]) -> MutationResult {
+        let old_pool_len = self.pool.len();
         let mut changed_tags = FxHashSet::default();
         let page_sym = self.pool.intern(page);
         if let Some(old_docs) = self.page_docs.remove(&page_sym) {
@@ -876,17 +1124,19 @@ impl IndexEngine {
             }
         }
         self.insert_entries(page, page_sym, entries, &mut changed_tags);
-        self.finish_mutation(changed_tags)
+        self.finish_mutation(old_pool_len, changed_tags)
     }
 
     pub fn upsert_page_objects(&mut self, page: &str, entries: &[IndexEntry]) -> MutationResult {
+        let old_pool_len = self.pool.len();
         let mut changed_tags = FxHashSet::default();
         let page_sym = self.pool.intern(page);
         self.insert_entries(page, page_sym, entries, &mut changed_tags);
-        self.finish_mutation(changed_tags)
+        self.finish_mutation(old_pool_len, changed_tags)
     }
 
     pub fn clear_page(&mut self, page: &str) -> MutationResult {
+        let old_pool_len = self.pool.len();
         let mut changed_tags = FxHashSet::default();
         if let Some(page_sym) = self.pool.lookup(page) {
             if let Some(old_docs) = self.page_docs.remove(&page_sym) {
@@ -895,10 +1145,11 @@ impl IndexEngine {
                 }
             }
         }
-        self.finish_mutation(changed_tags)
+        self.finish_mutation(old_pool_len, changed_tags)
     }
 
     pub fn delete_object(&mut self, page: &str, tag: &str, ref_str: &str) -> MutationResult {
+        let old_pool_len = self.pool.len();
         let mut changed_tags = FxHashSet::default();
         let ref_key = clean_key(ref_str, page);
         if let (Some(page_sym), Some(tag_sym), Some(ref_key_sym)) = (
@@ -931,24 +1182,118 @@ impl IndexEngine {
                 for doc_id in matching_docs {
                     if Self::remove_from_tag_map(&mut self.tag_index, tag_sym, doc_id) {
                         changed_tags.insert(tag_sym);
+                        self.mark_section_dirty(SEC_TAGS_LIVEDOCS);
                     }
-                    let hdr = &mut self.docs[doc_id as usize];
-                    if hdr.tag_len != TAG_IS_ROOT && hdr.tag_len > 0 {
-                        let start = hdr.tag_start as usize;
-                        let end = start + hdr.tag_len as usize;
+                    let (start, len) = {
+                        let hdr = self.docs[doc_id as usize];
+                        (hdr.tag_start as usize, hdr.tag_len)
+                    };
+                    if len != TAG_IS_ROOT && len > 0 {
+                        let end = start + len as usize;
                         if let Some(pos) = self.doc_tag_syms[start..end]
                             .iter()
                             .position(|&s| s == tag_sym)
                         {
                             self.doc_tag_syms.swap(start + pos, end - 1);
-                            hdr.tag_len -= 1;
+                            self.docs[doc_id as usize].tag_len -= 1;
                             self.dead_tag_slots += 1;
+                            self.mark_doc_dirty(doc_id);
                         }
                     }
                 }
             }
         }
-        self.finish_mutation(changed_tags)
+        self.finish_mutation(old_pool_len, changed_tags)
+    }
+
+    pub fn compact_if_needed(&mut self) -> bool {
+        let compact_forward = (self.dead_scalar_slots > 0
+            && self.dead_scalar_slots > self.scalar_field.len() / 4)
+            || (self.dead_arr_slots > 0 && self.dead_arr_slots > self.arr_field.len() / 4)
+            || (self.dead_tag_slots > 0 && self.dead_tag_slots > self.doc_tag_syms.len() / 4);
+
+        if compact_forward {
+            let live_scalar_cap = self
+                .scalar_field
+                .len()
+                .saturating_sub(self.dead_scalar_slots);
+            let live_arr_cap = self.arr_field.len().saturating_sub(self.dead_arr_slots);
+            let live_tag_cap = self.doc_tag_syms.len().saturating_sub(self.dead_tag_slots);
+
+            let mut new_scalar_field = Vec::with_capacity(live_scalar_cap);
+            let mut new_scalar_tag = Vec::with_capacity(live_scalar_cap);
+            let mut new_scalar_val = Vec::with_capacity(live_scalar_cap);
+            let mut new_floats = Vec::new();
+            let mut new_arr_field = Vec::with_capacity(live_arr_cap);
+            let mut new_arr_sym = Vec::with_capacity(live_arr_cap);
+            let mut new_doc_tag_syms = Vec::with_capacity(live_tag_cap);
+
+            let live_docs = &self.live_docs;
+            let docs = &mut self.docs;
+            let old_scalar_field = &self.scalar_field;
+            let old_scalar_tag = &self.scalar_tag;
+            let old_scalar_val = &self.scalar_val;
+            let old_floats = &self.floats;
+            let old_arr_field = &self.arr_field;
+            let old_arr_sym = &self.arr_sym;
+            let old_doc_tag_syms = &self.doc_tag_syms;
+
+            live_docs.for_each(|doc_id| {
+                let hdr = &mut docs[doc_id as usize];
+
+                let s_start = hdr.scalar_start as usize;
+                let s_end = s_start + hdr.scalar_len as usize;
+                hdr.scalar_start = new_scalar_field.len() as u32;
+                for i in s_start..s_end {
+                    let tag = old_scalar_tag[i];
+                    let val = if tag == VAL_F64 {
+                        let f_idx = new_floats.len() as u32;
+                        new_floats.push(old_floats[old_scalar_val[i] as usize]);
+                        f_idx
+                    } else {
+                        old_scalar_val[i]
+                    };
+                    new_scalar_field.push(old_scalar_field[i]);
+                    new_scalar_tag.push(tag);
+                    new_scalar_val.push(val);
+                }
+
+                let a_start = hdr.arr_start as usize;
+                let a_end = a_start + hdr.arr_len as usize;
+                hdr.arr_start = new_arr_field.len() as u32;
+                new_arr_field.extend_from_slice(&old_arr_field[a_start..a_end]);
+                new_arr_sym.extend_from_slice(&old_arr_sym[a_start..a_end]);
+
+                if hdr.tag_len != TAG_IS_ROOT {
+                    let t_start = hdr.tag_start as usize;
+                    let t_end = t_start + hdr.tag_len as usize;
+                    hdr.tag_start = new_doc_tag_syms.len() as u32;
+                    new_doc_tag_syms.extend_from_slice(&old_doc_tag_syms[t_start..t_end]);
+                }
+
+                true
+            });
+
+            self.scalar_field = new_scalar_field;
+            self.scalar_tag = new_scalar_tag;
+            self.scalar_val = new_scalar_val;
+            self.floats = new_floats;
+            self.arr_field = new_arr_field;
+            self.arr_sym = new_arr_sym;
+            self.doc_tag_syms = new_doc_tag_syms;
+            self.dead_scalar_slots = 0;
+            self.dead_arr_slots = 0;
+            self.dead_tag_slots = 0;
+        }
+
+        let mut merged_any = false;
+        for fi in &mut self.fields {
+            if fi.merge_delta_to_cold() {
+                merged_any = true;
+            }
+        }
+
+        compact_forward || merged_any
     }
 
     pub fn get_by_ref(&self, page: &str, tag: &str, ref_str: &str) -> Option<DocLocator> {

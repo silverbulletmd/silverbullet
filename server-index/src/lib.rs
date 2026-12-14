@@ -1,6 +1,7 @@
 pub mod exec;
 pub mod plan;
 pub mod roaring;
+pub mod snapshot;
 pub mod storage;
 pub mod strings;
 
@@ -10,6 +11,7 @@ pub use plan::{
     SingleQuery,
 };
 pub use roaring::Roaring;
+pub use snapshot::SnapshotError;
 pub use storage::{
     clean_key, DocLocator, FieldIndex, IndexEngine, IndexEntry, IndexStats, MutationResult,
 };
