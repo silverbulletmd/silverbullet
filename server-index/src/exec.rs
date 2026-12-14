@@ -82,17 +82,38 @@ enum JoinKey {
     OwnedStr(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StrictMode {
+    Ignore,
+    Bailout,
+    CaptureAsOverflow,
+}
+
 struct EvalResult {
     confirmed: Roaring,
-    overflow: Roaring,
+    safe_overflow: Roaring,
+    throwing_overflow: Roaring,
 }
 
 impl EvalResult {
     fn empty() -> Self {
         Self {
             confirmed: Roaring::new(),
-            overflow: Roaring::new(),
+            safe_overflow: Roaring::new(),
+            throwing_overflow: Roaring::new(),
         }
+    }
+
+    fn safe(confirmed: Roaring, safe_overflow: Roaring) -> Self {
+        Self {
+            confirmed,
+            safe_overflow,
+            throwing_overflow: Roaring::new(),
+        }
+    }
+
+    fn all_overflow(&self) -> Roaring {
+        self.safe_overflow.or(&self.throwing_overflow)
     }
 }
 
@@ -934,54 +955,69 @@ impl IndexEngine {
         universe: &Roaring,
         strict_errors: bool,
     ) -> Result<EvalResult, ErrorBailoutData> {
+        let mode = if strict_errors {
+            StrictMode::Bailout
+        } else {
+            StrictMode::Ignore
+        };
+        self.eval_pred_with_mode(pred, universe, mode)
+    }
+
+    fn eval_pred_with_mode(
+        &mut self,
+        pred: &Predicate,
+        universe: &Roaring,
+        mode: StrictMode,
+    ) -> Result<EvalResult, ErrorBailoutData> {
         if universe.is_empty() {
             return Ok(EvalResult::empty());
         }
         match pred {
-            Predicate::All => Ok(EvalResult {
-                confirmed: universe.clone(),
-                overflow: Roaring::new(),
-            }),
-            Predicate::Tag { tag } => Ok(EvalResult {
-                confirmed: self
-                    .get_tag_bitmap(tag)
+            Predicate::All => Ok(EvalResult::safe(universe.clone(), Roaring::new())),
+            Predicate::Tag { tag } => Ok(EvalResult::safe(
+                self.get_tag_bitmap(tag)
                     .map(|bm| universe.and(bm))
                     .unwrap_or_default(),
-                overflow: Roaring::new(),
-            }),
-            Predicate::RootTag { tag } => Ok(EvalResult {
-                confirmed: self
-                    .get_root_tag_bitmap(tag)
+                Roaring::new(),
+            )),
+            Predicate::RootTag { tag } => Ok(EvalResult::safe(
+                self.get_root_tag_bitmap(tag)
                     .map(|bm| universe.and(bm))
                     .unwrap_or_default(),
-                overflow: Roaring::new(),
-            }),
+                Roaring::new(),
+            )),
             Predicate::Truthy { field } => Ok(self.eval_truthy(field, universe)),
             Predicate::Falsy { field } => Ok(self.eval_falsy(field, universe)),
             Predicate::Eq { field, value } => Ok(self.eval_eq(field, value, universe)),
             Predicate::Ne { field, value } => {
                 let eq = self.eval_eq(field, value, universe);
-                let confirmed = universe.and_not(&eq.confirmed).and_not(&eq.overflow);
+                let confirmed = universe
+                    .and_not(&eq.confirmed)
+                    .and_not(&eq.safe_overflow)
+                    .and_not(&eq.throwing_overflow);
                 Ok(EvalResult {
                     confirmed,
-                    overflow: eq.overflow,
+                    safe_overflow: eq.safe_overflow,
+                    throwing_overflow: eq.throwing_overflow,
                 })
             }
             Predicate::Includes { field, value } => Ok(self.eval_includes(field, value, universe)),
-            Predicate::Prefix { field, prefix } => {
-                self.eval_prefix(field, prefix, universe, strict_errors)
-            }
+            Predicate::Prefix { field, prefix } => self.eval_prefix(field, prefix, universe, mode),
             Predicate::Range { field, min, max } => {
-                self.eval_range(field, min, max, universe, strict_errors)
+                self.eval_range(field, min, max, universe, mode)
             }
-            Predicate::And { preds } => self.eval_and(preds, universe, strict_errors),
-            Predicate::Or { preds } => self.eval_or(preds, universe, strict_errors),
+            Predicate::And { preds } => self.eval_and(preds, universe, mode),
+            Predicate::Or { preds } => self.eval_or(preds, universe, mode),
             Predicate::Not { pred } => {
-                let inner = self.eval_pred(pred, universe, strict_errors)?;
-                let confirmed = universe.and_not(&inner.confirmed).and_not(&inner.overflow);
+                let inner = self.eval_pred_with_mode(pred, universe, mode)?;
+                let confirmed = universe
+                    .and_not(&inner.confirmed)
+                    .and_not(&inner.safe_overflow)
+                    .and_not(&inner.throwing_overflow);
                 Ok(EvalResult {
                     confirmed,
-                    overflow: inner.overflow,
+                    safe_overflow: inner.safe_overflow,
+                    throwing_overflow: inner.throwing_overflow,
                 })
             }
         }
@@ -990,17 +1026,16 @@ impl IndexEngine {
     fn eval_truthy(&self, field: &str, universe: &Roaring) -> EvalResult {
         let fref = self.resolve_field(field);
         match fref {
-            FieldRef::Page | FieldRef::Tag | FieldRef::Ref => EvalResult {
-                confirmed: universe.clone(),
-                overflow: Roaring::new(),
-            },
+            FieldRef::Page | FieldRef::Tag | FieldRef::Ref => {
+                EvalResult::safe(universe.clone(), Roaring::new())
+            }
             FieldRef::Missing => EvalResult::empty(),
             FieldRef::Col(fid) => {
                 let fi = &self.fields[fid as usize];
-                EvalResult {
-                    confirmed: universe.and(&fi.exists).and_not(&fi.bool_false),
-                    overflow: Roaring::new(),
-                }
+                EvalResult::safe(
+                    universe.and(&fi.exists).and_not(&fi.bool_false),
+                    Roaring::new(),
+                )
             }
         }
     }
@@ -1009,18 +1044,12 @@ impl IndexEngine {
         let fref = self.resolve_field(field);
         match fref {
             FieldRef::Page | FieldRef::Tag | FieldRef::Ref => EvalResult::empty(),
-            FieldRef::Missing => EvalResult {
-                confirmed: universe.clone(),
-                overflow: Roaring::new(),
-            },
+            FieldRef::Missing => EvalResult::safe(universe.clone(), Roaring::new()),
             FieldRef::Col(fid) => {
                 let fi = &self.fields[fid as usize];
                 let mut confirmed = universe.and_not(&fi.exists);
                 confirmed.or_in_place(&universe.and(&fi.bool_false));
-                EvalResult {
-                    confirmed,
-                    overflow: Roaring::new(),
-                }
+                EvalResult::safe(confirmed, Roaring::new())
             }
         }
     }
@@ -1030,14 +1059,11 @@ impl IndexEngine {
         if value.is_null() {
             return match fref {
                 FieldRef::Page | FieldRef::Tag | FieldRef::Ref => EvalResult::empty(),
-                FieldRef::Missing => EvalResult {
-                    confirmed: universe.clone(),
-                    overflow: Roaring::new(),
-                },
-                FieldRef::Col(fid) => EvalResult {
-                    confirmed: universe.and_not(&self.fields[fid as usize].exists),
-                    overflow: Roaring::new(),
-                },
+                FieldRef::Missing => EvalResult::safe(universe.clone(), Roaring::new()),
+                FieldRef::Col(fid) => EvalResult::safe(
+                    universe.and_not(&self.fields[fid as usize].exists),
+                    Roaring::new(),
+                ),
             };
         }
 
@@ -1051,10 +1077,7 @@ impl IndexEngine {
                     true
                 });
             }
-            return EvalResult {
-                confirmed,
-                overflow: Roaring::new(),
-            };
+            return EvalResult::safe(confirmed, Roaring::new());
         }
 
         let Some(fi) = self.field_index_for_ref(fref) else {
@@ -1106,10 +1129,7 @@ impl IndexEngine {
             Value::Null | Value::Array(_) | Value::Object(_) => {}
         }
 
-        EvalResult {
-            confirmed,
-            overflow,
-        }
+        EvalResult::safe(confirmed, overflow)
     }
 
     fn eval_includes(&self, field: &str, value: &Value, universe: &Roaring) -> EvalResult {
@@ -1144,10 +1164,7 @@ impl IndexEngine {
             }
         }
 
-        EvalResult {
-            confirmed,
-            overflow,
-        }
+        EvalResult::safe(confirmed, overflow)
     }
 
     fn match_str_prefix(&mut self, fref: FieldRef, str_cands: &Roaring, prefix: &str) -> Roaring {
@@ -1192,52 +1209,79 @@ impl IndexEngine {
         confirmed
     }
 
+    fn split_strict_result(
+        &self,
+        confirmed: Roaring,
+        field_overflow: Roaring,
+        offending: Roaring,
+        mode: StrictMode,
+        reason: String,
+    ) -> Result<EvalResult, ErrorBailoutData> {
+        match mode {
+            StrictMode::Ignore => Ok(EvalResult::safe(confirmed, field_overflow)),
+            StrictMode::Bailout => {
+                if let Some(bad) = first_doc_id(&offending) {
+                    return Err(ErrorBailoutData {
+                        offending: self.doc_locator(bad),
+                        reason,
+                    });
+                }
+                Ok(EvalResult {
+                    confirmed,
+                    safe_overflow: Roaring::new(),
+                    throwing_overflow: field_overflow,
+                })
+            }
+            StrictMode::CaptureAsOverflow => {
+                let mut throwing_overflow = field_overflow;
+                throwing_overflow.or_in_place(&offending);
+                Ok(EvalResult {
+                    confirmed,
+                    safe_overflow: Roaring::new(),
+                    throwing_overflow,
+                })
+            }
+        }
+    }
+
     fn eval_prefix(
         &mut self,
         field: &str,
         prefix: &str,
         universe: &Roaring,
-        strict_errors: bool,
+        mode: StrictMode,
     ) -> Result<EvalResult, ErrorBailoutData> {
         let fref = self.resolve_field(field);
         if matches!(fref, FieldRef::Ref) {
-            return Ok(EvalResult {
-                confirmed: self.match_str_prefix(fref, universe, prefix),
-                overflow: Roaring::new(),
-            });
+            return Ok(EvalResult::safe(
+                self.match_str_prefix(fref, universe, prefix),
+                Roaring::new(),
+            ));
         }
 
         let Some(fi_idx) = self.field_idx_mut_id(fref) else {
-            if strict_errors {
-                if let Some(bad) = first_doc_id(universe) {
-                    return Err(ErrorBailoutData {
-                        offending: self.doc_locator(bad),
-                        reason: format!("startsWith on missing field '{field}'"),
-                    });
-                }
-            }
-            return Ok(EvalResult::empty());
+            return self.split_strict_result(
+                Roaring::new(),
+                Roaring::new(),
+                universe.clone(),
+                mode,
+                format!("startsWith on missing field '{field}'"),
+            );
         };
 
-        if strict_errors {
-            let fi = &self.fields[fi_idx];
-            let offending = universe.and_not(&fi.str_docs).and_not(&fi.overflow_docs);
-            if let Some(bad) = first_doc_id(&offending) {
-                return Err(ErrorBailoutData {
-                    offending: self.doc_locator(bad),
-                    reason: format!("startsWith on field '{field}' expected string"),
-                });
-            }
-        }
-
-        let overflow = universe.and(&self.fields[fi_idx].overflow_docs);
-        let str_cands = universe.and(&self.fields[fi_idx].str_docs);
+        let fi = &self.fields[fi_idx];
+        let offending = universe.and_not(&fi.str_docs).and_not(&fi.overflow_docs);
+        let field_overflow = universe.and(&fi.overflow_docs);
+        let str_cands = universe.and(&fi.str_docs);
         let confirmed = self.match_str_prefix(fref, &str_cands, prefix);
 
-        Ok(EvalResult {
+        self.split_strict_result(
             confirmed,
-            overflow,
-        })
+            field_overflow,
+            offending,
+            mode,
+            format!("startsWith on field '{field}' expected string"),
+        )
     }
 
     fn eval_range(
@@ -1246,43 +1290,32 @@ impl IndexEngine {
         min: &Option<RangeBound>,
         max: &Option<RangeBound>,
         universe: &Roaring,
-        strict_errors: bool,
+        mode: StrictMode,
     ) -> Result<EvalResult, ErrorBailoutData> {
         let range = classify_range(min, max);
         let fref = self.resolve_field(field);
 
         let (min_s, max_s) = match range {
             ExpectedRange::Unbounded => {
-                return Ok(EvalResult {
-                    confirmed: universe.clone(),
-                    overflow: Roaring::new(),
-                });
+                return Ok(EvalResult::safe(universe.clone(), Roaring::new()));
             }
             ExpectedRange::Invalid => {
-                if strict_errors {
-                    let non_ov = match self.field_index_for_ref(fref) {
-                        Some(fi) => universe.and_not(&fi.overflow_docs),
-                        None => universe.clone(),
-                    };
-                    if let Some(bad) = first_doc_id(&non_ov) {
-                        return Err(ErrorBailoutData {
-                            offending: self.doc_locator(bad),
-                            reason: format!("invalid range bound on field '{field}'"),
-                        });
-                    }
-                }
-                let overflow = self
+                let field_overflow = self
                     .field_index_for_ref(fref)
                     .map(|fi| universe.and(&fi.overflow_docs))
                     .unwrap_or_default();
-                return Ok(EvalResult {
-                    confirmed: Roaring::new(),
-                    overflow,
-                });
+                let offending = universe.and_not(&field_overflow);
+                return self.split_strict_result(
+                    Roaring::new(),
+                    field_overflow,
+                    offending,
+                    mode,
+                    format!("invalid range bound on field '{field}'"),
+                );
             }
             ExpectedRange::Str { min, max } => (min, max),
             ExpectedRange::Num { min, max } => {
-                return self.eval_num_range(field, fref, min, max, universe, strict_errors);
+                return self.eval_num_range(field, fref, min, max, universe, mode);
             }
         };
 
@@ -1294,70 +1327,53 @@ impl IndexEngine {
                 }
                 true
             });
-            return Ok(EvalResult {
-                confirmed,
-                overflow: Roaring::new(),
-            });
+            return Ok(EvalResult::safe(confirmed, Roaring::new()));
         }
 
         let Some(fi_idx) = self.field_idx_mut_id(fref) else {
-            if strict_errors {
-                if let Some(bad) = first_doc_id(universe) {
-                    return Err(ErrorBailoutData {
-                        offending: self.doc_locator(bad),
-                        reason: format!("range comparison on missing field '{field}'"),
-                    });
-                }
-            }
-            return Ok(EvalResult::empty());
+            return self.split_strict_result(
+                Roaring::new(),
+                Roaring::new(),
+                universe.clone(),
+                mode,
+                format!("range comparison on missing field '{field}'"),
+            );
         };
 
-        if strict_errors {
-            let fi = &self.fields[fi_idx];
-            let offending = universe.and_not(&fi.str_docs).and_not(&fi.overflow_docs);
-            if let Some(bad) = first_doc_id(&offending) {
-                return Err(ErrorBailoutData {
-                    offending: self.doc_locator(bad),
-                    reason: format!("range comparison on field '{field}' expected string"),
+        let fi = &self.fields[fi_idx];
+        let offending = universe.and_not(&fi.str_docs).and_not(&fi.overflow_docs);
+        let field_overflow = universe.and(&fi.overflow_docs);
+        let str_cands = universe.and(&fi.str_docs);
+
+        let mut confirmed = Roaring::new();
+        if !str_cands.is_empty() {
+            let use_forward =
+                fi.is_demoted_forward_only() || !fi.has_str_postings() || str_cands.len() <= 64;
+            if use_forward {
+                str_cands.for_each(|id| {
+                    if let Some(s) = self.doc_scalar(id, fref).as_str() {
+                        if matches_str_range(s, min_s, max_s) {
+                            confirmed.insert(id);
+                        }
+                    }
+                    true
                 });
+            } else {
+                let pool = &self.pool;
+                self.fields[fi_idx].ensure_sorted_str_syms(pool);
+                let fi = &self.fields[fi_idx];
+                let syms = str_range_syms(fi, pool, min_s, max_s);
+                collect_syms_into(fi, syms, &str_cands, &mut confirmed);
             }
         }
 
-        let overflow = universe.and(&self.fields[fi_idx].overflow_docs);
-        let str_cands = universe.and(&self.fields[fi_idx].str_docs);
-        if str_cands.is_empty() {
-            return Ok(EvalResult {
-                confirmed: Roaring::new(),
-                overflow,
-            });
-        }
-
-        let use_forward = self.fields[fi_idx].is_demoted_forward_only()
-            || !self.fields[fi_idx].has_str_postings()
-            || str_cands.len() <= 64;
-
-        let mut confirmed = Roaring::new();
-        if use_forward {
-            str_cands.for_each(|id| {
-                if let Some(s) = self.doc_scalar(id, fref).as_str() {
-                    if matches_str_range(s, min_s, max_s) {
-                        confirmed.insert(id);
-                    }
-                }
-                true
-            });
-        } else {
-            let pool = &self.pool;
-            self.fields[fi_idx].ensure_sorted_str_syms(pool);
-            let fi = &self.fields[fi_idx];
-            let syms = str_range_syms(fi, pool, min_s, max_s);
-            collect_syms_into(fi, syms, &str_cands, &mut confirmed);
-        }
-
-        Ok(EvalResult {
+        self.split_strict_result(
             confirmed,
-            overflow,
-        })
+            field_overflow,
+            offending,
+            mode,
+            format!("range comparison on field '{field}' expected string"),
+        )
     }
 
     fn eval_num_range(
@@ -1367,92 +1383,91 @@ impl IndexEngine {
         min: Option<(f64, bool)>,
         max: Option<(f64, bool)>,
         universe: &Roaring,
-        strict_errors: bool,
+        mode: StrictMode,
     ) -> Result<EvalResult, ErrorBailoutData> {
         let Some(fi) = self.field_index_for_ref(fref) else {
-            if strict_errors {
-                if let Some(bad) = first_doc_id(universe) {
-                    return Err(ErrorBailoutData {
-                        offending: self.doc_locator(bad),
-                        reason: format!("range comparison on field '{field}' expected number"),
-                    });
-                }
-            }
-            return Ok(EvalResult::empty());
+            return self.split_strict_result(
+                Roaring::new(),
+                Roaring::new(),
+                universe.clone(),
+                mode,
+                format!("range comparison on field '{field}' expected number"),
+            );
         };
 
-        if strict_errors {
-            let offending = universe.and_not(&fi.num_docs).and_not(&fi.overflow_docs);
-            if let Some(bad) = first_doc_id(&offending) {
-                return Err(ErrorBailoutData {
-                    offending: self.doc_locator(bad),
-                    reason: format!("range comparison on field '{field}' expected number"),
+        let offending = universe.and_not(&fi.num_docs).and_not(&fi.overflow_docs);
+        let field_overflow = universe.and(&fi.overflow_docs);
+        let num_cands = universe.and(&fi.num_docs);
+
+        let mut confirmed = Roaring::new();
+        if !num_cands.is_empty() {
+            let use_forward =
+                fi.is_demoted_forward_only() || !fi.has_num_postings() || num_cands.len() <= 64;
+            if use_forward {
+                num_cands.for_each(|id| {
+                    if let ScalarVal::Num { val, .. } = self.doc_scalar(id, fref) {
+                        if matches_num_range(val, min, max) {
+                            confirmed.insert(id);
+                        }
+                    }
+                    true
                 });
+            } else {
+                collect_num_range_into(fi, min, max, &num_cands, &mut confirmed);
             }
         }
 
-        let overflow = universe.and(&fi.overflow_docs);
-        let num_cands = universe.and(&fi.num_docs);
-        if num_cands.is_empty() {
-            return Ok(EvalResult {
-                confirmed: Roaring::new(),
-                overflow,
-            });
-        }
-
-        let use_forward =
-            fi.is_demoted_forward_only() || !fi.has_num_postings() || num_cands.len() <= 64;
-
-        let mut confirmed = Roaring::new();
-        if use_forward {
-            num_cands.for_each(|id| {
-                if let ScalarVal::Num { val, .. } = self.doc_scalar(id, fref) {
-                    if matches_num_range(val, min, max) {
-                        confirmed.insert(id);
-                    }
-                }
-                true
-            });
-        } else {
-            collect_num_range_into(fi, min, max, &num_cands, &mut confirmed);
-        }
-
-        Ok(EvalResult {
+        self.split_strict_result(
             confirmed,
-            overflow,
-        })
+            field_overflow,
+            offending,
+            mode,
+            format!("range comparison on field '{field}' expected number"),
+        )
     }
 
     fn eval_and(
         &mut self,
         preds: &[Predicate],
         universe: &Roaring,
-        strict_errors: bool,
+        mode: StrictMode,
     ) -> Result<EvalResult, ErrorBailoutData> {
         let mut confirmed = universe.clone();
-        let mut overflow = Roaring::new();
+        let mut safe_overflow = Roaring::new();
+        let mut throwing_overflow = Roaring::new();
+        let ov_mode = if mode == StrictMode::Ignore {
+            StrictMode::Ignore
+        } else {
+            StrictMode::CaptureAsOverflow
+        };
+
         for p in preds {
-            if confirmed.is_empty() && overflow.is_empty() {
+            if confirmed.is_empty() && safe_overflow.is_empty() {
                 break;
             }
             let next_conf = if confirmed.is_empty() {
                 EvalResult::empty()
             } else {
-                self.eval_pred(p, &confirmed, strict_errors)?
+                self.eval_pred_with_mode(p, &confirmed, mode)?
             };
-            let next_ov = if overflow.is_empty() {
+            // Evaluate earlier overflow docs without ErrorBailout so false earlier conjuncts
+            // don't fire spurious errors and throwing docs stay in overflow for residual JS.
+            let next_ov = if safe_overflow.is_empty() {
                 EvalResult::empty()
             } else {
-                self.eval_pred(p, &overflow, strict_errors)?
+                self.eval_pred_with_mode(p, &safe_overflow, ov_mode)?
             };
             confirmed = next_conf.confirmed;
-            overflow = next_conf.overflow;
-            overflow.or_in_place(&next_ov.confirmed);
-            overflow.or_in_place(&next_ov.overflow);
+            safe_overflow = next_conf.safe_overflow;
+            safe_overflow.or_in_place(&next_ov.confirmed);
+            safe_overflow.or_in_place(&next_ov.safe_overflow);
+            throwing_overflow.or_in_place(&next_conf.throwing_overflow);
+            throwing_overflow.or_in_place(&next_ov.throwing_overflow);
         }
         Ok(EvalResult {
             confirmed,
-            overflow,
+            safe_overflow,
+            throwing_overflow,
         })
     }
 
@@ -1460,24 +1475,52 @@ impl IndexEngine {
         &mut self,
         preds: &[Predicate],
         universe: &Roaring,
-        strict_errors: bool,
+        mode: StrictMode,
     ) -> Result<EvalResult, ErrorBailoutData> {
         let mut confirmed = Roaring::new();
-        let mut overflow = Roaring::new();
-        let mut remaining = universe.clone();
+        let mut safe_overflow = Roaring::new();
+        let mut throwing_overflow = Roaring::new();
+        let mut clean_remaining = universe.clone();
+        let ov_mode = if mode == StrictMode::Ignore {
+            StrictMode::Ignore
+        } else {
+            StrictMode::CaptureAsOverflow
+        };
+
         for p in preds {
-            if remaining.is_empty() {
+            if clean_remaining.is_empty() && safe_overflow.is_empty() {
                 break;
             }
-            let res = self.eval_pred(p, &remaining, strict_errors)?;
-            confirmed.or_in_place(&res.confirmed);
-            overflow.or_in_place(&res.overflow);
-            remaining = remaining.and_not(&res.confirmed);
+            let res_clean = if clean_remaining.is_empty() {
+                EvalResult::empty()
+            } else {
+                self.eval_pred_with_mode(p, &clean_remaining, mode)?
+            };
+            confirmed.or_in_place(&res_clean.confirmed);
+            clean_remaining = clean_remaining
+                .and_not(&res_clean.confirmed)
+                .and_not(&res_clean.safe_overflow)
+                .and_not(&res_clean.throwing_overflow);
+
+            // Non-throwing overflow docs can be promoted to confirmed by later branches,
+            // while potentially-throwing overflow docs remain in throwing_overflow.
+            if !safe_overflow.is_empty() {
+                let res_ov = self.eval_pred_with_mode(p, &safe_overflow, ov_mode)?;
+                confirmed.or_in_place(&res_ov.confirmed);
+                safe_overflow = safe_overflow
+                    .and_not(&res_ov.confirmed)
+                    .and_not(&res_ov.throwing_overflow);
+                throwing_overflow.or_in_place(&res_ov.throwing_overflow);
+            }
+
+            safe_overflow.or_in_place(&res_clean.safe_overflow);
+            throwing_overflow.or_in_place(&res_clean.throwing_overflow);
         }
-        overflow = overflow.and_not(&confirmed);
+
         Ok(EvalResult {
             confirmed,
-            overflow,
+            safe_overflow,
+            throwing_overflow,
         })
     }
 
@@ -1493,10 +1536,12 @@ impl IndexEngine {
             }
         };
 
+        let overflow = eval.all_overflow();
+
         if query.count_only {
             return QueryResponse::Count {
                 count: eval.confirmed.len(),
-                overflow_candidates: self.locators_from_bitmap(&eval.overflow),
+                overflow_candidates: self.locators_from_bitmap(&overflow),
             };
         }
 
@@ -1509,8 +1554,8 @@ impl IndexEngine {
         }
 
         if !query.order_by.is_empty() {
-            if !eval.overflow.is_empty() {
-                let all = eval.confirmed.or(&eval.overflow);
+            if !overflow.is_empty() {
+                let all = eval.confirmed.or(&overflow);
                 return QueryResponse::OverflowBailout {
                     docs: self.locators_from_bitmap(&all),
                 };
@@ -1529,11 +1574,11 @@ impl IndexEngine {
             }
         } else {
             let total_matched = eval.confirmed.len();
-            if !eval.overflow.is_empty()
+            if !overflow.is_empty()
                 && query.offset > 0
                 && (total_matched as usize) < query.offset.saturating_add(query.limit.unwrap_or(1))
             {
-                let all = eval.confirmed.or(&eval.overflow);
+                let all = eval.confirmed.or(&overflow);
                 return QueryResponse::OverflowBailout {
                     docs: self.locators_from_bitmap(&all),
                 };
@@ -1542,7 +1587,7 @@ impl IndexEngine {
             QueryResponse::Locators {
                 total_matched,
                 docs: self.locators_from_ids(&ids),
-                overflow_candidates: self.locators_from_bitmap(&eval.overflow),
+                overflow_candidates: self.locators_from_bitmap(&overflow),
             }
         }
     }
@@ -1553,11 +1598,12 @@ impl IndexEngine {
         eval: &EvalResult,
         project_fields: &[ProjectField],
     ) -> QueryResponse {
+        let overflow = eval.all_overflow();
         for pf in project_fields {
             let fref = self.resolve_field(&pf.field);
             if let Some(fi) = self.field_index_for_ref(fref) {
                 if eval.confirmed.intersects(&fi.overflow_docs) {
-                    let all = eval.confirmed.or(&eval.overflow);
+                    let all = eval.confirmed.or(&overflow);
                     return QueryResponse::OverflowBailout {
                         docs: self.locators_from_bitmap(&all),
                     };
@@ -1565,7 +1611,7 @@ impl IndexEngine {
             }
         }
 
-        if !eval.overflow.is_empty()
+        if !overflow.is_empty()
             && (!query.order_by.is_empty()
                 || query.distinct
                 || query.offset > 0
@@ -1573,7 +1619,7 @@ impl IndexEngine {
                     .limit
                     .is_some_and(|l| (eval.confirmed.len() as usize) < l))
         {
-            let all = eval.confirmed.or(&eval.overflow);
+            let all = eval.confirmed.or(&overflow);
             return QueryResponse::OverflowBailout {
                 docs: self.locators_from_bitmap(&all),
             };
@@ -1616,7 +1662,7 @@ impl IndexEngine {
         QueryResponse::Projected {
             total_matched,
             rows,
-            overflow_candidates: self.locators_from_bitmap(&eval.overflow),
+            overflow_candidates: self.locators_from_bitmap(&overflow),
         }
     }
 
@@ -1626,8 +1672,9 @@ impl IndexEngine {
         eval: &EvalResult,
         group_fields: &[String],
     ) -> QueryResponse {
-        if !eval.overflow.is_empty() {
-            let all = eval.confirmed.or(&eval.overflow);
+        let overflow = eval.all_overflow();
+        if !overflow.is_empty() {
+            let all = eval.confirmed.or(&overflow);
             return QueryResponse::OverflowBailout {
                 docs: self.locators_from_bitmap(&all),
             };
@@ -1638,7 +1685,7 @@ impl IndexEngine {
 
         let aggs = query.aggregates.as_deref().unwrap_or(&[]);
 
-        // Check overflow / array bailout on referenced group_by and aggregate fields.
+        // Check overflow / array bailout on referenced group_by fields.
         for gf in group_fields {
             let fref = self.resolve_field(gf);
             if let Some(fi) = self.field_index_for_ref(fref) {
@@ -1657,36 +1704,45 @@ impl IndexEngine {
                 }
             }
         }
+
+        let mut known_group_fields: FxHashSet<&str> = FxHashSet::default();
+        known_group_fields.insert("key");
+        for gf in group_fields {
+            known_group_fields.insert(gf.as_str());
+        }
         for agg in aggs {
-            if let Some(f) = &agg.field {
-                let fref = self.resolve_field(f);
-                if let Some(fi) = self.field_index_for_ref(fref) {
-                    if eval.confirmed.intersects(&fi.overflow_docs) {
-                        return QueryResponse::OverflowBailout {
-                            docs: self.locators_from_bitmap(&eval.confirmed),
-                        };
+            known_group_fields.insert(agg.alias.as_str());
+        }
+
+        let mut having_agg_set = vec![false; aggs.len()];
+        if let Some(having) = &query.having {
+            for h in having {
+                if !known_group_fields.contains(h.alias.as_str()) {
+                    return QueryResponse::OverflowBailout {
+                        docs: self.locators_from_bitmap(&eval.confirmed),
+                    };
+                }
+                for (idx, agg) in aggs.iter().enumerate() {
+                    if agg.alias == h.alias {
+                        having_agg_set[idx] = true;
                     }
                 }
             }
         }
+        let having_agg_indices: Vec<usize> =
+            (0..aggs.len()).filter(|&i| having_agg_set[i]).collect();
+        let select_agg_indices: Vec<usize> =
+            (0..aggs.len()).filter(|&i| !having_agg_set[i]).collect();
 
         let group_frefs: Vec<FieldRef> =
             group_fields.iter().map(|f| self.resolve_field(f)).collect();
-        let agg_specs: Vec<(&AggregateSelect, Option<FieldRef>)> = aggs
+        let agg_frefs: Vec<Option<FieldRef>> = aggs
             .iter()
-            .map(|a| (a, a.field.as_deref().map(|f| self.resolve_field(f))))
+            .map(|a| a.field.as_deref().map(|f| self.resolve_field(f)))
             .collect();
-
-        struct GroupState {
-            rep_doc: u32,
-            key_json: Vec<Value>,
-            accums: Vec<AggAccum>,
-        }
 
         let mut group_map: FxHashMap<Vec<ScalarKey>, usize> = FxHashMap::default();
         let mut groups: Vec<GroupState> = Vec::new();
-        let mut err_bail: Option<ErrorBailoutData> = None;
-        let mut overflow_bail = false;
 
         eval.confirmed.for_each(|doc_id| {
             let mut key_vec = Vec::with_capacity(group_frefs.len());
@@ -1701,78 +1757,36 @@ impl IndexEngine {
                     .iter()
                     .map(|&fref| self.doc_scalar(doc_id, fref).to_json())
                     .collect();
-                let accums = agg_specs
-                    .iter()
-                    .map(|(a, f)| AggAccum::new(a.op, f.is_some()))
-                    .collect();
                 group_map.insert(key_vec, idx);
                 groups.push(GroupState {
-                    rep_doc: doc_id,
+                    doc_ids: Vec::new(),
                     key_json,
-                    accums,
+                    agg_values: vec![None; aggs.len()],
                 });
                 idx
             };
-
-            let g = &mut groups[g_idx];
-            for (i, (_, fref_opt)) in agg_specs.iter().enumerate() {
-                let fref = fref_opt.unwrap_or(FieldRef::Missing);
-                if let Err(kind) = g.accums[i].push(self, doc_id, fref) {
-                    if kind == "type_mismatch" && query.strict_errors {
-                        err_bail = Some(ErrorBailoutData {
-                            offending: self.doc_locator(doc_id),
-                            reason: "incompatible types in min/max aggregate".into(),
-                        });
-                        return false;
-                    }
-                    overflow_bail = true;
-                    return false;
-                }
-            }
+            groups[g_idx].doc_ids.push(doc_id);
             true
         });
 
-        if let Some(bail) = err_bail {
-            return QueryResponse::ErrorBailout {
-                offending: bail.offending,
-                reason: bail.reason,
-            };
-        }
-        if overflow_bail {
-            return QueryResponse::OverflowBailout {
-                docs: self.locators_from_bitmap(&eval.confirmed),
-            };
-        }
-
-        let mut rows: Vec<(u32, Map<String, Value>)> = Vec::with_capacity(groups.len());
-        for g in groups {
-            let mut map = Map::new();
-            let key_val = match group_fields.len() {
-                0 => Value::Null,
-                1 => g.key_json[0].clone(),
-                _ => {
-                    let mut km = Map::with_capacity(group_fields.len());
-                    for (name, val) in group_fields.iter().zip(g.key_json.iter()) {
-                        km.insert(name.clone(), val.clone());
-                    }
-                    Value::Object(km)
-                }
-            };
-            map.insert("key".into(), key_val);
-            for (name, val) in group_fields.iter().zip(g.key_json) {
-                map.insert(name.clone(), val);
-            }
-            for ((spec, _), accum) in agg_specs.iter().zip(g.accums) {
-                map.insert(spec.alias.clone(), accum.finish());
-            }
-            rows.push((g.rep_doc, map));
+        // Evaluate only `having`-referenced aggregates before filtering groups by `having`.
+        if let Err(bail_resp) = self.eval_group_aggregates(
+            &mut groups,
+            aggs,
+            &having_agg_indices,
+            &agg_frefs,
+            &eval.confirmed,
+            query.strict_errors,
+        ) {
+            return bail_resp;
         }
 
         if let Some(having) = &query.having {
-            let mut filtered = Vec::with_capacity(rows.len());
-            for (rep_doc, map) in rows {
-                match self.eval_having(having, &map, rep_doc, query.strict_errors) {
-                    Ok(true) => filtered.push((rep_doc, map)),
+            let mut kept = Vec::with_capacity(groups.len());
+            for g in groups {
+                let map = build_group_map(group_fields, aggs, &g);
+                match self.eval_having(having, &map, g.doc_ids[0], query.strict_errors) {
+                    Ok(true) => kept.push(g),
                     Ok(false) => {}
                     Err(bail) => {
                         return QueryResponse::ErrorBailout {
@@ -1782,14 +1796,75 @@ impl IndexEngine {
                     }
                 }
             }
-            rows = filtered;
+            groups = kept;
+        }
+
+        if groups.is_empty() {
+            return QueryResponse::Groups { groups: Vec::new() };
+        }
+
+        if let Some(proj) = &query.project {
+            for pf in proj {
+                if !known_group_fields.contains(pf.field.as_str()) {
+                    return QueryResponse::OverflowBailout {
+                        docs: self.locators_from_bitmap(&eval.confirmed),
+                    };
+                }
+            }
+        }
+        let mut projected_aliases: FxHashSet<&str> = FxHashSet::default();
+        if let Some(proj) = &query.project {
+            for pf in proj {
+                projected_aliases.insert(pf.alias.as_str());
+            }
+        }
+        for spec in &query.order_by {
+            if !projected_aliases.contains(spec.field.as_str())
+                && !known_group_fields.contains(spec.field.as_str())
+            {
+                return QueryResponse::OverflowBailout {
+                    docs: self.locators_from_bitmap(&eval.confirmed),
+                };
+            }
+        }
+
+        // Evaluate remaining select/order_by aggregates only on surviving groups.
+        if let Err(bail_resp) = self.eval_group_aggregates(
+            &mut groups,
+            aggs,
+            &select_agg_indices,
+            &agg_frefs,
+            &eval.confirmed,
+            query.strict_errors,
+        ) {
+            return bail_resp;
+        }
+
+        // Space Lua grouped clause order: having -> select (project) -> order_by -> distinct -> slice.
+        let mut rows: Vec<GroupedRow> = Vec::with_capacity(groups.len());
+        for g in &groups {
+            let group_map = build_group_map(group_fields, aggs, g);
+            let proj_map = query.project.as_ref().map(|proj| {
+                let mut pm = Map::with_capacity(proj.len());
+                for pf in proj {
+                    pm.insert(
+                        pf.alias.clone(),
+                        group_map.get(&pf.field).cloned().unwrap_or(Value::Null),
+                    );
+                }
+                pm
+            });
+            rows.push(GroupedRow {
+                group_map,
+                proj_map,
+            });
         }
 
         if !query.order_by.is_empty() {
             for spec in &query.order_by {
                 let mut kind: Option<u8> = None;
-                for (_, map) in &rows {
-                    let v = map.get(&spec.field).unwrap_or(&Value::Null);
+                for row in &rows {
+                    let v = lookup_grouped_val(row, &spec.field);
                     let k = match v {
                         Value::Null => continue,
                         Value::Number(_) => 1,
@@ -1812,10 +1887,11 @@ impl IndexEngine {
                     }
                 }
             }
-            rows.sort_by(|(_, a), (_, b)| {
+
+            rows.sort_by(|a, b| {
                 for spec in &query.order_by {
-                    let va = a.get(&spec.field).unwrap_or(&Value::Null);
-                    let vb = b.get(&spec.field).unwrap_or(&Value::Null);
+                    let va = lookup_grouped_val(a, &spec.field);
+                    let vb = lookup_grouped_val(b, &spec.field);
                     let nulls_first = spec.nulls_first.unwrap_or(spec.desc);
                     if let Ok(ord) = compare_json_vals(va, vb, nulls_first, spec.desc) {
                         if ord != Ordering::Equal {
@@ -1827,24 +1903,10 @@ impl IndexEngine {
             });
         }
 
-        let mut out_values: Vec<Value> = if let Some(proj) = &query.project {
-            rows.into_iter()
-                .map(|(_, map)| {
-                    let mut pm = Map::with_capacity(proj.len());
-                    for pf in proj {
-                        pm.insert(
-                            pf.alias.clone(),
-                            map.get(&pf.field).cloned().unwrap_or(Value::Null),
-                        );
-                    }
-                    Value::Object(pm)
-                })
-                .collect()
-        } else {
-            rows.into_iter()
-                .map(|(_, map)| Value::Object(map))
-                .collect()
-        };
+        let mut out_values: Vec<Value> = rows
+            .into_iter()
+            .map(|row| Value::Object(row.proj_map.unwrap_or(row.group_map)))
+            .collect();
 
         if query.distinct {
             out_values = dedup_values(out_values);
@@ -1853,6 +1915,62 @@ impl IndexEngine {
         QueryResponse::Groups {
             groups: slice_vec(out_values, query.offset, query.limit),
         }
+    }
+
+    fn eval_group_aggregates(
+        &self,
+        groups: &mut [GroupState],
+        aggs: &[AggregateSelect],
+        indices: &[usize],
+        agg_frefs: &[Option<FieldRef>],
+        pre_group_matched: &Roaring,
+        strict_errors: bool,
+    ) -> Result<(), QueryResponse> {
+        if indices.is_empty() {
+            return Ok(());
+        }
+        for &idx in indices {
+            if let Some(fref) = agg_frefs[idx] {
+                if let Some(fi) = self.field_index_for_ref(fref) {
+                    if !fi.overflow_docs.is_empty()
+                        && groups
+                            .iter()
+                            .any(|g| g.doc_ids.iter().any(|&id| fi.overflow_docs.contains(id)))
+                    {
+                        return Err(QueryResponse::OverflowBailout {
+                            docs: self.locators_from_bitmap(pre_group_matched),
+                        });
+                    }
+                }
+            }
+        }
+
+        for g in groups.iter_mut() {
+            let mut accums: Vec<AggAccum> = indices
+                .iter()
+                .map(|&idx| AggAccum::new(aggs[idx].op, agg_frefs[idx].is_some()))
+                .collect();
+            for &doc_id in &g.doc_ids {
+                for (slot, &idx) in indices.iter().enumerate() {
+                    let fref = agg_frefs[idx].unwrap_or(FieldRef::Missing);
+                    if let Err(kind) = accums[slot].push(self, doc_id, fref) {
+                        if kind == "type_mismatch" && strict_errors {
+                            return Err(QueryResponse::ErrorBailout {
+                                offending: self.doc_locator(doc_id),
+                                reason: "incompatible types in min/max aggregate".into(),
+                            });
+                        }
+                        return Err(QueryResponse::OverflowBailout {
+                            docs: self.locators_from_bitmap(pre_group_matched),
+                        });
+                    }
+                }
+            }
+            for (accum, &idx) in accums.into_iter().zip(indices) {
+                g.agg_values[idx] = Some(accum.finish());
+            }
+        }
+        Ok(())
     }
 
     fn eval_having(
@@ -2171,7 +2289,8 @@ impl IndexEngine {
                     };
                 }
             };
-            let all = res.confirmed.or(&res.overflow);
+            let res_ov = res.all_overflow();
+            let all = res.confirmed.or(&res_ov);
             if all.is_empty() {
                 return QueryResponse::JoinPairs {
                     total_matched: 0,
@@ -2180,7 +2299,7 @@ impl IndexEngine {
                 };
             }
             source_all.push(all);
-            source_pred_ov.push(res.overflow);
+            source_pred_ov.push(res_ov);
         }
 
         // Precompute self-edges if any edge has left_source == right_source.
@@ -3235,6 +3354,55 @@ impl IndexEngine {
         }
         out
     }
+}
+
+struct GroupState {
+    doc_ids: Vec<u32>,
+    key_json: Vec<Value>,
+    agg_values: Vec<Option<Value>>,
+}
+
+fn build_group_map(
+    group_fields: &[String],
+    aggs: &[AggregateSelect],
+    g: &GroupState,
+) -> Map<String, Value> {
+    let mut map = Map::new();
+    let key_val = match group_fields.len() {
+        0 => Value::Null,
+        1 => g.key_json[0].clone(),
+        _ => {
+            let mut km = Map::with_capacity(group_fields.len());
+            for (name, val) in group_fields.iter().zip(g.key_json.iter()) {
+                km.insert(name.clone(), val.clone());
+            }
+            Value::Object(km)
+        }
+    };
+    map.insert("key".into(), key_val);
+    for (name, val) in group_fields.iter().zip(g.key_json.iter()) {
+        map.insert(name.clone(), val.clone());
+    }
+    for (spec, val_opt) in aggs.iter().zip(g.agg_values.iter()) {
+        if let Some(v) = val_opt {
+            map.insert(spec.alias.clone(), v.clone());
+        }
+    }
+    map
+}
+
+struct GroupedRow {
+    group_map: Map<String, Value>,
+    proj_map: Option<Map<String, Value>>,
+}
+
+fn lookup_grouped_val<'a>(row: &'a GroupedRow, field: &str) -> &'a Value {
+    if let Some(pm) = &row.proj_map {
+        if let Some(v) = pm.get(field) {
+            return v;
+        }
+    }
+    row.group_map.get(field).unwrap_or(&Value::Null)
 }
 
 fn take_bitmap_slice(bm: &Roaring, offset: usize, limit: Option<usize>) -> Vec<u32> {

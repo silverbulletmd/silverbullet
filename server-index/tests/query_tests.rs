@@ -1354,3 +1354,485 @@ fn test_serde_wire_format_demoted_fields_and_count_only() {
     let decoded_resp: QueryResponse = serde_json::from_value(json_resp).unwrap();
     assert_eq!(decoded_resp, resp);
 }
+
+#[test]
+fn test_short_circuit_and_or_with_overflow_under_strict_errors() {
+    let mut engine = IndexEngine::new();
+    let long_note = "n".repeat(150);
+    engine.replace_page(
+        "Flow",
+        &[
+            // Flow@1: `note` overflows, `due` is missing (nil)
+            entry(
+                json!({ "tag": "task", "ref": "Flow@1", "page": "Flow", "note": long_note }),
+                &["task"],
+            ),
+            // Flow@2: short `note`, valid string `due`
+            entry(
+                json!({ "tag": "task", "ref": "Flow@2", "page": "Flow", "note": "absent", "due": "2026-01-01" }),
+                &["task"],
+            ),
+            // Flow@3: `due` is an overflowing nested object `{}`
+            entry(
+                json!({ "tag": "task", "ref": "Flow@3", "page": "Flow", "note": "ok", "due": { "nested": 1 } }),
+                &["task"],
+            ),
+        ],
+    );
+
+    // 1. `And([Eq("note", "absent"), Range("due", max: "2026-12-31")])` with `strict_errors: true`
+    // Flow@1 overflows on `note` and has missing `due`: must NOT raise ErrorBailout AND must NOT be dropped.
+    let and_q = QueryPlan::Single(SingleQuery {
+        pred: Predicate::And {
+            preds: vec![
+                Predicate::Eq {
+                    field: "note".into(),
+                    value: json!("absent"),
+                },
+                Predicate::Range {
+                    field: "due".into(),
+                    min: None,
+                    max: Some(RangeBound {
+                        value: json!("2026-12-31"),
+                        inclusive: false,
+                    }),
+                },
+            ],
+        },
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+        distinct: false,
+        group_by: None,
+        aggregates: None,
+        having: None,
+        project: None,
+        count_only: false,
+        strict_errors: true,
+    });
+    match engine.execute_query(&and_q) {
+        QueryResponse::Locators {
+            docs,
+            overflow_candidates,
+            ..
+        } => {
+            let doc_refs: Vec<_> = docs.into_iter().map(|d| d.r#ref).collect();
+            let ov_refs: HashSet<_> = overflow_candidates.into_iter().map(|d| d.r#ref).collect();
+            assert_eq!(doc_refs, vec!["Flow@2"]);
+            assert!(ov_refs.contains("Flow@1"));
+        }
+        other => panic!("expected Locators without ErrorBailout, got {other:?}"),
+    }
+
+    // 2. `Or([Eq("note", "x"), Range("due", max: "2026-12-31")])` over only Flow@1 (overflows `note`, nil `due`):
+    // Must NOT fire ErrorBailout on Flow@1, and must keep Flow@1 in overflow_candidates.
+    let mut ov_only = IndexEngine::new();
+    ov_only.replace_page(
+        "Ov",
+        &[entry(
+            json!({ "tag": "task", "ref": "Ov@1", "page": "Ov", "note": long_note }),
+            &["task"],
+        )],
+    );
+    let or_ov = QueryPlan::Single(SingleQuery {
+        pred: Predicate::Or {
+            preds: vec![
+                Predicate::Eq {
+                    field: "note".into(),
+                    value: json!("x"),
+                },
+                Predicate::Range {
+                    field: "due".into(),
+                    min: None,
+                    max: Some(RangeBound {
+                        value: json!("2026-12-31"),
+                        inclusive: false,
+                    }),
+                },
+            ],
+        },
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+        distinct: false,
+        group_by: None,
+        aggregates: None,
+        having: None,
+        project: None,
+        count_only: false,
+        strict_errors: true,
+    });
+    match ov_only.execute_query(&or_ov) {
+        QueryResponse::Locators {
+            docs,
+            overflow_candidates,
+            ..
+        } => {
+            assert!(docs.is_empty());
+            let ov_refs: Vec<_> = overflow_candidates.into_iter().map(|d| d.r#ref).collect();
+            assert_eq!(ov_refs, vec!["Ov@1"]);
+        }
+        other => panic!("expected Locators with Ov@1 in overflow, got {other:?}"),
+    }
+
+    // 3. `Or([Range("due", ...), Tag("task")])` where Flow@3 has overflowing object `due`:
+    // Left branch may throw in Lua, so Tag("task") must NOT strip Flow@3 from overflow into confirmed.
+    let or_throw_left = QueryPlan::Single(SingleQuery {
+        pred: Predicate::Or {
+            preds: vec![
+                Predicate::Range {
+                    field: "due".into(),
+                    min: None,
+                    max: Some(RangeBound {
+                        value: json!("2026-12-31"),
+                        inclusive: false,
+                    }),
+                },
+                Predicate::Tag { tag: "task".into() },
+            ],
+        },
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+        distinct: false,
+        group_by: None,
+        aggregates: None,
+        having: None,
+        project: None,
+        count_only: false,
+        strict_errors: true,
+    });
+    // Narrow to Flow@2 + Flow@3 (Flow@1 would rightfully trigger ErrorBailout on Range since due is nil)
+    let mut two_doc = IndexEngine::new();
+    two_doc.replace_page(
+        "Flow",
+        &[
+            entry(
+                json!({ "tag": "task", "ref": "Flow@2", "page": "Flow", "due": "2026-01-01" }),
+                &["task"],
+            ),
+            entry(
+                json!({ "tag": "task", "ref": "Flow@3", "page": "Flow", "due": { "nested": 1 } }),
+                &["task"],
+            ),
+        ],
+    );
+    match two_doc.execute_query(&or_throw_left) {
+        QueryResponse::Locators {
+            docs,
+            overflow_candidates,
+            ..
+        } => {
+            let doc_refs: Vec<_> = docs.into_iter().map(|d| d.r#ref).collect();
+            let ov_refs: Vec<_> = overflow_candidates.into_iter().map(|d| d.r#ref).collect();
+            assert_eq!(doc_refs, vec!["Flow@2"]);
+            assert_eq!(ov_refs, vec!["Flow@3"]);
+        }
+        other => panic!("expected Flow@3 in overflow_candidates, got {other:?}"),
+    }
+
+    // 4. `And([Range("due", ...), Tag("nonexistent")])` on Flow@3 (overflowing object `due`):
+    // Left branch may throw in Lua, so Tag("nonexistent") must NOT prune Flow@3 from overflow.
+    let and_throw_left = QueryPlan::Single(SingleQuery {
+        pred: Predicate::And {
+            preds: vec![
+                Predicate::Range {
+                    field: "due".into(),
+                    min: None,
+                    max: Some(RangeBound {
+                        value: json!("2026-12-31"),
+                        inclusive: false,
+                    }),
+                },
+                Predicate::Tag {
+                    tag: "nonexistent".into(),
+                },
+            ],
+        },
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+        distinct: false,
+        group_by: None,
+        aggregates: None,
+        having: None,
+        project: None,
+        count_only: false,
+        strict_errors: true,
+    });
+    match two_doc.execute_query(&and_throw_left) {
+        QueryResponse::Locators {
+            docs,
+            overflow_candidates,
+            ..
+        } => {
+            assert!(docs.is_empty());
+            let ov_refs: Vec<_> = overflow_candidates.into_iter().map(|d| d.r#ref).collect();
+            assert_eq!(ov_refs, vec!["Flow@3"]);
+        }
+        other => panic!("expected Flow@3 in overflow_candidates, got {other:?}"),
+    }
+
+    // 5. Non-throwing left branch `Or([Eq("note", "x"), Tag("task")])` CAN promote Ov@1 to confirmed.
+    let or_safe_left = QueryPlan::Single(SingleQuery {
+        pred: Predicate::Or {
+            preds: vec![
+                Predicate::Eq {
+                    field: "note".into(),
+                    value: json!("x"),
+                },
+                Predicate::Tag { tag: "task".into() },
+            ],
+        },
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+        distinct: false,
+        group_by: None,
+        aggregates: None,
+        having: None,
+        project: None,
+        count_only: false,
+        strict_errors: true,
+    });
+    match ov_only.execute_query(&or_safe_left) {
+        QueryResponse::Locators {
+            docs,
+            overflow_candidates,
+            ..
+        } => {
+            assert_eq!(
+                docs.into_iter().map(|d| d.r#ref).collect::<Vec<_>>(),
+                vec!["Ov@1"]
+            );
+            assert!(overflow_candidates.is_empty());
+        }
+        other => panic!("expected Ov@1 promoted to confirmed, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_grouped_having_filters_before_select_aggregates() {
+    let mut engine = IndexEngine::new();
+    let long_note = "x".repeat(150);
+    let mut entries = vec![
+        // Team "small" (2 docs): mixed string/numeric `due` AND overflowing `note`.
+        entry(
+            json!({ "tag": "task", "ref": "T@1", "page": "T", "team": "small", "due": "2026-01-01", "note": long_note }),
+            &["task"],
+        ),
+        entry(
+            json!({ "tag": "task", "ref": "T@2", "page": "T", "team": "small", "due": 20260201 }),
+            &["task"],
+        ),
+    ];
+    for i in 0..6 {
+        entries.push(entry(
+            json!({
+                "tag": "task",
+                "ref": format!("T@{}", 10 + i),
+                "page": "T",
+                "team": "big",
+                "due": format!("2026-0{}-01", i + 3),
+                "note": "ok",
+            }),
+            &["task"],
+        ));
+    }
+    engine.replace_page("T", &entries);
+
+    let q = QueryPlan::Single(SingleQuery {
+        pred: Predicate::Tag { tag: "task".into() },
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+        distinct: false,
+        group_by: Some(vec!["team".into()]),
+        aggregates: Some(vec![
+            AggregateSelect {
+                alias: "c".into(),
+                op: AggregateOp::Count,
+                field: None,
+            },
+            AggregateSelect {
+                alias: "earliest".into(),
+                op: AggregateOp::Min,
+                field: Some("due".into()),
+            },
+            AggregateSelect {
+                alias: "min_note".into(),
+                op: AggregateOp::Min,
+                field: Some("note".into()),
+            },
+        ]),
+        having: Some(vec![HavingPredicate {
+            alias: "c".into(),
+            op: CompareOp::Gt,
+            value: json!(5),
+        }]),
+        project: None,
+        count_only: false,
+        strict_errors: true,
+    });
+
+    match engine.execute_query(&q) {
+        QueryResponse::Groups { groups } => {
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0]["key"], json!("big"));
+            assert_eq!(groups[0]["c"], json!(6));
+            assert_eq!(groups[0]["earliest"], json!("2026-03-01"));
+            assert_eq!(groups[0]["min_note"], json!("ok"));
+        }
+        other => panic!("expected Groups without ErrorBailout/OverflowBailout, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_grouped_project_alias_order_by_and_unknown_field_bailout() {
+    let mut engine = IndexEngine::new();
+    engine.replace_page(
+        "G",
+        &[
+            entry(
+                json!({ "tag": "task", "ref": "G@1", "page": "G", "state": "open", "points": 5 }),
+                &["task"],
+            ),
+            entry(
+                json!({ "tag": "task", "ref": "G@2", "page": "G", "state": "closed", "points": 2 }),
+                &["task"],
+            ),
+            entry(
+                json!({ "tag": "task", "ref": "G@3", "page": "G", "state": "closed", "points": 8 }),
+                &["task"],
+            ),
+            entry(
+                json!({ "tag": "task", "ref": "G@4", "page": "G", "state": "blocked", "points": 1 }),
+                &["task"],
+            ),
+        ],
+    );
+
+    // `project` alias `cnt` and `s` used in `order_by`
+    let q = QueryPlan::Single(SingleQuery {
+        pred: Predicate::Tag { tag: "task".into() },
+        order_by: vec![
+            OrderBySpec {
+                field: "cnt".into(),
+                desc: true,
+                nulls_first: None,
+            },
+            OrderBySpec {
+                field: "s".into(),
+                desc: false,
+                nulls_first: None,
+            },
+        ],
+        limit: None,
+        offset: 0,
+        distinct: false,
+        group_by: Some(vec!["state".into()]),
+        aggregates: Some(vec![AggregateSelect {
+            alias: "n".into(),
+            op: AggregateOp::Count,
+            field: None,
+        }]),
+        having: None,
+        project: Some(vec![
+            ProjectField {
+                alias: "s".into(),
+                field: "key".into(),
+            },
+            ProjectField {
+                alias: "cnt".into(),
+                field: "n".into(),
+            },
+        ]),
+        count_only: false,
+        strict_errors: false,
+    });
+    match engine.execute_query(&q) {
+        QueryResponse::Groups { groups } => {
+            assert_eq!(
+                groups,
+                vec![
+                    json!({ "s": "closed", "cnt": 2 }),
+                    json!({ "s": "blocked", "cnt": 1 }),
+                    json!({ "s": "open", "cnt": 1 }),
+                ]
+            );
+        }
+        other => panic!("expected Groups, got {other:?}"),
+    }
+
+    // Unknown/ungrouped field in `order_by` -> OverflowBailout with all 4 pre-group locators
+    let bad_order = QueryPlan::Single(SingleQuery {
+        pred: Predicate::Tag { tag: "task".into() },
+        order_by: vec![OrderBySpec {
+            field: "points".into(),
+            desc: false,
+            nulls_first: None,
+        }],
+        limit: None,
+        offset: 0,
+        distinct: false,
+        group_by: Some(vec!["state".into()]),
+        aggregates: Some(vec![AggregateSelect {
+            alias: "n".into(),
+            op: AggregateOp::Count,
+            field: None,
+        }]),
+        having: None,
+        project: None,
+        count_only: false,
+        strict_errors: false,
+    });
+    match engine.execute_query(&bad_order) {
+        QueryResponse::OverflowBailout { docs } => assert_eq!(docs.len(), 4),
+        other => panic!("expected OverflowBailout for ungrouped order_by, got {other:?}"),
+    }
+
+    // Unknown/ungrouped field in `project` -> OverflowBailout
+    let bad_project = QueryPlan::Single(SingleQuery {
+        pred: Predicate::Tag { tag: "task".into() },
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+        distinct: false,
+        group_by: Some(vec!["state".into()]),
+        aggregates: None,
+        having: None,
+        project: Some(vec![ProjectField {
+            alias: "pts".into(),
+            field: "points".into(),
+        }]),
+        count_only: false,
+        strict_errors: false,
+    });
+    match engine.execute_query(&bad_project) {
+        QueryResponse::OverflowBailout { docs } => assert_eq!(docs.len(), 4),
+        other => panic!("expected OverflowBailout for ungrouped project, got {other:?}"),
+    }
+
+    // Unknown/ungrouped field in `having` -> OverflowBailout
+    let bad_having = QueryPlan::Single(SingleQuery {
+        pred: Predicate::Tag { tag: "task".into() },
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+        distinct: false,
+        group_by: Some(vec!["state".into()]),
+        aggregates: None,
+        having: Some(vec![HavingPredicate {
+            alias: "points".into(),
+            op: CompareOp::Gt,
+            value: json!(3),
+        }]),
+        project: None,
+        count_only: false,
+        strict_errors: false,
+    });
+    match engine.execute_query(&bad_having) {
+        QueryResponse::OverflowBailout { docs } => assert_eq!(docs.len(), 4),
+        other => panic!("expected OverflowBailout for ungrouped having, got {other:?}"),
+    }
+}
