@@ -732,13 +732,28 @@ export class ObjectIndex {
   /**
    * Cross-window mutual exclusion for global reindex work.
    */
-  private withLock<T>(fn: () => Promise<T>): Promise<T> {
-    const locks = (navigator as any)?.locks;
+  private async withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const locks =
+      typeof navigator !== "undefined" ? (navigator as any)?.locks : undefined;
     if (!locks?.request) {
       return fn();
     }
     const dbName = (this.ds.kv as any).dbName ?? "default";
-    return locks.request(`sb-reindex:${dbName}`, fn);
+    const lockName =
+      this.transport.getReindexLockName?.() ?? `sb-reindex:${dbName}`;
+    try {
+      return await locks.request(lockName, fn);
+    } catch (err) {
+      // Plain HTTP LAN contexts may reject navigator.locks with SecurityError.
+      if (
+        err &&
+        typeof err === "object" &&
+        (err as { name?: unknown }).name === "SecurityError"
+      ) {
+        return fn();
+      }
+      throw err;
+    }
   }
 
   public hasFullIndexCompleted(): Promise<boolean> {

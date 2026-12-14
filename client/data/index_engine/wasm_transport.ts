@@ -465,6 +465,10 @@ export class LocalWasmTransport implements IndexTransport {
     return this.currentGeneration;
   }
 
+  getReindexLockName(): string {
+    return `sb-reindex:${this.store.dbName}`;
+  }
+
   getStats(): IndexStats {
     const wasm = this.requireWasm();
     wasm.exports.get_stats();
@@ -678,7 +682,7 @@ export class LocalWasmTransport implements IndexTransport {
     }
     try {
       return await locks.request(
-        `sb-reindex:${this.store.dbName}`,
+        this.getReindexLockName(),
         { ifAvailable },
         async (lock) => {
           if (ifAvailable && !lock) {

@@ -8,6 +8,8 @@ import { parseExpressionString } from "../space_lua/parse.ts";
 import { LuaEnv, LuaStackFrame, LuaTable } from "../space_lua/runtime.ts";
 import { luaBuildStandardEnv } from "../space_lua/stdlib.ts";
 import { DataStore } from "./datastore.ts";
+import { InMemoryPayloadStore } from "./index_engine/idb_store.ts";
+import { LocalWasmTransport } from "./index_engine/wasm_transport.ts";
 import { MemoryKvPrimitives } from "./memory_kv_primitives.ts";
 import { DataStoreMQ } from "./mq.datastore.ts";
 import { ObjectIndex } from "./object_index.ts";
@@ -918,5 +920,176 @@ describe("ObjectIndex tag page decorations", () => {
     decorate("project", undefined);
     await objectIndex.reindexChangedTagDecorations();
     expect(await queued()).toEqual([{ path: "Alpha.md" }]);
+  });
+});
+
+describe("ObjectIndex withLock coordination", () => {
+  test("uses LocalWasmTransport reindex lock name so idle and explicit compaction defer during reindex", async () => {
+    type LockRequestCall = {
+      name: string;
+      ifAvailable: boolean;
+      acquired: boolean;
+    };
+    type Waiter = () => void;
+
+    const held = new Set<string>();
+    const waiters = new Map<string, Waiter[]>();
+    const calls: LockRequestCall[] = [];
+
+    const mockLocks = {
+      async request<T>(
+        name: string,
+        optionsOrCb:
+          | { ifAvailable?: boolean }
+          | ((lock: { name: string } | null) => Promise<T>),
+        maybeCb?: (lock: { name: string } | null) => Promise<T>,
+      ): Promise<T> {
+        const hasOptions = typeof optionsOrCb !== "function";
+        const ifAvailable = hasOptions
+          ? Boolean(optionsOrCb.ifAvailable)
+          : false;
+        const cb = (hasOptions ? maybeCb : optionsOrCb)!;
+
+        if (held.has(name)) {
+          if (ifAvailable) {
+            calls.push({ name, ifAvailable, acquired: false });
+            return await cb(null);
+          }
+          await new Promise<void>((resolve) => {
+            const q = waiters.get(name) ?? [];
+            q.push(resolve);
+            waiters.set(name, q);
+          });
+        }
+
+        held.add(name);
+        calls.push({ name, ifAvailable, acquired: true });
+        try {
+          return await cb({ name });
+        } finally {
+          held.delete(name);
+          const next = waiters.get(name)?.shift();
+          if (next) {
+            next();
+          }
+        }
+      },
+    };
+
+    const kv = new MemoryKvPrimitives();
+    (kv as any).dbName = "sb_data_different_from_index";
+    const ds = new DataStore(kv);
+    const eventHook = new EventHook();
+    const system = new System<EventHookT>(undefined);
+    system.addHook(eventHook);
+    const mq = new DataStoreMQ(ds, eventHook);
+    const config = new Config();
+    const store = new InMemoryPayloadStore("sb_index_shared_lock");
+    (store as unknown as { isPersistent: boolean }).isPersistent = true;
+    const writeSnapshotSpy = vi.spyOn(store, "writeCompactedSnapshot");
+    const transport = new LocalWasmTransport(store, {
+      walCompactionThreshold: 1,
+      compactionIdleDelayMs: 5,
+    });
+    const objectIndex = new ObjectIndex(ds, config, eventHook, mq, transport);
+
+    vi.stubGlobal("navigator", { locks: mockLocks });
+    try {
+      await transport.init();
+
+      let enteredReindex!: () => void;
+      const enteredReindexPromise = new Promise<void>((r) => {
+        enteredReindex = r;
+      });
+      let releaseReindex!: () => void;
+      const releaseReindexPromise = new Promise<void>((r) => {
+        releaseReindex = r;
+      });
+
+      const reindexPromise = objectIndex.reindexSpace({
+        deduplicatedFileList: async () => {
+          enteredReindex();
+          await releaseReindexPromise;
+          return [];
+        },
+      } as any);
+
+      await enteredReindexPromise;
+
+      expect(calls).toEqual([
+        {
+          name: "sb-reindex:sb_index_shared_lock",
+          ifAvailable: false,
+          acquired: true,
+        },
+      ]);
+
+      // Write an object while reindex holds the lock; idle compaction fires after 5ms
+      // with { ifAvailable: true } and must defer rather than compacting mid-reindex.
+      await transport.replacePage("PageA", [
+        {
+          object: { ref: "PageA", tag: "page", name: "PageA" },
+          indexed_tags: ["page"],
+        },
+      ]);
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(writeSnapshotSpy).not.toHaveBeenCalled();
+      expect(
+        calls.some(
+          (c) =>
+            c.name === "sb-reindex:sb_index_shared_lock" &&
+            c.ifAvailable &&
+            !c.acquired,
+        ),
+      ).toBe(true);
+
+      // Explicit compact() requests the same lock exclusively and waits until reindex exits.
+      let compactSettled = false;
+      const compactPromise = transport.compact().then((res) => {
+        compactSettled = true;
+        return res;
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(compactSettled).toBe(false);
+
+      releaseReindex();
+      const [, compactResult] = await Promise.all([
+        reindexPromise,
+        compactPromise,
+      ]);
+      expect(compactSettled).toBe(true);
+      expect(compactResult.compacted).toBe(true);
+      expect(writeSnapshotSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await objectIndex.close();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test("falls back cleanly when navigator.locks rejects with SecurityError", async () => {
+    const securityErr = Object.assign(
+      new Error("Locks disabled in insecure context"),
+      { name: "SecurityError" },
+    );
+    const requestMock = vi.fn().mockRejectedValue(securityErr);
+    vi.stubGlobal("navigator", { locks: { request: requestMock } });
+
+    const { objectIndex } = makeFreshSetup();
+    try {
+      let listed = false;
+      await objectIndex.reindexSpace({
+        deduplicatedFileList: async () => {
+          listed = true;
+          return [];
+        },
+      } as any);
+      expect(listed).toBe(true);
+      expect(requestMock).toHaveBeenCalledTimes(1);
+      expect(requestMock.mock.calls[0][0]).toBe("sb-reindex:default");
+    } finally {
+      await objectIndex.close();
+      vi.unstubAllGlobals();
+    }
   });
 });

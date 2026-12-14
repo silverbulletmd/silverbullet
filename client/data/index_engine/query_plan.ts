@@ -200,6 +200,7 @@ export type IndexTransport = {
   countTag(tag: string): Promise<number>;
   tagNames(): Promise<string[]>;
   onChanged(listener: (event: IndexChangeEvent) => void): () => void;
+  getReindexLockName?(): string;
 };
 
 /** Normalize a ref relative to its owning page to match `IndexEngine::clean_key`. */
