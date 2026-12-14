@@ -4076,6 +4076,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "silverbullet-index"
+version = "0.0.0"
+dependencies = [
+ "rustc-hash",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "silverbullet-server"
 version = "0.0.0"
 dependencies = [

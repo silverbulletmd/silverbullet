@@ -1,0 +1,13 @@
+[package]
+name = "silverbullet-index"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+rustc-hash = { workspace = true }
+
+[lints]
+workspace = true
