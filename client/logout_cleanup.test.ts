@@ -5,10 +5,13 @@ import { deleteLocalSpaceData } from "./logout_cleanup.ts";
 
 test("deletes SilverBullet databases directly, including open connections, and leaves unrelated data", async () => {
   const local = new IndexedDBKvPrimitives(`sb_data_${"a".repeat(64)}`);
+  const localIndex = new IndexedDBKvPrimitives(`sb_index_${"a".repeat(64)}`);
   const unrelated = new IndexedDBKvPrimitives("unrelated-app");
   await local.init();
+  await localIndex.init();
   await unrelated.init();
   await local.batchSet([{ key: ["note"], value: "Private draft" }]);
+  await localIndex.batchSet([{ key: ["meta"], value: "Index meta" }]);
   await unrelated.batchSet([{ key: ["keep"], value: "Other application" }]);
   const values = new Map([
     ["silverbullet.https://notes.example/.CONFIG.md", "Private config"],
@@ -30,14 +33,15 @@ test("deletes SilverBullet databases directly, including open connections, and l
   });
   try {
     await deleteLocalSpaceData();
-    expect((await indexedDB.databases()).map((db) => db.name)).not.toContain(
-      `sb_data_${"a".repeat(64)}`,
-    );
+    const dbNames = (await indexedDB.databases()).map((db) => db.name);
+    expect(dbNames).not.toContain(`sb_data_${"a".repeat(64)}`);
+    expect(dbNames).not.toContain(`sb_index_${"a".repeat(64)}`);
     expect([...cacheNames]).toEqual([]);
     expect(await unrelated.batchGet([["keep"]])).toEqual(["Other application"]);
     expect([...values]).toEqual([["unrelated", "keep"]]);
   } finally {
     local.close();
+    localIndex.close();
     unrelated.close();
     vi.unstubAllGlobals();
   }

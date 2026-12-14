@@ -1836,3 +1836,205 @@ fn test_grouped_project_alias_order_by_and_unknown_field_bailout() {
         other => panic!("expected OverflowBailout for ungrouped having, got {other:?}"),
     }
 }
+
+#[test]
+fn test_strict_dotted_parent_error_bailout_and_guarded_success() {
+    let mut engine = IndexEngine::new();
+    engine.replace_page(
+        "HasMeta",
+        &[entry(
+            json!({
+                "tag": "page",
+                "ref": "HasMeta",
+                "name": "HasMeta",
+                "meta": { "owner": "Alice", "tier": { "rank": 1 } }
+            }),
+            &["page"],
+        )],
+    );
+    engine.replace_page(
+        "NoMeta",
+        &[entry(
+            json!({
+                "tag": "page",
+                "ref": "NoMeta",
+                "name": "NoMeta"
+            }),
+            &["page"],
+        )],
+    );
+    engine.replace_page(
+        "ScalarMeta",
+        &[entry(
+            json!({
+                "tag": "page",
+                "ref": "ScalarMeta",
+                "name": "ScalarMeta",
+                "meta": "not-a-table"
+            }),
+            &["page"],
+        )],
+    );
+
+    // 1. Unguarded `meta.owner == "Alice"` with strict_errors -> ErrorBailout
+    let unguarded_eq = QueryPlan::Single(SingleQuery {
+        pred: Predicate::And {
+            preds: vec![
+                Predicate::Tag { tag: "page".into() },
+                Predicate::Eq {
+                    field: "meta.owner".into(),
+                    value: json!("Alice"),
+                },
+            ],
+        },
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+        distinct: false,
+        group_by: None,
+        aggregates: None,
+        having: None,
+        project: None,
+        count_only: false,
+        strict_errors: true,
+    });
+    assert!(matches!(
+        engine.execute_query(&unguarded_eq),
+        QueryResponse::ErrorBailout { .. }
+    ));
+
+    // 2. Guarded `meta ~= null and meta.owner == "Alice"` still fails on ScalarMeta ("not-a-table")
+    let guarded_ne_null = QueryPlan::Single(SingleQuery {
+        pred: Predicate::And {
+            preds: vec![
+                Predicate::Tag { tag: "page".into() },
+                Predicate::Ne {
+                    field: "meta".into(),
+                    value: Value::Null,
+                },
+                Predicate::Eq {
+                    field: "meta.owner".into(),
+                    value: json!("Alice"),
+                },
+            ],
+        },
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+        distinct: false,
+        group_by: None,
+        aggregates: None,
+        having: None,
+        project: None,
+        count_only: false,
+        strict_errors: true,
+    });
+    match engine.execute_query(&guarded_ne_null) {
+        QueryResponse::ErrorBailout { offending, .. } => {
+            assert_eq!(offending.page, "ScalarMeta");
+        }
+        other => panic!("expected ErrorBailout for ScalarMeta, got {other:?}"),
+    }
+
+    // 3. Remove ScalarMeta -> `meta ~= null and meta.owner == "Alice"` and project succeed cleanly!
+    engine.clear_page("ScalarMeta");
+    let refs = locator_refs(engine.execute_query(&guarded_ne_null));
+    assert_eq!(refs, vec!["HasMeta"]);
+
+    let guarded_project = QueryPlan::Single(SingleQuery {
+        pred: Predicate::And {
+            preds: vec![
+                Predicate::Tag { tag: "page".into() },
+                Predicate::Ne {
+                    field: "meta".into(),
+                    value: Value::Null,
+                },
+            ],
+        },
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+        distinct: false,
+        group_by: None,
+        aggregates: None,
+        having: None,
+        project: Some(vec![ProjectField {
+            alias: "owner".into(),
+            field: "meta.owner".into(),
+        }]),
+        count_only: false,
+        strict_errors: true,
+    });
+    match engine.execute_query(&guarded_project) {
+        QueryResponse::Projected { rows, .. } => {
+            assert_eq!(rows, vec![json!({ "owner": "Alice" })]);
+        }
+        other => panic!("expected Projected, got {other:?}"),
+    }
+
+    // 4. Unguarded project / order_by / group_by with NoMeta -> ErrorBailout
+    let unguarded_project = QueryPlan::Single(SingleQuery {
+        pred: Predicate::Tag { tag: "page".into() },
+        order_by: Vec::new(),
+        limit: Some(1),
+        offset: 0,
+        distinct: false,
+        group_by: None,
+        aggregates: None,
+        having: None,
+        project: Some(vec![ProjectField {
+            alias: "owner".into(),
+            field: "meta.owner".into(),
+        }]),
+        count_only: false,
+        strict_errors: true,
+    });
+    assert!(matches!(
+        engine.execute_query(&unguarded_project),
+        QueryResponse::ErrorBailout { .. }
+    ));
+
+    let unguarded_order = QueryPlan::Single(SingleQuery {
+        pred: Predicate::Tag { tag: "page".into() },
+        order_by: vec![OrderBySpec {
+            field: "meta.owner".into(),
+            desc: false,
+            nulls_first: None,
+        }],
+        limit: None,
+        offset: 0,
+        distinct: false,
+        group_by: None,
+        aggregates: None,
+        having: None,
+        project: None,
+        count_only: false,
+        strict_errors: true,
+    });
+    assert!(matches!(
+        engine.execute_query(&unguarded_order),
+        QueryResponse::ErrorBailout { .. }
+    ));
+
+    let unguarded_group = QueryPlan::Single(SingleQuery {
+        pred: Predicate::Tag { tag: "page".into() },
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+        distinct: false,
+        group_by: Some(vec!["meta.owner".into()]),
+        aggregates: Some(vec![AggregateSelect {
+            alias: "c".into(),
+            op: AggregateOp::Count,
+            field: None,
+        }]),
+        having: None,
+        project: None,
+        count_only: false,
+        strict_errors: true,
+    });
+    assert!(matches!(
+        engine.execute_query(&unguarded_group),
+        QueryResponse::ErrorBailout { .. }
+    ));
+}

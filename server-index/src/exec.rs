@@ -963,6 +963,106 @@ impl IndexEngine {
         self.eval_pred_with_mode(pred, universe, mode)
     }
 
+    fn invalid_dotted_parents(&self, field: &str, cands: &Roaring) -> Option<(Roaring, String)> {
+        if !field.contains('.') || cands.is_empty() {
+            return None;
+        }
+        let mut bad = Roaring::new();
+        let mut bad_parent: Option<&str> = None;
+        for (idx, b) in field.bytes().enumerate() {
+            if b != b'.' {
+                continue;
+            }
+            let parent = &field[..idx];
+            match self.resolve_field(parent) {
+                FieldRef::Page | FieldRef::Tag | FieldRef::Ref => {
+                    return Some((
+                        cands.clone(),
+                        format!("attempt to index non-table field '{parent}'"),
+                    ));
+                }
+                FieldRef::Missing => {
+                    return Some((
+                        cands.clone(),
+                        format!("attempt to index nil field '{parent}'"),
+                    ));
+                }
+                FieldRef::Col(fid) => {
+                    let fi = &self.fields[fid as usize];
+                    let mut invalid = cands.and_not(&fi.exists);
+                    invalid.or_in_place(&cands.and(&fi.str_docs));
+                    invalid.or_in_place(&cands.and(&fi.num_docs));
+                    invalid.or_in_place(&cands.and(&fi.bool_docs));
+                    if !invalid.is_empty() {
+                        bad.or_in_place(&invalid);
+                        if bad_parent.is_none() {
+                            bad_parent = Some(parent);
+                        }
+                    }
+                }
+            }
+        }
+        if bad.is_empty() {
+            None
+        } else {
+            Some((
+                bad,
+                format!(
+                    "attempt to index nil or non-table field '{}'",
+                    bad_parent.unwrap_or(field)
+                ),
+            ))
+        }
+    }
+
+    fn bailout_if_invalid_dotted_parents(
+        &self,
+        field: &str,
+        cands: &Roaring,
+    ) -> Option<QueryResponse> {
+        let (bad, reason) = self.invalid_dotted_parents(field, cands)?;
+        let bad_id = first_doc_id(&bad)?;
+        Some(QueryResponse::ErrorBailout {
+            offending: self.doc_locator(bad_id),
+            reason,
+        })
+    }
+
+    fn eval_field_pred(
+        &mut self,
+        field: &str,
+        universe: &Roaring,
+        mode: StrictMode,
+        eval_fn: impl FnOnce(&mut Self, &Roaring) -> Result<EvalResult, ErrorBailoutData>,
+    ) -> Result<EvalResult, ErrorBailoutData> {
+        if mode != StrictMode::Ignore {
+            if let Some((bad, reason)) = self.invalid_dotted_parents(field, universe) {
+                match mode {
+                    StrictMode::Ignore => unreachable!(),
+                    StrictMode::Bailout => {
+                        if let Some(offending_id) = first_doc_id(&bad) {
+                            return Err(ErrorBailoutData {
+                                offending: self.doc_locator(offending_id),
+                                reason,
+                            });
+                        }
+                    }
+                    StrictMode::CaptureAsOverflow => {
+                        let valid = universe.and_not(&bad);
+                        let mut res = if valid.is_empty() {
+                            EvalResult::empty()
+                        } else {
+                            eval_fn(self, &valid)?
+                        };
+                        res.throwing_overflow.or_in_place(&bad);
+                        return Ok(res);
+                    }
+                }
+            }
+        }
+        eval_fn(self, universe)
+    }
+
     fn eval_pred_with_mode(
         &mut self,
         pred: &Predicate,
@@ -986,25 +1086,49 @@ impl IndexEngine {
                     .unwrap_or_default(),
                 Roaring::new(),
             )),
-            Predicate::Truthy { field } => Ok(self.eval_truthy(field, universe)),
-            Predicate::Falsy { field } => Ok(self.eval_falsy(field, universe)),
-            Predicate::Eq { field, value } => Ok(self.eval_eq(field, value, universe)),
-            Predicate::Ne { field, value } => {
-                let eq = self.eval_eq(field, value, universe);
-                let confirmed = universe
-                    .and_not(&eq.confirmed)
-                    .and_not(&eq.safe_overflow)
-                    .and_not(&eq.throwing_overflow);
-                Ok(EvalResult {
-                    confirmed,
-                    safe_overflow: eq.safe_overflow,
-                    throwing_overflow: eq.throwing_overflow,
+            Predicate::Truthy { field } => {
+                self.eval_field_pred(field, universe, mode, |engine, u| {
+                    Ok(engine.eval_truthy(field, u))
                 })
             }
-            Predicate::Includes { field, value } => Ok(self.eval_includes(field, value, universe)),
-            Predicate::Prefix { field, prefix } => self.eval_prefix(field, prefix, universe, mode),
+            Predicate::Falsy { field } => {
+                self.eval_field_pred(field, universe, mode, |engine, u| {
+                    Ok(engine.eval_falsy(field, u))
+                })
+            }
+            Predicate::Eq { field, value } => {
+                self.eval_field_pred(field, universe, mode, |engine, u| {
+                    Ok(engine.eval_eq(field, value, u))
+                })
+            }
+            Predicate::Ne { field, value } => {
+                self.eval_field_pred(field, universe, mode, |engine, u| {
+                    let eq = engine.eval_eq(field, value, u);
+                    let confirmed = u
+                        .and_not(&eq.confirmed)
+                        .and_not(&eq.safe_overflow)
+                        .and_not(&eq.throwing_overflow);
+                    Ok(EvalResult {
+                        confirmed,
+                        safe_overflow: eq.safe_overflow,
+                        throwing_overflow: eq.throwing_overflow,
+                    })
+                })
+            }
+            Predicate::Includes { field, value } => {
+                self.eval_field_pred(field, universe, mode, |engine, u| {
+                    Ok(engine.eval_includes(field, value, u))
+                })
+            }
+            Predicate::Prefix { field, prefix } => {
+                self.eval_field_pred(field, universe, mode, |engine, u| {
+                    engine.eval_prefix(field, prefix, u, mode)
+                })
+            }
             Predicate::Range { field, min, max } => {
-                self.eval_range(field, min, max, universe, mode)
+                self.eval_field_pred(field, universe, mode, |engine, u| {
+                    engine.eval_range(field, min, max, u, mode)
+                })
             }
             Predicate::And { preds } => self.eval_and(preds, universe, mode),
             Predicate::Or { preds } => self.eval_or(preds, universe, mode),
@@ -1554,6 +1678,15 @@ impl IndexEngine {
         }
 
         if !query.order_by.is_empty() {
+            if query.strict_errors {
+                for spec in &query.order_by {
+                    if let Some(bail) =
+                        self.bailout_if_invalid_dotted_parents(&spec.field, &eval.confirmed)
+                    {
+                        return bail;
+                    }
+                }
+            }
             if !overflow.is_empty() {
                 let all = eval.confirmed.or(&overflow);
                 return QueryResponse::OverflowBailout {
@@ -1598,6 +1731,22 @@ impl IndexEngine {
         eval: &EvalResult,
         project_fields: &[ProjectField],
     ) -> QueryResponse {
+        if query.strict_errors {
+            for spec in &query.order_by {
+                if let Some(bail) =
+                    self.bailout_if_invalid_dotted_parents(&spec.field, &eval.confirmed)
+                {
+                    return bail;
+                }
+            }
+            for pf in project_fields {
+                if let Some(bail) =
+                    self.bailout_if_invalid_dotted_parents(&pf.field, &eval.confirmed)
+                {
+                    return bail;
+                }
+            }
+        }
         let overflow = eval.all_overflow();
         for pf in project_fields {
             let fref = self.resolve_field(&pf.field);
@@ -1684,6 +1833,23 @@ impl IndexEngine {
         }
 
         let aggs = query.aggregates.as_deref().unwrap_or(&[]);
+
+        if query.strict_errors {
+            for gf in group_fields {
+                if let Some(bail) = self.bailout_if_invalid_dotted_parents(gf, &eval.confirmed) {
+                    return bail;
+                }
+            }
+            for agg in aggs {
+                if let Some(field) = &agg.field {
+                    if let Some(bail) =
+                        self.bailout_if_invalid_dotted_parents(field, &eval.confirmed)
+                    {
+                        return bail;
+                    }
+                }
+            }
+        }
 
         // Check overflow / array bailout on referenced group_by fields.
         for gf in group_fields {

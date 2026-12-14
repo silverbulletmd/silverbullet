@@ -21,7 +21,7 @@ export async function deleteLocalSpaceData(): Promise<void> {
   const databases = await indexedDB.databases();
   const deletions = await Promise.allSettled(
     databases.flatMap(({ name }) =>
-      name && /^sb_(data|files)_[a-f0-9]{64}$/.test(name)
+      name && /^sb_(data|files|index)_[a-f0-9]{64}$/.test(name)
         ? [
             new Promise<void>((resolve, reject) => {
               const request = indexedDB.deleteDatabase(name);

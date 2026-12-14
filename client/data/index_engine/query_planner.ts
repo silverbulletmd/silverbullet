@@ -111,6 +111,7 @@ export type IndexQueryCollection = LuaQueryCollection & {
   readonly indexSource: IndexSourceSpec;
   readonly transport?: IndexTransport;
   readonly enricher?: IndexEnricher;
+  readonly config?: Config;
 };
 
 export type MultiKeyProjectionInfo = {
@@ -820,7 +821,10 @@ async function compileSinglePredicate(
     const arg = (e as LuaUnaryExpression).argument;
     const bareField = extractPushableField(arg, objectVariable, policy, env);
     if (bareField) {
-      return { pred: { kind: "falsy", field: bareField }, canThrow: false };
+      return {
+        pred: { kind: "falsy", field: bareField },
+        canThrow: bareField.includes("."),
+      };
     }
     const inner = await compileSinglePredicate(
       arg,
@@ -894,13 +898,13 @@ async function compileSinglePredicate(
       if (effectiveOp === "==") {
         return {
           pred: { kind: "eq", field, value: lit.value },
-          canThrow: false,
+          canThrow: field.includes("."),
         };
       }
       if (effectiveOp === "~=") {
         return {
           pred: { kind: "ne", field, value: lit.value },
-          canThrow: false,
+          canThrow: field.includes("."),
         };
       }
       if (typeof lit.value !== "string" && typeof lit.value !== "number") {
@@ -936,7 +940,7 @@ async function compileSinglePredicate(
           if (lit.ok && typeof lit.value === "string") {
             return {
               pred: { kind: "includes", field, value: lit.value },
-              canThrow: false,
+              canThrow: field.includes("."),
             };
           }
         }
@@ -989,7 +993,10 @@ async function compileSinglePredicate(
   // Bare truthy field check: `where p.active` or `where active`
   const bareField = extractPushableField(e, objectVariable, policy, env);
   if (bareField) {
-    return { pred: { kind: "truthy", field: bareField }, canThrow: false };
+    return {
+      pred: { kind: "truthy", field: bareField },
+      canThrow: bareField.includes("."),
+    };
   }
 
   return null;
@@ -1821,7 +1828,13 @@ function tryExtractJoinEdge(
       sourceIndexByName,
       policies,
     );
-    if (left && right && left.sourceIdx !== right.sourceIdx) {
+    if (
+      left &&
+      right &&
+      left.sourceIdx !== right.sourceIdx &&
+      !left.field.includes(".") &&
+      !right.field.includes(".")
+    ) {
       return {
         edge: {
           left_source: left.sourceIdx,
@@ -1859,7 +1872,9 @@ function tryExtractJoinEdge(
           arrRef &&
           valRef &&
           arrRef.sourceIdx !== valRef.sourceIdx &&
-          !NON_ARRAY_BUILTIN_FIELDS.has(arrRef.field)
+          !NON_ARRAY_BUILTIN_FIELDS.has(arrRef.field) &&
+          !arrRef.field.includes(".") &&
+          !valRef.field.includes(".")
         ) {
           return {
             edge: {

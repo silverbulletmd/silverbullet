@@ -17,7 +17,7 @@ import {
   getAggregateSpec,
   getBuiltinAggregateEntries,
 } from "../space_lua/aggregates.ts";
-import { macrotaskYield, YIELD_EVERY_MS } from "../space_lua/budget.ts";
+import { YIELD_EVERY_MS } from "../space_lua/budget.ts";
 import { tagChangedEvent } from "../space_lua/dependencies.ts";
 import { parseExpressionString } from "../space_lua/parse.ts";
 import {
@@ -25,28 +25,27 @@ import {
   applyQuery,
   type LuaCollectionQuery,
   type LuaQueryCollection,
-  leadingRowsNeeded,
-  matchesWhere,
 } from "../space_lua/query_collection.ts";
 import {
   jsToLuaValue,
-  LuaEnv,
+  type LuaEnv,
   LuaStackFrame,
   LuaTable,
+  LuaEnv as RuntimeLuaEnv,
 } from "../space_lua/runtime.ts";
 import type { DataStore } from "./datastore.ts";
+import { executeHybridQuery } from "./index_engine/hybrid_executor.ts";
+import { KvIndexTransport } from "./index_engine/kv_transport.ts";
+import {
+  cleanRefKey,
+  type IndexEntry,
+  type IndexTransport,
+} from "./index_engine/query_plan.ts";
+import type {
+  IndexQueryCollection,
+  IndexSourceSpec,
+} from "./index_engine/query_planner.ts";
 import type { DataStoreMQ } from "./mq.datastore.ts";
-
-const indexKey = "idx";
-const pageKey = "ridx";
-
-const indexVersionKey = ["$indexVersion"];
-
-// Set while a full reindex is running and cleared on completion. Survives
-// the version-key deletion a reindex performs at its start, so an
-// `undefined` index version can be disambiguated: a fresh install has no
-// marker, an interrupted reindex left one behind.
-const reindexInProgressKey = ["$reindexInProgress"];
 
 // The tag page decorations the index was last built with, so a change re-indexes only the pages with that tag
 const tagDecorationsKey = ["$tagDecorations"];
@@ -88,13 +87,57 @@ export class ObjectIndex {
   // this window
   public rebuildInProgress = false;
   private indexReadyAnnounced = false;
+  private readonly transport: IndexTransport;
+  private readonly kvTransport?: KvIndexTransport;
+
+  /**
+   * How long a memoized full-tag scan stays valid. Same-window index writes
+   * invalidate immediately; the TTL bounds staleness from writes made by
+   * another window/tab sharing the IndexedDB.
+   */
+  scanMemoTTLMs = 5000;
+  /**
+   * The most rows a tag may have for its scan to be memoized and shared. A
+   * bigger tag is read from the store by each query, which keeps only the
+   * rows it matches, so memory follows the result rather than the tag. For
+   * clients with a small heap; unbounded by default.
+   */
+  scanMemoMaxRows = Number.POSITIVE_INFINITY;
+  /** How long a memoized scan runs before it lets input and rendering in. */
+  scanYieldEveryMs = YIELD_EVERY_MS;
+
+  // Tags written since the last flush: announced once the batch settles, so a
+  // listener never sees a page between clearing and rewriting its objects
+  private changedTags = new Set<string>();
+  private flushTimer?: ReturnType<typeof setTimeout>;
+  private unsubTransport?: () => void;
+  private static readonly TAG_FLUSH_IDLE_MS = 500;
 
   constructor(
     private ds: DataStore,
     private config: Config,
     private eventHook: EventHook,
     private mq: DataStoreMQ,
+    transport?: IndexTransport,
   ) {
+    if (transport) {
+      this.transport = transport;
+      if (transport instanceof KvIndexTransport) {
+        transport.setLimits(this);
+        this.kvTransport = transport;
+      }
+    } else {
+      const kvTransport = new KvIndexTransport(ds, this, desiredIndexVersion);
+      this.transport = kvTransport;
+      this.kvTransport = kvTransport;
+    }
+
+    this.unsubTransport = this.transport.onChanged((event) => {
+      if (event.remote && event.changedTags.length > 0) {
+        this.scheduleTagNotifications(event.changedTags);
+      }
+    });
+
     this.eventHook.addLocalListener("file:deleted", (path: string) => {
       return this.clearFileIndex(path);
     });
@@ -122,8 +165,8 @@ export class ObjectIndex {
       return finishIfDrained();
     });
 
-    void this.getCurrentIndexVersion().then((currentVersion) => {
-      if (currentVersion === undefined) {
+    void this.isIndexAvailable().then((available) => {
+      if (!available) {
         const emptyQueueHandler = async () => {
           console.log("Index queue empty, checking if index is complete");
           // Theoretically we could get empty queue notifications before the file:listed event has been triggered, so let's account for this
@@ -188,6 +231,21 @@ export class ObjectIndex {
     });
   }
 
+  getTransport(): IndexTransport {
+    return this.transport;
+  }
+
+  async close(): Promise<void> {
+    if (this.flushTimer !== undefined) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+    this.changedTags.clear();
+    this.unsubTransport?.();
+    this.unsubTransport = undefined;
+    await this.transport.close();
+  }
+
   private enricher(key: KvKey, value: any): any {
     const tag = key[1];
     const mt = this.config.get<LuaTable | undefined>(
@@ -202,6 +260,35 @@ export class ObjectIndex {
     return value;
   }
 
+  private createCollection(
+    source: IndexSourceSpec,
+    legacyQuery: (
+      query: LuaCollectionQuery,
+      env: LuaEnv,
+      sf: LuaStackFrame,
+      config?: Config,
+    ) => Promise<any[]>,
+  ): LuaQueryCollection {
+    if (this.kvTransport) {
+      return { query: legacyQuery };
+    }
+    const collection: IndexQueryCollection = {
+      indexSource: source,
+      transport: this.transport,
+      config: this.config,
+      query: (query, env, sf, config?) =>
+        executeHybridQuery(
+          this.transport,
+          source,
+          query,
+          env,
+          sf,
+          config ?? this.config,
+        ),
+    };
+    return collection;
+  }
+
   /**
    * Returns a LuaQueryCollection representation of all objects with a specific tag
    * @param tagName name of the tag
@@ -214,18 +301,18 @@ export class ObjectIndex {
       // Special handling of deprecated "link" (virtual collection implementation)
       return this.linkObjects();
     }
-    return {
-      query: (query, env, sf, config?): Promise<any[]> => {
-        return this.memoLuaQuery(
+    return this.createCollection(
+      { kind: "tag", tag: tagName },
+      (query, env, sf, config?) =>
+        this.kvTransport!.queryTag(
           tagName,
           query,
           env,
           sf,
           (key, value) => this.enricher(key, value),
           config,
-        );
-      },
-    };
+        ),
+    );
   }
 
   /**
@@ -233,30 +320,38 @@ export class ObjectIndex {
    * into the legacy `link` shape via `relationToLink`.
    */
   linkObjects(): LuaQueryCollection {
-    return {
-      query: (query, env, sf, config?): Promise<any[]> => {
-        return this.memoLuaQuery(
-          "relation",
-          query,
-          env,
-          sf,
-          (key, value) => {
-            const link = relationToLink(value);
-            if (!link) return undefined;
-            return this.enricher(key, link);
-          },
-          config,
-        );
-      },
-    };
+    return this.createCollection({ kind: "links" }, (query, env, sf, config?) =>
+      this.kvTransport!.queryTag(
+        "relation",
+        query,
+        env,
+        sf,
+        (key, value) => {
+          const link = relationToLink(value);
+          if (!link) return undefined;
+          return this.enricher(key, link);
+        },
+        config,
+      ),
+    );
   }
 
   contentPages(tagName?: string): LuaQueryCollection {
-    return this.pagesWhere((v) => `not (${libraryPageLua(v)})`, tagName);
+    if (this.kvTransport) {
+      return this.pagesWhere((v) => `not (${libraryPageLua(v)})`, tagName);
+    }
+    return this.createCollection({ kind: "content_pages", tag: tagName }, () =>
+      Promise.resolve([]),
+    );
   }
 
   libraryPages(tagName?: string): LuaQueryCollection {
-    return this.pagesWhere(libraryPageLua, tagName);
+    if (this.kvTransport) {
+      return this.pagesWhere(libraryPageLua, tagName);
+    }
+    return this.createCollection({ kind: "library_pages", tag: tagName }, () =>
+      Promise.resolve([]),
+    );
   }
 
   /** Pages matching `condition`, optionally only those carrying a user tag */
@@ -283,12 +378,13 @@ export class ObjectIndex {
 
   relations(kind?: string): LuaQueryCollection {
     if (kind) {
-      // `kind` isn't part of the key, so this still scans every relation --
+      // `kind` isn't part of the key, so on KV this still scans every relation --
       // but rejecting in the enricher skips both enrichment and the Lua
       // predicate for the rows that don't match, and never materializes them.
-      return {
-        query: (query, env, sf, config?): Promise<any[]> => {
-          return this.memoLuaQuery(
+      return this.createCollection(
+        { kind: "relations", relationKind: kind },
+        (query, env, sf, config?) =>
+          this.kvTransport!.queryTag(
             "relation",
             query,
             env,
@@ -296,22 +392,25 @@ export class ObjectIndex {
             (key, value) =>
               value?.kind === kind ? this.enricher(key, value) : undefined,
             config,
-          );
-        },
-      };
+          ),
+      );
     }
     return this.objectsWithTag("relation");
   }
 
   rootTaggedObjects(rootTag: string, tag?: string): LuaQueryCollection {
     if (tag) {
-      return this.filteredTag(
-        tag,
-        (varName) => `${varName}.tag == "${rootTag}"`,
+      if (this.kvTransport) {
+        return this.filteredTag(
+          tag,
+          (varName) => `${varName}.tag == "${rootTag}"`,
+        );
+      }
+      return this.createCollection({ kind: "root_tag", rootTag, tag }, () =>
+        Promise.resolve([]),
       );
-    } else {
-      return this.objectsWithTag(rootTag);
     }
+    return this.objectsWithTag(rootTag);
   }
 
   /**
@@ -319,7 +418,12 @@ export class ObjectIndex {
    * #tag (e.g. a paragraph), which has no tag name.
    */
   tagRecords(): LuaQueryCollection {
-    return this.filteredTag("tag", (varName) => `${varName}.tag == "tag"`);
+    if (this.kvTransport) {
+      return this.filteredTag("tag", (varName) => `${varName}.tag == "tag"`);
+    }
+    return this.createCollection({ kind: "tag_records" }, () =>
+      Promise.resolve([]),
+    );
   }
 
   /**
@@ -329,22 +433,30 @@ export class ObjectIndex {
    */
   dataObjects(tag?: string): LuaQueryCollection {
     if (tag) {
-      return this.filteredTag(
-        tag,
-        (varName) =>
-          `table.find(${varName}.itags, function(t) return t == "data" end)`,
+      if (this.kvTransport) {
+        return this.filteredTag(
+          tag,
+          (varName) =>
+            `table.find(${varName}.itags, function(t) return t == "data" end)`,
+        );
+      }
+      return this.createCollection({ kind: "data", tag }, () =>
+        Promise.resolve([]),
       );
     }
-    return {
-      query: async (query, env, sf, config?): Promise<any[]> => {
+    return this.createCollection(
+      { kind: "data" },
+      async (query, env, sf, config?) => {
         // Every user-defined root tag is declared by a tag object with parent "data"
         const rootTags = new Set(["data"]);
-        for (const { value } of await this.scanTagRawRows("tag")) {
+        for await (const { value } of this.kvTransport!.scanTagRawRows("tag")) {
           if (value?.parent === "data") rootTags.add(value.name);
         }
         const objects: any[] = [];
         for (const rootTag of rootTags) {
-          for (const { key, value } of await this.scanTagRawRows(rootTag)) {
+          for await (const { key, value } of this.kvTransport!.scanTagRawRows(
+            rootTag,
+          )) {
             // Also stored under each user tag; only count it under its root tag
             if (value?.tag !== rootTag || !value.itags?.includes("data")) {
               continue;
@@ -355,14 +467,19 @@ export class ObjectIndex {
         }
         return applyQuery(objects, query, env, sf, config);
       },
-    };
+    );
   }
 
   subPages(pageName: string): LuaQueryCollection {
-    const prefix = JSON.stringify(`${pageName}/`);
-    return this.filteredTag(
-      "page",
-      (varName) => `string.startsWith(${varName}.name, ${prefix})`,
+    if (this.kvTransport) {
+      const prefix = JSON.stringify(`${pageName}/`);
+      return this.filteredTag(
+        "page",
+        (varName) => `string.startsWith(${varName}.name, ${prefix})`,
+      );
+    }
+    return this.createCollection({ kind: "sub_pages", page: pageName }, () =>
+      Promise.resolve([]),
     );
   }
 
@@ -383,7 +500,7 @@ export class ObjectIndex {
               ctx: {},
             }
           : filter;
-        return this.memoLuaQuery(
+        return this.kvTransport!.queryTag(
           tagName,
           { ...query, where },
           env,
@@ -474,26 +591,16 @@ export class ObjectIndex {
       // Look up the corresponding relation and project it. Relation
       // refs are bare `page@pos`, matching what virtual link records
       // expose, so the lookup key transfers as-is.
-      const rel = await this.ds.get([
-        indexKey,
-        "relation",
-        this.cleanKey(ref, page),
-        page,
-      ]);
+      const rel = await this.transport.getByRef(page, "relation", ref);
       return rel ? relationToLink(rel) : undefined;
     }
-    return this.ds.get([indexKey, tag, this.cleanKey(ref, page), page]);
+    return this.transport.getByRef(page, tag, ref);
   }
 
   private reindexingForVersionBump = false;
 
   async ensureFullIndex(space: Space) {
-    const currentIndexVersion = await this.getCurrentIndexVersion();
-
-    if (
-      currentIndexVersion !== undefined &&
-      currentIndexVersion >= desiredIndexVersion
-    ) {
+    if (await this.hasFullIndexCompleted()) {
       // Another window may have finished the reindex this one was waiting on
       await this.announceIndexReady();
       return;
@@ -501,6 +608,7 @@ export class ObjectIndex {
 
     // A fresh install has no version and indexes lazily. An interrupted reindex
     // also has no version, but its marker requires resuming the rebuild.
+    const currentIndexVersion = await this.getCurrentIndexVersion();
     if (
       currentIndexVersion === undefined &&
       !(await this.isReindexInProgress())
@@ -530,8 +638,7 @@ export class ObjectIndex {
         // Re-read the version now that we hold the lock — another window
         // (or a concurrent path here) may have already completed the bump
         // while we were queued behind it.
-        const versionNow = await this.getCurrentIndexVersion();
-        if (versionNow !== undefined && versionNow >= desiredIndexVersion) {
+        if (await this.hasFullIndexCompleted()) {
           void this.announceIndexReady();
           return;
         }
@@ -634,12 +741,21 @@ export class ObjectIndex {
     return locks.request(`sb-reindex:${dbName}`, fn);
   }
 
-  public async hasFullIndexCompleted() {
-    return (await this.ds.get(indexVersionKey)) >= desiredIndexVersion;
+  public hasFullIndexCompleted(): Promise<boolean> {
+    return this.transport.hasFullIndexCompleted();
   }
 
-  public getCurrentIndexVersion(): Promise<number | undefined> {
-    return this.ds.get(indexVersionKey) as Promise<number | undefined>;
+  public async getCurrentIndexVersion(): Promise<number | undefined> {
+    if (this.kvTransport) {
+      return this.kvTransport.getCurrentIndexVersion();
+    }
+    if (await this.transport.hasFullIndexCompleted()) {
+      return desiredIndexVersion;
+    }
+    if (await this.transport.isAvailable()) {
+      return 0;
+    }
+    return undefined;
   }
 
   /**
@@ -647,8 +763,8 @@ export class ObjectIndex {
    * space, regardless of whether the stored version matches the current
    * `desiredIndexVersion`.
    */
-  public async isIndexAvailable(): Promise<boolean> {
-    return (await this.getCurrentIndexVersion()) !== undefined;
+  public isIndexAvailable(): Promise<boolean> {
+    return this.transport.isAvailable();
   }
 
   async awaitIndexQueueDrain(): Promise<void> {
@@ -660,9 +776,29 @@ export class ObjectIndex {
    */
   private async findUnindexedPages(files: FileMeta[]): Promise<string[]> {
     const indexedPages = new Set<string>();
-    for await (const { key } of this.ds.query({ prefix: [indexKey, "page"] })) {
-      indexedPages.add(String(key[key.length - 1]));
+    const resp = await this.transport.execute({
+      kind: "single",
+      pred: { kind: "tag", tag: "page" },
+      project: [{ alias: "page", field: "page" }],
+      distinct: true,
+    });
+    if (resp.kind === "projected") {
+      for (const row of resp.rows) {
+        if (typeof row.page === "string") indexedPages.add(row.page);
+      }
+      for (const loc of resp.overflow_candidates) {
+        indexedPages.add(loc.page);
+      }
+    } else if (resp.kind === "overflow_bailout") {
+      for (const loc of resp.docs) {
+        indexedPages.add(loc.page);
+      }
+    } else if (resp.kind === "locators") {
+      for (const loc of [...resp.docs, ...resp.overflow_candidates]) {
+        indexedPages.add(loc.page);
+      }
     }
+
     const missing: string[] = [];
     for (const file of files) {
       if (
@@ -675,94 +811,47 @@ export class ObjectIndex {
     return missing;
   }
 
-  async markFullIndexComplete() {
-    await this.ds.set(indexVersionKey, desiredIndexVersion);
-    await this.ds.delete(reindexInProgressKey);
+  markFullIndexComplete(): Promise<void> {
+    return this.transport.markFullIndexComplete();
   }
 
-  async markFullIndexInComplete() {
-    await this.ds.delete(indexVersionKey);
+  markFullIndexInComplete(): Promise<void> {
+    return this.transport.markFullIndexIncomplete();
   }
 
   private markReindexInProgress(): Promise<void> {
-    return this.ds.set(reindexInProgressKey, true);
+    return this.transport.markReindexInProgress();
   }
 
-  private async isReindexInProgress(): Promise<boolean> {
-    return (await this.ds.get(reindexInProgressKey)) === true;
+  private isReindexInProgress(): Promise<boolean> {
+    return this.transport.isReindexInProgress();
   }
 
   cleanKey(ref: string, page: string) {
-    if (ref.startsWith(`${page}@`)) {
-      return ref.substring(page.length + 1);
-    } else {
-      return ref;
-    }
+    return cleanRefKey(ref, page);
   }
 
   /**
-   * How long a memoized full-tag scan stays valid. Same-window index writes
-   * invalidate immediately; the TTL bounds staleness from writes made by
-   * another window/tab sharing the IndexedDB.
+   * Drops memoized scans, so the next query also sees what another window
+   * or runtime sharing the index wrote within the TTL. Without `tags`, drops
+   * every tag's.
    */
-  scanMemoTTLMs = 5000;
-  private scanMemo = new Map<string, { rows: KV[]; at: number }>();
-  // Tags written since the last flush: announced once the batch settles, so a
-  // listener never sees a page between clearing and rewriting its objects
-  private changedTags = new Set<string>();
-  private flushTimer?: ReturnType<typeof setTimeout>;
-  private static readonly TAG_FLUSH_IDLE_MS = 500;
-  private scanInFlight = new Map<string, Promise<KV[]>>();
-  // Bumped on every invalidation, so a scan that was already running when a
-  // write landed doesn't memoize what it read before the write.
-  private scanGenerations = new Map<string, number>();
-  private allScansGeneration = 0;
-
-  private scanGeneration(tag: string): string {
-    return `${this.allScansGeneration}:${this.scanGenerations.get(tag) ?? 0}`;
+  forgetScans(tags?: Iterable<string>): void {
+    this.kvTransport?.forgetScans(tags);
   }
 
-  /** Without `tags`, drops every tag's memo. */
-  private invalidateScanMemo(tags?: Iterable<string>) {
-    if (!tags) {
-      this.allScansGeneration++;
-      this.scanMemo.clear();
-      this.scanInFlight.clear();
-      return;
-    }
+  private scheduleTagNotifications(tags: Iterable<string>): void {
+    let touched = false;
     for (const tag of tags) {
-      this.scanGenerations.set(tag, (this.scanGenerations.get(tag) ?? 0) + 1);
-      this.scanMemo.delete(tag);
-      this.scanInFlight.delete(tag);
+      this.changedTags.add(tag);
+      touched = true;
     }
-  }
-
-  /**
-   * Drops every memoized scan, so the next query also sees what another
-   * window sharing the IndexedDB indexed within the TTL.
-   */
-  forgetScans(): void {
-    this.invalidateScanMemo();
-  }
-
-  /** Invalidates on both sides of the write: a scan starting while it is in
-   * flight may or may not see it. */
-  private async writeInvalidating(
-    tags: Set<string>,
-    write: () => Promise<void>,
-  ): Promise<void> {
-    this.invalidateScanMemo(tags);
-    try {
-      await write();
-      for (const tag of tags) this.changedTags.add(tag);
-      clearTimeout(this.flushTimer);
-      this.flushTimer = setTimeout(
-        () => void this.flushChangedTags(),
-        ObjectIndex.TAG_FLUSH_IDLE_MS,
-      );
-    } finally {
-      this.invalidateScanMemo(tags);
-    }
+    if (!touched && this.changedTags.size === 0) return;
+    clearTimeout(this.flushTimer);
+    this.flushTimer = setTimeout(
+      () => void this.flushChangedTags(),
+      ObjectIndex.TAG_FLUSH_IDLE_MS,
+    );
   }
 
   private async flushChangedTags(): Promise<void> {
@@ -787,134 +876,6 @@ export class ObjectIndex {
     }
   }
 
-  /**
-   * Materializes the full `["idx", tag]` range, memoized. During boot the
-   * page list, widgets, and script loading all scan the same ranges within
-   * a few hundred ms — one walk serves them all.
-   */
-  private scanTagRawRows(tag: string): Promise<KV[]> {
-    const memo = this.scanMemo.get(tag);
-    if (memo && performance.now() - memo.at < this.scanMemoTTLMs) {
-      return Promise.resolve(memo.rows);
-    }
-    const inFlight = this.scanInFlight.get(tag);
-    if (inFlight) {
-      return inFlight;
-    }
-    const generation = this.scanGeneration(tag);
-    const scan = (async () => {
-      const rows: KV[] = [];
-      for await (const row of this.ds.query({ prefix: [indexKey, tag] })) {
-        rows.push(row);
-      }
-      if (this.scanGeneration(tag) === generation) {
-        this.scanMemo.set(tag, { rows, at: performance.now() });
-      }
-      return rows;
-    })();
-    this.scanInFlight.set(tag, scan);
-    return scan.finally(() => {
-      if (this.scanInFlight.get(tag) === scan) {
-        this.scanInFlight.delete(tag);
-      }
-    });
-  }
-
-  /** How long a memoized scan runs before it lets input and rendering in. */
-  scanYieldEveryMs = YIELD_EVERY_MS;
-
-  private static readonly LEADING_ROWS_MAX = 10_000;
-
-  /**
-   * Whether a full scan of `tag` is at hand. One still under way doesn't
-   * count: the first rows come faster than waiting for it.
-   */
-  private scanMemoized(tag: string): boolean {
-    const memo = this.scanMemo.get(tag);
-    return !!memo && performance.now() - memo.at < this.scanMemoTTLMs;
-  }
-
-  /**
-   * A tag's first `n` objects in key order, reading only as many rows as it
-   * takes: the first 200 of 150k relations cost milliseconds, not a full scan.
-   */
-  private async leadingRows(
-    tag: string,
-    n: number,
-    enricher?: (key: KvKey, item: any) => any,
-  ): Promise<any[]> {
-    const results: any[] = [];
-    if (n <= 0) return results;
-    // Nothing in this loop may await: IndexedDB ends the transaction on it
-    for await (const { key, value } of this.ds.query({
-      prefix: [indexKey, tag],
-    })) {
-      if (enricher && enricher(key, value) === undefined) continue;
-      // Some stores hand out their own objects
-      const item = structuredClone(value);
-      results.push(enricher ? enricher(key, item) : item);
-      if (results.length >= n) break;
-    }
-    return results;
-  }
-
-  /**
-   * Drop-in equivalent of `ds.luaQuery(["idx", tag], ...)` backed by the
-   * memoized scan. Values are cloned per caller so consumers can mutate
-   * results freely, exactly as they can with the structured clones IndexedDB
-   * hands out. Only rows that pass `where` are cloned: the filter reads the
-   * memoized values themselves, which must stay unmodified.
-   */
-  private async memoLuaQuery<T>(
-    tag: string,
-    query: LuaCollectionQuery,
-    env: LuaEnv,
-    sf: LuaStackFrame,
-    enricher?: (key: KvKey, item: any) => any,
-    config?: Config,
-  ): Promise<T[]> {
-    const leading = leadingRowsNeeded(query, config);
-    if (leading !== undefined && !this.scanMemoized(tag)) {
-      // Distinct rows can collapse: read a longer start until enough are
-      // left, or settle for the full scan
-      for (let n = leading; n <= ObjectIndex.LEADING_ROWS_MAX; n *= 4) {
-        const rows = await this.leadingRows(tag, n, enricher);
-        const results = await applyQuery(rows, query, env, sf, config);
-        if (rows.length < n || results.length >= query.limit!) return results;
-      }
-    }
-    const rawRows = await this.scanTagRawRows(tag);
-    const materialize = (key: KvKey, value: any) => {
-      const item = structuredClone(value);
-      return enricher ? enricher(key, item) : item;
-    };
-    const results: any[] = [];
-    // Each `where` resolves as a microtask, so a scan over tens of thousands
-    // of rows would otherwise hold the main thread until it is done
-    let lastYield = performance.now();
-    for (const { key, value } of rawRows) {
-      if (performance.now() - lastYield >= this.scanYieldEveryMs) {
-        await macrotaskYield();
-        lastYield = performance.now();
-      }
-      if (query.where) {
-        const probe = enricher ? enricher(key, value) : value;
-        if (probe === undefined) continue;
-        if (!(await matchesWhere(probe, query, env, sf))) continue;
-      }
-      const item = materialize(key, value);
-      if (item !== undefined) results.push(item);
-      if (leading !== undefined && results.length >= leading) break;
-    }
-    return applyQuery(
-      results,
-      query.where ? { ...query, where: undefined } : query,
-      env,
-      sf,
-      config,
-    );
-  }
-
   queryLuaObjects<T>(
     globalEnv: LuaEnv,
     tag: string,
@@ -924,47 +885,83 @@ export class ObjectIndex {
     const sf = LuaStackFrame.createWithGlobalEnv(globalEnv);
     let env = globalEnv;
     if (scopedVariables) {
-      env = new LuaEnv(globalEnv);
+      env = new RuntimeLuaEnv(globalEnv);
       for (const [key, value] of Object.entries(scopedVariables)) {
         env.setLocal(key, jsToLuaValue(value));
       }
     }
     if (tag === "link") {
-      return this.linkObjects().query(query, env, sf) as Promise<
+      return this.linkObjects().query(query, env, sf, this.config) as Promise<
         ObjectValue<T>[]
       >;
     }
-    return this.memoLuaQuery(tag, query, env, sf);
-  }
-
-  batchSet(page: string, kvs: KV[]): Promise<void> {
-    const finalBatch: KV[] = [];
-    for (const { key, value } of kvs) {
-      finalBatch.push(
-        {
-          key: [indexKey, ...key, page],
-          value,
-        },
-        {
-          // Reverse key storage for quick deletions
-          key: [pageKey, page, ...key],
-          value: true,
-        },
+    if (this.kvTransport) {
+      return this.kvTransport.queryTag(
+        tag,
+        query,
+        env,
+        sf,
+        undefined,
+        this.config,
       );
     }
-    return this.writeInvalidating(tagsOf(kvs.map((kv) => kv.key)), () =>
-      this.ds.batchSet(finalBatch),
-    );
+    const hasMt =
+      this.config.get(["tags", tag, "metatable"], undefined) !== undefined;
+    return executeHybridQuery(
+      this.transport,
+      { kind: "tag", tag },
+      query,
+      env,
+      sf,
+      this.config,
+      hasMt ? (obj) => obj : undefined,
+    ) as Promise<ObjectValue<T>[]>;
   }
 
-  batchDelete(page: string, keys: KvKey[]): Promise<void> {
-    const finalBatch: KvKey[] = [];
-    for (const key of keys) {
-      finalBatch.push([indexKey, ...key, page]);
+  async batchSet(page: string, kvs: KV[]): Promise<void> {
+    if (this.kvTransport) {
+      const res = await this.kvTransport.batchSet(page, kvs);
+      this.scheduleTagNotifications(res.changed_tags);
+      return;
     }
-    return this.writeInvalidating(tagsOf(keys), () =>
-      this.ds.batchDelete(finalBatch),
-    );
+    const byCanonical = new Map<string, IndexEntry>();
+    for (const { key, value } of kvs) {
+      if (!value?.tag) continue;
+      const tag = String(key[0]);
+      const refKey = cleanRefKey(value.ref ?? String(key[1] ?? page), page);
+      const canon = `${value.tag}\0${refKey}`;
+      let entry = byCanonical.get(canon);
+      if (!entry) {
+        entry = { object: value, indexed_tags: [] };
+        byCanonical.set(canon, entry);
+      }
+      if (!entry.indexed_tags.includes(tag)) {
+        entry.indexed_tags.push(tag);
+      }
+    }
+    const entries = [...byCanonical.values()];
+    if (entries.length > 0) {
+      const res = await this.transport.upsertPageObjects(page, entries);
+      this.scheduleTagNotifications(res.changed_tags);
+    }
+  }
+
+  async batchDelete(page: string, keys: KvKey[]): Promise<void> {
+    if (this.kvTransport) {
+      const res = await this.kvTransport.batchDelete(page, keys);
+      this.scheduleTagNotifications(res.changed_tags);
+      return;
+    }
+    const changed = new Set<string>();
+    for (const key of keys) {
+      const res = await this.transport.deleteObject(
+        page,
+        String(key[0]),
+        String(key[1]),
+      );
+      for (const t of res.changed_tags) changed.add(t);
+    }
+    this.scheduleTagNotifications(changed);
   }
 
   /**
@@ -975,23 +972,13 @@ export class ObjectIndex {
     if (file.endsWith(".md")) {
       file = file.replace(/\.md$/, "");
     }
-    const allKeys: KvKey[] = [];
-    const indexKeys: KvKey[] = [];
-    for await (const { key } of this.ds.query({
-      prefix: [pageKey, file],
-    })) {
-      allKeys.push(key);
-      allKeys.push([indexKey, ...key.slice(2), file]);
-      indexKeys.push(key.slice(2));
-    }
-    await this.writeInvalidating(tagsOf(indexKeys), () =>
-      this.ds.batchDelete(allKeys),
-    );
+    const res = await this.transport.clearPage(file);
+    this.scheduleTagNotifications(res.changed_tags);
   }
 
   /** Number of index rows under a tag, counted from keys without reading values. */
   public countTag(tag: string): Promise<number> {
-    return this.ds.kv.countQuery({ prefix: [indexKey, tag] });
+    return this.transport.countTag(tag);
   }
 
   /**
@@ -999,32 +986,15 @@ export class ObjectIndex {
    * frontmatter tags) and root tags declared by ```#name data blocks.
    * Built-in tags (`page`, `task`, `item`, …) are implicit and not listed here.
    */
-  public async tagNames(): Promise<string[]> {
-    const names = new Set<string>();
-    for await (const entry of this.ds.query({ prefix: [indexKey, "tag"] })) {
-      const value = entry.value as { name?: unknown } | undefined;
-      if (value && typeof value.name === "string") names.add(value.name);
-    }
-    return [...names].sort((a, b) => a.localeCompare(b));
+  public tagNames(): Promise<string[]> {
+    return this.transport.tagNames();
   }
 
   /**
    * Clears the entire index
    */
-  public async clearIndex(): Promise<void> {
-    this.invalidateScanMemo();
-    const allKeys: KvKey[] = [];
-    for await (const { key } of this.ds.query({ prefix: [indexKey] })) {
-      allKeys.push(key);
-    }
-    for await (const { key } of this.ds.query({ prefix: [pageKey] })) {
-      allKeys.push(key);
-    }
-    const deleteChunkSize = 500;
-    for (let i = 0; i < allKeys.length; i += deleteChunkSize) {
-      await this.ds.batchDelete(allKeys.slice(i, i + deleteChunkSize));
-    }
-    console.log("Deleted", allKeys.length, "keys from the index");
+  public clearIndex(): Promise<void> {
+    return this.transport.clearAll();
   }
 
   /**
@@ -1034,11 +1004,10 @@ export class ObjectIndex {
     page: string,
     objects: ObjectValue<T>[],
   ): Promise<void> {
-    const kvs = await this.processObjectsToKVs<T>(page, objects, false);
-    if (kvs.length > 0) {
-      return this.batchSet(page, kvs);
-    } else {
-      return Promise.resolve();
+    const entries = await this.processObjectsToEntries<T>(page, objects, false);
+    if (entries.length > 0) {
+      const res = await this.transport.upsertPageObjects(page, entries);
+      this.scheduleTagNotifications(res.changed_tags);
     }
   }
 
@@ -1049,7 +1018,7 @@ export class ObjectIndex {
    * @throw ValidationError
    */
   public async validateObjects<T>(page: string, objects: ObjectValue<T>[]) {
-    await this.processObjectsToKVs(page, objects, true);
+    await this.processObjectsToEntries(page, objects, true);
   }
 
   /**
@@ -1061,19 +1030,22 @@ export class ObjectIndex {
     page: string,
     objects: ObjectValue[],
   ): Promise<{ tag: string; object: ObjectValue }[]> {
-    const kvs = await this.processObjectsToKVs(page, objects, false);
-    return kvs.map((kv) => ({
-      tag: kv.key[0],
-      object: kv.value,
-    }));
+    const entries = await this.processObjectsToEntries(page, objects, false);
+    const out: { tag: string; object: ObjectValue }[] = [];
+    for (const entry of entries) {
+      for (const tag of entry.indexed_tags) {
+        out.push({ tag, object: entry.object });
+      }
+    }
+    return out;
   }
 
-  private async processObjectsToKVs<T>(
-    page: string,
+  private async processObjectsToEntries<T>(
+    _page: string,
     objects: ObjectValue<T>[],
     throwOnValidationErrors: boolean,
-  ): Promise<KV<T>[]> {
-    const kvs: KV<T>[] = [];
+  ): Promise<IndexEntry<T>[]> {
+    const entries: IndexEntry<T>[] = [];
     const tagDefinitions: Record<string, TagDefinition> = this.config.get(
       "tags",
       {},
@@ -1088,7 +1060,7 @@ export class ObjectIndex {
       // Run validations and transforms first, tracking the final value
       // (transforms may mutate the obj in place, or return a fresh object
       // with the same ref). Only after all tag iterations finish do we
-      // emit kvs — so tags without a transform write the same final state
+      // emit entries — so tags without a transform write the same final state
       // as tags with one, instead of an earlier snapshot.
       let current: ObjectValue<T> = obj;
       const tagsToWrite: string[] = [];
@@ -1165,7 +1137,7 @@ export class ObjectIndex {
             }
             if (newObj.ref === current.ref) {
               // Same-ref result: adopt as the new current value so subsequent
-              // transforms (and the final kv writes) see the transformed state.
+              // transforms (and the final writes) see the transformed state.
               current = newObj;
               foundAssignedRef = true;
             } else {
@@ -1183,15 +1155,14 @@ export class ObjectIndex {
         }
       }
       current = withTagDecorations(current, tagDefinitions);
-      const refKey = this.cleanKey(current.ref, page);
-      for (const tag of tagsToWrite) {
-        kvs.push({
-          key: [tag, refKey],
-          value: current,
+      if (tagsToWrite.length > 0) {
+        entries.push({
+          object: current,
+          indexed_tags: [...new Set(tagsToWrite)],
         });
       }
     }
-    return kvs;
+    return entries;
   }
 
   /**
@@ -1211,10 +1182,33 @@ export class ObjectIndex {
     if (changed.length === 0) return;
     const pages = new Set<string>();
     for (const tag of changed) {
-      for await (const { key, value } of this.ds.query({
-        prefix: [indexKey, tag],
-      })) {
-        if (value?.tag === "page") pages.add(String(key[3]));
+      const resp = await this.transport.execute({
+        kind: "single",
+        pred: {
+          kind: "and",
+          preds: [
+            { kind: "tag", tag },
+            { kind: "root_tag", tag: "page" },
+          ],
+        },
+        project: [{ alias: "page", field: "page" }],
+        distinct: true,
+      });
+      if (resp.kind === "projected") {
+        for (const row of resp.rows) {
+          if (typeof row.page === "string") pages.add(row.page);
+        }
+        for (const loc of resp.overflow_candidates) {
+          pages.add(loc.page);
+        }
+      } else if (resp.kind === "overflow_bailout") {
+        for (const loc of resp.docs) {
+          pages.add(loc.page);
+        }
+      } else if (resp.kind === "locators") {
+        for (const loc of [...resp.docs, ...resp.overflow_candidates]) {
+          pages.add(loc.page);
+        }
       }
     }
     if (pages.size > 0) {
@@ -1226,8 +1220,9 @@ export class ObjectIndex {
     await this.ds.set(tagDecorationsKey, current);
   }
 
-  deleteObject(page: string, tag: string, ref: string): Promise<void> {
-    return this.batchDelete(page, [[tag, this.cleanKey(ref, page)]]);
+  async deleteObject(page: string, tag: string, ref: string): Promise<void> {
+    const res = await this.transport.deleteObject(page, tag, ref);
+    this.scheduleTagNotifications(res.changed_tags);
   }
 }
 
@@ -1297,9 +1292,4 @@ export function withTagDecorations<T>(
   ];
   if (cssClasses.length > 0) merged.cssClasses = cssClasses;
   return { ...obj, pageDecoration: merged };
-}
-
-/** The tags a set of `[tag, ...]` index keys write to. */
-function tagsOf(keys: KvKey[]): Set<string> {
-  return new Set(keys.map((key) => String(key[0])));
 }

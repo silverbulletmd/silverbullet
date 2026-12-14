@@ -27,7 +27,10 @@ import type {
   EnrichedClickEvent,
   SlashCompletions,
 } from "@silverbulletmd/silverbullet/type/client";
-import type { IndexQueueBody } from "@silverbulletmd/silverbullet/type/datastore";
+import type {
+  IndexQueueBody,
+  KvKey,
+} from "@silverbulletmd/silverbullet/type/datastore";
 import type {
   FileMeta,
   PageMeta,
@@ -40,7 +43,6 @@ import { ClientSystem } from "./client_system.ts";
 import { withCompletionInfo } from "./codemirror/editing/completion_info.ts";
 import { createEditorState } from "./codemirror/editor_state.ts";
 import { originLabel } from "./codemirror/external_presence.ts";
-import { registerSaveOnHide } from "./save_on_hide.ts";
 import { reloadAllWidgets } from "./codemirror/widgets/code_widget.ts";
 import {
   awaitRenderSettled,
@@ -48,10 +50,17 @@ import {
 } from "./codemirror/widgets/render_settle.ts";
 import type { Config } from "./config.ts";
 import { ContentManager } from "./content_manager.ts";
+import { openClientKv } from "./data/client_kv.ts";
 import { Augmenter } from "./data/data_augmenter.ts";
 import { DataStore } from "./data/datastore.ts";
 import { EncryptedKvPrimitives } from "./data/encrypted_kv_primitives.ts";
-import { openClientKv } from "./data/client_kv.ts";
+import {
+  IndexedDBStore,
+  InMemoryPayloadStore,
+} from "./data/index_engine/idb_store.ts";
+import { KvIndexTransport } from "./data/index_engine/kv_transport.ts";
+import type { IndexTransport } from "./data/index_engine/query_plan.ts";
+import { LocalWasmTransport } from "./data/index_engine/wasm_transport.ts";
 import type { KvPrimitives } from "./data/kv_primitives.ts";
 import { DataStoreMQ } from "./data/mq.datastore.ts";
 import { ObjectIndex } from "./data/object_index.ts";
@@ -90,8 +99,9 @@ import {
   type RealtimeFsEventOrigin,
 } from "./realtime_events.ts";
 import { broadcastReload } from "./sandbox/widget_sandbox_iframe.ts";
+import { registerSaveOnHide } from "./save_on_hide.ts";
 import { Space } from "./space.ts";
-import { LuaBudgetStopped } from "./space_lua/budget.ts";
+import { LuaBudgetStopped, macrotaskYield } from "./space_lua/budget.ts";
 import { evalStatement } from "./space_lua/eval.ts";
 import {
   parseExpressionString,
@@ -335,10 +345,11 @@ export class Client {
    */
   async init(encryptionKey?: CryptoKey) {
     recordMark("sb:client-init");
+    const baseUri = document.baseURI.replace(/\/$/, "");
     const dbName = await deriveDbName(
       "data",
       this.bootConfig.spaceFolderPath,
-      document.baseURI.replace(/\/$/, ""),
+      baseUri,
       encryptionKey,
     );
     let kvPrimitives: KvPrimitives = await timedSpan("idb-open", () =>
@@ -365,12 +376,38 @@ export class Client {
     }
     registerLogoutParticipant(() => saveCurrentEditor(this));
 
+    const indexEngineMode = resolveIndexEngineMode();
+    let transport: IndexTransport;
+    if (indexEngineMode === "kv") {
+      transport = new KvIndexTransport(this.ds);
+    } else {
+      const indexDbName = await deriveDbName(
+        "index",
+        this.bootConfig.spaceFolderPath,
+        baseUri,
+        encryptionKey,
+      );
+      const indexStore = this.bootConfig.ephemeralStorage
+        ? new InMemoryPayloadStore(indexDbName)
+        : new IndexedDBStore(
+            indexDbName,
+            encryptionKey ? { encryptionKey } : undefined,
+          );
+      transport = new LocalWasmTransport(indexStore);
+    }
+    await timedSpan("index-init", () => transport.init());
+
     this.objectIndex = new ObjectIndex(
       this.ds,
       this.config,
       this.eventHook,
       this.mq,
+      transport,
     );
+
+    if (indexEngineMode === "wasm" && !this.bootConfig.ephemeralStorage) {
+      this.scheduleLegacyKvIndexCleanup();
+    }
 
     // Seed the full-index readiness flag from persistent state so a
     // warm reload doesn't unnecessarily flash loading spinners. A stale
@@ -1113,6 +1150,30 @@ export class Client {
     });
   }
 
+  private scheduleLegacyKvIndexCleanup(): void {
+    let started = false;
+    const runCleanup = () => {
+      if (started) return;
+      started = true;
+      void purgeLegacyKvIndexOnce(this.ds).catch((err) => {
+        console.warn("[index] Failed to purge legacy KV index:", err);
+      });
+    };
+    const onReady = async () => {
+      if (await this.objectIndex.hasFullIndexCompleted()) {
+        this.eventHook.removeLocalListener("index:ready", onReady);
+        runCleanup();
+      }
+    };
+    this.eventHook.addLocalListener("index:ready", onReady);
+    void this.objectIndex.hasFullIndexCompleted().then((done) => {
+      if (done) {
+        this.eventHook.removeLocalListener("index:ready", onReady);
+        runCleanup();
+      }
+    });
+  }
+
   /**
    * Dispatches `editor:reloadState` once the initial index is found complete
    * without this window having heard of it, then stops.
@@ -1848,6 +1909,7 @@ export class Client {
     this.realtimeEvents?.stop();
 
     console.log("Clearing data store");
+    await this.objectIndex?.clearIndex();
     await this.ds.kv.clear();
     console.log("Clearing complete.");
   }
@@ -1963,4 +2025,40 @@ export class Client {
       );
     }
   }
+}
+
+const legacyIndexCleanedKey: KvKey = ["$legacyIndexCleaned"];
+
+export type IndexEngineMode = "kv" | "wasm";
+
+export function resolveIndexEngineMode(
+  search: string | undefined = globalThis.location?.search,
+): IndexEngineMode {
+  if (!search) return "wasm";
+  const param = new URLSearchParams(search).get("indexEngine");
+  return param === "kv" ? "kv" : "wasm";
+}
+
+export async function purgeLegacyKvIndexOnce(ds: DataStore): Promise<boolean> {
+  if (await ds.get(legacyIndexCleanedKey)) {
+    return false;
+  }
+  const keys: KvKey[] = [["$indexVersion"], ["$reindexInProgress"]];
+  for (const prefix of [["idx"], ["ridx"]]) {
+    for await (const { key } of ds.query({ prefix })) {
+      keys.push(key);
+    }
+  }
+  const deleteChunkSize = 500;
+  for (let i = 0; i < keys.length; i += deleteChunkSize) {
+    await ds.batchDelete(keys.slice(i, i + deleteChunkSize));
+    await macrotaskYield();
+  }
+  await ds.set(legacyIndexCleanedKey, true);
+  if (keys.length > 2) {
+    console.log(
+      `[index] Purged ${keys.length} legacy KV index keys from DataStore`,
+    );
+  }
+  return true;
 }

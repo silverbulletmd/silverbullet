@@ -879,11 +879,12 @@ export async function tryExecuteEvaluatedJoin(
   query: LuaCollectionQuery,
   env: LuaEnv,
   sf: LuaStackFrame,
-  config: Config = new Config(),
+  config?: Config,
 ): Promise<any[] | null> {
   if (evaluated.length < 2) return null;
 
   let sharedTransport: IndexTransport | undefined;
+  let collectionConfig: Config | undefined;
   const sources: { name: string; source: IndexSourceSpec }[] = [];
 
   for (const item of evaluated) {
@@ -897,6 +898,9 @@ export async function tryExecuteEvaluatedJoin(
     } else if (sharedTransport !== transport) {
       return null;
     }
+    if (!collectionConfig && item.value.config) {
+      collectionConfig = item.value.config;
+    }
     sources.push({
       name: item.name,
       source: {
@@ -908,8 +912,15 @@ export async function tryExecuteEvaluatedJoin(
 
   if (!sharedTransport) return null;
 
+  const resolvedConfig = config ?? collectionConfig ?? new Config();
   const resolvedSources = await resolveJoinSources(sharedTransport, sources);
-  const planned = await planJoinQuery(resolvedSources, query, env, sf, config);
+  const planned = await planJoinQuery(
+    resolvedSources,
+    query,
+    env,
+    sf,
+    resolvedConfig,
+  );
   if (!planned) return null;
 
   return executePlannedJoin(
@@ -919,6 +930,6 @@ export async function tryExecuteEvaluatedJoin(
     query,
     env,
     sf,
-    config,
+    resolvedConfig,
   );
 }

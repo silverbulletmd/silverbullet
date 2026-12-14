@@ -77,7 +77,7 @@ export function randomUUID(): string {
  * a database name from a hash of all these combined together
  */
 export async function deriveDbName(
-  type: "data" | "files",
+  type: "data" | "files" | "index",
   spaceFolderPath: string,
   baseURI: string,
   encryptionKey?: CryptoKey,

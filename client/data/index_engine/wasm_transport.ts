@@ -1422,7 +1422,13 @@ export class LocalWasmTransport implements IndexTransport {
   async tagNames(): Promise<string[]> {
     const resp = await this.execute({
       kind: "single",
-      pred: { kind: "tag", tag: "tag" },
+      pred: {
+        kind: "and",
+        preds: [
+          { kind: "tag", tag: "tag" },
+          { kind: "root_tag", tag: "tag" },
+        ],
+      },
       project: [{ alias: "name", field: "name" }],
       distinct: true,
     });
