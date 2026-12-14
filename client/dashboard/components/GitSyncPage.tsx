@@ -294,7 +294,9 @@ export function GitSyncPage({
           )}
           {!session ? (
             <>
-              {!status && !statusError && <Loading>Loading connection…</Loading>}
+              {!status && !statusError && (
+                <Loading>Loading connection…</Loading>
+              )}
               {status && (
                 <>
                   <Subheading>

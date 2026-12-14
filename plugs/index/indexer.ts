@@ -23,6 +23,7 @@ import { indexRelations } from "./relation.ts";
 import { buildLineIndex, extractSnippet, type LineIndex } from "./snippet.ts";
 import { indexSpaceLua } from "./space_lua.ts";
 import { indexSpaceStyle } from "./space_style.ts";
+import { invalidationSeq, noteIndexed } from "./invalidate.ts";
 import { indexTables } from "./table.ts";
 import { indexTags, updateITags } from "./tags.ts";
 
@@ -234,6 +235,7 @@ export async function indexMarkdown(
 }
 
 export async function indexPage({ name, tree, meta, text }: IndexTreeEvent) {
+  const seq = invalidationSeq();
   if (containsConflictMarkers(text)) {
     // Frontmatter and attributes in a conflicted file may be half-merged
     // garbage, so only full-text search (indexParagraphs) runs;
@@ -250,6 +252,7 @@ export async function indexPage({ name, tree, meta, text }: IndexTreeEvent) {
     const pageObject: ObjectValue<any> = { ...meta };
     updateITags(pageObject, { tags: [] });
     await index.indexObjects<any>(name, [pageObject, ...paragraphs]);
+    noteIndexed(name, seq);
     return;
   }
 
@@ -261,4 +264,5 @@ export async function indexPage({ name, tree, meta, text }: IndexTreeEvent) {
     name,
     postProcessIndexed(indexResults.flat(), meta, frontmatter, tree, text),
   );
+  noteIndexed(name, seq);
 }

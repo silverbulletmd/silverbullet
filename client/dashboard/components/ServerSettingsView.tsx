@@ -1,4 +1,10 @@
-import { Alert, Button, Field, Input, Loading } from "@silverbulletmd/silverbullet/ui";
+import {
+  Alert,
+  Button,
+  Field,
+  Input,
+  Loading,
+} from "@silverbulletmd/silverbullet/ui";
 import { useEffect, useState } from "preact/hooks";
 import { adminApi, formatApiError } from "../api.ts";
 import { SaveConfirmation, useNotification } from "../notifications.tsx";

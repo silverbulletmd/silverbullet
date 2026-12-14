@@ -1,6 +1,13 @@
 import { expect, test } from "vitest";
 import { createMockSystem } from "../../plug-api/system_mock.ts";
-import { collectPagesForAliases, collectPagesToReindex } from "./invalidate.ts";
+import {
+  collectPagesForAliases,
+  collectPagesToReindex,
+  flushPending,
+  invalidateOnFileAppeared,
+  invalidationSeq,
+  noteIndexed,
+} from "./invalidate.ts";
 import type { AliasEntry } from "../../plug-api/lib/aliases.ts";
 import { extractFrontMatter } from "./frontmatter.ts";
 import { indexRelations } from "./relation.ts";
@@ -106,6 +113,56 @@ test("a burst of file events scans the relations once", async () => {
   } finally {
     (globalThis as any).syscall = syscall;
   }
+});
+
+async function queuedPaths(mq: {
+  poll(queue: string, max: number): Promise<{ body: any }[]>;
+}): Promise<string[]> {
+  return (await mq.poll("indexQueue", 1000)).map((m) =>
+    typeof m.body === "string" ? m.body : m.body.path,
+  );
+}
+
+test("a fresh index doesn't re-queue pages indexed after their link targets appeared", async () => {
+  const { space, mq } = createMockSystem();
+  await space.writePage("docs/api/Auth", "");
+  await space.writePage("Home", "See [[Auth]]");
+  // The first listing reports every file as new, before anything is indexed.
+  invalidateOnFileAppeared("docs/api/Auth.md", undefined);
+  invalidateOnFileAppeared("Home.md", undefined);
+
+  const seq = invalidationSeq();
+  await indexPage("Home", "See [[Auth]]");
+  noteIndexed("Home", seq);
+
+  await flushPending();
+  expect(await queuedPaths(mq)).toEqual([]);
+});
+
+test("a page indexed before its link target appeared is re-queued", async () => {
+  const { space, mq } = createMockSystem();
+  await space.writePage("Home", "See [[Auth]]");
+  const seq = invalidationSeq();
+  await indexPage("Home", "See [[Auth]]");
+  noteIndexed("Home", seq);
+
+  await space.writePage("docs/api/Auth", "");
+  invalidateOnFileAppeared("docs/api/Auth.md", undefined);
+  await flushPending();
+  expect(await queuedPaths(mq)).toEqual(["Home.md"]);
+});
+
+test("a page whose indexing didn't finish is still re-queued", async () => {
+  const { space, mq } = createMockSystem();
+  await space.writePage("Home", "See [[Auth]]");
+  await indexPage("Home", "See [[Auth]]");
+  await space.writePage("docs/api/Auth", "");
+  invalidateOnFileAppeared("docs/api/Auth.md", undefined);
+
+  // Started after the file appeared, but never reported as indexed (it threw)
+  invalidationSeq();
+  await flushPending();
+  expect(await queuedPaths(mq)).toEqual(["Home.md"]);
 });
 
 const planAliasEntry = {
