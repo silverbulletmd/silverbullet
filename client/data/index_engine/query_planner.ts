@@ -150,6 +150,7 @@ type SourceFieldPolicy = {
   source: IndexSourceSpec;
   hasMetatable: boolean;
   allowProseFields: boolean;
+  allowRelationPayloadFields: boolean;
   allowPageField: boolean;
 };
 
@@ -158,6 +159,7 @@ const INTERNAL_SCALAR_ALIAS = "__scalar";
 const ALWAYS_PAYLOAD_ONLY = new Set(["body", "content", "pageDecoration"]);
 const PROSE_ROOT_TAGS = new Set(["task", "item", "paragraph"]);
 const PROSE_FIELDS = new Set(["name", "text"]);
+const RELATION_PAYLOAD_FIELDS = new Set(["snippet", "range"]);
 // Only `ref` and `tag` are guaranteed own properties across every indexed object;
 // `page` objects omit `.page` and untagged objects omit `.tags`, so those must
 // stay residual when a tag metatable may implement `__index`.
@@ -452,23 +454,27 @@ function canPushProseFields(source: IndexSourceSpec): boolean {
   }
 }
 
-function canPushPageField(source: IndexSourceSpec): boolean {
+function canPushRelationPayloadFields(source: IndexSourceSpec): boolean {
   switch (source.kind) {
-    case "relations":
-    case "tag_records":
-      return true;
-    case "root_tag":
-      return source.rootTag !== "page";
-    case "data":
-      return !source.tag && !source.rootTags?.includes("page");
-    case "all":
-    case "tag":
     case "content_pages":
     case "library_pages":
     case "sub_pages":
+    case "tag_records":
+      return true;
+    case "root_tag":
+      return source.rootTag !== "relation";
+    case "data":
+      return !source.tag && !source.rootTags?.includes("relation");
+    case "all":
+    case "tag":
+    case "relations":
     case "links":
       return false;
   }
+}
+
+function canPushPageField(source: IndexSourceSpec): boolean {
+  return source.kind !== "links";
 }
 
 function isGuaranteedStringField(
@@ -476,7 +482,24 @@ function isGuaranteedStringField(
   field: string,
 ): boolean {
   if (field === "ref" || field === "tag") return true;
-  if (field === "page") return canPushPageField(source);
+  if (field === "page") {
+    switch (source.kind) {
+      case "relations":
+      case "tag_records":
+        return true;
+      case "root_tag":
+        return source.rootTag !== "page";
+      case "data":
+        return !source.tag && !source.rootTags?.includes("page");
+      case "all":
+      case "tag":
+      case "content_pages":
+      case "library_pages":
+      case "sub_pages":
+      case "links":
+        return false;
+    }
+  }
   if (field === "name") {
     return (
       source.kind === "content_pages" ||
@@ -497,6 +520,7 @@ function buildFieldPolicy(
     source,
     hasMetatable: sourceHasMetatable(source, config),
     allowProseFields: canPushProseFields(source),
+    allowRelationPayloadFields: canPushRelationPayloadFields(source),
     allowPageField: canPushPageField(source),
   };
 }
@@ -513,6 +537,9 @@ function isPushableField(policy: SourceFieldPolicy, field: string): boolean {
   if (ALWAYS_PAYLOAD_ONLY.has(root)) return false;
   if (root === "page" && !policy.allowPageField) return false;
   if (PROSE_FIELDS.has(root) && !policy.allowProseFields) return false;
+  if (RELATION_PAYLOAD_FIELDS.has(root) && !policy.allowRelationPayloadFields) {
+    return false;
+  }
   return true;
 }
 

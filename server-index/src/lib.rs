@@ -14,5 +14,6 @@ pub use roaring::Roaring;
 pub use snapshot::SnapshotError;
 pub use storage::{
     clean_key, DocLocator, FieldIndex, IndexEngine, IndexEntry, IndexStats, MutationResult,
+    PostingRef,
 };
 pub use strings::{cmp_utf16, StringPool};

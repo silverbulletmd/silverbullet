@@ -688,7 +688,7 @@ fn test_forward_column_compaction() {
     // 10 base pages (3 scalars, 4 arr items, 2 tags each) + 1 churn page (3 scalars, 3 arr items, 2 tags).
     assert_eq!(engine.scalar_field_len(), 33);
     assert_eq!(engine.arr_field_len(), 43);
-    assert_eq!(engine.doc_tag_syms_len(), 22);
+    assert_eq!(engine.tag_sets_len(), 2);
     assert_eq!(engine.execute_query(&proj_plan), expected_proj);
 
     let churn_loc = engine
@@ -733,7 +733,13 @@ fn test_corrupt_or_wrong_version_snapshot_returns_err() {
         Err(SnapshotError::BadMagic)
     );
 
-    // 2. Unsupported version
+    // 2. Unsupported version (including legacy v1)
+    let mut v1_hdr = sections[0].clone();
+    v1_hdr[4..6].copy_from_slice(&1u16.to_le_bytes());
+    assert_eq!(
+        target.load_snapshot_section(0, &v1_hdr),
+        Err(SnapshotError::UnsupportedVersion(1))
+    );
     let mut bad_ver = sections[0].clone();
     bad_ver[4..6].copy_from_slice(&99u16.to_le_bytes());
     assert_eq!(
@@ -823,7 +829,7 @@ fn build_tags_section(
 ) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"SBS1");
-    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
     out.push(1);
     out.push(0);
     out.extend_from_slice(&1u32.to_le_bytes());
@@ -858,7 +864,7 @@ fn build_field_section(
 ) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"SBS1");
-    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
     out.push(3);
     out.push(0);
     out.extend_from_slice(&(section_idx as u32).to_le_bytes());
@@ -872,6 +878,12 @@ fn build_field_section(
     overflow_docs.write_bytes(&mut out);
     bool_true.write_bytes(&mut out);
     bool_false.write_bytes(&mut out);
+    let inline_doc_id_count: u32 = cold_str
+        .iter()
+        .filter(|(_, bm)| bm.len() <= 256 && bm.chunks_all_array())
+        .map(|(_, bm)| bm.len())
+        .sum();
+    out.extend_from_slice(&inline_doc_id_count.to_le_bytes());
     out.extend_from_slice(&(cold_str.len() as u32).to_le_bytes());
     for (sym, bm) in cold_str {
         out.extend_from_slice(&sym.to_le_bytes());
@@ -1129,7 +1141,7 @@ fn test_reload_dirty_doc_chunk_accounts_dead_slots_and_rejects_cross_chunk_colli
     assert_eq!(engine2.stats().dead_arr_slots, 0);
     assert_eq!(engine2.scalar_field_len(), 1048 * 3);
     assert_eq!(engine2.arr_field_len(), 1047 * 4 + 3);
-    assert_eq!(engine2.doc_tag_syms_len(), 1048 * 2);
+    assert_eq!(engine2.tag_sets_len(), 1);
 
     // Cross-chunk primary key collision on reload must return Err without corrupting engine2.
     let p1025_loc = engine2.get_by_ref("P1025", "page", "P1025").unwrap();
@@ -1147,5 +1159,175 @@ fn test_reload_dirty_doc_chunk_accounts_dead_slots_and_rejects_cross_chunk_colli
     assert_eq!(
         engine2.get_by_ref("P1025", "page", "P1025"),
         Some(p1025_loc)
+    );
+}
+
+#[test]
+fn test_csr_multi_chunk_inline_and_large_roundtrip() {
+    // Direct test of Roaring::try_read_into_slice_or_roaring across multiple 16-bit high chunks.
+    let mut bm = Roaring::new();
+    bm.insert(5);
+    bm.insert(10);
+    bm.insert((2u32 << 16) | 77);
+    let mut bytes = Vec::new();
+    bm.write_bytes(&mut bytes);
+
+    let mut pos = 0;
+    let mut dst = Vec::new();
+    let res = Roaring::try_read_into_slice_or_roaring(&bytes, &mut pos, 256, &mut dst).unwrap();
+    assert!(res.is_none());
+    assert_eq!(pos, bytes.len());
+    assert_eq!(dst, vec![5, 10, (2u32 << 16) | 77]);
+
+    // Exceeding inline_limit falls back cleanly to Roaring without corrupting dst.
+    pos = 0;
+    dst.clear();
+    dst.push(999);
+    let res_large = Roaring::try_read_into_slice_or_roaring(&bytes, &mut pos, 2, &mut dst).unwrap();
+    assert_eq!(dst, vec![999]);
+    assert_eq!(pos, bytes.len());
+    assert_eq!(res_large.unwrap().to_vec(), vec![5, 10, (2u32 << 16) | 77]);
+
+    // End-to-end snapshot roundtrip with > 256 cold_large posting and <= 256 inline slice posting.
+    let mut engine = IndexEngine::new();
+    let mut entries = Vec::new();
+    for i in 0..270u32 {
+        entries.push(entry(
+            json!({
+                "tag": "task",
+                "ref": format!("Hub@{i}"),
+                "page": "Hub",
+                "group": if i < 20 { "few" } else { "many" },
+                "all_same": "common",
+            }),
+            &["task"],
+        ));
+    }
+    engine.replace_page("Hub", &entries);
+    let sections = save_all_sections(&engine);
+    let loaded = load_all_sections(&sections);
+
+    let all_fi = loaded.field_index("all_same").unwrap();
+    let common_sym = loaded.pool().lookup("common").unwrap();
+    assert_eq!(all_fi.get_str_posting(common_sym).unwrap().len(), 270);
+
+    let grp_fi = loaded.field_index("group").unwrap();
+    let few_sym = loaded.pool().lookup("few").unwrap();
+    assert_eq!(grp_fi.get_str_posting(few_sym).unwrap().len(), 20);
+}
+
+#[test]
+fn test_snapshot_preserves_page_field_absent_and_chunk_before_field_load_order() {
+    let mut engine = IndexEngine::new();
+    for p in 0..1050u32 {
+        let page = format!("N{p:04}");
+        let mut entries = vec![entry(
+            json!({
+                "tag": "page",
+                "ref": page,
+                "name": page,
+                "status": if p % 2 == 0 { "even" } else { "odd" },
+            }),
+            &["page"],
+        )];
+        if p == 5 {
+            entries.push(entry(
+                json!({
+                    "tag": "task",
+                    "ref": format!("{page}@10"),
+                    "page": page,
+                    "done": false,
+                }),
+                &["task"],
+            ));
+        } else if p == 6 {
+            entries.push(entry(
+                json!({
+                    "tag": "task",
+                    "ref": format!("{page}@10"),
+                    "page": "WeirdOverride",
+                    "done": false,
+                }),
+                &["task"],
+            ));
+        }
+        engine.replace_page(&page, &entries);
+    }
+
+    let sections = save_all_sections(&engine);
+    let mut loaded = load_all_sections(&sections);
+
+    let nil_page_q = single_query(Predicate::And {
+        preds: vec![
+            Predicate::RootTag { tag: "page".into() },
+            Predicate::Eq {
+                field: "page".into(),
+                value: json!(null),
+            },
+        ],
+    });
+    assert_eq!(
+        loaded.execute_query(&nil_page_q),
+        engine.execute_query(&nil_page_q)
+    );
+
+    let weird_q = single_query(Predicate::Eq {
+        field: "page".into(),
+        value: json!("WeirdOverride"),
+    });
+    assert_eq!(
+        loaded.execute_query(&weird_q),
+        engine.execute_query(&weird_q)
+    );
+
+    // Loading DocChunks BEFORE Field(f_page) must still detect cross-chunk primary key collisions.
+    let doc_chunks: Vec<usize> = sections
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| (s.len() > 20 && s[6] == 2).then_some(i))
+        .collect();
+    assert_eq!(doc_chunks.len(), 2);
+
+    let mut out_of_order = IndexEngine::new();
+    out_of_order.load_snapshot_section(0, &sections[0]).unwrap();
+    out_of_order
+        .load_snapshot_section(doc_chunks[0], &sections[doc_chunks[0]])
+        .unwrap();
+
+    let n0000_sym = out_of_order.pool().lookup("N0000").unwrap();
+    let mut bad_chunk1 = sections[doc_chunks[1]].clone();
+    bad_chunk1[29..33].copy_from_slice(&n0000_sym.to_le_bytes());
+    assert!(matches!(
+        out_of_order.load_snapshot_section(doc_chunks[1], &bad_chunk1),
+        Err(SnapshotError::CorruptData(_))
+    ));
+}
+
+#[test]
+fn test_snapshot_multiple_custom_refs_on_same_page_roundtrip() {
+    let mut engine = IndexEngine::new();
+    engine.replace_page(
+        "Tags/Defs",
+        &[
+            entry(
+                json!({"ref": "tag:zebra", "tag": "tag", "name": "zebra"}),
+                &["tag"],
+            ),
+            entry(
+                json!({"ref": "tag:alpha", "tag": "tag", "name": "alpha"}),
+                &["tag"],
+            ),
+        ],
+    );
+    let sections = save_all_sections(&engine);
+    let loaded = load_all_sections(&sections);
+    assert_eq!(loaded.stats().live_docs, 2);
+    assert_eq!(
+        loaded.get_by_ref("Tags/Defs", "tag", "tag:zebra"),
+        engine.get_by_ref("Tags/Defs", "tag", "tag:zebra")
+    );
+    assert_eq!(
+        loaded.get_by_ref("Tags/Defs", "tag", "tag:alpha"),
+        engine.get_by_ref("Tags/Defs", "tag", "tag:alpha")
     );
 }

@@ -2038,3 +2038,379 @@ fn test_strict_dotted_parent_error_bailout_and_guarded_success() {
         QueryResponse::ErrorBailout { .. }
     ));
 }
+
+#[test]
+fn test_page_field_absent_and_weird_page_parity() {
+    let mut engine = IndexEngine::new();
+    engine.replace_page(
+        "P1",
+        &[
+            entry(
+                json!({
+                    "tag": "page",
+                    "ref": "P1",
+                    "name": "P1",
+                }),
+                &["page", "item"],
+            ),
+            entry(
+                json!({
+                    "tag": "task",
+                    "ref": "P1@10",
+                    "page": "P1",
+                    "done": false,
+                }),
+                &["task", "item"],
+            ),
+        ],
+    );
+    engine.replace_page(
+        "P2",
+        &[
+            entry(
+                json!({
+                    "tag": "page",
+                    "ref": "P2",
+                    "name": "P2",
+                    "page": null,
+                }),
+                &["page", "item"],
+            ),
+            entry(
+                json!({
+                    "tag": "task",
+                    "ref": "P2@20",
+                    "page": "OtherPage",
+                    "done": false,
+                }),
+                &["task", "item"],
+            ),
+            entry(
+                json!({
+                    "tag": "task",
+                    "ref": "P2@30",
+                    "page": 42,
+                    "done": false,
+                }),
+                &["task", "item"],
+            ),
+        ],
+    );
+
+    // 1. `page == nil` confirms P1 and P2 (page objects), excludes P1@10, routes weird `.page` to overflow.
+    match engine.execute_query(&single_query(Predicate::Eq {
+        field: "page".into(),
+        value: json!(null),
+    })) {
+        QueryResponse::Locators {
+            docs,
+            overflow_candidates,
+            ..
+        } => {
+            let mut refs: Vec<_> = docs.into_iter().map(|d| d.r#ref).collect();
+            refs.sort();
+            assert_eq!(refs, vec!["P1", "P2"]);
+            let mut ov_refs: Vec<_> = overflow_candidates.into_iter().map(|d| d.r#ref).collect();
+            ov_refs.sort();
+            assert_eq!(ov_refs, vec!["P2@20", "P2@30"]);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 2. `page == "P1"` matches only P1@10 (not P1 page object), routes weird `.page` to overflow.
+    match engine.execute_query(&single_query(Predicate::Eq {
+        field: "page".into(),
+        value: json!("P1"),
+    })) {
+        QueryResponse::Locators {
+            docs,
+            overflow_candidates,
+            ..
+        } => {
+            assert_eq!(docs.len(), 1);
+            assert_eq!(docs[0].r#ref, "P1@10");
+            assert_eq!(overflow_candidates.len(), 2);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 3. `page ~= "P1"` matches P1 and P2 (nil ~= "P1" is true), excludes P1@10.
+    match engine.execute_query(&single_query(Predicate::Ne {
+        field: "page".into(),
+        value: json!("P1"),
+    })) {
+        QueryResponse::Locators {
+            docs,
+            overflow_candidates,
+            ..
+        } => {
+            let mut refs: Vec<_> = docs.into_iter().map(|d| d.r#ref).collect();
+            refs.sort();
+            assert_eq!(refs, vec!["P1", "P2"]);
+            assert_eq!(overflow_candidates.len(), 2);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 4. `truthy("page")` / `falsy("page")`
+    match engine.execute_query(&single_query(Predicate::Truthy {
+        field: "page".into(),
+    })) {
+        QueryResponse::Locators {
+            docs,
+            overflow_candidates,
+            ..
+        } => {
+            assert_eq!(
+                docs.iter().map(|d| d.r#ref.as_str()).collect::<Vec<_>>(),
+                vec!["P1@10"]
+            );
+            assert_eq!(overflow_candidates.len(), 2);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match engine.execute_query(&single_query(Predicate::Falsy {
+        field: "page".into(),
+    })) {
+        QueryResponse::Locators {
+            docs,
+            overflow_candidates,
+            ..
+        } => {
+            let mut refs: Vec<_> = docs.into_iter().map(|d| d.r#ref).collect();
+            refs.sort();
+            assert_eq!(refs, vec!["P1", "P2"]);
+            assert_eq!(overflow_candidates.len(), 2);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 5. Strict `startsWith(p.page, "P")` on page object returns ErrorBailout.
+    assert!(matches!(
+        engine.execute_query(&QueryPlan::Single(SingleQuery {
+            pred: Predicate::And {
+                preds: vec![
+                    Predicate::RootTag { tag: "page".into() },
+                    Predicate::Prefix {
+                        field: "page".into(),
+                        prefix: "P".into(),
+                    },
+                ],
+            },
+            order_by: Vec::new(),
+            limit: None,
+            offset: 0,
+            distinct: false,
+            group_by: None,
+            aggregates: None,
+            having: None,
+            project: None,
+            count_only: false,
+            strict_errors: true,
+        })),
+        QueryResponse::ErrorBailout { .. }
+    ));
+
+    // 6. Projection of `page` returns null for absent `.page`.
+    match engine.execute_query(&QueryPlan::Single(SingleQuery {
+        pred: Predicate::RootTag { tag: "page".into() },
+        order_by: vec![OrderBySpec {
+            field: "name".into(),
+            desc: false,
+            nulls_first: None,
+        }],
+        limit: None,
+        offset: 0,
+        distinct: false,
+        group_by: None,
+        aggregates: None,
+        having: None,
+        project: Some(vec![
+            ProjectField {
+                alias: "name".into(),
+                field: "name".into(),
+            },
+            ProjectField {
+                alias: "pg".into(),
+                field: "page".into(),
+            },
+        ]),
+        count_only: false,
+        strict_errors: true,
+    })) {
+        QueryResponse::Projected { rows, .. } => {
+            assert_eq!(
+                rows,
+                vec![
+                    json!({ "name": "P1", "pg": null }),
+                    json!({ "name": "P2", "pg": null }),
+                ]
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 7. `order_by` on `page` over weird custom `.page` returns OverflowBailout.
+    assert!(matches!(
+        engine.execute_query(&QueryPlan::Single(SingleQuery {
+            pred: Predicate::Tag { tag: "item".into() },
+            order_by: vec![OrderBySpec {
+                field: "page".into(),
+                desc: false,
+                nulls_first: None,
+            }],
+            limit: None,
+            offset: 0,
+            distinct: false,
+            group_by: None,
+            aggregates: None,
+            having: None,
+            project: None,
+            count_only: false,
+            strict_errors: true,
+        })),
+        QueryResponse::OverflowBailout { .. }
+    ));
+
+    // 8. `group_by` + `count(page)` ignores absent `.page` and groups absent `.page` under null.
+    match engine.execute_query(&QueryPlan::Single(SingleQuery {
+        pred: Predicate::And {
+            preds: vec![
+                Predicate::Tag { tag: "item".into() },
+                Predicate::Ne {
+                    field: "page".into(),
+                    value: json!("OtherPage"),
+                },
+            ],
+        },
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+        distinct: false,
+        group_by: Some(vec!["page".into()]),
+        aggregates: Some(vec![AggregateSelect {
+            alias: "cnt_page".into(),
+            op: AggregateOp::Count,
+            field: Some("page".into()),
+        }]),
+        having: None,
+        project: None,
+        count_only: false,
+        strict_errors: true,
+    })) {
+        QueryResponse::OverflowBailout { .. } => {
+            // `P2@20` / `P2@30` were in `Ne` overflow, so grouped query bails out as expected.
+        }
+        other => panic!("expected OverflowBailout due to weird .page, got {other:?}"),
+    }
+
+    // Remove P2@20 and P2@30 (weird `.page`), verify `order by page` and `group by page` run cleanly in Rust.
+    engine.delete_object("P2", "task", "P2@20");
+    engine.delete_object("P2", "task", "P2@30");
+    match engine.execute_query(&QueryPlan::Single(SingleQuery {
+        pred: Predicate::Tag { tag: "item".into() },
+        order_by: vec![OrderBySpec {
+            field: "page".into(),
+            desc: false,
+            nulls_first: Some(true),
+        }],
+        limit: None,
+        offset: 0,
+        distinct: false,
+        group_by: None,
+        aggregates: None,
+        having: None,
+        project: None,
+        count_only: false,
+        strict_errors: true,
+    })) {
+        QueryResponse::Locators { docs, .. } => {
+            assert_eq!(docs.len(), 3);
+            assert_eq!(docs[2].r#ref, "P1@10");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match engine.execute_query(&QueryPlan::Single(SingleQuery {
+        pred: Predicate::Tag { tag: "item".into() },
+        order_by: vec![OrderBySpec {
+            field: "pg".into(),
+            desc: false,
+            nulls_first: Some(true),
+        }],
+        limit: None,
+        offset: 0,
+        distinct: false,
+        group_by: Some(vec!["page".into()]),
+        aggregates: Some(vec![
+            AggregateSelect {
+                alias: "cnt_all".into(),
+                op: AggregateOp::Count,
+                field: None,
+            },
+            AggregateSelect {
+                alias: "cnt_page".into(),
+                op: AggregateOp::Count,
+                field: Some("page".into()),
+            },
+        ]),
+        having: None,
+        project: Some(vec![
+            ProjectField {
+                alias: "pg".into(),
+                field: "page".into(),
+            },
+            ProjectField {
+                alias: "cnt_all".into(),
+                field: "cnt_all".into(),
+            },
+            ProjectField {
+                alias: "cnt_page".into(),
+                field: "cnt_page".into(),
+            },
+        ]),
+        count_only: false,
+        strict_errors: true,
+    })) {
+        QueryResponse::Groups { groups } => {
+            assert_eq!(
+                groups,
+                vec![
+                    json!({ "pg": null, "cnt_all": 2, "cnt_page": 0 }),
+                    json!({ "pg": "P1", "cnt_all": 1, "cnt_page": 1 }),
+                ]
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 9. Join on `t.page == p.name` excludes `page` objects whose `.page` is absent.
+    match engine.execute_query(&QueryPlan::Join(JoinQuery {
+        sources: vec![
+            JoinSource {
+                alias: "t".into(),
+                pred: Predicate::Tag { tag: "item".into() },
+            },
+            JoinSource {
+                alias: "p".into(),
+                pred: Predicate::RootTag { tag: "page".into() },
+            },
+        ],
+        edges: vec![JoinEdge {
+            left_source: 0,
+            left_field: "page".into(),
+            right_source: 1,
+            right_field: "name".into(),
+            mode: JoinMode::Eq,
+        }],
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+    })) {
+        QueryResponse::JoinPairs { tuples, .. } => {
+            assert_eq!(tuples.len(), 1);
+            assert_eq!(tuples[0][0].r#ref, "P1@10");
+            assert_eq!(tuples[0][1].r#ref, "P1");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}

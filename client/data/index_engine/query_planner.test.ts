@@ -1518,7 +1518,7 @@ describe("QueryPlanner review fixes", () => {
     expect(bugRow.rawGet("status")).toBe("open");
   });
 
-  test("3. METATABLE_SAFE_FIELDS excludes `page`/`tags`, and non-page sources skip `.page` pushdown on page collections", async () => {
+  test("3. METATABLE_SAFE_FIELDS excludes `page`/`tags`, while `.page` pushes cleanly everywhere without metatable", async () => {
     const transport = await createTransport();
     await transport.replacePage("Books/One", [
       pageEntry("Books/One", { tags: ["book"] }), // omits `.page`
@@ -1583,7 +1583,8 @@ describe("QueryPlanner review fixes", () => {
       ]);
     }
 
-    // (b) Without metatable on `index.pages()` / `index.tag()`: `.page` stays residual so absent `.page` is nil (not Rust hdr.page)
+    // (b) Without metatable on `index.pages()` / `index.tag()`: `.page == nil` pushes cleanly into Rust
+    // via `page_field_absent` and still returns `[{ name: "Books/One" }]`.
     {
       const config = new Config();
       const { query } = parseCollectionQuery(
@@ -1596,8 +1597,16 @@ describe("QueryPlanner review fixes", () => {
         sf,
         config,
       );
-      expect(plan.pred).toEqual({ kind: "tag", tag: "page" });
-      expect(residual.where).toBeDefined();
+      expect(plan.pred).toEqual({
+        kind: "and",
+        preds: [
+          { kind: "tag", tag: "page" },
+          { kind: "eq", field: "page", value: null },
+        ],
+      });
+      expect(plan.project).toEqual([{ alias: "name", field: "name" }]);
+      expect(residual.where).toBeUndefined();
+      expect(residual.isEmpty).toBe(true);
 
       const rows = await executeHybridQuery(
         transport,
@@ -1610,6 +1619,28 @@ describe("QueryPlanner review fixes", () => {
       expect(rows.map((r) => luaValueToJS(r, sf))).toEqual([
         { name: "Books/One" },
       ]);
+
+      // Conversely, `p.page == "Books/One"` pushes and returns [] when `.page` is absent.
+      const eqQuery = parseCollectionQuery(
+        `query[[from p = src where p.page == "Books/One" select { name = p.name }]]`,
+      ).query;
+      const eqPlanned = await planSingleQuery(
+        { kind: "root_tag", rootTag: "page" },
+        eqQuery,
+        env,
+        sf,
+        config,
+      );
+      expect(eqPlanned.residual.isEmpty).toBe(true);
+      const eqRows = await executeHybridQuery(
+        transport,
+        { kind: "root_tag", rootTag: "page" },
+        eqQuery,
+        env,
+        sf,
+        config,
+      );
+      expect(eqRows).toEqual([]);
     }
   });
 
@@ -1782,5 +1813,91 @@ describe("QueryPlanner review fixes", () => {
         { kind: 3, s: "s1" },
       ]);
     }
+  });
+
+  test("6. `relation.snippet` and `relation.range` stay residual on `index.relations()` and hydrate from payload", async () => {
+    const transport = await createTransport();
+    await transport.replacePage("Notes/A", [
+      relationEntry("Notes/A", "Notes/A@10", {
+        kind: "link",
+        to: "Target",
+        toTag: "page",
+        range: [10, 22],
+        snippet: "See [[Target]]",
+        pageLastModified: "2026-06-01T00:00:00Z",
+      }),
+      relationEntry("Notes/A", "Notes/A@50", {
+        kind: "link",
+        to: "Other",
+        toTag: "page",
+        range: [50, 61],
+        snippet: "See [[Other]]",
+        pageLastModified: "2026-06-02T00:00:00Z",
+      }),
+    ]);
+
+    const { env, sf } = makeEnv();
+    const config = new Config();
+
+    const { query } = parseCollectionQuery(
+      `query[[from r = src where r.to == "Target" and r.snippet == "See [[Target]]" select { to = r.to, snippet = r.snippet, range = r.range }]]`,
+    );
+    const { plan, residual } = await planSingleQuery(
+      { kind: "relations" },
+      query,
+      env,
+      sf,
+      config,
+    );
+    // `r.to == "Target"` pushes down; `r.snippet` and `r.range` stay residual.
+    expect(plan.pred).toEqual({
+      kind: "and",
+      preds: [
+        { kind: "tag", tag: "relation" },
+        { kind: "eq", field: "to", value: "Target" },
+      ],
+    });
+    expect(plan.project).toBeUndefined();
+    expect(residual.where).toBeDefined();
+    expect(residual.select).toBeDefined();
+
+    const rows = await executeHybridQuery(
+      transport,
+      { kind: "relations" },
+      query,
+      env,
+      sf,
+      config,
+    );
+    expect(rows.map((r) => luaValueToJS(r, sf))).toEqual([
+      { to: "Target", snippet: "See [[Target]]", range: [10, 22] },
+    ]);
+
+    // `pageLastModified` on relations pushes down for sorting cleanly.
+    const sortedQuery = parseCollectionQuery(
+      `query[[from r = src order by r.pageLastModified desc select { to = r.to, snippet = r.snippet }]]`,
+    ).query;
+    const sortedPlan = await planSingleQuery(
+      { kind: "relations" },
+      sortedQuery,
+      env,
+      sf,
+      config,
+    );
+    expect(sortedPlan.plan.order_by).toEqual([
+      { field: "pageLastModified", desc: true, nulls_first: true },
+    ]);
+    const sortedRows = await executeHybridQuery(
+      transport,
+      { kind: "relations" },
+      sortedQuery,
+      env,
+      sf,
+      config,
+    );
+    expect(sortedRows.map((r) => luaValueToJS(r, sf))).toEqual([
+      { to: "Other", snippet: "See [[Other]]" },
+      { to: "Target", snippet: "See [[Target]]" },
+    ]);
   });
 });

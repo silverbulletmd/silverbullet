@@ -502,6 +502,48 @@ impl Roaring {
             .map(|idx| self.chunks[idx].1.is_bitmap())
     }
 
+    pub fn chunks_all_array(&self) -> bool {
+        !self.chunks.iter().any(|(_, c)| c.is_bitmap())
+    }
+
+    pub fn from_sorted_slice(ids: &[u32]) -> Self {
+        if ids.is_empty() {
+            return Self::new();
+        }
+        let mut chunks = Vec::new();
+        let mut i = 0;
+        while i < ids.len() {
+            let high = (ids[i] >> 16) as u16;
+            let mut j = i + 1;
+            while j < ids.len() && ((ids[j] >> 16) as u16) == high {
+                j += 1;
+            }
+            let len = j - i;
+            if len > ARRAY_MAX {
+                let mut words = Box::new([0u64; BITMAP_WORDS]);
+                for &id in &ids[i..j] {
+                    let low = id as u16;
+                    words[(low >> 6) as usize] |= 1u64 << (low & 63);
+                }
+                chunks.push((
+                    high,
+                    Container::Bitmap {
+                        words,
+                        len: len as u32,
+                    },
+                ));
+            } else {
+                let mut arr = Vec::with_capacity(len);
+                for &id in &ids[i..j] {
+                    arr.push(id as u16);
+                }
+                chunks.push((high, Container::Array(arr)));
+            }
+            i = j;
+        }
+        Self { chunks }
+    }
+
     pub fn insert(&mut self, id: u32) -> bool {
         let high = (id >> 16) as u16;
         let low = id as u16;
@@ -512,6 +554,191 @@ impl Roaring {
                 true
             }
         }
+    }
+
+    pub(crate) fn insert_chunk_bitmask(&mut self, start_doc: u32, bits: &[u64; 16]) {
+        let total_ones: u32 = bits.iter().map(|w| w.count_ones()).sum();
+        if total_ones == 0 {
+            return;
+        }
+        if !start_doc.is_multiple_of(1024) {
+            for (wi, &w) in bits.iter().enumerate() {
+                let mut rem = w;
+                let base = start_doc + ((wi as u32) << 6);
+                while rem != 0 {
+                    let tz = rem.trailing_zeros();
+                    self.insert(base + tz);
+                    rem &= rem - 1;
+                }
+            }
+            return;
+        }
+        let high = (start_doc >> 16) as u16;
+        let low_start = start_doc as u16;
+        let base_word = (low_start >> 6) as usize;
+        let idx = if self.chunks.last().is_some_and(|&(h, _)| h == high) {
+            Ok(self.chunks.len() - 1)
+        } else {
+            self.chunks.binary_search_by_key(&high, |&(h, _)| h)
+        };
+        match idx {
+            Ok(c_idx) => {
+                let c = &mut self.chunks[c_idx].1;
+                match c {
+                    Container::Bitmap { words, len } => {
+                        for (wi, &w) in bits.iter().enumerate() {
+                            if w != 0 {
+                                let dst = &mut words[base_word + wi];
+                                let added = w & !*dst;
+                                if added != 0 {
+                                    *dst |= w;
+                                    *len += added.count_ones();
+                                }
+                            }
+                        }
+                    }
+                    Container::Array(v) => {
+                        if v.len() + (total_ones as usize) <= ARRAY_MAX {
+                            if v.last().is_none_or(|&last| last < low_start) {
+                                v.reserve(total_ones as usize);
+                                for (wi, &w) in bits.iter().enumerate() {
+                                    let mut rem = w;
+                                    let base = low_start + ((wi as u16) << 6);
+                                    while rem != 0 {
+                                        let tz = rem.trailing_zeros() as u16;
+                                        v.push(base | tz);
+                                        rem &= rem - 1;
+                                    }
+                                }
+                            } else {
+                                for (wi, &w) in bits.iter().enumerate() {
+                                    let mut rem = w;
+                                    let base = low_start + ((wi as u16) << 6);
+                                    while rem != 0 {
+                                        let tz = rem.trailing_zeros() as u16;
+                                        c.insert(base | tz);
+                                        rem &= rem - 1;
+                                    }
+                                }
+                            }
+                        } else {
+                            let mut words = array_to_bitmap(v);
+                            let mut len = v.len() as u32;
+                            for (wi, &w) in bits.iter().enumerate() {
+                                if w != 0 {
+                                    let dst = &mut words[base_word + wi];
+                                    let added = w & !*dst;
+                                    if added != 0 {
+                                        *dst |= w;
+                                        len += added.count_ones();
+                                    }
+                                }
+                            }
+                            *c = Container::Bitmap { words, len };
+                        }
+                    }
+                }
+            }
+            Err(ins_idx) => {
+                let mut arr = Vec::with_capacity(total_ones as usize);
+                for (wi, &w) in bits.iter().enumerate() {
+                    let mut rem = w;
+                    let base = low_start + ((wi as u16) << 6);
+                    while rem != 0 {
+                        let tz = rem.trailing_zeros() as u16;
+                        arr.push(base | tz);
+                        rem &= rem - 1;
+                    }
+                }
+                self.chunks.insert(ins_idx, (high, Container::Array(arr)));
+            }
+        }
+    }
+
+    pub(crate) fn matches_chunk_bitmask(
+        &self,
+        start_doc: u32,
+        desc_count: usize,
+        expected_bits: &[u64; 16],
+    ) -> bool {
+        if !start_doc.is_multiple_of(1024) || desc_count > 1024 {
+            for offset in 0..desc_count {
+                let expected = (expected_bits[offset >> 6] & (1u64 << (offset & 63))) != 0;
+                if self.contains(start_doc + offset as u32) != expected {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let high = (start_doc >> 16) as u16;
+        let low_start = start_doc as u16;
+        let base_word = (low_start >> 6) as usize;
+        match self.find_high_idx(high) {
+            None => expected_bits.iter().all(|&w| w == 0),
+            Some(idx) => match &self.chunks[idx].1 {
+                Container::Bitmap { words, .. } => {
+                    if desc_count == 1024 {
+                        words[base_word..base_word + 16] == *expected_bits
+                    } else {
+                        for (wi, &exp_w) in expected_bits.iter().enumerate() {
+                            let bit_lo = wi * 64;
+                            if bit_lo >= desc_count {
+                                break;
+                            }
+                            let valid = desc_count - bit_lo;
+                            if valid >= 64 {
+                                if words[base_word + wi] != exp_w {
+                                    return false;
+                                }
+                            } else {
+                                let mask = (1u64 << valid) - 1;
+                                if (words[base_word + wi] & mask) != (exp_w & mask) {
+                                    return false;
+                                }
+                            }
+                        }
+                        true
+                    }
+                }
+                Container::Array(arr) => {
+                    let mut actual = [0u64; 16];
+                    let low_end = (low_start as u32) + (desc_count as u32);
+                    let start_i = arr.partition_point(|&x| x < low_start);
+                    for &low in &arr[start_i..] {
+                        if (low as u32) >= low_end {
+                            break;
+                        }
+                        let local = (low - low_start) as usize;
+                        actual[local >> 6] |= 1u64 << (local & 63);
+                    }
+                    for (wi, (&act_w, &exp_w)) in
+                        actual.iter().zip(expected_bits.iter()).enumerate()
+                    {
+                        let bit_lo = wi * 64;
+                        if bit_lo >= desc_count {
+                            break;
+                        }
+                        let valid = desc_count - bit_lo;
+                        if valid >= 64 {
+                            if act_w != exp_w {
+                                return false;
+                            }
+                        } else {
+                            let mask = (1u64 << valid) - 1;
+                            if act_w != (exp_w & mask) {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                }
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn find_high_idx(&self, high: u16) -> Option<usize> {
+        self.chunks.binary_search_by_key(&high, |&(h, _)| h).ok()
     }
 
     pub fn remove(&mut self, id: u32) -> bool {
@@ -699,6 +926,141 @@ impl Roaring {
             out.extend_from_slice(&h.to_le_bytes());
             c.write_bytes(out);
         }
+    }
+
+    /// Serializes a strictly sorted `u32` slice in exact `Roaring` wire format without allocating.
+    pub fn write_slice_bytes(ids: &[u32], out: &mut Vec<u8>) {
+        if ids.is_empty() {
+            out.extend_from_slice(&0u16.to_le_bytes());
+            return;
+        }
+        let mut n_chunks = 0u16;
+        let mut prev_h = 0u16;
+        for (i, &id) in ids.iter().enumerate() {
+            let h = (id >> 16) as u16;
+            if i == 0 || h != prev_h {
+                n_chunks += 1;
+                prev_h = h;
+            }
+        }
+        out.extend_from_slice(&n_chunks.to_le_bytes());
+
+        let mut i = 0;
+        while i < ids.len() {
+            let high = (ids[i] >> 16) as u16;
+            let mut j = i + 1;
+            while j < ids.len() && ((ids[j] >> 16) as u16) == high {
+                j += 1;
+            }
+            let chunk = &ids[i..j];
+            out.extend_from_slice(&high.to_le_bytes());
+            if chunk.len() > ARRAY_MAX {
+                let mut words = Box::new([0u64; BITMAP_WORDS]);
+                for &id in chunk {
+                    let low = id as u16;
+                    words[(low >> 6) as usize] |= 1u64 << (low & 63);
+                }
+                out.push(1u8);
+                out.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+                for &w in words.iter() {
+                    out.extend_from_slice(&w.to_le_bytes());
+                }
+            } else {
+                out.push(0u8);
+                out.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+                for &id in chunk {
+                    out.extend_from_slice(&(id as u16).to_le_bytes());
+                }
+            }
+            i = j;
+        }
+    }
+
+    /// Decodes `Array`-only postings with `len <= inline_limit` straight into `dst` without
+    /// allocating a temporary `Roaring` or `Container`, falling back to `Roaring::try_read_bytes`.
+    pub fn try_read_into_slice_or_roaring(
+        data: &[u8],
+        pos: &mut usize,
+        inline_limit: usize,
+        dst: &mut Vec<u32>,
+    ) -> Result<Option<Self>, &'static str> {
+        let start_pos = *pos;
+        let start_dst = dst.len();
+
+        let end = pos.checked_add(2).ok_or("overflow")?;
+        let n_bytes = data
+            .get(*pos..end)
+            .ok_or("unexpected EOF reading chunk count")?;
+        let n = u16::from_le_bytes([n_bytes[0], n_bytes[1]]) as usize;
+        *pos = end;
+
+        let mut prev_high: Option<u16> = None;
+        let mut total_added = 0usize;
+
+        for _ in 0..n {
+            let h_end = pos.checked_add(2).ok_or("overflow")?;
+            let h_bytes = data
+                .get(*pos..h_end)
+                .ok_or("unexpected EOF reading chunk key")?;
+            let high = u16::from_le_bytes([h_bytes[0], h_bytes[1]]);
+            if let Some(prev) = prev_high {
+                if high <= prev {
+                    dst.truncate(start_dst);
+                    return Err("roaring chunks not strictly sorted");
+                }
+            }
+            prev_high = Some(high);
+            *pos = h_end;
+
+            let kind = *data
+                .get(*pos)
+                .ok_or("unexpected EOF reading container kind")?;
+            *pos += 1;
+            if kind != 0 {
+                dst.truncate(start_dst);
+                *pos = start_pos;
+                return Self::try_read_bytes(data, pos).map(Some);
+            }
+
+            let cnt_end = pos.checked_add(2).ok_or("overflow")?;
+            let cnt_bytes = data
+                .get(*pos..cnt_end)
+                .ok_or("unexpected EOF reading array len")?;
+            let cnt = u16::from_le_bytes([cnt_bytes[0], cnt_bytes[1]]) as usize;
+            *pos = cnt_end;
+            if cnt == 0 || cnt > ARRAY_MAX {
+                dst.truncate(start_dst);
+                return Err("invalid array container length");
+            }
+            if total_added + cnt > inline_limit {
+                dst.truncate(start_dst);
+                *pos = start_pos;
+                return Self::try_read_bytes(data, pos).map(Some);
+            }
+
+            let data_end = pos.checked_add(cnt * 2).ok_or("overflow")?;
+            let raw = data
+                .get(*pos..data_end)
+                .ok_or("unexpected EOF reading array items")?;
+            let base = (high as u32) << 16;
+            let mut prev_low: Option<u16> = None;
+            dst.reserve(cnt);
+            for chunk in raw.chunks_exact(2) {
+                let low = u16::from_le_bytes([chunk[0], chunk[1]]);
+                if let Some(prev) = prev_low {
+                    if low <= prev {
+                        dst.truncate(start_dst);
+                        return Err("array container not strictly sorted");
+                    }
+                }
+                prev_low = Some(low);
+                dst.push(base | (low as u32));
+            }
+            total_added += cnt;
+            *pos = data_end;
+        }
+
+        Ok(None)
     }
 
     pub fn try_read_bytes(data: &[u8], pos: &mut usize) -> Result<Self, &'static str> {

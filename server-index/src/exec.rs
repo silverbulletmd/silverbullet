@@ -4,12 +4,13 @@ use crate::plan::{
 };
 use crate::roaring::Roaring;
 use crate::storage::{
-    DocLocator, FieldIndex, IndexEngine, OrderedF64, VAL_EMPTY_ARR, VAL_F64, VAL_FALSE, VAL_I32,
-    VAL_OVERFLOW, VAL_STR, VAL_TRUE,
+    unpack_scalar_field_tag, DocLocator, FieldIndex, IndexEngine, OrderedF64, PostingRef,
+    VAL_EMPTY_ARR, VAL_F64, VAL_FALSE, VAL_I32, VAL_OVERFLOW, VAL_STR, VAL_TRUE,
 };
 use crate::strings::{cmp_utf16, StringPool};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Map, Number, Value};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::ops::Bound;
@@ -722,8 +723,8 @@ fn str_range_syms<'a>(
 
 fn collect_syms_into(fi: &FieldIndex, syms: &[u32], cands: &Roaring, out: &mut Roaring) {
     for &sym in syms {
-        if let Some(bm) = fi.get_str_bitmap(sym) {
-            out.or_in_place(&bm.and(cands));
+        if let Some(posting) = fi.get_str_posting(sym) {
+            posting.and_roaring_into(cands, out);
         }
     }
 }
@@ -807,7 +808,8 @@ impl IndexEngine {
 
     fn doc_has_field(&self, doc_id: u32, fref: FieldRef) -> bool {
         match fref {
-            FieldRef::Page | FieldRef::Tag | FieldRef::Ref => true,
+            FieldRef::Page => !self.page_field_absent.contains(doc_id),
+            FieldRef::Tag | FieldRef::Ref => true,
             FieldRef::Missing => false,
             FieldRef::Col(fid) => self.fields[fid as usize].exists.contains(doc_id),
         }
@@ -816,16 +818,28 @@ impl IndexEngine {
     fn doc_scalar(&self, doc_id: u32, fref: FieldRef) -> ScalarVal<'_> {
         let hdr = self.docs[doc_id as usize];
         match fref {
-            FieldRef::Page => ScalarVal::Str(self.pool.get(hdr.page_sym)),
-            FieldRef::Tag => ScalarVal::Str(self.pool.get(hdr.root_tag_sym)),
+            FieldRef::Page => {
+                if self.fields[self.f_page as usize]
+                    .overflow_docs
+                    .contains(doc_id)
+                {
+                    ScalarVal::Overflow
+                } else if self.page_field_absent.contains(doc_id) {
+                    ScalarVal::Null
+                } else {
+                    ScalarVal::Str(self.pool.get(hdr.page_sym))
+                }
+            }
+            FieldRef::Tag => ScalarVal::Str(self.pool.get(self.doc_root_tag_sym(doc_id))),
             FieldRef::Ref => ScalarVal::OwnedStr(self.format_ref(doc_id)),
             FieldRef::Missing => ScalarVal::Null,
             FieldRef::Col(fid) => {
                 let s = hdr.scalar_start as usize;
                 let e = s + hdr.scalar_len as usize;
                 for i in s..e {
-                    if self.scalar_field[i] == fid {
-                        return match self.scalar_tag[i] {
+                    let (sfid, tag) = unpack_scalar_field_tag(self.scalar_field_tag[i]);
+                    if sfid == fid {
+                        return match tag {
                             VAL_FALSE => ScalarVal::Bool(false),
                             VAL_TRUE => ScalarVal::Bool(true),
                             VAL_STR => ScalarVal::Str(self.pool.get(self.scalar_val[i])),
@@ -858,16 +872,23 @@ impl IndexEngine {
     fn doc_scalar_key(&self, doc_id: u32, fref: FieldRef) -> ScalarKey {
         let hdr = self.docs[doc_id as usize];
         match fref {
-            FieldRef::Page => ScalarKey::Sym(hdr.page_sym),
-            FieldRef::Tag => ScalarKey::Sym(hdr.root_tag_sym),
+            FieldRef::Page => {
+                if self.page_field_absent.contains(doc_id) {
+                    ScalarKey::Null
+                } else {
+                    ScalarKey::Sym(hdr.page_sym)
+                }
+            }
+            FieldRef::Tag => ScalarKey::Sym(self.doc_root_tag_sym(doc_id)),
             FieldRef::Ref => ScalarKey::OwnedStr(self.format_ref(doc_id)),
             FieldRef::Missing => ScalarKey::Null,
             FieldRef::Col(fid) => {
                 let s = hdr.scalar_start as usize;
                 let e = s + hdr.scalar_len as usize;
                 for i in s..e {
-                    if self.scalar_field[i] == fid {
-                        return match self.scalar_tag[i] {
+                    let (sfid, tag) = unpack_scalar_field_tag(self.scalar_field_tag[i]);
+                    if sfid == fid {
+                        return match tag {
                             VAL_FALSE => ScalarKey::Bool(false),
                             VAL_TRUE => ScalarKey::Bool(true),
                             VAL_STR => ScalarKey::Sym(self.scalar_val[i]),
@@ -891,16 +912,23 @@ impl IndexEngine {
     fn doc_join_key(&self, doc_id: u32, fref: FieldRef) -> Option<JoinKey> {
         let hdr = self.docs[doc_id as usize];
         match fref {
-            FieldRef::Page => Some(JoinKey::Sym(hdr.page_sym)),
-            FieldRef::Tag => Some(JoinKey::Sym(hdr.root_tag_sym)),
+            FieldRef::Page => {
+                if self.page_field_absent.contains(doc_id) {
+                    None
+                } else {
+                    Some(JoinKey::Sym(hdr.page_sym))
+                }
+            }
+            FieldRef::Tag => Some(JoinKey::Sym(self.doc_root_tag_sym(doc_id))),
             FieldRef::Ref => Some(JoinKey::OwnedStr(self.format_ref(doc_id))),
             FieldRef::Missing => None,
             FieldRef::Col(fid) => {
                 let s = hdr.scalar_start as usize;
                 let e = s + hdr.scalar_len as usize;
                 for i in s..e {
-                    if self.scalar_field[i] == fid {
-                        return match self.scalar_tag[i] {
+                    let (sfid, tag) = unpack_scalar_field_tag(self.scalar_field_tag[i]);
+                    if sfid == fid {
+                        return match tag {
                             VAL_FALSE => Some(JoinKey::Bool(false)),
                             VAL_TRUE => Some(JoinKey::Bool(true)),
                             VAL_STR => Some(JoinKey::Sym(self.scalar_val[i])),
@@ -975,7 +1003,16 @@ impl IndexEngine {
             }
             let parent = &field[..idx];
             match self.resolve_field(parent) {
-                FieldRef::Page | FieldRef::Tag | FieldRef::Ref => {
+                FieldRef::Page => {
+                    let invalid = cands.and_not(&self.fields[self.f_page as usize].overflow_docs);
+                    if !invalid.is_empty() {
+                        bad.or_in_place(&invalid);
+                        if bad_parent.is_none() {
+                            bad_parent = Some(parent);
+                        }
+                    }
+                }
+                FieldRef::Tag | FieldRef::Ref => {
                     return Some((
                         cands.clone(),
                         format!("attempt to index non-table field '{parent}'"),
@@ -1035,8 +1072,21 @@ impl IndexEngine {
         mode: StrictMode,
         eval_fn: impl FnOnce(&mut Self, &Roaring) -> Result<EvalResult, ErrorBailoutData>,
     ) -> Result<EvalResult, ErrorBailoutData> {
-        if mode != StrictMode::Ignore {
-            if let Some((bad, reason)) = self.invalid_dotted_parents(field, universe) {
+        let (clean_universe, page_ov) = if field.starts_with("page.") {
+            let ov = universe.and(&self.fields[self.f_page as usize].overflow_docs);
+            if ov.is_empty() {
+                (Cow::Borrowed(universe), None)
+            } else {
+                (Cow::Owned(universe.and_not(&ov)), Some(ov))
+            }
+        } else {
+            (Cow::Borrowed(universe), None)
+        };
+
+        let mut res = if clean_universe.is_empty() {
+            EvalResult::empty()
+        } else if mode != StrictMode::Ignore {
+            if let Some((bad, reason)) = self.invalid_dotted_parents(field, &clean_universe) {
                 match mode {
                     StrictMode::Ignore => unreachable!(),
                     StrictMode::Bailout => {
@@ -1046,21 +1096,30 @@ impl IndexEngine {
                                 reason,
                             });
                         }
+                        eval_fn(self, &clean_universe)?
                     }
                     StrictMode::CaptureAsOverflow => {
-                        let valid = universe.and_not(&bad);
-                        let mut res = if valid.is_empty() {
+                        let valid = clean_universe.and_not(&bad);
+                        let mut inner = if valid.is_empty() {
                             EvalResult::empty()
                         } else {
                             eval_fn(self, &valid)?
                         };
-                        res.throwing_overflow.or_in_place(&bad);
-                        return Ok(res);
+                        inner.throwing_overflow.or_in_place(&bad);
+                        inner
                     }
                 }
+            } else {
+                eval_fn(self, &clean_universe)?
             }
+        } else {
+            eval_fn(self, &clean_universe)?
+        };
+
+        if let Some(ov) = page_ov {
+            res.throwing_overflow.or_in_place(&ov);
         }
-        eval_fn(self, universe)
+        Ok(res)
     }
 
     fn eval_pred_with_mode(
@@ -1150,9 +1209,12 @@ impl IndexEngine {
     fn eval_truthy(&self, field: &str, universe: &Roaring) -> EvalResult {
         let fref = self.resolve_field(field);
         match fref {
-            FieldRef::Page | FieldRef::Tag | FieldRef::Ref => {
-                EvalResult::safe(universe.clone(), Roaring::new())
+            FieldRef::Page => {
+                let overflow = universe.and(&self.fields[self.f_page as usize].overflow_docs);
+                let confirmed = universe.and_not(&self.page_field_absent).and_not(&overflow);
+                EvalResult::safe(confirmed, overflow)
             }
+            FieldRef::Tag | FieldRef::Ref => EvalResult::safe(universe.clone(), Roaring::new()),
             FieldRef::Missing => EvalResult::empty(),
             FieldRef::Col(fid) => {
                 let fi = &self.fields[fid as usize];
@@ -1167,7 +1229,12 @@ impl IndexEngine {
     fn eval_falsy(&self, field: &str, universe: &Roaring) -> EvalResult {
         let fref = self.resolve_field(field);
         match fref {
-            FieldRef::Page | FieldRef::Tag | FieldRef::Ref => EvalResult::empty(),
+            FieldRef::Page => {
+                let overflow = universe.and(&self.fields[self.f_page as usize].overflow_docs);
+                let confirmed = universe.and(&self.page_field_absent).and_not(&overflow);
+                EvalResult::safe(confirmed, overflow)
+            }
+            FieldRef::Tag | FieldRef::Ref => EvalResult::empty(),
             FieldRef::Missing => EvalResult::safe(universe.clone(), Roaring::new()),
             FieldRef::Col(fid) => {
                 let fi = &self.fields[fid as usize];
@@ -1182,7 +1249,12 @@ impl IndexEngine {
         let fref = self.resolve_field(field);
         if value.is_null() {
             return match fref {
-                FieldRef::Page | FieldRef::Tag | FieldRef::Ref => EvalResult::empty(),
+                FieldRef::Page => {
+                    let overflow = universe.and(&self.fields[self.f_page as usize].overflow_docs);
+                    let confirmed = universe.and(&self.page_field_absent).and_not(&overflow);
+                    EvalResult::safe(confirmed, overflow)
+                }
+                FieldRef::Tag | FieldRef::Ref => EvalResult::empty(),
                 FieldRef::Missing => EvalResult::safe(universe.clone(), Roaring::new()),
                 FieldRef::Col(fid) => EvalResult::safe(
                     universe.and_not(&self.fields[fid as usize].exists),
@@ -1217,17 +1289,38 @@ impl IndexEngine {
             }
             Value::String(s) => {
                 if let Some(sym) = self.pool.lookup(s) {
+                    let absent_page = matches!(fref, FieldRef::Page);
                     if fi.is_demoted_forward_only() {
-                        let cands = universe.and(&fi.str_docs);
-                        cands.for_each(|id| {
+                        let mut mask = universe.and(&fi.str_docs);
+                        if absent_page {
+                            mask = mask.and_not(&self.page_field_absent);
+                        }
+                        mask.for_each(|id| {
                             if matches!(self.doc_scalar(id, fref), ScalarVal::Str(v) if v == s.as_str())
                             {
                                 confirmed.insert(id);
                             }
                             true
                         });
-                    } else if let Some(bm) = fi.get_str_bitmap(sym) {
-                        confirmed = universe.and(bm).and(&fi.str_docs);
+                    } else if let Some(posting) = fi.get_str_posting(sym) {
+                        match posting {
+                            PostingRef::Slice(slice) => {
+                                for &id in slice {
+                                    if universe.contains(id)
+                                        && fi.str_docs.contains(id)
+                                        && (!absent_page || !self.page_field_absent.contains(id))
+                                    {
+                                        confirmed.insert(id);
+                                    }
+                                }
+                            }
+                            PostingRef::Bitmap(bm) => {
+                                confirmed = bm.and(universe).and(&fi.str_docs);
+                                if absent_page {
+                                    confirmed = confirmed.and_not(&self.page_field_absent);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1258,6 +1351,12 @@ impl IndexEngine {
 
     fn eval_includes(&self, field: &str, value: &Value, universe: &Roaring) -> EvalResult {
         let fref = self.resolve_field(field);
+        if matches!(fref, FieldRef::Page) {
+            return EvalResult::safe(
+                Roaring::new(),
+                universe.and(&self.fields[self.f_page as usize].overflow_docs),
+            );
+        }
         let FieldRef::Col(fid) = fref else {
             return EvalResult::empty();
         };
@@ -1282,8 +1381,19 @@ impl IndexEngine {
                         }
                         true
                     });
-                } else if let Some(bm) = fi.get_str_bitmap(sym) {
-                    confirmed = universe.and(bm).and_not(&fi.str_docs);
+                } else if let Some(posting) = fi.get_str_posting(sym) {
+                    match posting {
+                        PostingRef::Slice(slice) => {
+                            for &id in slice {
+                                if universe.contains(id) && !fi.str_docs.contains(id) {
+                                    confirmed.insert(id);
+                                }
+                            }
+                        }
+                        PostingRef::Bitmap(bm) => {
+                            confirmed = bm.and(universe).and_not(&fi.str_docs);
+                        }
+                    }
                 }
             }
         }
@@ -1394,9 +1504,14 @@ impl IndexEngine {
         };
 
         let fi = &self.fields[fi_idx];
-        let offending = universe.and_not(&fi.str_docs).and_not(&fi.overflow_docs);
+        let eff_str_docs: Cow<'_, Roaring> = if fi_idx == self.f_page as usize {
+            Cow::Owned(fi.str_docs.and_not(&self.page_field_absent))
+        } else {
+            Cow::Borrowed(&fi.str_docs)
+        };
+        let offending = universe.and_not(&eff_str_docs).and_not(&fi.overflow_docs);
         let field_overflow = universe.and(&fi.overflow_docs);
-        let str_cands = universe.and(&fi.str_docs);
+        let str_cands = universe.and(&eff_str_docs);
         let confirmed = self.match_str_prefix(fref, &str_cands, prefix);
 
         self.split_strict_result(
@@ -1465,9 +1580,14 @@ impl IndexEngine {
         };
 
         let fi = &self.fields[fi_idx];
-        let offending = universe.and_not(&fi.str_docs).and_not(&fi.overflow_docs);
+        let eff_str_docs: Cow<'_, Roaring> = if fi_idx == self.f_page as usize {
+            Cow::Owned(fi.str_docs.and_not(&self.page_field_absent))
+        } else {
+            Cow::Borrowed(&fi.str_docs)
+        };
+        let offending = universe.and_not(&eff_str_docs).and_not(&fi.overflow_docs);
         let field_overflow = universe.and(&fi.overflow_docs);
-        let str_cands = universe.and(&fi.str_docs);
+        let str_cands = universe.and(&eff_str_docs);
 
         let mut confirmed = Roaring::new();
         if !str_cands.is_empty() {
@@ -1550,13 +1670,85 @@ impl IndexEngine {
         )
     }
 
+    fn error_free_and_sort_key(&self, pred: &Predicate) -> Option<(u8, u32)> {
+        match pred {
+            Predicate::All => Some((1, u32::MAX)),
+            Predicate::Tag { tag } => Some((0, self.get_tag_bitmap(tag).map_or(0, |b| b.len()))),
+            Predicate::RootTag { tag } => {
+                Some((0, self.get_root_tag_bitmap(tag).map_or(0, |b| b.len())))
+            }
+            Predicate::Eq { field, value } | Predicate::Includes { field, value }
+                if !field.contains('.') =>
+            {
+                if value.is_null() {
+                    return Some((1, u32::MAX));
+                }
+                let fref = self.resolve_field(field);
+                let est = match fref {
+                    FieldRef::Missing => 0,
+                    FieldRef::Ref | FieldRef::Page => {
+                        if let Some(s) = value.as_str() {
+                            if matches!(fref, FieldRef::Page) {
+                                let fi = &self.fields[self.f_page as usize];
+                                let p_len = self
+                                    .pool
+                                    .lookup(s)
+                                    .and_then(|sym| fi.get_str_posting(sym))
+                                    .map_or(0, |p| p.len());
+                                p_len.saturating_add(fi.overflow_docs.len())
+                            } else {
+                                u32::MAX / 2
+                            }
+                        } else {
+                            u32::MAX / 2
+                        }
+                    }
+                    FieldRef::Tag => u32::MAX / 2,
+                    FieldRef::Col(fid) => {
+                        let fi = &self.fields[fid as usize];
+                        if fi.is_demoted_forward_only() {
+                            u32::MAX
+                        } else {
+                            let match_len = match value {
+                                Value::String(s) => self
+                                    .pool
+                                    .lookup(s)
+                                    .and_then(|sym| fi.get_str_posting(sym))
+                                    .map_or(0, |p| p.len()),
+                                Value::Bool(b) if matches!(pred, Predicate::Eq { .. }) => {
+                                    if *b {
+                                        fi.bool_true.len()
+                                    } else {
+                                        fi.bool_false.len()
+                                    }
+                                }
+                                Value::Number(n) if matches!(pred, Predicate::Eq { .. }) => n
+                                    .as_f64()
+                                    .and_then(|v| fi.get_num_bitmap(v))
+                                    .map_or(0, |b| b.len()),
+                                _ => u32::MAX / 2,
+                            };
+                            match_len.saturating_add(fi.overflow_docs.len())
+                        }
+                    }
+                };
+                Some((0, est))
+            }
+            Predicate::Truthy { field } | Predicate::Falsy { field } if !field.contains('.') => {
+                Some((1, u32::MAX))
+            }
+            Predicate::Ne { field, .. } if !field.contains('.') => Some((2, u32::MAX)),
+            _ => None,
+        }
+    }
+
     fn eval_and(
         &mut self,
         preds: &[Predicate],
         universe: &Roaring,
         mode: StrictMode,
     ) -> Result<EvalResult, ErrorBailoutData> {
-        let mut confirmed = universe.clone();
+        let mut confirmed: Cow<'_, Roaring> = Cow::Borrowed(universe);
         let mut safe_overflow = Roaring::new();
         let mut throwing_overflow = Roaring::new();
         let ov_mode = if mode == StrictMode::Ignore {
@@ -1565,14 +1757,41 @@ impl IndexEngine {
             StrictMode::CaptureAsOverflow
         };
 
-        for p in preds {
+        // Reorder selective positive predicates ahead of negations/scans within each contiguous
+        // error-free, non-dotted block so strict short-circuit errors never fire spuriously.
+        let mut ordered: Vec<&Predicate> = Vec::with_capacity(preds.len());
+        let mut i = 0;
+        while i < preds.len() {
+            if let Some(key0) = self.error_free_and_sort_key(&preds[i]) {
+                let mut j = i + 1;
+                while j < preds.len() && self.error_free_and_sort_key(&preds[j]).is_some() {
+                    j += 1;
+                }
+                if j - i > 1 {
+                    let mut block: Vec<((u8, u32), &Predicate)> = preds[i..j]
+                        .iter()
+                        .map(|p| (self.error_free_and_sort_key(p).unwrap_or(key0), p))
+                        .collect();
+                    block.sort_by_key(|(k, _)| *k);
+                    ordered.extend(block.into_iter().map(|(_, p)| p));
+                } else {
+                    ordered.push(&preds[i]);
+                }
+                i = j;
+            } else {
+                ordered.push(&preds[i]);
+                i += 1;
+            }
+        }
+
+        for p in ordered {
             if confirmed.is_empty() && safe_overflow.is_empty() {
                 break;
             }
             let next_conf = if confirmed.is_empty() {
                 EvalResult::empty()
             } else {
-                self.eval_pred_with_mode(p, &confirmed, mode)?
+                self.eval_pred_with_mode(p, confirmed.as_ref(), mode)?
             };
             // Evaluate earlier overflow docs without ErrorBailout so false earlier conjuncts
             // don't fire spurious errors and throwing docs stay in overflow for residual JS.
@@ -1581,7 +1800,7 @@ impl IndexEngine {
             } else {
                 self.eval_pred_with_mode(p, &safe_overflow, ov_mode)?
             };
-            confirmed = next_conf.confirmed;
+            confirmed = Cow::Owned(next_conf.confirmed);
             safe_overflow = next_conf.safe_overflow;
             safe_overflow.or_in_place(&next_ov.confirmed);
             safe_overflow.or_in_place(&next_ov.safe_overflow);
@@ -1589,7 +1808,7 @@ impl IndexEngine {
             throwing_overflow.or_in_place(&next_ov.throwing_overflow);
         }
         Ok(EvalResult {
-            confirmed,
+            confirmed: confirmed.into_owned(),
             safe_overflow,
             throwing_overflow,
         })
@@ -1750,13 +1969,18 @@ impl IndexEngine {
         let overflow = eval.all_overflow();
         for pf in project_fields {
             let fref = self.resolve_field(&pf.field);
-            if let Some(fi) = self.field_index_for_ref(fref) {
-                if eval.confirmed.intersects(&fi.overflow_docs) {
-                    let all = eval.confirmed.or(&overflow);
-                    return QueryResponse::OverflowBailout {
-                        docs: self.locators_from_bitmap(&all),
-                    };
-                }
+            let has_ov = (pf.field.starts_with("page.")
+                && eval
+                    .confirmed
+                    .intersects(&self.fields[self.f_page as usize].overflow_docs))
+                || self
+                    .field_index_for_ref(fref)
+                    .is_some_and(|fi| eval.confirmed.intersects(&fi.overflow_docs));
+            if has_ov {
+                let all = eval.confirmed.or(&overflow);
+                return QueryResponse::OverflowBailout {
+                    docs: self.locators_from_bitmap(&all),
+                };
             }
         }
 
@@ -1853,6 +2077,15 @@ impl IndexEngine {
 
         // Check overflow / array bailout on referenced group_by fields.
         for gf in group_fields {
+            if gf.starts_with("page.")
+                && eval
+                    .confirmed
+                    .intersects(&self.fields[self.f_page as usize].overflow_docs)
+            {
+                return QueryResponse::OverflowBailout {
+                    docs: self.locators_from_bitmap(&eval.confirmed),
+                };
+            }
             let fref = self.resolve_field(gf);
             if let Some(fi) = self.field_index_for_ref(fref) {
                 let non_scalar = fi
@@ -2096,6 +2329,22 @@ impl IndexEngine {
             return Ok(());
         }
         for &idx in indices {
+            if aggs[idx]
+                .field
+                .as_deref()
+                .is_some_and(|f| f.starts_with("page."))
+            {
+                let page_ov = &self.fields[self.f_page as usize].overflow_docs;
+                if !page_ov.is_empty()
+                    && groups
+                        .iter()
+                        .any(|g| g.doc_ids.iter().any(|&id| page_ov.contains(id)))
+                {
+                    return Err(QueryResponse::OverflowBailout {
+                        docs: self.locators_from_bitmap(pre_group_matched),
+                    });
+                }
+            }
             if let Some(fref) = agg_frefs[idx] {
                 if let Some(fi) = self.field_index_for_ref(fref) {
                     if !fi.overflow_docs.is_empty()
@@ -2199,9 +2448,24 @@ impl IndexEngine {
     }
 
     fn classify_sort_mode(&self, matched: &Roaring, field: &str) -> Result<SortMode, ()> {
+        if field.starts_with("page.")
+            && matched.intersects(&self.fields[self.f_page as usize].overflow_docs)
+        {
+            return Err(());
+        }
         let fref = self.resolve_field(field);
         match fref {
-            FieldRef::Page | FieldRef::Tag | FieldRef::Ref => Ok(SortMode::String),
+            FieldRef::Page => {
+                if matched.intersects(&self.fields[self.f_page as usize].overflow_docs) {
+                    return Err(());
+                }
+                if matched.and_not(&self.page_field_absent).is_empty() {
+                    Ok(SortMode::AllNull)
+                } else {
+                    Ok(SortMode::String)
+                }
+            }
+            FieldRef::Tag | FieldRef::Ref => Ok(SortMode::String),
             FieldRef::Missing => Ok(SortMode::AllNull),
             FieldRef::Col(fid) => {
                 let fi = &self.fields[fid as usize];
@@ -2334,7 +2598,18 @@ impl IndexEngine {
             return None;
         }
 
-        let nulls = matched.and_not(&self.fields[fi_idx].exists);
+        let (nulls, page_str_cands) = if fi_idx == self.f_page as usize {
+            (
+                matched.and(&self.page_field_absent),
+                Some(
+                    matched
+                        .and(&self.fields[fi_idx].str_docs)
+                        .and_not(&self.page_field_absent),
+                ),
+            )
+        } else {
+            (matched.and_not(&self.fields[fi_idx].exists), None)
+        };
         let mut collected = Vec::with_capacity(need.min(matched.len() as usize));
 
         let push_bucket = |engine: &IndexEngine, bucket: &Roaring, out: &mut Vec<u32>| -> bool {
@@ -2361,11 +2636,11 @@ impl IndexEngine {
                 self.fields[fi_idx].ensure_sorted_str_syms(&self.pool);
                 let fi = &self.fields[fi_idx];
                 let syms = fi.cached_sorted_str_syms();
-                let str_cands = matched.and(&fi.str_docs);
+                let str_cands = page_str_cands.unwrap_or_else(|| matched.and(&fi.str_docs));
                 if primary.desc {
                     for &sym in syms.iter().rev() {
-                        if let Some(bm) = fi.get_str_bitmap(sym) {
-                            let bucket = bm.and(&str_cands);
+                        if let Some(posting) = fi.get_str_posting(sym) {
+                            let bucket = posting.and_roaring(&str_cands);
                             if push_bucket(self, &bucket, &mut collected) {
                                 return Some(slice_vec(collected, offset, Some(need - offset)));
                             }
@@ -2373,8 +2648,8 @@ impl IndexEngine {
                     }
                 } else {
                     for &sym in syms {
-                        if let Some(bm) = fi.get_str_bitmap(sym) {
-                            let bucket = bm.and(&str_cands);
+                        if let Some(posting) = fi.get_str_posting(sym) {
+                            let bucket = posting.and_roaring(&str_cands);
                             if push_bucket(self, &bucket, &mut collected) {
                                 return Some(slice_vec(collected, offset, Some(need - offset)));
                             }
@@ -2915,6 +3190,10 @@ impl IndexEngine {
 
         if !use_hash && normal_rows.len() <= next_normal.len() as usize && n_indexed {
             let n_fi = self.field_index_for_ref(n_fref).unwrap();
+            let mut next_str_mask = next_normal.and(&n_fi.str_docs);
+            if matches!(n_fref, FieldRef::Page) {
+                next_str_mask = next_str_mask.and_not(&self.page_field_absent);
+            }
             let mut cache: FxHashMap<JoinKey, Vec<u32>> = FxHashMap::default();
             for &r_idx in &normal_rows {
                 let row = &rows[r_idx];
@@ -2925,14 +3204,14 @@ impl IndexEngine {
                 let matches = cache.entry(key).or_insert_with_key(|k| {
                     let bm = match k {
                         JoinKey::Sym(sym) => n_fi
-                            .get_str_bitmap(*sym)
-                            .map(|b| b.and(&next_normal).and(&n_fi.str_docs))
+                            .get_str_posting(*sym)
+                            .map(|p| p.and_roaring(&next_str_mask))
                             .unwrap_or_default(),
                         JoinKey::OwnedStr(s) => self
                             .pool
                             .lookup(s)
-                            .and_then(|sym| n_fi.get_str_bitmap(sym))
-                            .map(|b| b.and(&next_normal).and(&n_fi.str_docs))
+                            .and_then(|sym| n_fi.get_str_posting(sym))
+                            .map(|p| p.and_roaring(&next_str_mask))
                             .unwrap_or_default(),
                         JoinKey::Num(bits) => {
                             let f = f64::from_bits(
@@ -3078,11 +3357,14 @@ impl IndexEngine {
             } else {
                 None
             };
-            let next_str_cands = match self.field_index_for_ref(val_fref) {
+            let mut next_str_cands = match self.field_index_for_ref(val_fref) {
                 Some(vfi) => next_all.and(&vfi.str_docs),
                 None if matches!(val_fref, FieldRef::Ref) => next_all.clone(),
                 None => Roaring::new(),
             };
+            if matches!(val_fref, FieldRef::Page) {
+                next_str_cands = next_str_cands.and_not(&self.page_field_absent);
+            }
 
             let v_indexed = self.field_index_for_ref(val_fref).is_some_and(|fi| {
                 !fi.is_demoted_forward_only() && !matches!(val_fref, FieldRef::Ref)
@@ -3140,8 +3422,8 @@ impl IndexEngine {
                     let vfi = self.field_index_for_ref(val_fref).unwrap();
                     let mut matched_n = Roaring::new();
                     for &sym in &syms_buf {
-                        if let Some(bm) = vfi.get_str_bitmap(sym) {
-                            matched_n.or_in_place(&bm.and(&next_str_cands));
+                        if let Some(posting) = vfi.get_str_posting(sym) {
+                            posting.and_roaring_into(&next_str_cands, &mut matched_n);
                         }
                     }
                     matched_n.for_each(|dn| {
@@ -3260,8 +3542,8 @@ impl IndexEngine {
                 } else {
                     let dns = cache.entry(sym).or_insert_with(|| {
                         arr_fi
-                            .get_str_bitmap(sym)
-                            .map(|bm| bm.and(&n_non_empty_arr).to_vec())
+                            .get_str_posting(sym)
+                            .map(|p| p.and_roaring(&n_non_empty_arr).to_vec())
                             .unwrap_or_default()
                     });
                     for &dn in dns.iter() {
@@ -3311,11 +3593,14 @@ impl IndexEngine {
             .field_index_for_ref(r_fref)
             .map(|fi| next_all.and(&fi.overflow_docs))
             .unwrap_or_default();
-        let r_str_cands = match self.field_index_for_ref(r_fref) {
+        let mut r_str_cands = match self.field_index_for_ref(r_fref) {
             Some(rfi) => next_all.and(&rfi.str_docs),
             None if matches!(r_fref, FieldRef::Ref) => next_all.clone(),
             None => Roaring::new(),
         };
+        if matches!(r_fref, FieldRef::Page) {
+            r_str_cands = r_str_cands.and_not(&self.page_field_absent);
+        }
 
         let mut right_items: Vec<(u32, String)> = Vec::new();
         r_str_cands.for_each(|dn| {
@@ -3396,11 +3681,14 @@ impl IndexEngine {
             .map(|fi| fi.overflow_docs.clone())
             .unwrap_or_default();
 
-        let left_str_cands = match self.field_index_for_ref(l_fref) {
+        let mut left_str_cands = match self.field_index_for_ref(l_fref) {
             Some(lfi) => left_all.and(&lfi.str_docs),
             None if matches!(l_fref, FieldRef::Ref) => left_all.clone(),
             None => Roaring::new(),
         };
+        if matches!(l_fref, FieldRef::Page) {
+            left_str_cands = left_str_cands.and_not(&self.page_field_absent);
+        }
 
         let mut out = Vec::new();
         let left_all_vec = if rows.iter().any(|r| r_ov_bm.contains(r.docs.get(right_s))) {

@@ -1,5 +1,5 @@
 use serde_json::json;
-use silverbullet_index::{cmp_utf16, IndexEngine, IndexEntry, Roaring, StringPool};
+use silverbullet_index::{cmp_utf16, IndexEngine, IndexEntry, PostingRef, Roaring, StringPool};
 use std::cmp::Ordering;
 
 #[test]
@@ -295,7 +295,10 @@ fn test_builtin_exempt_from_caps_and_user_overflow() {
     // Built-in `name` on page is indexed in full without overflow.
     let name_fi = engine.field_index("name").unwrap();
     let name_sym = engine.pool().lookup(&long_name).unwrap();
-    assert!(name_fi.get_str_bitmap(name_sym).unwrap().contains(page_doc));
+    assert!(name_fi
+        .get_str_posting(name_sym)
+        .unwrap()
+        .contains(page_doc));
     assert!(!name_fi.overflow_docs().contains(page_doc));
     // Task prose `name` is payload-only (neither indexed nor overflow).
     assert!(!name_fi.exists().contains(task_doc));
@@ -306,20 +309,20 @@ fn test_builtin_exempt_from_caps_and_user_overflow() {
     assert!(!ilinks_fi.overflow_docs().contains(task_doc));
     for link in &ilinks {
         let sym = engine.pool().lookup(link).unwrap();
-        assert!(ilinks_fi.get_str_bitmap(sym).unwrap().contains(task_doc));
+        assert!(ilinks_fi.get_str_posting(sym).unwrap().contains(task_doc));
     }
 
     // Nested `meta.author` (depth 2) and `meta.deep.role` (depth 3) are indexed; depth-3 object overflows.
     let author_fi = engine.field_index("meta.author").unwrap();
     let alice_sym = engine.pool().lookup("Alice").unwrap();
     assert!(author_fi
-        .get_str_bitmap(alice_sym)
+        .get_str_posting(alice_sym)
         .unwrap()
         .contains(page_doc));
     let role_fi = engine.field_index("meta.deep.role").unwrap();
     let editor_sym = engine.pool().lookup("editor").unwrap();
     assert!(role_fi
-        .get_str_bitmap(editor_sym)
+        .get_str_posting(editor_sym)
         .unwrap()
         .contains(page_doc));
     let too_deep_fi = engine.field_index("meta.deep.tooDeep").unwrap();
@@ -490,4 +493,126 @@ fn test_replace_page_duplicate_canonical_keys_deduplicates_page_docs() {
     engine.clear_page("P");
     assert_eq!(engine.stats().live_docs, 0);
     assert!(engine.page_doc_ids("P").is_empty());
+}
+
+#[test]
+fn test_relation_payload_only_and_page_last_modified_monotonic() {
+    let mut engine = IndexEngine::new();
+    engine.replace_page(
+        "Notes/Alpha",
+        &[
+            IndexEntry {
+                object: json!({
+                    "tag": "page",
+                    "ref": "Notes/Alpha",
+                    "name": "Notes/Alpha",
+                    "snippet": "user page snippet",
+                    "range": ["a", "b"],
+                }),
+                indexed_tags: vec!["page".into()],
+            },
+            IndexEntry {
+                object: json!({
+                    "tag": "relation",
+                    "ref": "Notes/Alpha@300",
+                    "page": "Notes/Alpha",
+                    "kind": "link",
+                    "to": "Notes/Beta",
+                    "snippet": "unique-rel-snippet-xyz",
+                    "range": [300, 320],
+                    "pageLastModified": "2026-06-01T12:00:00Z",
+                }),
+                indexed_tags: vec!["relation".into()],
+            },
+        ],
+    );
+
+    // Relation `snippet` was payload-only so its string was never interned.
+    assert!(engine.pool().lookup("unique-rel-snippet-xyz").is_none());
+    // Page `snippet` and `range` are still indexed normally.
+    let snippet_fi = engine.field_index("snippet").unwrap();
+    assert_eq!(snippet_fi.exists().len(), 1);
+    let range_fi = engine.field_index("range").unwrap();
+    assert_eq!(range_fi.exists().len(), 1);
+    assert!(range_fi.overflow_docs().is_empty());
+
+    // `pageLastModified` is monotonic forward-only (no inverted string postings),
+    // yet remains readable from forward columns.
+    let plm_fi = engine.field_index("pageLastModified").unwrap();
+    assert!(plm_fi.is_demoted_forward_only());
+    assert!(!plm_fi.has_str_postings());
+    let rel = engine
+        .get_by_ref("Notes/Alpha", "relation", "Notes/Alpha@300")
+        .unwrap();
+    assert_eq!(
+        engine.get_doc_field_json(rel.doc_id, "pageLastModified"),
+        json!("2026-06-01T12:00:00Z")
+    );
+}
+
+#[test]
+fn test_numeric_ref_pos_not_interned_and_csr_inline_vs_large() {
+    let mut engine = IndexEngine::new();
+    let mut entries = Vec::new();
+    for i in 0..300u32 {
+        let pos = 100 + i * 10;
+        entries.push(IndexEntry {
+            object: json!({
+                "tag": "task",
+                "ref": format!("Big@{pos}"),
+                "page": "Big",
+                "bucket": if i < 200 { "small" } else { "small_too" },
+                "common": "shared",
+            }),
+            indexed_tags: vec!["task".into()],
+        });
+    }
+    engine.replace_page("Big", &entries);
+
+    // Numeric ref suffixes ("100", "110", ...) must NOT be interned into StringPool.
+    assert!(engine.pool().lookup("100").is_none());
+    assert!(engine.pool().lookup("3090").is_none());
+    assert_eq!(engine.stats().pages, 1);
+    assert_eq!(engine.page_doc_ids("Big").len(), 300);
+
+    // Compact into flat CSR buffers: <= 256 inline Slice, > 256 Bitmap.
+    assert!(engine.compact_if_needed());
+    assert!(!engine.compact_if_needed());
+
+    let bucket_fi = engine.field_index("bucket").unwrap();
+    let small_sym = engine.pool().lookup("small").unwrap();
+    assert!(matches!(
+        bucket_fi.get_str_posting(small_sym).unwrap(),
+        PostingRef::Slice(s) if s.len() == 200
+    ));
+
+    let common_fi = engine.field_index("common").unwrap();
+    let shared_sym = engine.pool().lookup("shared").unwrap();
+    let shared_posting = common_fi.get_str_posting(shared_sym).unwrap();
+    assert!(matches!(shared_posting, PostingRef::Bitmap(_)));
+    assert_eq!(shared_posting.len(), 300);
+
+    // PostingRef::Slice operations match Roaring semantics.
+    let small_posting = bucket_fi.get_str_posting(small_sym).unwrap();
+    assert!(!small_posting.is_empty());
+    assert_eq!(small_posting.len(), 200);
+    assert!(small_posting.contains(0));
+    assert!(!small_posting.contains(250));
+    let mut filter = Roaring::new();
+    filter.insert(5);
+    filter.insert(250);
+    let masked = small_posting.and_roaring(&filter);
+    assert_eq!(masked.to_vec(), vec![5]);
+    let mut union = Roaring::new();
+    small_posting.or_into(&mut union);
+    assert_eq!(union.len(), 200);
+    assert_eq!(small_posting.to_roaring().to_vec(), small_posting.to_vec());
+
+    // Lookup and delete by clean numeric ref without pool entries.
+    let loc = engine.get_by_ref("Big", "task", "Big@110").unwrap();
+    assert_eq!(loc.r#ref, "Big@110");
+    assert_eq!(engine.get_by_ref("Big", "task", "110"), Some(loc));
+    engine.delete_object("Big", "task", "Big@110");
+    assert!(engine.get_by_ref("Big", "task", "Big@110").is_none());
+    assert_eq!(engine.page_doc_ids("Big").len(), 299);
 }
