@@ -26,7 +26,7 @@ import {
   type LuaCollectionQuery,
   type LuaQueryCollection,
   leadingRowsNeeded,
-  matchesWhere,
+  planQuery,
 } from "../space_lua/query_collection.ts";
 import {
   jsToLuaValue,
@@ -36,6 +36,7 @@ import {
 } from "../space_lua/runtime.ts";
 import type { DataStore } from "./datastore.ts";
 import type { DataStoreMQ } from "./mq.datastore.ts";
+import { TagScanCache } from "./tag_scan_cache.ts";
 
 const indexKey = "idx";
 const pageKey = "ridx";
@@ -339,12 +340,12 @@ export class ObjectIndex {
       query: async (query, env, sf, config?): Promise<any[]> => {
         // Every user-defined root tag is declared by a tag object with parent "data"
         const rootTags = new Set(["data"]);
-        for (const { value } of await this.scanTagRawRows("tag")) {
+        for await (const { value } of this.scans.rows("tag")) {
           if (value?.parent === "data") rootTags.add(value.name);
         }
         const objects: any[] = [];
         for (const rootTag of rootTags) {
-          for (const { key, value } of await this.scanTagRawRows(rootTag)) {
+          for await (const { key, value } of this.scans.rows(rootTag)) {
             // Also stored under each user tag; only count it under its root tag
             if (value?.tag !== rootTag || !value.itags?.includes("data")) {
               continue;
@@ -706,43 +707,30 @@ export class ObjectIndex {
    * another window/tab sharing the IndexedDB.
    */
   scanMemoTTLMs = 5000;
-  private scanMemo = new Map<string, { rows: KV[]; at: number }>();
+  /**
+   * The most rows a tag may have for its scan to be memoized and shared. A
+   * bigger tag is read from the store by each query, which keeps only the
+   * rows it matches, so memory follows the result rather than the tag. For
+   * clients with a small heap; unbounded by default.
+   */
+  scanMemoMaxRows = Number.POSITIVE_INFINITY;
+  private scans = new TagScanCache(
+    (tag) => this.ds.query({ prefix: [indexKey, tag] }),
+    this,
+  );
   // Tags written since the last flush: announced once the batch settles, so a
   // listener never sees a page between clearing and rewriting its objects
   private changedTags = new Set<string>();
   private flushTimer?: ReturnType<typeof setTimeout>;
   private static readonly TAG_FLUSH_IDLE_MS = 500;
-  private scanInFlight = new Map<string, Promise<KV[]>>();
-  // Bumped on every invalidation, so a scan that was already running when a
-  // write landed doesn't memoize what it read before the write.
-  private scanGenerations = new Map<string, number>();
-  private allScansGeneration = 0;
-
-  private scanGeneration(tag: string): string {
-    return `${this.allScansGeneration}:${this.scanGenerations.get(tag) ?? 0}`;
-  }
-
-  /** Without `tags`, drops every tag's memo. */
-  private invalidateScanMemo(tags?: Iterable<string>) {
-    if (!tags) {
-      this.allScansGeneration++;
-      this.scanMemo.clear();
-      this.scanInFlight.clear();
-      return;
-    }
-    for (const tag of tags) {
-      this.scanGenerations.set(tag, (this.scanGenerations.get(tag) ?? 0) + 1);
-      this.scanMemo.delete(tag);
-      this.scanInFlight.delete(tag);
-    }
-  }
 
   /**
-   * Drops every memoized scan, so the next query also sees what another
-   * window sharing the IndexedDB indexed within the TTL.
+   * Drops memoized scans, so the next query also sees what another window
+   * or runtime sharing the index wrote within the TTL. Without `tags`, drops
+   * every tag's.
    */
-  forgetScans(): void {
-    this.invalidateScanMemo();
+  forgetScans(tags?: Iterable<string>): void {
+    this.scans.invalidate(tags);
   }
 
   /** Invalidates on both sides of the write: a scan starting while it is in
@@ -751,7 +739,7 @@ export class ObjectIndex {
     tags: Set<string>,
     write: () => Promise<void>,
   ): Promise<void> {
-    this.invalidateScanMemo(tags);
+    this.scans.invalidate(tags);
     try {
       await write();
       for (const tag of tags) this.changedTags.add(tag);
@@ -761,7 +749,7 @@ export class ObjectIndex {
         ObjectIndex.TAG_FLUSH_IDLE_MS,
       );
     } finally {
-      this.invalidateScanMemo(tags);
+      this.scans.invalidate(tags);
     }
   }
 
@@ -787,52 +775,10 @@ export class ObjectIndex {
     }
   }
 
-  /**
-   * Materializes the full `["idx", tag]` range, memoized. During boot the
-   * page list, widgets, and script loading all scan the same ranges within
-   * a few hundred ms — one walk serves them all.
-   */
-  private scanTagRawRows(tag: string): Promise<KV[]> {
-    const memo = this.scanMemo.get(tag);
-    if (memo && performance.now() - memo.at < this.scanMemoTTLMs) {
-      return Promise.resolve(memo.rows);
-    }
-    const inFlight = this.scanInFlight.get(tag);
-    if (inFlight) {
-      return inFlight;
-    }
-    const generation = this.scanGeneration(tag);
-    const scan = (async () => {
-      const rows: KV[] = [];
-      for await (const row of this.ds.query({ prefix: [indexKey, tag] })) {
-        rows.push(row);
-      }
-      if (this.scanGeneration(tag) === generation) {
-        this.scanMemo.set(tag, { rows, at: performance.now() });
-      }
-      return rows;
-    })();
-    this.scanInFlight.set(tag, scan);
-    return scan.finally(() => {
-      if (this.scanInFlight.get(tag) === scan) {
-        this.scanInFlight.delete(tag);
-      }
-    });
-  }
-
   /** How long a memoized scan runs before it lets input and rendering in. */
   scanYieldEveryMs = YIELD_EVERY_MS;
 
   private static readonly LEADING_ROWS_MAX = 10_000;
-
-  /**
-   * Whether a full scan of `tag` is at hand. One still under way doesn't
-   * count: the first rows come faster than waiting for it.
-   */
-  private scanMemoized(tag: string): boolean {
-    const memo = this.scanMemo.get(tag);
-    return !!memo && performance.now() - memo.at < this.scanMemoTTLMs;
-  }
 
   /**
    * A tag's first `n` objects in key order, reading only as many rows as it
@@ -874,7 +820,7 @@ export class ObjectIndex {
     config?: Config,
   ): Promise<T[]> {
     const leading = leadingRowsNeeded(query, config);
-    if (leading !== undefined && !this.scanMemoized(tag)) {
+    if (leading !== undefined && !this.scans.isMemoized(tag)) {
       // Distinct rows can collapse: read a longer start until enough are
       // left, or settle for the full scan
       for (let n = leading; n <= ObjectIndex.LEADING_ROWS_MAX; n *= 4) {
@@ -883,16 +829,14 @@ export class ObjectIndex {
         if (rows.length < n || results.length >= query.limit!) return results;
       }
     }
-    const rawRows = await this.scanTagRawRows(tag);
-    const materialize = (key: KvKey, value: any) => {
-      const item = structuredClone(value);
-      return enricher ? enricher(key, item) : item;
-    };
+    // A select that works row by row runs as rows are read, so a query that
+    // matches most of a big tag keeps only what it selects
+    const plan = planQuery(query, env, sf, config);
     const results: any[] = [];
     // Each `where` resolves as a microtask, so a scan over tens of thousands
     // of rows would otherwise hold the main thread until it is done
     let lastYield = performance.now();
-    for (const { key, value } of rawRows) {
+    for await (const { key, value } of this.scans.rows(tag)) {
       if (performance.now() - lastYield >= this.scanYieldEveryMs) {
         await macrotaskYield();
         lastYield = performance.now();
@@ -900,19 +844,16 @@ export class ObjectIndex {
       if (query.where) {
         const probe = enricher ? enricher(key, value) : value;
         if (probe === undefined) continue;
-        if (!(await matchesWhere(probe, query, env, sf))) continue;
+        if (!(await plan.matches(probe))) continue;
       }
-      const item = materialize(key, value);
-      if (item !== undefined) results.push(item);
+      const clone = structuredClone(value);
+      const item = enricher ? enricher(key, clone) : clone;
+      if (item !== undefined) {
+        results.push(plan.select ? await plan.select(item) : item);
+      }
       if (leading !== undefined && results.length >= leading) break;
     }
-    return applyQuery(
-      results,
-      query.where ? { ...query, where: undefined } : query,
-      env,
-      sf,
-      config,
-    );
+    return plan.finish(results);
   }
 
   queryLuaObjects<T>(
@@ -1012,7 +953,7 @@ export class ObjectIndex {
    * Clears the entire index
    */
   public async clearIndex(): Promise<void> {
-    this.invalidateScanMemo();
+    this.scans.clear();
     const allKeys: KvKey[] = [];
     for await (const { key } of this.ds.query({ prefix: [indexKey] })) {
       allKeys.push(key);

@@ -202,17 +202,23 @@ export function leadingRowsNeeded(
   query: LuaCollectionQuery,
   config?: Config,
 ): number | undefined {
-  if (
-    query.limit === undefined ||
-    query.where ||
+  if (query.limit === undefined || query.where || !rowWise(query, config)) {
+    return undefined;
+  }
+  return (query.offset ?? 0) + query.limit;
+}
+
+/**
+ * Whether each row's part of the result follows from that row alone: no
+ * sort, grouping, `having` or aggregate looks across rows.
+ */
+function rowWise(query: LuaCollectionQuery, config?: Config): boolean {
+  return !(
     query.orderBy?.length ||
     query.groupBy ||
     query.having ||
     (query.select && containsAggregate(query.select, config))
-  ) {
-    return undefined;
-  }
-  return (query.offset ?? 0) + query.limit;
+  );
 }
 
 function containsAggregate(expr: LuaExpression, config?: Config): boolean {
@@ -667,16 +673,42 @@ async function evalSelectExpression(
   return result;
 }
 
-/** Whether `value` passes the query's `where`, as `applyQuery` filters it. */
-export async function matchesWhere(
-  value: any,
+/**
+ * A query split for a caller that reads rows one at a time: `matches` is its
+ * `where`, `select` (only when it works row by row) maps each matching row,
+ * and `finish` does the rest over the rows kept, in order.
+ */
+export type QueryPlan = {
+  matches(value: any): Promise<boolean>;
+  select?: (value: any) => Promise<LuaValue>;
+  finish(rows: any[]): Promise<any[]>;
+};
+
+export function planQuery(
   query: LuaCollectionQuery,
   env: LuaEnv,
   sf: LuaStackFrame,
-): Promise<boolean> {
-  if (!query.where) return true;
-  const itemEnv = buildItemEnvLocal(query.objectVariable, value, env, sf);
-  return !!(await evalExpression(query.where, itemEnv, sf));
+  config: Config = new Config(),
+): QueryPlan {
+  const { objectVariable, where } = query;
+  const select = rowWise(query, config) ? query.select : undefined;
+  const rest = select ? { ...query, select: undefined } : query;
+  const itemEnv = (value: any) =>
+    buildItemEnvLocal(objectVariable, value, env, sf);
+  return {
+    matches: async (value) =>
+      !where || !!(await evalExpression(where, itemEnv(value), sf)),
+    select:
+      select && ((value) => evalSelectExpression(select, itemEnv(value), sf)),
+    finish: (rows) =>
+      finishQuery(
+        select ? normalizeSelectResults(rows) : rows,
+        rest,
+        env,
+        sf,
+        config,
+      ),
+  };
 }
 
 export async function applyQuery(
@@ -686,17 +718,28 @@ export async function applyQuery(
   sf: LuaStackFrame,
   config: Config = new Config(),
 ): Promise<any[]> {
-  results = results.slice();
+  const plan = planQuery(query, env, sf, config);
+  let rows = results.slice();
   if (query.where) {
-    const filteredResults = [];
+    rows = [];
     for (const value of results) {
-      if (await matchesWhere(value, query, env, sf)) {
-        filteredResults.push(value);
-      }
+      if (await plan.matches(value)) rows.push(value);
     }
-    results = filteredResults;
   }
+  if (plan.select) {
+    for (let i = 0; i < rows.length; i++) rows[i] = await plan.select(rows[i]);
+  }
+  return plan.finish(rows);
+}
 
+/** Everything in `applyQuery` after the per-row stages. */
+async function finishQuery(
+  results: any[],
+  query: LuaCollectionQuery,
+  env: LuaEnv,
+  sf: LuaStackFrame,
+  config: Config,
+): Promise<any[]> {
   // Implicit single group
   if (
     !query.groupBy &&

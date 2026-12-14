@@ -716,6 +716,27 @@ describe("ObjectIndex dataObjects", () => {
     expect(refs.sort()).toEqual(["P@1", "P@2"]);
   });
 
+  test("reads a root tag too big to memoize from the store", async () => {
+    const objectIndex = makeObjectIndex();
+    objectIndex.scanMemoMaxRows = 1;
+    await objectIndex.indexObjects("P", [
+      dataObject("P@1", "data"),
+      dataObject("P@2", "data"),
+      dataObject("P@3", "contact"),
+      dataObject("P@4", "contact"),
+      {
+        ref: "contact",
+        tag: "tag",
+        name: "contact",
+        page: "P",
+        parent: "data",
+      },
+      { ref: "other", tag: "tag", name: "other", page: "P" },
+    ] as ObjectValue<any>[]);
+    const refs = (await run(objectIndex.dataObjects())).map((o: any) => o.ref);
+    expect(refs.sort()).toEqual(["P@1", "P@2", "P@3", "P@4"]);
+  });
+
   test("filters by a root or user tag", async () => {
     const objectIndex = makeObjectIndex();
     await objectIndex.indexObjects("P", [

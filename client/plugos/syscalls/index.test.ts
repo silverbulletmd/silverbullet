@@ -1,4 +1,6 @@
 import { expect, test } from "vitest";
+import { parseExpressionString } from "../../space_lua/parse.ts";
+import { LuaEnv, LuaTable } from "../../space_lua/runtime.ts";
 import { indexSyscalls } from "./index.ts";
 
 test("awaitPendingChanges syncs, lists files when idle, drains the index queue, then drops memoized scans", async () => {
@@ -35,4 +37,21 @@ test("awaitPendingChanges syncs, lists files when idle, drains the index queue, 
     "awaitEmptyQueue:indexQueue",
     "forgetScans",
   ]);
+});
+
+test("queryLuaObjects hands selected tables back as plain objects", async () => {
+  const selected = new LuaTable();
+  void selected.rawSet("page", "Home");
+  const unselected = [{ ref: "Home", tag: "page" }];
+  const objectIndex = {
+    queryLuaObjects: (_env: LuaEnv, _tag: string, query: any) =>
+      Promise.resolve(query.select ? [selected] : unselected),
+  } as any;
+  const client = { clientSystem: { spaceLuaEnv: { env: new LuaEnv() } } };
+  const query = (indexSyscalls(objectIndex, client as any) as any)[
+    "index.queryLuaObjects"
+  ].callback;
+  const select = parseExpressionString("{page = _.page}");
+  expect(await query({}, "relation", { select })).toEqual([{ page: "Home" }]);
+  expect(await query({}, "page", {})).toBe(unselected);
 });

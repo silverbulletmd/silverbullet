@@ -1,5 +1,5 @@
 import type { ObjectValue } from "@silverbulletmd/silverbullet/type/index";
-import type { Client } from "../../client.ts";
+import type { ClientCore } from "../../client_core.ts";
 
 import {
   type ObjectIndex,
@@ -10,13 +10,17 @@ import type {
   LuaCollectionQuery,
   LuaQueryCollection,
 } from "../../space_lua/query_collection.ts";
-import type { LuaTable } from "../../space_lua/runtime.ts";
+import {
+  LuaStackFrame,
+  type LuaTable,
+  luaValueToJS,
+} from "../../space_lua/runtime.ts";
 import type { SysCallMapping } from "../system.ts";
 import { describeSchemas, tagSchema } from "./schema_introspection.ts";
 
 export function indexSyscalls(
   objectIndex: ObjectIndex,
-  client: Client,
+  client: ClientCore,
 ): SysCallMapping {
   return {
     "index.tag": {
@@ -301,18 +305,23 @@ export function indexSyscalls(
     },
     "index.queryLuaObjects": {
       dependsOn: (tag: string) => [tagChangedEvent(tag)],
-      callback: (
+      callback: async (
         _ctx,
         tag: string,
         query: LuaCollectionQuery,
         scopedVariables?: Record<string, any>,
       ): Promise<ObjectValue[]> => {
-        return objectIndex.queryLuaObjects(
-          client.clientSystem.spaceLuaEnv.env,
+        const env = client.clientSystem.spaceLuaEnv.env;
+        const results = await objectIndex.queryLuaObjects(
+          env,
           tag,
           query,
           scopedVariables,
         );
+        if (!query.select) return results;
+        // Selected rows can be Lua tables, which don't cross to a plug
+        const sf = LuaStackFrame.createWithGlobalEnv(env);
+        return results.map((row) => luaValueToJS(row, sf));
       },
       description:
         "Executes a structured Lua collection query against indexed objects.",

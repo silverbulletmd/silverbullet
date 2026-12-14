@@ -905,51 +905,67 @@ export function collectPageLinks(n: ParseTree): string[] {
   return [...links];
 }
 
-export async function getTextualBackRelations(
-  to: string,
-): Promise<RelationObject[]> {
-  return await index.queryLuaObjects<RelationObject>(
+/**
+ * Relations written as link text matching `match` (Lua, on `_`), or with
+ * `select` its distinct values. at-mentions are excluded: their range covers
+ * literal `@nickname` text, which the rename refactor never rewrites.
+ */
+async function queryTextualRelations<T>(
+  match: string,
+  scope: Record<string, unknown>,
+  select?: string,
+): Promise<T[]> {
+  return await index.queryLuaObjects<T>(
     "relation",
     {
       objectVariable: "_",
-      // at-mentions are excluded: their range covers literal `@nickname`
-      // text, which the rename refactor never rewrites.
       where: await lua.parseExpression(
-        `_.to == name and _.kind ~= "co-mention" and _.kind ~= "at-mention" and _.toTag ~= "url"`,
+        `(${match}) and _.kind ~= "co-mention" and _.kind ~= "at-mention" and _.toTag ~= "url"`,
       ),
+      ...(select
+        ? { select: await lua.parseExpression(select), distinct: true }
+        : {}),
     },
-    { name: to },
+    scope,
   );
+}
+
+export function getTextualBackRelations(to: string): Promise<RelationObject[]> {
+  return queryTextualRelations(`_.to == name`, { name: to });
 }
 
 /**
  * `getTextualBackRelations` for many targets in a single relation scan: one
  * scan per target made a burst of new files cost minutes of main-thread time.
- * With `includeAliasLinks`, the same scan also returns every relation that
- * resolved through an alias (`toAlias` set), whatever its target.
  */
-export async function getTextualBackRelationsToAny(
+export function getTextualBackRelationsToAny(
   targets: Iterable<string>,
-  options: { includeAliasLinks?: boolean } = {},
 ): Promise<RelationObject[]> {
-  const wanted: Record<string, true> = {};
-  for (const target of targets) wanted[target] = true;
-  if (Object.keys(wanted).length === 0 && !options.includeAliasLinks) {
-    return [];
-  }
-  const match = options.includeAliasLinks
-    ? `(targets[_.to] or _.toAlias ~= nil)`
-    : `targets[_.to]`;
-  return await index.queryLuaObjects<RelationObject>(
-    "relation",
-    {
-      objectVariable: "_",
-      where: await lua.parseExpression(
-        `${match} and _.kind ~= "co-mention" and _.kind ~= "at-mention" and _.toTag ~= "url"`,
-      ),
-    },
-    { targets: wanted },
+  const wanted = luaSet(targets);
+  if (Object.keys(wanted).length === 0) return Promise.resolve([]);
+  return queryTextualRelations(`targets[_.to]`, { targets: wanted });
+}
+
+/**
+ * Each page with a textual link to any of these targets, or one made through
+ * an alias, from one scan that keeps only these fields: full relation records
+ * of a whole space outgrow a runtime heap.
+ */
+export function getTextualLinkSources(
+  targets: Iterable<string>,
+): Promise<{ page: string; toTarget: boolean; toAlias: string | null }[]> {
+  return queryTextualRelations(
+    `targets[_.to] or _.toAlias ~= nil`,
+    { targets: luaSet(targets) },
+    `{page = _.page, toTarget = targets[_.to] == true, toAlias = _.toAlias}`,
   );
+}
+
+// A Lua lookup table: `set[name]` is true for each of `names`
+function luaSet(names: Iterable<string>): Record<string, true> {
+  const set: Record<string, true> = {};
+  for (const name of names) set[name] = true;
+  return set;
 }
 
 /**

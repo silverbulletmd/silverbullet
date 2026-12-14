@@ -6,10 +6,7 @@ import { fileName } from "@silverbulletmd/silverbullet/lib/resolve";
 import { AliasIndex } from "@silverbulletmd/silverbullet/lib/resolve_path";
 import type { AliasEntry } from "../../plug-api/lib/aliases.ts";
 import { index, lua, mq, space } from "@silverbulletmd/silverbullet/syscalls";
-import {
-  getTextualBackRelationsToAny,
-  type RelationObject,
-} from "./relation.ts";
+import { getTextualLinkSources, type RelationObject } from "./relation.ts";
 
 const pendingPaths = new Set<string>();
 const pendingAliases = new Map<string, AliasEntry[]>();
@@ -53,15 +50,9 @@ export async function collectPagesToReindex(
     wanted.has(toName(fileName(String(name))).toLowerCase());
 
   const pages = new Set<string>();
-  const relations = await getTextualBackRelationsToAny(targets, {
-    includeAliasLinks: true,
-  });
-  for (const relation of relations) {
-    if (
-      targets.has(relation.to) ||
-      (relation.toAlias !== undefined && matchesName(relation.toAlias))
-    ) {
-      pages.add(relation.page);
+  for (const link of await getTextualLinkSources(targets)) {
+    if (link.toTarget || (link.toAlias != null && matchesName(link.toAlias))) {
+      pages.add(link.page);
     }
   }
 
