@@ -60,9 +60,13 @@ export async function buildWasm(): Promise<void> {
   // Optionally shrink further with Binaryen's wasm-opt when installed.
   const wasmOptBin = resolveExecutable("wasm-opt");
   if (wasmOptBin) {
-    execFileSync(wasmOptBin, ["-Oz", "-o", WASM_DIST_PATH, CARGO_WASM_PATH], {
-      stdio: "inherit",
-    });
+    execFileSync(
+      wasmOptBin,
+      ["--all-features", "-Oz", "-o", WASM_DIST_PATH, CARGO_WASM_PATH],
+      {
+        stdio: "inherit",
+      },
+    );
   } else {
     await copyFile(CARGO_WASM_PATH, WASM_DIST_PATH);
   }
