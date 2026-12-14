@@ -5,7 +5,14 @@ import { newView } from "../navigator/view_value.ts";
 import { luaHandle } from "../navigator/lua_views.ts";
 import { evalExpression } from "./eval.ts";
 import { parseExpressionString } from "./parse.ts";
-import { LuaEnv, LuaStackFrame, type LuaTable } from "./runtime.ts";
+import {
+  LuaBuiltinFunction,
+  LuaEnv,
+  LuaStackFrame,
+  type LuaTable,
+} from "./runtime.ts";
+import { WIDGET_PLACEHOLDER } from "./render_lua_markdown.ts";
+import { UiUnavailableError } from "./ui_unavailable.ts";
 import { luaBuildStandardEnv } from "./stdlib.ts";
 import { PageScopes } from "./page_scope.ts";
 import {
@@ -185,6 +192,26 @@ test("widget event handlers run with the global environment, top-level and neste
     r.node.remove();
     expect((t.env.get("T") as LuaTable).rawGet("got")).toBe("HI");
   }
+});
+
+test("evaluateForRender shows a widget that needs an editor as one, not as an error", async () => {
+  const env = new LuaEnv(luaBuildStandardEnv());
+  env.setLocal(
+    "board",
+    new LuaBuiltinFunction(() => {
+      throw new UiUnavailableError("dom.div needs an editor");
+    }),
+  );
+  const sle = { env } as unknown as SpaceLuaEnvironment;
+  const expr = parseExpressionString("board()");
+  const result = await evaluateForRender(
+    sle,
+    (env, sf) => evalExpression(expr, env, sf),
+    expr.ctx,
+  );
+  expect(result).toBe(WIDGET_PLACEHOLDER);
+  // Lint reports only failures: this widget renders in an editor.
+  expect(isLuaWidgetError(result)).toBe(false);
 });
 
 test("evaluateForRender uses parentEnv, reports tracked reads, and closes the tracker", async () => {

@@ -26,7 +26,8 @@ import type { Client } from "../client.ts";
 import type { ClientCore } from "../client_core.ts";
 import type { SpaceLuaEnvironment } from "../space_lua.ts";
 
-import { isLuaWidgetError } from "./render_lua_markdown.ts";
+import { isLuaWidgetError, WIDGET_PLACEHOLDER } from "./render_lua_markdown.ts";
+import { causedByUiUnavailable } from "./ui_unavailable.ts";
 
 export { isLuaWidgetError };
 
@@ -87,6 +88,7 @@ export async function evaluateForRender(
       if (opts.stoppedMessage) return opts.stoppedMessage();
       return LUA_TIMEOUT_MESSAGE;
     }
+    if (causedByUiUnavailable(e)) return WIDGET_PLACEHOLDER;
     logError(e.message);
     if (e instanceof LuaRuntimeError && e.sf?.astCtx) {
       const source = resolveASTReference(e.sf.astCtx);

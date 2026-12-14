@@ -116,7 +116,7 @@ export function markdownSyscalls(client: ClientCore): SysCallMapping {
           name: "options",
           type: "table",
           description:
-            "Expansion switches: expandTransclusions, expandLuaDirectives, and rewriteTasks. All default to true. pageName: the page the text comes from, which directives run as (default: the open page).",
+            "Expansion switches: expandTransclusions, expandLuaDirectives, and rewriteTasks. All default to true. widgets = false writes a widget without Markdown as `[widget]` instead of HTML. pageName: the page the text comes from, which directives run as (default: the open page).",
           optional: true,
         },
       ],
@@ -359,6 +359,7 @@ type SyscallExpandOptions = {
   expandTransclusions?: boolean;
   expandLuaDirectives?: boolean;
   rewriteTasks?: boolean;
+  widgets?: boolean;
   pageName?: string;
 };
 

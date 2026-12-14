@@ -39,7 +39,7 @@ Expands Markdown transclusions, Lua directives, and task references. Directive r
 **Parameters:**
 
 - `textOrTree` — Markdown text or parsed tree.
-- `options?` (`table`) — Expansion switches: expandTransclusions, expandLuaDirectives, and rewriteTasks. All default to true. pageName: the page the text comes from, which directives run as (default: the open page).
+- `options?` (`table`) — Expansion switches: expandTransclusions, expandLuaDirectives, and rewriteTasks. All default to true. widgets = false writes a widget without Markdown as `[widget]` instead of HTML. pageName: the page the text comes from, which directives run as (default: the open page).
 
 **Returns:**
 

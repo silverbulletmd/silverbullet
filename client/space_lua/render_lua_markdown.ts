@@ -434,6 +434,13 @@ function renderCellContent(v: any): string {
 }
 
 /**
+ * What rendering shows for a widget it does not render as HTML: one without
+ * Markdown when asked to leave widgets out (`markdown.expandMarkdown` with
+ * `widgets = false`), or one that needs an editor where there is none.
+ */
+export const WIDGET_PLACEHOLDER = "[widget]";
+
+/**
  * Whether a widget result is one of the markdown failure strings produced by
  * render_widget.ts (Lua error, timeout, empty expression). The widget renderer
  * marks such results with the `sb-lua-error` class so tools can detect them.

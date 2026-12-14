@@ -36,6 +36,7 @@ import {
   isBlockMarkdown,
   isLuaWidgetError,
   renderResultToCleanMarkdown,
+  WIDGET_PLACEHOLDER,
 } from "../space_lua/render_lua_markdown.ts";
 import { evaluateForRender } from "../space_lua/render_widget.ts";
 import type { SpaceLuaEnvironment } from "../space_lua.ts";
@@ -108,7 +109,14 @@ export type RenderContext = {
 };
 
 // The task-reference rule comes from the context, not the caller
-export type ExpandSwitches = Pick<MarkdownExpandOptions, "expandTransclusions">;
+export type ExpandSwitches = Pick<
+  MarkdownExpandOptions,
+  "expandTransclusions"
+> & {
+  /** `false` writes every value as its Markdown copy, or as a placeholder
+   * when it has none, never as HTML. */
+  widgets?: boolean;
+};
 
 export type ComposeOptions = { slots?: SlotTable; annotationPositions?: true };
 
@@ -537,6 +545,13 @@ export async function expandMarkdownStatic(
           parse(language(ctx), plan.markdown),
           child,
           expandOptions,
+        );
+      }
+      if (expandOptions.widgets === false) {
+        const copy = await planMarkdown(plan, child, "copy");
+        return parse(
+          language(ctx),
+          copy.ok ? copy.markdown : WIDGET_PLACEHOLDER,
         );
       }
       if (
