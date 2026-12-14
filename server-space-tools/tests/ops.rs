@@ -359,6 +359,20 @@ async fn reload_with_the_runtime_off_is_no_runtime() {
 }
 
 #[tokio::test]
+async fn rendered_read_asks_for_widgets_to_be_left_out() {
+    let api = FakeApi::with(vec![result(json!({
+        "text": "# Board\n[widget]\n\n| Task |\n|---|\n| Fix the fence |",
+        "lint": [],
+    }))]);
+    let rendered = read_rendered(&api, "Board", OPTS, STILL_USABLE)
+        .await
+        .unwrap();
+    assert!(rendered.had_widgets);
+    let body = &api.sent()[0].body;
+    assert!(body.contains("widgets = false"), "{body}");
+}
+
+#[tokio::test]
 async fn rendered_read_compacts_html_and_returns_lint() {
     let api = FakeApi::with(vec![result(json!({
         "text": "# Standings\n<div class=\"sb-lua-directive\"><b>Blue</b> 3</div>",
@@ -368,7 +382,7 @@ async fn rendered_read_compacts_html_and_returns_lint() {
     let rendered = read_rendered(&api, "Standings", OPTS, STILL_USABLE)
         .await
         .unwrap();
-    assert!(rendered.had_html);
+    assert!(!rendered.had_widgets);
     assert!(
         rendered.text.starts_with("# Standings"),
         "{}",

@@ -25,7 +25,7 @@
     {
       "name": "read",
       "title": "Read a page",
-      "description": "Read a page's Markdown and revision. `offset`/`limit` read a numbered slice; `outline` maps a long page first; `rendered` shows it as displayed, with lint problems (needs the runtime); `pages` reads several; a name ending in \"/\" lists the pages under it. Output is capped.",
+      "description": "Read a page's Markdown and revision. `offset`/`limit` read a numbered slice; `outline` maps a long page first; `rendered` evaluates its queries, leaving widgets out, with lint problems (needs the runtime); `pages` reads several; a name ending in \"/\" lists the pages under it. Output is capped.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -58,7 +58,7 @@
           },
           "rendered": {
             "type": "boolean",
-            "description": "Evaluate the page as it displays, and list lint problems."
+            "description": "Evaluate the page's queries (widgets left out), and list lint problems."
           },
           "outline": {
             "type": "boolean",

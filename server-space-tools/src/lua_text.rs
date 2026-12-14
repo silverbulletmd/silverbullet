@@ -51,11 +51,15 @@ pub fn lua_string(text: &str) -> String {
     out
 }
 
-/// Space Lua that renders page `name` as it displays and lints it.
+/// What a rendered page shows for a widget it leaves out.
+pub const WIDGET_PLACEHOLDER: &str = "[widget]";
+
+/// Space Lua that renders page `name` as it displays, with widgets that have
+/// no Markdown left out, and lints it.
 pub fn render_script(name: &str) -> String {
     format!(
         "local name = {}\nreturn {{text = markdown.expandMarkdown(space.readPage(name), \
-         {{pageName = name}}), lint = space.lint(name)}}",
+         {{pageName = name, widgets = false}}), lint = space.lint(name)}}",
         lua_string(name)
     )
 }

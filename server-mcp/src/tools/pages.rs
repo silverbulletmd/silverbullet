@@ -39,7 +39,7 @@ pub(super) struct ReadArgs {
     offset: Option<Count>,
     /// Maximum number of lines.
     limit: Option<Count>,
-    /// Evaluate the page as it displays, and list lint problems.
+    /// Evaluate the page's queries (widgets left out), and list lint problems.
     rendered: Option<bool>,
     /// Headings, code blocks and Lua functions with line numbers, instead of the text.
     outline: Option<bool>,
@@ -89,8 +89,8 @@ pub(super) fn definitions() -> Vec<ToolDef> {
             name: "read",
             title: "Read a page",
             description: "Read a page's Markdown and revision. `offset`/`limit` read a numbered \
-                slice; `outline` maps a long page first; `rendered` shows it as displayed, with lint \
-                problems (needs the runtime); `pages` reads several; a name ending in \"/\" lists \
+                slice; `outline` maps a long page first; `rendered` evaluates its queries, \
+                leaving widgets out, with lint problems (needs the runtime); `pages` reads several; a name ending in \"/\" lists \
                 the pages under it. Output is capped."
                 .into(),
             input_schema: input_schema::<ReadArgs>(),
