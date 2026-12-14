@@ -507,6 +507,7 @@ pub struct IndexEngine {
     pub(crate) dirty_flags: Vec<bool>,
     pub(crate) header_loaded: bool,
     pub(crate) chunk_loaded: Vec<bool>,
+    pub(crate) loaded_chunk_live_docs: Roaring,
 }
 
 impl Default for IndexEngine {
@@ -549,6 +550,7 @@ impl IndexEngine {
             dirty_flags: vec![false, false],
             header_loaded: false,
             chunk_loaded: vec![false, false],
+            loaded_chunk_live_docs: Roaring::new(),
         };
         engine.f_page = engine.intern_field("page");
         engine.f_tag = engine.intern_field("tag");
@@ -762,6 +764,7 @@ impl IndexEngine {
         if !self.live_docs.remove(doc_id) {
             return;
         }
+        self.loaded_chunk_live_docs.remove(doc_id);
         let hdr = self.docs[doc_id as usize];
 
         let mut buf = String::new();
@@ -1014,6 +1017,7 @@ impl IndexEngine {
             .insert((page_sym, root_tag_sym, ref_key_sym), doc_id);
 
         self.live_docs.insert(doc_id);
+        self.loaded_chunk_live_docs.insert(doc_id);
         self.root_tag_index
             .entry(root_tag_sym)
             .or_default()

@@ -116,6 +116,17 @@ fn read_roaring(data: &[u8], pos: &mut usize) -> Result<Roaring, SnapshotError> 
     Roaring::try_read_bytes(data, pos).map_err(map_decode_err)
 }
 
+fn check_bitmap_bound(bm: &Roaring, limit: u64, label: &str) -> Result<(), SnapshotError> {
+    if let Some(max_id) = bm.max() {
+        if u64::from(max_id) >= limit {
+            return Err(SnapshotError::CorruptData(format!(
+                "{label} contains out-of-range doc_id {max_id} (limit {limit})"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn write_header(out: &mut Vec<u8>, kind: u8, section_idx: usize, generation: u64) {
     out.extend_from_slice(&SNAPSHOT_MAGIC);
     out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
@@ -477,6 +488,7 @@ impl IndexEngine {
             dirty_flags,
             header_loaded: true,
             chunk_loaded,
+            loaded_chunk_live_docs: Roaring::new(),
         })
     }
 
@@ -509,7 +521,10 @@ impl IndexEngine {
         data: &[u8],
         pos: &mut usize,
     ) -> Result<(), SnapshotError> {
+        let max_doc_cap = (self.doc_chunk_sections.len() as u64) * (DOC_CHUNK_SIZE as u64);
         let live_docs = read_roaring(data, pos)?;
+        check_bitmap_bound(&live_docs, max_doc_cap, "live_docs")?;
+
         let root_count = read_u32(data, pos)? as usize;
         let max_root = (data.len().saturating_sub(*pos)) / 6;
         if root_count > max_root {
@@ -525,6 +540,12 @@ impl IndexEngine {
                 ));
             }
             let bm = read_roaring(data, pos)?;
+            check_bitmap_bound(&bm, max_doc_cap, "root_tag_index")?;
+            if !bm.and_not(&live_docs).is_empty() {
+                return Err(SnapshotError::CorruptData(
+                    "root_tag_index references non-live doc".into(),
+                ));
+            }
             root_tag_index.insert(sym, bm);
         }
 
@@ -543,6 +564,12 @@ impl IndexEngine {
                 ));
             }
             let bm = read_roaring(data, pos)?;
+            check_bitmap_bound(&bm, max_doc_cap, "tag_index")?;
+            if !bm.and_not(&live_docs).is_empty() {
+                return Err(SnapshotError::CorruptData(
+                    "tag_index references non-live doc".into(),
+                ));
+            }
             tag_index.insert(sym, bm);
         }
 
@@ -552,9 +579,33 @@ impl IndexEngine {
             ));
         }
 
+        for fi in &self.fields {
+            if !fi.exists.and_not(&live_docs).is_empty() {
+                return Err(SnapshotError::CorruptData(
+                    "loaded field exists bitmap references non-live doc".into(),
+                ));
+            }
+        }
+
+        for &sec_idx in &self.doc_chunk_sections {
+            if !self.chunk_loaded[sec_idx] {
+                continue;
+            }
+            if let SectionDesc::DocChunk { start_doc, end_doc } = self.section_directory[sec_idx] {
+                for doc_id in start_doc..end_doc {
+                    if live_docs.contains(doc_id) != self.loaded_chunk_live_docs.contains(doc_id) {
+                        return Err(SnapshotError::CorruptData(
+                            "live_docs does not match loaded doc chunk slots".into(),
+                        ));
+                    }
+                }
+            }
+        }
+
         self.live_docs = live_docs;
         self.root_tag_index = root_tag_index;
         self.tag_index = tag_index;
+        self.chunk_loaded[SEC_TAGS_LIVEDOCS] = true;
         self.generation = self.generation.max(gen);
         Ok(())
     }
@@ -832,14 +883,42 @@ impl IndexEngine {
             ));
         }
 
-        let reloading = self.chunk_loaded[section_idx];
-        if !reloading {
+        if self.chunk_loaded[SEC_TAGS_LIVEDOCS] {
             for slot in &parsed_slots {
-                if let ParsedDocSlot::Live(d) = slot {
-                    if self
-                        .primary_index
-                        .contains_key(&(d.page_sym, d.root_tag_sym, d.ref_key_sym))
-                    {
+                match slot {
+                    ParsedDocSlot::Dead(doc_id) => {
+                        if self.live_docs.contains(*doc_id) {
+                            return Err(SnapshotError::CorruptData(
+                                "dead doc slot marked live in live_docs".into(),
+                            ));
+                        }
+                    }
+                    ParsedDocSlot::Live(d) => {
+                        if !self.live_docs.contains(d.doc_id) {
+                            return Err(SnapshotError::CorruptData(
+                                "live doc slot missing from live_docs".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            for doc_id in actual_end..desc_end_doc {
+                if self.live_docs.contains(doc_id) {
+                    return Err(SnapshotError::CorruptData(
+                        "live_docs contains doc_id past chunk actual_end".into(),
+                    ));
+                }
+            }
+        }
+
+        let reloading = self.chunk_loaded[section_idx];
+        for slot in &parsed_slots {
+            if let ParsedDocSlot::Live(d) = slot {
+                if let Some(&existing_id) =
+                    self.primary_index
+                        .get(&(d.page_sym, d.root_tag_sym, d.ref_key_sym))
+                {
+                    if !reloading || existing_id < desc_start_doc || existing_id >= desc_end_doc {
                         return Err(SnapshotError::CorruptData(
                             "duplicate canonical primary key across chunks".into(),
                         ));
@@ -852,7 +931,15 @@ impl IndexEngine {
             let old_end = self.docs.len().min(desc_end_doc as usize) as u32;
             let mut buf = String::new();
             for doc_id in desc_start_doc..old_end {
+                if !self.loaded_chunk_live_docs.contains(doc_id) {
+                    continue;
+                }
                 let hdr = self.docs[doc_id as usize];
+                self.dead_scalar_slots += hdr.scalar_len as usize;
+                self.dead_arr_slots += hdr.arr_len as usize;
+                if hdr.tag_len != TAG_IS_ROOT {
+                    self.dead_tag_slots += hdr.tag_len as usize;
+                }
                 if let Some(ids) = self.page_docs.get_mut(&hdr.page_sym) {
                     ids.retain(|&id| id != doc_id);
                     if ids.is_empty() {
@@ -870,6 +957,7 @@ impl IndexEngine {
                     }
                 }
                 self.custom_refs.remove(&doc_id);
+                self.loaded_chunk_live_docs.remove(doc_id);
                 self.docs[doc_id as usize] = dead_placeholder_hdr();
             }
             self.free_ids
@@ -885,6 +973,7 @@ impl IndexEngine {
             match slot {
                 ParsedDocSlot::Dead(doc_id) => {
                     self.docs[doc_id as usize] = dead_placeholder_hdr();
+                    self.loaded_chunk_live_docs.remove(doc_id);
                     self.free_ids.push(doc_id);
                 }
                 ParsedDocSlot::Live(d) => {
@@ -937,6 +1026,7 @@ impl IndexEngine {
                     self.primary_index
                         .insert((d.page_sym, d.root_tag_sym, d.ref_key_sym), doc_id);
                     self.page_docs.entry(d.page_sym).or_default().push(doc_id);
+                    self.loaded_chunk_live_docs.insert(doc_id);
                 }
             }
         }
@@ -1050,13 +1140,36 @@ impl IndexEngine {
             }
         };
 
+        let max_doc_cap = (self.doc_chunk_sections.len() as u64) * (DOC_CHUNK_SIZE as u64);
         let exists = read_roaring(data, pos)?;
+        check_bitmap_bound(&exists, max_doc_cap, "field exists")?;
+        if self.chunk_loaded[SEC_TAGS_LIVEDOCS] && !exists.and_not(&self.live_docs).is_empty() {
+            return Err(SnapshotError::CorruptData(
+                "field exists bitmap references non-live doc".into(),
+            ));
+        }
+
         let str_docs = read_roaring(data, pos)?;
         let num_docs = read_roaring(data, pos)?;
         let bool_docs = read_roaring(data, pos)?;
         let overflow_docs = read_roaring(data, pos)?;
         let bool_true = read_roaring(data, pos)?;
         let bool_false = read_roaring(data, pos)?;
+        for (name, bm) in [
+            ("str_docs", &str_docs),
+            ("num_docs", &num_docs),
+            ("bool_docs", &bool_docs),
+            ("overflow_docs", &overflow_docs),
+            ("bool_true", &bool_true),
+            ("bool_false", &bool_false),
+        ] {
+            check_bitmap_bound(bm, max_doc_cap, name)?;
+            if !bm.and_not(&exists).is_empty() {
+                return Err(SnapshotError::CorruptData(format!(
+                    "field {name} bitmap references doc missing from exists"
+                )));
+            }
+        }
 
         let str_count = read_u32(data, pos)? as usize;
         if demoted_forward_only && str_count > 0 {
@@ -1091,6 +1204,12 @@ impl IndexEngine {
                     "empty roaring bitmap in field string postings".into(),
                 ));
             }
+            check_bitmap_bound(&bm, max_doc_cap, "field cold_str")?;
+            if !bm.and_not(&exists).is_empty() {
+                return Err(SnapshotError::CorruptData(
+                    "field cold_str bitmap references doc missing from exists".into(),
+                ));
+            }
             cold_str.push((sym, bm));
         }
 
@@ -1120,6 +1239,12 @@ impl IndexEngine {
             if bm.is_empty() {
                 return Err(SnapshotError::CorruptData(
                     "empty roaring bitmap in field numeric postings".into(),
+                ));
+            }
+            check_bitmap_bound(&bm, max_doc_cap, "field nums")?;
+            if !bm.and_not(&exists).is_empty() {
+                return Err(SnapshotError::CorruptData(
+                    "field nums bitmap references doc missing from exists".into(),
                 ));
             }
             nums.insert(key, bm);

@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 use silverbullet_index::{
     AggregateOp, AggregateSelect, CompareOp, HavingPredicate, IndexEngine, IndexEntry, JoinEdge,
     JoinMode, JoinQuery, JoinSource, OrderBySpec, Predicate, ProjectField, QueryPlan,
-    QueryResponse, RangeBound, SingleQuery, SnapshotError,
+    QueryResponse, RangeBound, Roaring, SingleQuery, SnapshotError,
 };
 use std::collections::HashSet;
 
@@ -122,6 +122,7 @@ fn populate_1000_pages(engine: &mut IndexEngine) {
                     "priority": ((p + t) % 4) as i64 + 1,
                     "due": format!("2026-{:02}-{:02}", ((p + t) % 12) + 1, ((p + t) % 28) + 1),
                     "ilinks": [format!("Folder{}/Page{:04}", (p + t) % 10, (p + t) % 1000)],
+                    "uniq_token": format!("tok-t-{p:04}-{t}"),
                     "tags": ["task"],
                 }),
                 &["task"],
@@ -390,7 +391,24 @@ fn test_sectioned_snapshot_roundtrip_and_query_equivalence() {
             limit: Some(50),
             offset: 0,
         }),
+        // 5. Query against high-cardinality demoted field (> 2000 docs)
+        single_query(Predicate::Eq {
+            field: "uniq_token".into(),
+            value: json!("tok-0010"),
+        }),
     ];
+
+    assert!(
+        engine
+            .field_index("uniq_token")
+            .unwrap()
+            .is_demoted_forward_only(),
+        "uniq_token should auto-demote above 2000 docs"
+    );
+    assert!(loaded
+        .field_index("uniq_token")
+        .unwrap()
+        .is_demoted_forward_only());
 
     for (i, plan) in queries.iter().enumerate() {
         let expected = engine.execute_query(plan);
@@ -415,6 +433,10 @@ fn test_sectioned_snapshot_roundtrip_and_query_equivalence() {
     assert!(matches!(
         loaded.execute_query(&queries[8]),
         QueryResponse::JoinPairs { tuples, .. } if !tuples.is_empty()
+    ));
+    assert!(matches!(
+        loaded.execute_query(&queries[9]),
+        QueryResponse::Locators { docs, .. } if docs.len() == 1
     ));
 
     // Verify high-cardinality demoted field and -0.0 float values survived reload identically.
@@ -791,4 +813,339 @@ fn test_corrupt_or_wrong_version_snapshot_returns_err() {
         check_err.load_snapshot_section(field_idx, &bad_field),
         Err(SnapshotError::CorruptData(_))
     ));
+}
+
+fn build_tags_section(
+    generation: u64,
+    live_docs: &Roaring,
+    root_tags: &[(u32, &Roaring)],
+    tags: &[(u32, &Roaring)],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"SBS1");
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.push(1);
+    out.push(0);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&generation.to_le_bytes());
+    live_docs.write_bytes(&mut out);
+    out.extend_from_slice(&(root_tags.len() as u32).to_le_bytes());
+    for (sym, bm) in root_tags {
+        out.extend_from_slice(&sym.to_le_bytes());
+        bm.write_bytes(&mut out);
+    }
+    out.extend_from_slice(&(tags.len() as u32).to_le_bytes());
+    for (sym, bm) in tags {
+        out.extend_from_slice(&sym.to_le_bytes());
+        bm.write_bytes(&mut out);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_field_section(
+    section_idx: usize,
+    generation: u64,
+    fid: u16,
+    exists: &Roaring,
+    str_docs: &Roaring,
+    num_docs: &Roaring,
+    bool_docs: &Roaring,
+    overflow_docs: &Roaring,
+    bool_true: &Roaring,
+    bool_false: &Roaring,
+    cold_str: &[(u32, &Roaring)],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"SBS1");
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.push(3);
+    out.push(0);
+    out.extend_from_slice(&(section_idx as u32).to_le_bytes());
+    out.extend_from_slice(&generation.to_le_bytes());
+    out.extend_from_slice(&fid.to_le_bytes());
+    out.push(0);
+    exists.write_bytes(&mut out);
+    str_docs.write_bytes(&mut out);
+    num_docs.write_bytes(&mut out);
+    bool_docs.write_bytes(&mut out);
+    overflow_docs.write_bytes(&mut out);
+    bool_true.write_bytes(&mut out);
+    bool_false.write_bytes(&mut out);
+    out.extend_from_slice(&(cold_str.len() as u32).to_le_bytes());
+    for (sym, bm) in cold_str {
+        out.extend_from_slice(&sym.to_le_bytes());
+        bm.write_bytes(&mut out);
+    }
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out
+}
+
+#[test]
+fn test_corrupt_bitmap_doc_id_and_load_order_validation() {
+    // Roaring::max() covers empty, array, bitmap, and multi-chunk bitmaps.
+    let mut bm = Roaring::new();
+    assert_eq!(bm.max(), None);
+    bm.insert(7);
+    bm.insert(42);
+    assert_eq!(bm.max(), Some(42));
+    for id in 100..4250u32 {
+        bm.insert(id);
+    }
+    assert_eq!(bm.max(), Some(4249));
+    let high_id = (3u32 << 16) | 999;
+    bm.insert(high_id);
+    assert_eq!(bm.max(), Some(high_id));
+
+    let mut engine = IndexEngine::new();
+    for p in 0..10u32 {
+        let page = format!("P{p}");
+        engine.replace_page(
+            &page,
+            &[entry(
+                json!({
+                    "tag": "page",
+                    "ref": page,
+                    "page": page,
+                    "name": page,
+                    "status": "open",
+                }),
+                &["page"],
+            )],
+        );
+    }
+    // Create a dead slot at doc_id 2 so chunk 0 has actual_end = 10 (< 1024) and a Dead slot at 2.
+    engine.delete_object("P2", "page", "P2");
+    let sections = save_all_sections(&engine);
+    let doc_chunk_idx = sections
+        .iter()
+        .position(|s| s.len() > 20 && s[6] == 2)
+        .unwrap();
+    let page_field_idx = 2usize; // f_page = 0 -> section 2
+
+    let mut live_valid = Roaring::new();
+    for id in 0..10u32 {
+        if id != 2 {
+            live_valid.insert(id);
+        }
+    }
+    let page_sym = engine.pool().lookup("page").unwrap();
+    let gen = engine.generation();
+
+    // 1. live_docs exceeding max_doc_cap (1024) rejected immediately.
+    let mut live_oob_cap = live_valid.clone();
+    live_oob_cap.insert(1024);
+    let bad_tags_cap = build_tags_section(gen, &live_oob_cap, &[], &[]);
+    let mut probe = IndexEngine::new();
+    probe.load_snapshot_section(0, &sections[0]).unwrap();
+    assert!(matches!(
+        probe.load_snapshot_section(1, &bad_tags_cap),
+        Err(SnapshotError::CorruptData(_))
+    ));
+
+    // 2. root_tag_index containing a doc not in live_docs rejected.
+    let mut root_bad = live_valid.clone();
+    root_bad.insert(2);
+    let bad_tags_root = build_tags_section(gen, &live_valid, &[(page_sym, &root_bad)], &[]);
+    assert!(matches!(
+        probe.load_snapshot_section(1, &bad_tags_root),
+        Err(SnapshotError::CorruptData(_))
+    ));
+
+    // 3. live_docs containing doc_id past actual_end (50) or on a Dead slot (2) rejected in both orders.
+    for bad_id in [2u32, 50u32] {
+        let mut live_bad = live_valid.clone();
+        live_bad.insert(bad_id);
+        let bad_tags = build_tags_section(
+            gen,
+            &live_bad,
+            &[(page_sym, &live_bad)],
+            &[(page_sym, &live_bad)],
+        );
+
+        // Order A: 0 -> bad 1 -> chunk (fails when chunk loads)
+        let mut a = IndexEngine::new();
+        a.load_snapshot_section(0, &sections[0]).unwrap();
+        a.load_snapshot_section(1, &bad_tags).unwrap();
+        assert!(matches!(
+            a.load_snapshot_section(doc_chunk_idx, &sections[doc_chunk_idx]),
+            Err(SnapshotError::CorruptData(_))
+        ));
+
+        // Order B: 0 -> chunk -> bad 1 (fails when section 1 loads)
+        let mut b = IndexEngine::new();
+        b.load_snapshot_section(0, &sections[0]).unwrap();
+        b.load_snapshot_section(doc_chunk_idx, &sections[doc_chunk_idx])
+            .unwrap();
+        assert!(matches!(
+            b.load_snapshot_section(1, &bad_tags),
+            Err(SnapshotError::CorruptData(_))
+        ));
+    }
+
+    // 4. Field bitmap containing doc_id >= max_doc_cap or non-live doc_id rejected in both orders.
+    let empty = Roaring::new();
+    let mut field_oob_cap = live_valid.clone();
+    field_oob_cap.insert(2048);
+    let bad_field_cap = build_field_section(
+        page_field_idx,
+        gen,
+        0,
+        &field_oob_cap,
+        &field_oob_cap,
+        &empty,
+        &empty,
+        &empty,
+        &empty,
+        &empty,
+        &[],
+    );
+    assert!(matches!(
+        probe.load_snapshot_section(page_field_idx, &bad_field_cap),
+        Err(SnapshotError::CorruptData(_))
+    ));
+
+    let mut field_dead_doc = live_valid.clone();
+    field_dead_doc.insert(50);
+    let bad_field_dead = build_field_section(
+        page_field_idx,
+        gen,
+        0,
+        &field_dead_doc,
+        &field_dead_doc,
+        &empty,
+        &empty,
+        &empty,
+        &empty,
+        &empty,
+        &[],
+    );
+
+    // Order A: 0 -> 1 -> bad field
+    let mut fa = IndexEngine::new();
+    fa.load_snapshot_section(0, &sections[0]).unwrap();
+    fa.load_snapshot_section(1, &sections[1]).unwrap();
+    assert!(matches!(
+        fa.load_snapshot_section(page_field_idx, &bad_field_dead),
+        Err(SnapshotError::CorruptData(_))
+    ));
+
+    // Order B: 0 -> bad field -> 1
+    let mut fb = IndexEngine::new();
+    fb.load_snapshot_section(0, &sections[0]).unwrap();
+    fb.load_snapshot_section(page_field_idx, &bad_field_dead)
+        .unwrap();
+    assert!(matches!(
+        fb.load_snapshot_section(1, &sections[1]),
+        Err(SnapshotError::CorruptData(_))
+    ));
+}
+
+#[test]
+fn test_reload_dirty_doc_chunk_accounts_dead_slots_and_rejects_cross_chunk_collision() {
+    let mut engine1 = IndexEngine::new();
+    for p in 0..1050u32 {
+        let page = format!("P{p:04}");
+        engine1.replace_page(
+            &page,
+            &[entry(
+                json!({
+                    "tag": "page",
+                    "ref": page,
+                    "page": page,
+                    "name": page,
+                    "status": if p == 1 { "updated" } else { "initial" },
+                    "score": (p as f64) + 0.25,
+                    "ilinks": if p == 1 {
+                        vec!["Target/Updated", "Target/B"]
+                    } else {
+                        vec!["Target/A", "Target/B"]
+                    },
+                    "tags": ["page", "keep"],
+                }),
+                &["page", "keep"],
+            )],
+        );
+    }
+    // Leave dead slots in chunk 0 so reloading must skip dead placeholders cleanly.
+    engine1.delete_object("P0002", "page", "P0002");
+    engine1.delete_object("P0003", "page", "P0003");
+
+    let base_sections = save_all_sections(&engine1);
+    let doc_chunks: Vec<usize> = base_sections
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| (s.len() > 20 && s[6] == 2).then_some(i))
+        .collect();
+    assert_eq!(doc_chunks.len(), 2);
+    let chunk0_idx = doc_chunks[0];
+
+    let mut engine2 = load_all_sections(&base_sections);
+    assert_eq!(engine2.stats().dead_scalar_slots, 0);
+    assert_eq!(engine2.stats().dead_arr_slots, 0);
+
+    // Mutate P0005 in chunk 0 keeping the exact same live doc_id (5 is popped immediately).
+    engine1.clear_dirty_sections();
+    engine1.replace_page(
+        "P0005",
+        &[entry(
+            json!({
+                "tag": "page",
+                "ref": "P0005",
+                "page": "P0005",
+                "name": "P0005",
+                "status": "updated",
+                "score": 99.75,
+                "ilinks": ["Target/Updated"],
+                "tags": ["page", "keep"],
+            }),
+            &["page", "keep"],
+        )],
+    );
+    let dirty = engine1.dirty_sections();
+    assert!(dirty.contains(&chunk0_idx));
+    assert!(!dirty.contains(&0));
+
+    // Reload ONLY the dirty doc chunk and dirty field sections onto already-loaded engine2.
+    for sec_idx in dirty {
+        let mut buf = Vec::new();
+        engine1.save_snapshot_section(sec_idx, &mut buf);
+        engine2
+            .load_snapshot_section(sec_idx, &buf)
+            .expect("reloading dirty chunk should succeed");
+    }
+
+    // Chunk 0 had 1022 live docs (each with 3 scalars, 4 arr items, 2 tags) and 2 dead docs (2, 3).
+    // Reloading chunk 0 must count the 1022 live docs' old slots as dead and skip the 2 dead placeholders.
+    let s2 = engine2.stats();
+    assert_eq!(s2.dead_scalar_slots, 1022 * 3);
+    assert_eq!(s2.dead_arr_slots, 1022 * 4);
+    assert_eq!(engine2.get_doc_field_json(5, "status"), json!("updated"));
+    assert_eq!(engine2.get_doc_field_json(5, "score"), json!(99.75));
+
+    // Compacting reclaims all dead forward slots from the chunk reload.
+    assert!(engine2.compact_if_needed());
+    assert_eq!(engine2.stats().dead_scalar_slots, 0);
+    assert_eq!(engine2.stats().dead_arr_slots, 0);
+    assert_eq!(engine2.scalar_field_len(), 1048 * 3);
+    assert_eq!(engine2.arr_field_len(), 1047 * 4 + 3);
+    assert_eq!(engine2.doc_tag_syms_len(), 1048 * 2);
+
+    // Cross-chunk primary key collision on reload must return Err without corrupting engine2.
+    let p1025_loc = engine2.get_by_ref("P1025", "page", "P1025").unwrap();
+    assert!(p1025_loc.doc_id >= 1024);
+    let p1025_sym = engine2.pool().lookup("P1025").unwrap();
+    let mut chunk0_buf = Vec::new();
+    engine2.save_snapshot_section(chunk0_idx, &mut chunk0_buf);
+    // Patch doc 0's page_sym (20-byte header + 8-byte chunk bounds + 1-byte live marker = 29)
+    // to P1025's sym (ref_pos = REF_IS_PAGE so key collides with P1025 in chunk 1).
+    chunk0_buf[29..33].copy_from_slice(&p1025_sym.to_le_bytes());
+    assert!(matches!(
+        engine2.load_snapshot_section(chunk0_idx, &chunk0_buf),
+        Err(SnapshotError::CorruptData(_))
+    ));
+    assert_eq!(
+        engine2.get_by_ref("P1025", "page", "P1025"),
+        Some(p1025_loc)
+    );
 }

@@ -65,6 +65,21 @@ impl Container {
         matches!(self, Container::Bitmap { .. })
     }
 
+    fn max(&self) -> Option<u16> {
+        match self {
+            Container::Array(v) => v.last().copied(),
+            Container::Bitmap { words, .. } => {
+                for (wi, &word) in words.iter().enumerate().rev() {
+                    if word != 0 {
+                        let bit = 63 - word.leading_zeros() as u16;
+                        return Some(((wi as u16) << 6) | bit);
+                    }
+                }
+                None
+            }
+        }
+    }
+
     fn insert(&mut self, low: u16) -> bool {
         match self {
             Container::Array(v) => match v.binary_search(&low) {
@@ -472,6 +487,12 @@ impl Roaring {
 
     pub fn is_empty(&self) -> bool {
         self.chunks.is_empty()
+    }
+
+    pub fn max(&self) -> Option<u32> {
+        self.chunks
+            .last()
+            .and_then(|(high, c)| c.max().map(|low| ((*high as u32) << 16) | (low as u32)))
     }
 
     pub fn is_bitmap_chunk(&self, high: u16) -> Option<bool> {
