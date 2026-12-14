@@ -9,6 +9,14 @@ test("globals assigned in a call do not reach the space env", async () => {
   expect(await evalRuntimeLua("return x", root)).toBe(null);
 });
 
+test("without isolation, globals assigned in a call reach the space env", async () => {
+  const root = new LuaEnv();
+  const shared = { isolateGlobals: false };
+  await evalRuntimeLua("x = 1", root, shared);
+  expect(root.get("x")).toBe(1);
+  expect(await evalRuntimeLuaExpression("x", root, shared)).toBe(1);
+});
+
 test("space globals are readable and their tables mutable", async () => {
   const root = new LuaEnv();
   const t = new LuaTable();

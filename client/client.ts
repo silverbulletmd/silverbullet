@@ -1017,10 +1017,13 @@ export class Client implements ClientCore {
     console.log("[RuntimeAPI] Headless mode, exposing eval functions");
     const spaceLuaEnv = this.clientSystem.spaceLuaEnv;
 
+    // A browser runtime serves one person, so a call's globals stay in their
+    // space env, as from their editor.
+    const shared = { isolateGlobals: false };
     globalThis.sbRuntime.evalLua = (expr: string) =>
-      evalRuntimeLuaExpression(expr, spaceLuaEnv.env);
+      evalRuntimeLuaExpression(expr, spaceLuaEnv.env, shared);
     globalThis.sbRuntime.evalLuaScript = (code: string) =>
-      evalRuntimeLua(code, spaceLuaEnv.env);
+      evalRuntimeLua(code, spaceLuaEnv.env, shared);
 
     // Signal readiness once the editor renders from a complete index, so
     // Runtime API calls see complete data and tests don't type into the

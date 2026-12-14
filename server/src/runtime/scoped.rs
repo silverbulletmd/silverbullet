@@ -366,6 +366,8 @@ impl RuntimeBackend for ScopedRuntime {
                 Some(RuntimeInstance {
                     id: entry.id.clone(),
                     space_id: self.space_id.clone(),
+                    kind: "Browser".into(),
+                    shared: false,
                     username: entry.username.clone(),
                     snapshot: entry.backend.snapshot()?,
                 })
@@ -584,6 +586,8 @@ mod tests {
         assert_eq!(initial.len(), 1);
         assert_eq!(initial[0].space_id, "space");
         assert_eq!(initial[0].username.as_deref(), Some("writer-one"));
+        assert_eq!(initial[0].kind, "Browser");
+        assert!(!initial[0].shared);
         assert!(runtime.manage_runtime(&initial[0].id, false).unwrap());
         assert!(runtime.authorize(&token).is_none());
         assert!(old.eval_global("f", "", Duration::ZERO).is_err());

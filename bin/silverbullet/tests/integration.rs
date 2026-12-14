@@ -293,8 +293,30 @@ fn proxy_forwards_to_a_throwaway_upstream() {
         }
     });
 
-    let (_srv, _space, base) = start(&[]);
+    // Loopback is internal: the proxy reaches it only when listed, as an
+    // admin would list a local service.
+    let space = tempfile::tempdir().unwrap();
+    let root = provision_data_root(space.path(), SpaceAccess::Write, None);
+    std::fs::write(
+        root.path().join("server.json"),
+        serde_json::json!({
+            "runtimeApi": false,
+            "proxy": { "allowHosts": [format!("127.0.0.1:{upstream_port}")] },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (_srv, _space, base) = start_on(space, root, &[]);
     let http = client();
+    let refused = http
+        .get(format!("{base}/.proxy/127.0.0.1:{}/x", free_port()))
+        .send()
+        .unwrap();
+    assert_eq!(
+        refused.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "an unlisted loopback port must be refused"
+    );
     let resp = http
         .get(format!("{base}/.proxy/127.0.0.1:{upstream_port}/x"))
         .send()

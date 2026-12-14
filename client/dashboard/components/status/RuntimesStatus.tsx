@@ -7,6 +7,8 @@ type RuntimeInfo = {
   id: string;
   spaceId: string;
   spaceName: string;
+  kind: string;
+  shared: boolean;
   username: string | null;
   status: string;
   cpuPercent: number | null;
@@ -134,6 +136,7 @@ export function RuntimesStatus({
             <thead>
               <tr>
                 <th>Space</th>
+                <th>Type</th>
                 <th>User</th>
                 <th>Status</th>
                 <th>CPU</th>
@@ -146,7 +149,10 @@ export function RuntimesStatus({
               {rows.map((row) => (
                 <tr key={row.id}>
                   <td>{row.spaceName}</td>
-                  <td>{row.username ?? "Accountless"}</td>
+                  <td>{row.kind}</td>
+                  <td>
+                    {row.shared ? "Everyone" : (row.username ?? "Accountless")}
+                  </td>
                   <td>
                     {row.status === "stop_failed" ? "Stop failed" : row.status}
                   </td>

@@ -119,6 +119,11 @@ fn sandbox_failure(error: &str) -> Option<String> {
         Some("Chrome runs as root, where it cannot use its sandbox".into())
     } else if error.contains("No usable sandbox")
         || error.contains("Failed to move to new namespace")
+        // The zygote's namespace sandbox refused (seen on Railway): a fatal
+        // check in the zygote host or in the sandbox's credential setup.
+        || (error.contains("FATAL:zygote_host_impl_linux.cc")
+            && error.contains("Operation not permitted"))
+        || error.contains("sandbox/linux/services/credentials.cc")
     {
         Some(
             "Chrome found no usable sandbox (user namespaces are unavailable; \
@@ -338,6 +343,16 @@ mod tests {
             "The SUID sandbox helper binary was found, but is not configured correctly"
         )
         .is_some());
+        // Railway: the zygote cannot set up the namespace sandbox.
+        for railway in [
+            "browser launch: exited, stderr: \"[1:1:1214/140156.123456:FATAL:zygote_host_impl_linux.cc(211)] Check failed: . : Operation not permitted (1)\"",
+            "[7:7:1214/140156.123456:FATAL:sandbox/linux/services/credentials.cc:306] Check failed: . : Permission denied (13)",
+        ] {
+            assert!(
+                sandbox_failure(railway).is_some_and(|reason| reason.contains("no usable sandbox")),
+                "{railway}"
+            );
+        }
         assert_eq!(sandbox_failure("browser launch: timed out\nmore"), None);
         assert_eq!(sandbox_failure("SingletonLock: File exists"), None);
     }

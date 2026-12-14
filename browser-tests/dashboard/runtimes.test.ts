@@ -8,11 +8,25 @@ test("runtime metrics, stop, reset, and errors refresh the list", async ({
       id: "runtime-one",
       spaceId: "fieldnotes",
       spaceName: "Field Notes",
+      kind: "Browser",
+      shared: false,
       username: null,
       status: "running",
       cpuPercent: 125.5,
       memoryBytes: 1048576,
       diskBytes: 2048,
+    },
+    {
+      id: "runtime-shared",
+      spaceId: "fieldnotes",
+      spaceName: "Field Notes",
+      kind: "Server",
+      shared: true,
+      username: null,
+      status: "running",
+      cpuPercent: null,
+      memoryBytes: null,
+      diskBytes: null,
     },
   ];
   let failReset = true;
@@ -41,7 +55,10 @@ test("runtime metrics, stop, reset, and errors refresh the list", async ({
   });
   await page.goto(`${origin}/.dashboard/status?section=runtimes`);
   await expect(page).toHaveURL(`${origin}/.dashboard/status?section=runtimes`);
-  const row = page.getByRole("row").filter({ hasText: "Field Notes" });
+  const shared = page.getByRole("row").filter({ hasText: "Server" });
+  await expect(shared).toContainText("Everyone");
+  const row = page.getByRole("row").filter({ hasText: "Browser" });
+  await expect(row).toContainText("Field Notes");
   await expect(row).toContainText("Accountless");
   await expect(row).toContainText("125.5%");
   await expect(row).toContainText("1 MiB");
