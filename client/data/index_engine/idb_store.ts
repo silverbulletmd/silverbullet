@@ -11,7 +11,11 @@ import { type IDBPDatabase, openDB } from "idb";
 import { cleanRefKey, type IndexEntry } from "./query_plan.ts";
 
 // 3: snapshot sections are stored in packs of SECTIONS_PER_PACK.
-export const INDEX_STORE_FORMAT_VERSION = 3;
+// 4: replace/upsert WAL records no longer carry entries (see slimWalRecord).
+export const INDEX_STORE_FORMAT_VERSION = 4;
+
+/** How often a WAL read is retried when other writers keep moving the head. */
+const WAL_READ_ATTEMPTS = 20;
 
 const PAGES_STORE = "pages";
 const SECTIONS_STORE = "index_sections";
@@ -155,6 +159,29 @@ export type WalEntry = {
   generation: number;
   record: WalRecord;
 };
+
+/**
+ * The WAL record as persisted. A replace or upsert changes a page's payload,
+ * which is written to `pages` in the same transaction, so the record only
+ * names the page: storing its entries again doubled every write and made
+ * compaction delete that copy. On read it becomes a replace with the page's
+ * payload at the head (see readPayloadsAtHead), which replays to the same
+ * state at the head because every later op on that page is replayed after it.
+ */
+type StoredWalRecord =
+  | { op: "replace_page"; page: string }
+  | { op: "upsert_page_objects"; page: string }
+  | Extract<WalRecord, { op: "clear_page" | "delete_object" }>;
+
+function slimWalRecord(record: WalRecord): StoredWalRecord {
+  switch (record.op) {
+    case "replace_page":
+    case "upsert_page_objects":
+      return { op: record.op, page: record.page };
+    default:
+      return record;
+  }
+}
 
 export type ColdBootData = {
   meta: IndexStoreMeta | undefined;
@@ -614,12 +641,12 @@ export class IndexedDBStore implements IndexStore {
 
   private async decodeWalEntries(
     items: { gen: number; raw: unknown }[],
-  ): Promise<WalEntry[]> {
-    const entries: WalEntry[] = await Promise.all(
+  ): Promise<{ generation: number; record: StoredWalRecord }[]> {
+    const entries = await Promise.all(
       items.map(async ({ gen, raw }) => {
-        let record: WalRecord | undefined;
+        let record: StoredWalRecord | undefined;
         try {
-          record = await this.decodeValue<WalRecord>(raw);
+          record = await this.decodeValue<StoredWalRecord>(raw);
         } catch (err) {
           throw new SnapshotCorruptError(
             `Failed to decode WAL entry at gen ${gen}: ${err instanceof Error ? err.message : String(err)}`,
@@ -636,6 +663,21 @@ export class IndexedDBStore implements IndexStore {
   }
 
   async readColdBootData(): Promise<ColdBootData> {
+    for (let attempt = 0; attempt < WAL_READ_ATTEMPTS; attempt++) {
+      const { stored, ...cold } = await this.readColdBootDataOnce();
+      const walTail = await this.resolveWal(stored, cold.head);
+      if (walTail) return { ...cold, walTail };
+    }
+    throw new Error(
+      "Index store kept changing while reading the WAL; giving up",
+    );
+  }
+
+  private async readColdBootDataOnce(): Promise<
+    Omit<ColdBootData, "walTail"> & {
+      stored: { generation: number; record: StoredWalRecord }[];
+    }
+  > {
     const { rawMeta, rawHead, rawSnap, secKeys, secVals, walKeys, walVals } =
       await this.withRecovery(async (db) => {
         const tx = db.transaction(
@@ -696,7 +738,7 @@ export class IndexedDBStore implements IndexStore {
 
     meta = withSnapshotInfo(meta, snap);
     if (meta && meta.formatVersion !== INDEX_STORE_FORMAT_VERSION) {
-      return { meta, sections: [], walTail: [], head };
+      return { meta, sections: [], stored: [], head };
     }
 
     const snapshotGen = snap.gen;
@@ -733,9 +775,82 @@ export class IndexedDBStore implements IndexStore {
         walEntries.push({ gen, raw: walVals[i] });
       }
     }
-    const walTail = await this.decodeWalEntries(walEntries);
+    const stored = await this.decodeWalEntries(walEntries);
 
-    return { meta, sections, walTail, head, lineage: snap.lineage };
+    return { meta, sections, stored, head, lineage: snap.lineage };
+  }
+
+  /**
+   * Turn stored WAL records back into replayable ones. Returns undefined when
+   * the head moved since the WAL was read: the payloads would then be ahead of
+   * the tail, so the caller reads the WAL again.
+   */
+  private async resolveWal(
+    stored: { generation: number; record: StoredWalRecord }[],
+    head: StoreHead,
+  ): Promise<WalEntry[] | undefined> {
+    const pages = new Set<string>();
+    for (const { record } of stored) {
+      if (record.op === "replace_page" || record.op === "upsert_page_objects") {
+        pages.add(record.page);
+      }
+    }
+    const payloads =
+      pages.size === 0
+        ? new Map<string, IndexEntry[]>()
+        : await this.readPayloadsAtHead([...pages], head);
+    if (!payloads) return undefined;
+    return stored.map(({ generation, record }): WalEntry => {
+      if (record.op === "replace_page" || record.op === "upsert_page_objects") {
+        return {
+          generation,
+          record: {
+            op: "replace_page",
+            page: record.page,
+            entries: payloads.get(record.page) ?? [],
+          },
+        };
+      }
+      return { generation, record };
+    });
+  }
+
+  /** Payloads of `pages`, or undefined if the store head is no longer `head`. */
+  private async readPayloadsAtHead(
+    pages: string[],
+    head: StoreHead,
+  ): Promise<Map<string, IndexEntry[]> | undefined> {
+    const encodedKeys = await Promise.all(
+      pages.map((p) => this.encodePageKey(p)),
+    );
+    const { rawHead, rawValues } = await this.withRecovery(async (db) => {
+      const tx = db.transaction([PAGES_STORE, META_STORE], "readonly");
+      const pagesStore = tx.objectStore(PAGES_STORE);
+      const [headVal, vals] = await Promise.all([
+        tx.objectStore(META_STORE).get(HEAD_KEY),
+        Promise.all(encodedKeys.map((k) => pagesStore.get(k))),
+        tx.done,
+      ]);
+      return { rawHead: headVal, rawValues: vals };
+    });
+    const now = toStoreHead(rawHead);
+    if (now.gen !== head.gen || now.epoch !== head.epoch) return undefined;
+    let decoded: (IndexEntry[] | undefined)[];
+    try {
+      decoded = await Promise.all(
+        rawValues.map((raw) => this.decodeValue<IndexEntry[]>(raw)),
+      );
+    } catch (err) {
+      throw new SnapshotCorruptError(
+        `Failed to decode a page payload the WAL refers to: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    const result = new Map<string, IndexEntry[]>();
+    pages.forEach((page, i) => {
+      const entries = decoded[i];
+      if (entries !== undefined) result.set(page, entries);
+    });
+    return result;
   }
 
   async getPages(pages: string[]): Promise<Map<string, IndexEntry[]>> {
@@ -788,7 +903,7 @@ export class IndexedDBStore implements IndexStore {
     const [encPageKey, encPageVal, encWalVal] = await Promise.all([
       this.encodePageKey(page),
       nextEntries !== undefined ? this.encodeValue(nextEntries) : undefined,
-      this.encodeValue(walRecord),
+      this.encodeValue(slimWalRecord(walRecord)),
     ]);
 
     // The payload read above happened before this transaction, but the head
@@ -832,11 +947,7 @@ export class IndexedDBStore implements IndexStore {
 
     const prepared = await Promise.all(
       items.map(async ({ page, entries, walGen }) => {
-        const walRecord: WalRecord = {
-          op: "replace_page",
-          page,
-          entries,
-        };
+        const walRecord: StoredWalRecord = { op: "replace_page", page };
         const [encKey, encVal, encWal] = await Promise.all([
           this.encodePageKey(page),
           entries.length > 0 ? this.encodeValue(entries) : undefined,
@@ -882,18 +993,26 @@ export class IndexedDBStore implements IndexStore {
 
   async readWalAfter(generation: number): Promise<WalEntry[]> {
     const range = IDBKeyRange.lowerBound(generation, true);
-    const { keys, vals } = await this.withRecovery(async (db) => {
-      const tx = db.transaction(WAL_STORE, "readonly");
-      const [allKeys, allVals] = await Promise.all([
-        tx.store.getAllKeys(range),
-        tx.store.getAll(range),
-        tx.done,
-      ]);
-      return { keys: allKeys, vals: allVals };
-    });
-
-    return this.decodeWalEntries(
-      keys.map((k, idx) => ({ gen: Number(k), raw: vals[idx] })),
+    for (let attempt = 0; attempt < WAL_READ_ATTEMPTS; attempt++) {
+      const { keys, vals, rawHead } = await this.withRecovery(async (db) => {
+        const tx = db.transaction([WAL_STORE, META_STORE], "readonly");
+        const walStore = tx.objectStore(WAL_STORE);
+        const [allKeys, allVals, headVal] = await Promise.all([
+          walStore.getAllKeys(range),
+          walStore.getAll(range),
+          tx.objectStore(META_STORE).get(HEAD_KEY),
+          tx.done,
+        ]);
+        return { keys: allKeys, vals: allVals, rawHead: headVal };
+      });
+      const stored = await this.decodeWalEntries(
+        keys.map((k, idx) => ({ gen: Number(k), raw: vals[idx] })),
+      );
+      const resolved = await this.resolveWal(stored, toStoreHead(rawHead));
+      if (resolved) return resolved;
+    }
+    throw new Error(
+      "Index store kept changing while reading the WAL; giving up",
     );
   }
 

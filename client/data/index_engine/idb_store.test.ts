@@ -166,6 +166,110 @@ describe("IndexedDBStore", () => {
     expect(cold.walTail.map((w) => w.generation)).toEqual([4]);
   });
 
+  test("keeps page entries out of WAL records and replays them from the stored page", async () => {
+    const dbName = uniqueDbName("idb_wal_slim");
+    const store = new IndexedDBStore(dbName);
+    openStores.push(store);
+    await store.init();
+
+    const p = "Notes/P";
+    const q = "Notes/Q";
+    const task = makeTaskEntry(p, 5, "First");
+    const anchor: IndexEntry = {
+      object: { ref: `${p}@9`, tag: "anchor", page: p, name: "a" },
+      indexed_tags: ["anchor"],
+    };
+    await store.writePageMutation(p, "replace", [task], 1, {
+      op: "replace_page",
+      page: p,
+      entries: [task],
+    });
+    await store.writePageMutation(p, "upsert", [anchor], 2, {
+      op: "upsert_page_objects",
+      page: p,
+      entries: [anchor],
+    });
+    await store.writeBatchReplace([
+      { page: q, entries: [makePageEntry(q)], walGen: 3 },
+    ]);
+    await store.writePageMutation(q, "clear", undefined, 4, {
+      op: "clear_page",
+      page: q,
+    });
+
+    // On disk, replace/upsert records name the page but carry no entries.
+    const raw = await openDB(dbName);
+    const stored = await raw.getAll("wal");
+    raw.close();
+    expect(stored.map((r) => Object.keys(r).sort())).toEqual([
+      ["op", "page"],
+      ["op", "page"],
+      ["op", "page"],
+      ["op", "page"],
+    ]);
+
+    // Read back, each becomes a replace with the page's current payload.
+    const fullP = (await store.getPages([p])).get(p);
+    expect(fullP).toHaveLength(2);
+    const expected = [
+      {
+        generation: 1,
+        record: { op: "replace_page", page: p, entries: fullP },
+      },
+      {
+        generation: 2,
+        record: { op: "replace_page", page: p, entries: fullP },
+      },
+      { generation: 3, record: { op: "replace_page", page: q, entries: [] } },
+      { generation: 4, record: { op: "clear_page", page: q } },
+    ];
+    expect(await store.readWalAfter(0)).toEqual(expected);
+    expect((await store.readColdBootData()).walTail).toEqual(expected);
+  });
+
+  test("re-reads the WAL when another writer moves the head mid-read", async () => {
+    const dbName = uniqueDbName("idb_wal_race");
+    const store = new IndexedDBStore(dbName);
+    const other = new IndexedDBStore(dbName);
+    openStores.push(store, other);
+    await store.init();
+    await other.init();
+
+    const p = "Notes/Race";
+    const v1 = makeTaskEntry(p, 1, "v1");
+    const v2 = makeTaskEntry(p, 1, "v2");
+    await store.writePageMutation(p, "replace", [v1], 1, {
+      op: "replace_page",
+      page: p,
+      entries: [v1],
+    });
+
+    // Another tab commits gen 2 between our WAL read and payload read.
+    const proto = Object.getPrototypeOf(store);
+    const original = proto.readPayloadsAtHead;
+    let raced = false;
+    vi.spyOn(store as any, "readPayloadsAtHead").mockImplementation(
+      async function (this: unknown, ...args: unknown[]) {
+        if (!raced) {
+          raced = true;
+          await other.writePageMutation(p, "replace", [v2], 2, {
+            op: "replace_page",
+            page: p,
+            entries: [v2],
+          });
+        }
+        return original.apply(this, args);
+      },
+    );
+
+    const tail = await store.readWalAfter(0);
+    expect(raced).toBe(true);
+    expect(tail.map((e) => e.generation)).toEqual([1, 2]);
+    for (const e of tail) {
+      expect(e.record).toEqual({ op: "replace_page", page: p, entries: [v2] });
+    }
+  });
+
   test("packs sections, rewrites only dirty packs, and trims packs when the snapshot shrinks", async () => {
     const dbName = `idb_store_packs_${Math.random()}`;
     const store = new IndexedDBStore(dbName);
