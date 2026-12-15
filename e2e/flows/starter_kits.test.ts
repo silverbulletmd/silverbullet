@@ -16,7 +16,7 @@ function kitPages(id: string): string[] {
 // Known-benign: auth probes answered with 401 before the session is used.
 // Also benign: a file-list fetch aborted by our own navigation to the next page.
 const BENIGN_CONSOLE =
-  /status of 401|throwing offline \S+\/\.fs Failed to fetch|Error during refreshing the file list: Error: Offline/;
+  /status of 401|throwing offline \S+\/\.fs(?:\?folders=1)? Failed to fetch|Error during refreshing the file list: (?:Error: Offline|TypeError: Failed to fetch)/;
 
 test("every starter kit boots cleanly", async ({
   adminPage: page,

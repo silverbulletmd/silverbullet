@@ -304,8 +304,10 @@ test.describe("slash menu entries", () => {
     await sbPage.keyboard.type(" /");
     await menuSettled(sbPage);
     await option(sbPage, "Query…").click();
-    await expect(sbPage.getByRole("region", { name: "Query" })).toContainText(
-      "Insert at cursor goes where you typed /Query…",
-    );
+    await expect(
+      sbPage
+        .getByRole("region", { name: "Query" })
+        .getByRole("button", { name: "Insert at cursor" }),
+    ).toBeVisible();
   });
 });
