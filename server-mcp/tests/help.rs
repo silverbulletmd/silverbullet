@@ -893,6 +893,12 @@ async fn overview_leaves_out_unlisted_spaces() {
     let t = text(&r);
     assert!(t.contains("Notes"), "{t}");
     assert!(!t.contains("Team Library"), "{t}");
+    // The only listed space is selected despite the unlisted one: selecting
+    // Notes asks it for its outline, which UnlistedHost can't answer.
+    assert!(
+        t.contains("Could not read the outline and own skills of Notes"),
+        "{t}"
+    );
 }
 
 #[tokio::test]
@@ -903,18 +909,6 @@ async fn overview_for_a_selected_unlisted_space_shows_it() {
         .await;
     assert!(!is_error(&r), "{r}");
     assert!(text(&r).contains("Team Library"), "{r}");
-}
-
-#[tokio::test]
-async fn the_only_listed_space_is_selected_despite_unlisted_ones() {
-    let tools = Tools::new(Arc::new(UnlistedHost), "2.12.1").with_bundled_pages(bundled_pages());
-    let r = tools.call(&some_caller(), "help", json!({})).await;
-    assert!(!is_error(&r), "{r}");
-    // Selecting Notes asks it for its outline; UnlistedHost can't answer.
-    assert!(
-        text(&r).contains("Could not read the outline and own skills of Notes"),
-        "{r}"
-    );
 }
 
 /// Two spaces, `Notes` writable and `Archive` read-only for the caller.

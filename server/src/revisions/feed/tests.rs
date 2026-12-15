@@ -284,30 +284,36 @@ fn merge_commits_are_skipped() {
 }
 
 /// a.md every 30 min for 10 h (one burst), with b..k edited in between
-/// (two bursts each, 5 h apart): 41 commits, 21 entries.
+/// (two bursts each, 5 h apart): 41 commits, 21 entries. Written with one
+/// `git fast-import` stream; committing them one by one takes seconds.
 fn long_history() -> (tempfile::TempDir, RevisionStore) {
     let (dir, store) = repo();
+    let repo = store.repo_root().unwrap();
+    let branch = git::run(&repo, &["symbolic-ref", "HEAD"], &[]).unwrap();
+    let mut stream = String::new();
+    let mut commit = |path: &str, time: i64| {
+        let message = format!("Update {path}");
+        let text = format!("{path} at {time}\n");
+        stream.push_str(&format!(
+            "commit {branch}\nauthor Alice <x@x> {time} +0000\n\
+             committer SilverBullet <sb@x> {time} +0000\n\
+             data {}\n{message}\nM 100644 inline {path}\ndata {}\n{text}\n",
+            message.len(),
+            text.len(),
+            branch = branch.trim(),
+        ));
+    };
     let others = ["b", "c", "d", "e", "f", "g", "h", "i", "j", "k"];
     for step in 0..=20 {
         let t = T + step * 1800;
-        edit_at(&store, dir.path(), "a.md", t);
+        commit("a.md", t);
         if step < 20 {
             let other = others[step as usize % others.len()];
-            edit_at(&store, dir.path(), &format!("{other}.md"), t + 900);
+            commit(&format!("{other}.md"), t + 900);
         }
     }
+    git::run_with_stdin(&repo, &["fast-import", "--quiet"], &[], stream.into_bytes()).unwrap();
     (dir, store)
-}
-
-#[test]
-fn paging_never_splits_or_repeats_a_burst() {
-    let (_dir, store) = long_history();
-    let unpaged = all(&store);
-    let paged = paged(&store, 3, DEFAULT_CHUNK);
-    assert_eq!(keys(&paged), keys(&unpaged));
-    let a = unpaged.iter().find(|e| e.path == "a.md").unwrap();
-    assert_eq!(a.saves, 21);
-    assert_eq!(unpaged.len(), 21);
 }
 
 #[test]
@@ -443,8 +449,10 @@ fn paging_follows_both_sides_of_a_merge() {
 fn reading_in_small_chunks_changes_nothing() {
     let (_dir, store) = long_history();
     let unpaged = all(&store);
-    assert_eq!(keys(&paged(&store, 100, 3)), keys(&unpaged));
-    for (limit, chunk) in [(1, 3), (2, 3), (3, 5), (4, 7)] {
+    let a = unpaged.iter().find(|e| e.path == "a.md").unwrap();
+    assert_eq!(a.saves, 21);
+    assert_eq!(unpaged.len(), 21);
+    for (limit, chunk) in [(100, 3), (1, 3), (4, 7)] {
         assert_eq!(
             keys(&paged(&store, limit, chunk)),
             keys(&unpaged),

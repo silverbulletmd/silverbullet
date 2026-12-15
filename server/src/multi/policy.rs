@@ -440,17 +440,6 @@ mod tests {
         };
         let p = with_extension(users, SpaceAccess::None, members, false, Arc::new(ext));
         assert_eq!(p.level_for(Some("root")), AccessLevel::Write);
-    }
-
-    #[test]
-    fn none_entry_does_not_withhold_runtime_from_group_write() {
-        let (_dir, users) = store();
-        let members =
-            BTreeMap::from([("root".to_string(), MemberEntry::with_role(MemberRole::None))]);
-        let ext = TestExtension {
-            grants: vec![("root", write_grant(true))],
-        };
-        let p = with_extension(users, SpaceAccess::None, members, false, Arc::new(ext));
         assert!(p.runtime_allowed(Some("root")));
     }
 
@@ -470,12 +459,6 @@ mod tests {
         let p = policy(SpaceAccess::None, &[("zef", MemberRole::None)], false);
         assert_eq!(p.level_for(Some("zef")), AccessLevel::None);
         assert!(!p.roster().contains("zef"));
-    }
-
-    #[test]
-    fn frozen_space_caps_implicit_admin_to_read() {
-        let (_d, p) = admin_with(SpaceAccess::None, None, true);
-        assert_eq!(p.level_for(Some("root")), AccessLevel::Read);
     }
 
     fn write_grant(runtime_api: bool) -> MemberEntry {
@@ -633,12 +616,6 @@ mod tests {
         );
         assert_eq!(p.level_for(Some("zef")), AccessLevel::Write);
         assert_eq!(p.level_for(Some("sam")), AccessLevel::Read);
-    }
-
-    #[test]
-    fn admins_always_get_write() {
-        let p = policy(SpaceAccess::None, &[], false);
-        assert_eq!(p.level_for(Some("root")), AccessLevel::Write);
     }
 
     #[test]

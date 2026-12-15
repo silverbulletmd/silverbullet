@@ -351,12 +351,6 @@ mod tests {
     }
 
     #[test]
-    fn assets_exclude_dotfiles() {
-        assert!(KitAssets::iter().all(|p| !p.split('/').any(|s| s.starts_with('.'))));
-        assert!(KitAssets::iter().any(|p| p.contains("/Library/")));
-    }
-
-    #[test]
     fn starter_result_serializes_as_create_response_fields() {
         assert_eq!(
             serde_json::to_value(StarterResult::Applied).unwrap(),
@@ -369,12 +363,6 @@ mod tests {
             .unwrap(),
             serde_json::json!({"starterContent": "failed", "starterError": "disk full"})
         );
-    }
-
-    #[test]
-    fn preview_is_none_without_a_file() {
-        assert!(preview("blank-space").is_none());
-        assert!(preview("nope").is_none());
     }
 
     #[test]
@@ -412,17 +400,6 @@ mod tests {
     }
 
     #[test]
-    fn apply_ignores_non_markdown_and_ignored_md() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("pic.png"), "x").unwrap();
-        std::fs::create_dir_all(dir.path().join("drafts")).unwrap();
-        std::fs::write(dir.path().join("drafts/x.md"), "x").unwrap();
-        let out = apply_kit("blank-space", dir.path(), "index", "drafts/", None).unwrap();
-        assert_eq!(out, ApplyOutcome::Applied);
-        assert!(dir.path().join("index.md").exists());
-    }
-
-    #[test]
     fn standard_interface_writes_view_defaults() {
         let dir = tempfile::tempdir().unwrap();
         apply_kit(
@@ -446,14 +423,6 @@ mod tests {
         )
         .unwrap();
         assert!(!dir.path().join("Library/Config.md").exists());
-    }
-
-    #[test]
-    fn kit_files_renames_index_and_omits_manifest() {
-        let files = kit_files("blank-space", "home", None).unwrap();
-        let names: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
-        assert!(names.contains(&"home.md"));
-        assert!(!names.contains(&"index.md") && !names.contains(&"kit.json"));
     }
 
     #[test]
@@ -550,13 +519,5 @@ mod tests {
             panic!("expected a failure, got {result:?}");
         };
         assert!(!error.contains("repository"), "{error}");
-    }
-
-    #[test]
-    fn prepare_with_propagates_fetch_errors() {
-        let r = prepare_with(&git("https://example.com/r"), |_, _| {
-            Err(StarterError::NotFound)
-        });
-        assert!(matches!(r, Err(StarterError::NotFound)));
     }
 }

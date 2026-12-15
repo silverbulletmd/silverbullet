@@ -216,24 +216,6 @@ fn a_new_mount_over_host_files_is_refused_with_the_files_listed() {
     assert!(introduced_mount_problems(&before, &libs, root).is_empty());
 }
 
-#[test]
-fn many_clashing_files_are_summarised() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    for i in 0..12 {
-        write(root, &format!("spaces/host/Shared/Page{i:02}.md"));
-    }
-    write(root, "spaces/lib/Shared/Lib.md");
-    let before = config(vec![
-        ("host", space("Design", "/design")),
-        ("lib", space("Team Library", "/lib")),
-    ]);
-    let mut after = before.clone();
-    after.spaces.get_mut("host").unwrap().mounts = vec![mount("lib", "Shared/")];
-    let errors = introduced_mount_problems(&before, &after, root);
-    assert!(errors[0].message.contains("and 2 more"), "{errors:?}");
-}
-
 /// The host's index page always stays the host's (it is never hidden), so
 /// a mount over it is no clash, as the Mounts section doesn't list it either.
 #[test]

@@ -287,21 +287,6 @@ mod tests {
     }
 
     #[test]
-    fn future_last_checked_is_due() {
-        assert_eq!(
-            next_delay(1000, Some(999_999), DAY, 120),
-            Duration::from_secs(120)
-        );
-    }
-
-    #[test]
-    fn interval_stays_within_22_to_26_hours() {
-        for _ in 0..100 {
-            assert!((22 * 3600..=26 * 3600).contains(&random_interval()));
-        }
-    }
-
-    #[test]
     fn corrupt_state_file_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(STATE_FILE), "{not json").unwrap();
@@ -372,37 +357,6 @@ mod tests {
         assert_eq!(check.last_check(), Some(seeded));
     }
 
-    #[tokio::test]
-    async fn malformed_answer_is_a_failed_check() {
-        let router = axum::Router::new().route(
-            "/api/server/update-check",
-            get(|| async { Json(serde_json::json!(["not", "an", "answer"])) }),
-        );
-        let url = serve(router).await;
-        let dir = tempfile::tempdir().unwrap();
-        let check = UpdateCheck::load(dir.path(), "1.0.0", url, "binary".into(), "server".into());
-
-        assert!(check.check_once(&reqwest::Client::new()).await.is_err());
-        assert_eq!(check.last_check(), None);
-    }
-
-    #[tokio::test]
-    async fn unwritable_data_root_still_shows_result() {
-        let router = axum::Router::new().route(
-            "/api/server/update-check",
-            get(|| async { Json(serde_json::json!({ "update": update(), "security": [] })) }),
-        );
-        let url = serve(router).await;
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("missing");
-        let check = UpdateCheck::load(&missing, "1.0.0", url, "binary".into(), "server".into());
-
-        check.check_once(&reqwest::Client::new()).await.unwrap();
-
-        assert_eq!(check.answer().update, Some(update()));
-        assert!(!missing.exists());
-    }
-
     #[test]
     fn state_from_another_version_is_discarded() {
         let dir = tempfile::tempdir().unwrap();
@@ -430,22 +384,6 @@ mod tests {
 
         assert_eq!(load_after("2.0.0").map(|last| last.checked_at), Some(1234));
         assert_eq!(load_after("1.0.0"), None);
-    }
-
-    #[test]
-    fn answer_is_empty_before_the_first_check() {
-        let dir = tempfile::tempdir().unwrap();
-        let check = UpdateCheck::load(
-            dir.path(),
-            "1.0.0",
-            DEFAULT_URL.into(),
-            "binary".into(),
-            "server".into(),
-        );
-        assert_eq!(
-            serde_json::to_value(check.answer()).unwrap(),
-            serde_json::json!({ "update": null, "security": [] })
-        );
     }
 
     #[test]

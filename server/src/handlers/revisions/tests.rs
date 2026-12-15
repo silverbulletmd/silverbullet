@@ -422,19 +422,20 @@ fn a_missing_git_binary_reads_as_unavailable_not_a_server_error() {
 }
 
 #[tokio::test]
-async fn snapshotting_a_disabled_space_reports_404() {
-    let state = Arc::new(test_state()); // revisions: None
-    let (status, json) = post_json(crate::build_router(state), "/.revisions/").await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(json["error"], "revisions disabled");
-}
-
-#[tokio::test]
 async fn disabled_space_reports_404() {
-    let state = Arc::new(test_state()); // revisions: None
-    let (status, json) = get_json(crate::build_router(state), "/.revisions/note.md").await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(json["error"], "revisions disabled");
+    let router = crate::build_router(Arc::new(test_state())); // revisions: None
+    for uri in [
+        "/.revisions/note.md",
+        "/.revisions/_activity",
+        "/.revisions/_feed",
+    ] {
+        let (status, json) = get_json(router.clone(), uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        assert_eq!(json["error"], "revisions disabled", "{uri}");
+    }
+    let (status, json) = post_json(router, "/.revisions/").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "snapshot");
+    assert_eq!(json["error"], "revisions disabled", "snapshot");
 }
 
 #[tokio::test]
@@ -450,14 +451,6 @@ async fn activity_returns_commits_and_top_files() {
     assert!(!json["commits"].as_array().unwrap().is_empty());
     assert!(json["topFiles"].is_array());
     assert!(json["authors"].is_array());
-}
-
-#[tokio::test]
-async fn activity_on_disabled_space_reports_404() {
-    let state = Arc::new(test_state());
-    let (status, json) = get_json(crate::build_router(state), "/.revisions/_activity").await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(json["error"], "revisions disabled");
 }
 
 #[tokio::test]
@@ -565,14 +558,6 @@ async fn feed_lists_entries() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["entries"][0]["path"], "a.md");
     assert_eq!(json["more"], false);
-}
-
-#[tokio::test]
-async fn feed_is_404_without_revisions() {
-    let router = crate::build_router(Arc::new(test_state()));
-    let (status, json) = get_json(router, "/.revisions/_feed").await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(json["error"], "revisions disabled");
 }
 
 #[tokio::test]

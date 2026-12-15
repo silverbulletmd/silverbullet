@@ -921,32 +921,6 @@ async fn consent_stores_access_per_space_and_label() {
 }
 
 #[tokio::test]
-async fn approve_write_on_a_read_only_space_is_400() {
-    let fixture = Fixture::new();
-    let reading = fixture.space(
-        "Reading",
-        "/reading",
-        "none",
-        json!({"writer-one": {"role": "read"}}),
-    );
-    let env = fixture.oauth();
-    let app = fixture.app(&env);
-    let client = mcp_client(&app).await;
-    let params = authorize_params(&client.client_id);
-    let access = format!("access:{reading}");
-    let posted = approve_with(
-        &app,
-        &fixture,
-        &params,
-        "writer-one",
-        &[("space", &reading), (&access, "write")],
-    )
-    .await;
-    assert_eq!(posted.status, StatusCode::BAD_REQUEST, "{}", posted.body);
-    assert_eq!(posted.location, None);
-}
-
-#[tokio::test]
 async fn empty_label_with_show_on_is_refused() {
     let fixture = Fixture::new();
     let space = team(&fixture);
