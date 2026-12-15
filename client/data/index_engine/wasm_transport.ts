@@ -505,13 +505,21 @@ export class LocalWasmTransport implements IndexTransport {
     if (this.closed) {
       throw new Error("LocalWasmTransport is closed");
     }
+    // Compile the module while the store opens and the snapshot is read: they
+    // don't depend on each other, and on Safari each takes tens of ms. Both
+    // promises are awaited below; the no-op catches only stop an early
+    // rejection from being reported as unhandled while the other is pending.
+    const wasmReady = this.instantiateWasm();
+    wasmReady.catch(() => {});
     await this.store.init();
-    this.wasm = await this.instantiateWasm();
+    const coldRead = this.store.readColdBootData();
+    coldRead.catch(() => {});
+    this.wasm = await wasmReady;
     this.wasm.exports.reset();
     this.lru.clear();
 
     await this.enqueueWrite(async () => {
-      await this.coldBootFromStore();
+      await this.coldBootFromStore(coldRead);
     });
 
     this.setupBroadcastChannel();
@@ -562,10 +570,12 @@ export class LocalWasmTransport implements IndexTransport {
     };
   }
 
-  private async coldBootFromStore(): Promise<void> {
+  private async coldBootFromStore(
+    prefetched?: ReturnType<IndexStore["readColdBootData"]>,
+  ): Promise<void> {
     let cold;
     try {
-      cold = await this.store.readColdBootData();
+      cold = await (prefetched ?? this.store.readColdBootData());
     } catch (err) {
       if (err instanceof SnapshotCorruptError) {
         console.warn(
