@@ -461,3 +461,28 @@ function widgets.board(items, opts)
   return widget.htmlBlock(root)
 end
 ```
+
+Appears under *Display as* in the Data tab's query editor.
+
+```space-lua
+-- priority: 20
+queryWidget.define {
+  name = "board",
+  label = "Board",
+  icon = "square-kanban",
+  call = "widgets.board",
+  description = "Cards in lanes, one lane per value of a one-of attribute",
+  category = "Interactive",
+  docs = "Library/Std/Widgets/Board",
+  options = {
+    { key = "groupBy", label = "Lanes by", schema = queryWidget.attribute { types = { "enum", "text" } }, auto = "First one-of attribute in the schema" },
+    { key = "columns", label = "Lanes", schema = queryWidget.values { of = "groupBy", extra = { label = schema.string(), collapsed = schema.boolean() } }, auto = "All values, in schema order" },
+    { key = "title", label = "Card title", schema = queryWidget.attribute { types = { "text" } }, auto = "The page name" },
+    { key = "fields", label = "Card fields", schema = queryWidget.fields { extra = { label = schema.string(), editable = schema.boolean() } }, auto = "Fields from the schema" },
+    { key = "editable", label = "Editable cards", schema = schema.boolean(), auto = "On when the schema allows it" },
+    { key = "reorder", label = "Order cards by", schema = queryWidget.attribute { types = { "number" }, wrap = "attribute" }, auto = "No reordering" },
+    { key = "laneLimit", label = "Cards per lane before \"Show more\"", schema = schema.number(), auto = "50", advanced = true, off = "Show all" },
+    { key = "stateKey", label = "State key", schema = schema.string(), auto = "Derived from the query", advanced = true },
+  },
+}
+```

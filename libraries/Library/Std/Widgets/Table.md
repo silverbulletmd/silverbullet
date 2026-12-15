@@ -446,3 +446,26 @@ function widgets.table(items, opts)
   return widget.htmlBlock(root)
 end
 ```
+
+Appears under *Display as* in the Data tab's query editor.
+
+```space-lua
+-- priority: 20
+queryWidget.define {
+  name = "table",
+  label = "Interactive table",
+  icon = "sheet",
+  call = "widgets.table",
+  description = "A table you can sort, filter and edit in place",
+  category = "Interactive",
+  docs = "Library/Std/Widgets/Table",
+  options = {
+    { key = "columns", label = "Columns", schema = queryWidget.fields { item = "column", extra = { label = schema.string(), sortable = schema.boolean(), filter = schema.boolean(), editable = schema.boolean() } }, auto = "Columns from the schema" },
+    { key = "editable", label = "Editable cells", schema = schema.boolean(), auto = "On when the schema allows it" },
+    { key = "reorder", label = "Order rows by", schema = queryWidget.attribute { types = { "number" }, wrap = "attribute" }, auto = "No reordering" },
+    { key = "header", label = "Show header", schema = schema.boolean(), auto = "On" },
+    { key = "limit", label = "Rows before \"Show more\"", schema = schema.number(), auto = "200", advanced = true, off = "Show all" },
+    { key = "stateKey", label = "State key", schema = schema.string(), auto = "Derived from the query", advanced = true },
+  },
+}
+```

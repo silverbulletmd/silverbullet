@@ -41,7 +41,7 @@ In page Markdown, a query inside a dollar-brace expression renders as a table an
 ${query[[from p = index.pages("book") where p.status == "unread" order by p.name select {Book = markdown.link(p), Author = p.author}]]}
 ```
 
-The `markdown.link(p)` column makes each name a link to its page (for other objects it links by `ref`). Write this into the page with `write` or `edit`; it is Markdown, not a `space-lua` block. For a list instead of a table, select a template such as `templates.pageItem(p)` (see the Templates page). Reach for a widget only when the table needs a filter box, selection or actions (see Building Interfaces).
+The `markdown.link(p)` column makes each name a link to its page (for other objects it links by `ref`). Write this into the page with `write` or `edit`; it is Markdown, not a `space-lua` block. For a list instead of a table, select a template such as `templates.pageItem(p)` (see the Templates page). Reach for a widget only when the table needs a filter box, selection or actions, or the result reads better as a board, calendar, chart or diagram: `queryWidget.list()` lists the widgets this space has that take a query result (see Building Interfaces).
 
 Check your work: read the result of the `write`/`edit` (it reports script load errors), then `read` the page with `rendered: true` (evaluated output plus lint problems), then take a `screenshot` when the look matters.
 

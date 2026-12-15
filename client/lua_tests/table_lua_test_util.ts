@@ -167,6 +167,8 @@ export async function setupTableEnv(): Promise<TableEnv> {
   env.set(
     "config",
     jsToLuaValue({
+      // The widgets register themselves as query widgets; these tests don't read that
+      setLuaValue: () => undefined,
       get: (configPath: unknown, defaultValue?: unknown) => {
         const keys = toJs(configPath) as string[];
         let v: any =
@@ -251,6 +253,7 @@ export async function setupTableEnv(): Promise<TableEnv> {
   await run("slashCommand = slashCommand or { define = function() end }");
   await run(await libraryCode("Std/APIs/Date"));
   await run("widgets = widgets or {}");
+  await run(await libraryCode("Std/Widgets/Query Widgets"));
   for (const code of await folderLibrary("Std/Widgets/Inputs")) await run(code);
   await run(await libraryCode("Std/Widgets/Object Form"));
   for (const code of await folderLibrary("Std/Widgets/DataKit"))
