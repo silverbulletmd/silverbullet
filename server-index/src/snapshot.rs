@@ -1,8 +1,8 @@
 use crate::roaring::Roaring;
 use crate::storage::{
-    clean_key, unpack_scalar_field_tag, DocHeader, FieldIndex, IndexEngine, OrderedF64, PostingRef,
-    COLD_INLINE_MAX, REF_CUSTOM, REF_IS_PAGE, SCALAR_FID_MASK, TAG_IS_ROOT, VAL_EMPTY_ARR, VAL_F64,
-    VAL_FALSE, VAL_I32, VAL_OVERFLOW, VAL_STR, VAL_TRUE,
+    capacity_with_headroom, clean_key, push_column, unpack_scalar_field_tag, DocHeader, FieldIndex,
+    IndexEngine, OrderedF64, PostingRef, COLD_INLINE_MAX, REF_CUSTOM, REF_IS_PAGE, SCALAR_FID_MASK,
+    TAG_IS_ROOT, VAL_EMPTY_ARR, VAL_F64, VAL_FALSE, VAL_I32, VAL_OVERFLOW, VAL_STR, VAL_TRUE,
 };
 use crate::strings::StringPool;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -720,12 +720,13 @@ impl IndexEngine {
         }
         check_bitmap_bound(&page_field_absent, max_doc_cap, "page_field_absent")?;
 
-        let docs = alloc_exact(total_docs as usize)?;
-        let scalar_field_tag = alloc_exact(total_scalars as usize)?;
-        let scalar_val = alloc_exact(total_scalars as usize)?;
-        let arr_field = alloc_exact(total_arrs as usize)?;
-        let arr_sym = alloc_exact(total_arrs as usize)?;
-        let floats = alloc_exact(total_floats as usize)?;
+        // Columns that grow with every edit get headroom (`push_column`).
+        let docs = alloc_exact(capacity_with_headroom(total_docs as usize))?;
+        let scalar_field_tag = alloc_exact(capacity_with_headroom(total_scalars as usize))?;
+        let scalar_val = alloc_exact(capacity_with_headroom(total_scalars as usize))?;
+        let arr_field = alloc_exact(capacity_with_headroom(total_arrs as usize))?;
+        let arr_sym = alloc_exact(capacity_with_headroom(total_arrs as usize))?;
+        let floats = alloc_exact(capacity_with_headroom(total_floats as usize))?;
 
         let mut fields = Vec::with_capacity(field_count);
         fields.resize_with(field_count, FieldIndex::default);
@@ -1276,7 +1277,7 @@ impl IndexEngine {
                             VAL_F64 => {
                                 let bits = take_u64(rem)?;
                                 let f_idx = self.floats.len() as u32;
-                                self.floats.push(f64::from_bits(bits));
+                                push_column(&mut self.floats, f64::from_bits(bits));
                                 f_idx
                             }
                             _ => {
@@ -1285,8 +1286,8 @@ impl IndexEngine {
                                 ));
                             }
                         };
-                        self.scalar_field_tag.push(packed);
-                        self.scalar_val.push(val);
+                        push_column(&mut self.scalar_field_tag, packed);
+                        push_column(&mut self.scalar_val, val);
                     }
 
                     let arr_start = self.arr_field.len() as u32;
@@ -1302,8 +1303,8 @@ impl IndexEngine {
                                 "array entry field/sym out of range".into(),
                             ));
                         }
-                        self.arr_field.push(fid);
-                        self.arr_sym.push(sym);
+                        push_column(&mut self.arr_field, fid);
+                        push_column(&mut self.arr_sym, sym);
                     }
 
                     self.docs[doc_id as usize] = DocHeader {

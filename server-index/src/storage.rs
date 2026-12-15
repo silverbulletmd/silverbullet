@@ -18,6 +18,25 @@ pub(crate) const REF_IS_PAGE: u32 = u32::MAX;
 pub(crate) const REF_CUSTOM: u32 = u32::MAX - 1;
 pub(crate) const TAG_IS_ROOT: u16 = u16::MAX;
 pub(crate) const COLD_INLINE_MAX: usize = 256;
+
+/// Capacity for a forward column about to hold `len` entries: a 1/16
+/// headroom (at least 1,024 entries) so the first edits after a cold boot or a
+/// compaction append without reallocating.
+pub(crate) fn capacity_with_headroom(len: usize) -> usize {
+    len + (len / 16).max(1024)
+}
+
+/// Appends to a large, long-lived column, growing it by 1/8 instead of
+/// doubling. Wasm linear memory never shrinks: doubling a 12 MiB column on the
+/// first edit after a cold boot would pin its old and new buffers (about
+/// +17 MiB at 25k pages) for the rest of the session.
+#[inline]
+pub(crate) fn push_column<T>(column: &mut Vec<T>, value: T) {
+    if column.len() == column.capacity() {
+        column.reserve_exact((column.capacity() / 8).max(1024));
+    }
+    column.push(value);
+}
 pub(crate) const SCALAR_FID_MASK: u16 = 0x0FFF;
 pub(crate) const SCALAR_TAG_SHIFT: u16 = 12;
 
@@ -986,16 +1005,19 @@ impl IndexEngine {
             id
         } else {
             let id = self.docs.len() as u32;
-            self.docs.push(DocHeader {
-                page_sym: 0,
-                ref_pos: REF_IS_PAGE,
-                scalar_start: 0,
-                arr_start: 0,
-                root_tag_id: 0,
-                scalar_len: 0,
-                arr_len: 0,
-                tag_set_id: TAG_IS_ROOT,
-            });
+            push_column(
+                &mut self.docs,
+                DocHeader {
+                    page_sym: 0,
+                    ref_pos: REF_IS_PAGE,
+                    scalar_start: 0,
+                    arr_start: 0,
+                    root_tag_id: 0,
+                    scalar_len: 0,
+                    arr_len: 0,
+                    tag_set_id: TAG_IS_ROOT,
+                },
+            );
             let chunk_idx = (id as usize) / DOC_CHUNK_SIZE;
             if chunk_idx >= self.doc_chunk_sections.len() {
                 let start_doc = (chunk_idx * DOC_CHUNK_SIZE) as u32;
@@ -1195,8 +1217,8 @@ impl IndexEngine {
     }
 
     fn push_scalar(&mut self, fid: u16, tag: u8, val: u32) {
-        self.scalar_field_tag.push(pack_scalar_field_tag(fid, tag));
-        self.scalar_val.push(val);
+        push_column(&mut self.scalar_field_tag, pack_scalar_field_tag(fid, tag));
+        push_column(&mut self.scalar_val, val);
     }
 
     fn record_overflow(&mut self, fid: u16, doc_id: u32) {
@@ -1249,7 +1271,7 @@ impl IndexEngine {
                     fi.maybe_demote(exempt);
                     self.mark_field_dirty(fid);
                     let idx = self.floats.len() as u32;
-                    self.floats.push(f);
+                    push_column(&mut self.floats, f);
                     self.push_scalar(fid, VAL_F64, idx);
                 }
             }
@@ -1290,8 +1312,8 @@ impl IndexEngine {
                     if let Some(s) = item.as_str() {
                         let sym = self.pool.intern(s);
                         self.fields[fid as usize].insert_str(sym, doc_id);
-                        self.arr_field.push(fid);
-                        self.arr_sym.push(sym);
+                        push_column(&mut self.arr_field, fid);
+                        push_column(&mut self.arr_sym, sym);
                     }
                 }
                 self.fields[fid as usize].maybe_demote(exempt);
@@ -1573,11 +1595,12 @@ impl IndexEngine {
                 .saturating_sub(self.dead_scalar_slots);
             let live_arr_cap = self.arr_field.len().saturating_sub(self.dead_arr_slots);
 
-            let mut new_scalar_field_tag = Vec::with_capacity(live_scalar_cap);
-            let mut new_scalar_val = Vec::with_capacity(live_scalar_cap);
-            let mut new_floats = Vec::new();
-            let mut new_arr_field = Vec::with_capacity(live_arr_cap);
-            let mut new_arr_sym = Vec::with_capacity(live_arr_cap);
+            let mut new_scalar_field_tag =
+                Vec::with_capacity(capacity_with_headroom(live_scalar_cap));
+            let mut new_scalar_val = Vec::with_capacity(capacity_with_headroom(live_scalar_cap));
+            let mut new_floats = Vec::with_capacity(capacity_with_headroom(self.floats.len()));
+            let mut new_arr_field = Vec::with_capacity(capacity_with_headroom(live_arr_cap));
+            let mut new_arr_sym = Vec::with_capacity(capacity_with_headroom(live_arr_cap));
 
             let live_docs = &self.live_docs;
             let docs = &mut self.docs;
