@@ -12,6 +12,7 @@ import {
   register,
   resolveMeta,
   selectInFlight,
+  setViewDefaultsSource,
   unregister,
 } from "./registry.ts";
 import { isPageDock, isWindowDock } from "./types.ts";
@@ -65,6 +66,8 @@ function supersede(name: string) {
 let viewDefaults: ViewDefaultsTable = {};
 export function setViewDefaults(defaults: ViewDefaultsTable): void {
   viewDefaults = defaults ?? {};
+  // Here rather than at load: the registry module may not be initialized yet
+  setViewDefaultsSource((name) => viewDefaults[name]);
 }
 
 export const dockState = createDockState({

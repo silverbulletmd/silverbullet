@@ -15,6 +15,7 @@ export type ViewDefaults = {
   collapsed?: boolean;
   width?: number;
   height?: number;
+  foldersFirst?: boolean;
 };
 
 export type ViewDefaultsTable = Record<string, ViewDefaults>;
@@ -32,7 +33,7 @@ export function normalizeViewDefaults(raw: unknown): ViewDefaultsTable {
       continue;
     }
     const entry: ViewDefaults = {};
-    const { dock, open, collapsed, width, height } = value;
+    const { dock, open, collapsed, width, height, foldersFirst } = value;
     if (dock !== undefined) {
       if (
         typeof dock === "string" &&
@@ -65,6 +66,10 @@ export function normalizeViewDefaults(raw: unknown): ViewDefaultsTable {
       } else {
         console.warn(`view.defaults: ignoring height for "${name}"`);
       }
+    }
+    if (foldersFirst !== undefined) {
+      if (typeof foldersFirst === "boolean") entry.foldersFirst = foldersFirst;
+      else console.warn(`view.defaults: ignoring foldersFirst for "${name}"`);
     }
     if (Object.keys(entry).length > 0) out[name] = entry;
   }

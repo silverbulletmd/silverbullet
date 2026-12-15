@@ -40,6 +40,7 @@ const registry = {
   unregister: vi.fn<(name: string) => void>(),
   register: vi.fn<(data: { meta: unknown }) => void>(),
   selectInFlight: vi.fn<(view: string) => Promise<unknown> | undefined>(),
+  setViewDefaultsSource: vi.fn(),
 };
 
 vi.mock("@silverbulletmd/silverbullet/syscalls", () => ({

@@ -59,6 +59,7 @@ const {
   normalizeContent,
   setPanelViews,
   panelView,
+  setViewDefaultsSource,
 } = await import("./registry.ts");
 const { builtinMeta } = await import("./builtins.ts");
 
@@ -138,6 +139,18 @@ test("register upserts a Lua view by name", () => {
 
   registerLua("space.first", INERT, { title: "Redefined" });
   expect(resolveMeta("space.first")!.title).toBe("Redefined");
+});
+
+test('view.defaults foldersFirst reaches resolveMeta and the "meta" hook', async () => {
+  setViewDefaultsSource((name) =>
+    name === "std.spaceTree" ? { foldersFirst: true } : undefined,
+  );
+  expect(resolveMeta("std.spaceTree")!.foldersFirst).toBe(true);
+  expect(
+    (await handle({ view: "std.spaceTree", hook: "meta" })).foldersFirst,
+  ).toBe(true);
+  setViewDefaultsSource(() => undefined);
+  expect(resolveMeta("std.spaceTree")!.foldersFirst).toBe(false);
 });
 
 test('resolveMeta and the "meta" hook resolve nothing for an unknown view', async () => {

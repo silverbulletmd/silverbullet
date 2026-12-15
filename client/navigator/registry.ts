@@ -3,6 +3,7 @@ import { builtinHandle, builtinMeta, builtinViewNames } from "./builtins.ts";
 import { luaHandle } from "./lua_views.ts";
 import { type PanelView, panelViewMeta } from "./plug_views.ts";
 import type { NavigatorHook, ViewMeta } from "./types.ts";
+import type { ViewDefaults } from "./view_defaults.ts";
 import { RESERVED_PICK_PREFIX, type ViewSpec } from "./view_spec.ts";
 
 export type LuaView = {
@@ -42,6 +43,18 @@ let luaEnvSource: (() => LuaEnv) | undefined;
 
 export function setLuaEnvSource(source: () => LuaEnv): void {
   luaEnvSource = source;
+}
+
+// The space's `view.defaults` entry for a view. Supplied by `navigator.ts`,
+// which owns the table and replaces it when the config changes.
+let viewDefaultsSource:
+  | ((name: string) => ViewDefaults | undefined)
+  | undefined;
+
+export function setViewDefaultsSource(
+  source: (name: string) => ViewDefaults | undefined,
+): void {
+  viewDefaultsSource = source;
 }
 
 // supersede waits for an in-flight select rather than nulling it out from under an already-clicked row
@@ -86,9 +99,10 @@ export function allViewNames(): string[] {
 }
 
 export function resolveMeta(name: string): ViewMeta | undefined {
-  return (
-    builtinMeta(name) ?? panelViews.get(name)?.meta ?? luaViews.get(name)?.meta
-  );
+  const meta =
+    builtinMeta(name) ?? panelViews.get(name)?.meta ?? luaViews.get(name)?.meta;
+  const foldersFirst = viewDefaultsSource?.(name)?.foldersFirst;
+  return meta && foldersFirst !== undefined ? { ...meta, foldersFirst } : meta;
 }
 
 export async function handle(data: {
@@ -97,22 +111,16 @@ export async function handle(data: {
   args?: any;
 }): Promise<any> {
   const { view, hook, args } = data;
+  if (hook === "meta") return resolveMeta(view);
   const luaEnv = luaEnvSource?.();
-  const builtin = builtinMeta(view);
-  if (builtin) {
-    return hook === "meta"
-      ? builtin
-      : await builtinHandle(view, hook, args ?? {});
-  }
+  if (builtinMeta(view)) return await builtinHandle(view, hook, args ?? {});
   const panel = panelViews.get(view);
   if (panel) {
-    if (hook === "meta") return panel.meta;
     // No rows and nothing to select: the hosted panel is the whole body
     return hook === "rows" ? [] : undefined;
   }
   const lua = luaViews.get(view);
   if (!lua) return undefined;
-  if (hook === "meta") return lua.meta;
   const dispatched = luaHandle(lua.spec, hook, args ?? {}, luaEnv, lua.onPick);
   if (hook === "select") {
     inFlightSelects.set(view, dispatched);
