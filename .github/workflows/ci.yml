@@ -415,7 +415,11 @@ jobs:
           platforms: ${{ env.ARCHITECTURES }}
           push: true
           file: Dockerfile
+          target: slim
           provenance: false
+          # Reusing cached layers keeps their digests, so an update pulls only the binary.
+          cache-from: type=gha,scope=docker-slim
+          cache-to: type=gha,scope=docker-slim,mode=max
           tags: ${{ steps.slim_meta.outputs.tags }}
           labels: ${{ steps.slim_meta.outputs.labels }}
 
@@ -471,10 +475,11 @@ jobs:
           # Alpine disables Chromium on armv7 (linker OOM); armv7 remains available in slim.
           platforms: linux/arm64,linux/amd64
           push: true
-          file: Dockerfile.runtime-api
+          file: Dockerfile
+          target: runtime-api
           provenance: false
-          build-args: |
-            BASE_IMAGE=ghcr.io/${{ env.NAMESPACE_GITHUB }}/${{ env.IMAGE_NAME }}@${{ steps.slim_build.outputs.digest }}
+          cache-from: type=gha,scope=docker-runtime-api
+          cache-to: type=gha,scope=docker-runtime-api,mode=max
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
