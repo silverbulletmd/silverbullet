@@ -62,7 +62,7 @@ export async function buildWasm(): Promise<void> {
   if (wasmOptBin) {
     execFileSync(
       wasmOptBin,
-      ["--all-features", "-Oz", "-o", WASM_DIST_PATH, CARGO_WASM_PATH],
+      ["--all-features", "-Os", "-o", WASM_DIST_PATH, CARGO_WASM_PATH],
       {
         stdio: "inherit",
       },
@@ -77,7 +77,7 @@ export async function buildWasm(): Promise<void> {
   const rawBytes = await readFile(WASM_DIST_PATH);
   const gzipBytes = gzipSync(rawBytes);
   console.log(
-    `Built ${WASM_DIST_PATH}: ${(rawBytes.byteLength / 1024).toFixed(1)} KB raw, ${(gzipBytes.byteLength / 1024).toFixed(1)} KB gzipped${wasmOptBin ? " (wasm-opt -Oz)" : ""}`,
+    `Built ${WASM_DIST_PATH}: ${(rawBytes.byteLength / 1024).toFixed(1)} KB raw, ${(gzipBytes.byteLength / 1024).toFixed(1)} KB gzipped${wasmOptBin ? " (wasm-opt -Os)" : ""}`,
   );
 }
 

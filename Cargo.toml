@@ -74,11 +74,13 @@ rayon = "1"
 [profile.dev.package."*"]
 opt-level = 2
 
-# Dedicated size-optimized profile for the browser Wasm build so native server
-# binaries keep default `[profile.release]` unwind/speed settings.
+# Dedicated profile for the browser Wasm build so native server binaries keep
+# default `[profile.release]` unwind/speed settings. `"s"` rather than `"z"`:
+# on a 25k-page snapshot it decodes ~2.5x faster (cold boot ~75 -> ~37 ms in
+# Node) for ~23 KB more gzipped; `"z"` gives up too much inlining.
 [profile.wasm-release]
 inherits = "release"
-opt-level = "z"
+opt-level = "s"
 lto = true
 codegen-units = 1
 panic = "abort"
