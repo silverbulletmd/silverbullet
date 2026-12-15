@@ -25,7 +25,7 @@ use silverbullet_server::auth::mcp::{
 use silverbullet_server::auth::oauth::{challenge_for, CodeStore};
 use silverbullet_server::auth::{Authenticator, BrowserSessions, LoginManager};
 use silverbullet_server::handlers::mcp_oauth::{self, SessionConsent};
-use silverbullet_server::multi::access::{AnyUserAuth, SessionPolicy};
+use silverbullet_server::multi::access::AnyUserAuth;
 use silverbullet_server::multi::config::SpaceConfig;
 use silverbullet_server::multi::dispatch::build_main_router;
 use silverbullet_server::multi::instance::{AssetFactories, InstanceAuth, InstanceDeps};
@@ -347,11 +347,7 @@ impl Fixture {
             runtime_availability: silverbullet_server::runtime::RuntimeAvailability::Available,
             runtime_idle_timeout: Default::default(),
             metrics: None,
-            auth: InstanceAuth::Accounts {
-                users: users.clone(),
-                authenticator: authenticator.clone(),
-                session: Default::default(),
-            },
+            auth: InstanceAuth::accounts(users.clone(), authenticator.clone(), Default::default()),
             version: "fixture".into(),
             main_port: 3000,
             disable_service_worker: true,
@@ -586,7 +582,7 @@ impl Fixture {
                 store: self.users.clone(),
             }),
             48,
-            SessionPolicy::default().lockout(),
+            silverbullet_server::auth::LockoutTimer::from_config(60, 10),
             prefix.to_string(),
         )
         .with_credential_version(Arc::new(move |username| {

@@ -58,11 +58,7 @@ impl Fixture {
             runtime_availability: silverbullet_server::runtime::RuntimeAvailability::Available,
             runtime_idle_timeout: Default::default(),
             metrics: None,
-            auth: InstanceAuth::Accounts {
-                users: users.clone(),
-                authenticator: authenticator.clone(),
-                session: Default::default(),
-            },
+            auth: InstanceAuth::accounts(users.clone(), authenticator.clone(), Default::default()),
             version: "fixture".into(),
             main_port: 3000,
             disable_service_worker: true,

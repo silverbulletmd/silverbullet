@@ -184,10 +184,17 @@ pub(crate) async fn serve_unix(
         Some(line) => tracing::info!("{line}"),
         None => tracing::info!("SilverBullet is now running: unix://{path}"),
     }
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown.future)
-        .await
-        .map_err(|e| format!("server error: {e}"))
+    // A unix-socket client is a local process, usually a reverse proxy:
+    // report it as loopback so login limits can trust it like a local TCP
+    // proxy (`SB_TRUSTED_PROXIES=127.0.0.1`) and read X-Forwarded-For.
+    let loopback = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+    axum::serve(
+        listener,
+        router.layer(axum::Extension(axum::extract::ConnectInfo(loopback))),
+    )
+    .with_graceful_shutdown(shutdown.future)
+    .await
+    .map_err(|e| format!("server error: {e}"))
 }
 
 #[cfg(not(unix))]

@@ -51,7 +51,7 @@ impl DashboardState {
         session: SessionPolicy,
         client_bundle: Box<dyn SpacePrimitives>,
     ) -> Self {
-        let lockout = users.login_limits(session);
+        let lockout = manager.login_limits().clone();
         let version_store = users.clone();
         let login = Arc::new(
             LoginManager::new(
@@ -92,7 +92,7 @@ struct LoginBody {
 }
 
 async fn handle_login(
-    peer: crate::auth::lockout::Peer,
+    crate::auth::lockout::ClientPeer(peer): crate::auth::lockout::ClientPeer,
     State(state): State<Arc<DashboardState>>,
     headers: HeaderMap,
     Json(body): Json<LoginBody>,
@@ -647,11 +647,7 @@ mod tests {
             runtime_idle_timeout: Default::default(),
             runtime: Arc::new(|_| None),
             metrics: None,
-            auth: InstanceAuth::Accounts {
-                users: users.clone(),
-                authenticator: authenticator.clone(),
-                session,
-            },
+            auth: InstanceAuth::accounts(users.clone(), authenticator.clone(), session),
             version: "test".into(),
             main_port: 3000,
             disable_service_worker: true,
@@ -1819,11 +1815,7 @@ mod tests {
             runtime_idle_timeout: Default::default(),
             runtime: Arc::new(|_| None),
             metrics: None,
-            auth: InstanceAuth::Accounts {
-                users: users.clone(),
-                authenticator: authenticator.clone(),
-                session,
-            },
+            auth: InstanceAuth::accounts(users.clone(), authenticator.clone(), session),
             version: "test".into(),
             main_port: 3000,
             disable_service_worker: true,

@@ -206,7 +206,7 @@ struct LoginBody {
 }
 
 async fn handle_login(
-    peer: crate::auth::lockout::Peer,
+    crate::auth::lockout::ClientPeer(peer): crate::auth::lockout::ClientPeer,
     State(api): State<Arc<Api>>,
     headers: HeaderMap,
     body: Bytes,

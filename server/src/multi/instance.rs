@@ -12,7 +12,8 @@ use silverbullet_server_common::space::{
 use silverbullet_server_common::{BootConfig, SpacePrimitives};
 
 use crate::auth::{
-    headless_cookie_name, Authenticator, JwtAuthorizer, LoginManager, RequestAuthorizer,
+    headless_cookie_name, Authenticator, JwtAuthorizer, LockoutTimer, LoginManager,
+    RequestAuthorizer,
 };
 use crate::multi::access::{SessionPolicy, SpaceUsersAuth, UserTokenAuthorizer};
 use crate::multi::config::{Binding, SpaceAccess, SpaceConfig};
@@ -94,7 +95,33 @@ pub enum InstanceAuth {
         /// Remember-me window and lockout thresholds for every space's
         /// `/.auth`. Server-wide, like the session it issues.
         session: SessionPolicy,
+        /// The one failure budget behind every password sign-in on this
+        /// server: each space's `/.auth`, central sign-in and the Dashboard.
+        login_limits: LockoutTimer,
     },
+}
+
+impl InstanceAuth {
+    pub fn accounts(
+        users: Arc<UserStore>,
+        authenticator: Arc<Authenticator>,
+        session: SessionPolicy,
+    ) -> Self {
+        Self::Accounts {
+            users,
+            authenticator,
+            session,
+            login_limits: LockoutTimer::from_config(
+                session.lockout_time_secs,
+                session.lockout_limit,
+            ),
+        }
+    }
+
+    pub fn login_limits(&self) -> &LockoutTimer {
+        let Self::Accounts { login_limits, .. } = self;
+        login_limits
+    }
 }
 
 struct AccountIdentity {
@@ -412,6 +439,7 @@ fn try_build_parts(
         users: account_store,
         authenticator,
         session,
+        login_limits,
     } = &deps.auth;
 
     let anonymous_readable = config.access() != SpaceAccess::None;
@@ -449,7 +477,7 @@ fn try_build_parts(
             authenticator.clone(),
             verifier,
             session.session_idle_secs,
-            account_store.login_limits(*session),
+            login_limits.clone(),
             prefix.to_string(),
         )
         .with_credential_version(Arc::new(move |username| {
@@ -773,11 +801,11 @@ pub(crate) mod tests {
             runtime_availability: crate::runtime::RuntimeAvailability::Available,
             runtime_idle_timeout: Default::default(),
             metrics: None,
-            auth: InstanceAuth::Accounts {
-                users: crate::multi::users::UserStore::create_empty(root).unwrap(),
-                authenticator: Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into())),
-                session: SessionPolicy::default(),
-            },
+            auth: InstanceAuth::accounts(
+                crate::multi::users::UserStore::create_empty(root).unwrap(),
+                Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into())),
+                SessionPolicy::default(),
+            ),
             version: "test".into(),
             main_port: 3000,
             disable_service_worker: true,
@@ -1423,11 +1451,11 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::multi::users::UserStore::create_empty(dir.path()).unwrap();
         let mut deps = test_deps(dir.path());
-        deps.auth = InstanceAuth::Accounts {
-            users: store,
-            authenticator: Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into())),
-            session: SessionPolicy::default(),
-        };
+        deps.auth = InstanceAuth::accounts(
+            store,
+            Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into())),
+            SessionPolicy::default(),
+        );
         let folder = dir.path().join("space");
         std::fs::create_dir_all(&folder).unwrap();
         let cfg = space_users_model(
@@ -1462,11 +1490,11 @@ pub(crate) mod tests {
         ];
         for (store, expected) in cases {
             let mut deps = test_deps(dir.path());
-            deps.auth = InstanceAuth::Accounts {
-                users: store,
-                authenticator: Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into())),
-                session: SessionPolicy::default(),
-            };
+            deps.auth = InstanceAuth::accounts(
+                store,
+                Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into())),
+                SessionPolicy::default(),
+            );
             let folder = dir.path().join("space");
             std::fs::create_dir_all(&folder).unwrap();
             let cfg = space_users_model(
@@ -1646,11 +1674,7 @@ pub(crate) mod tests {
         let bob_token = store.create_token("bob", "t").unwrap();
         let eve_token = store.create_token("eve", "t").unwrap();
         let authenticator = Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into()));
-        deps.auth = InstanceAuth::Accounts {
-            users: store,
-            authenticator,
-            session: SessionPolicy::default(),
-        };
+        deps.auth = InstanceAuth::accounts(store, authenticator, SessionPolicy::default());
 
         let folder = dir.path().join("members");
         std::fs::create_dir_all(&folder).unwrap();
@@ -1738,11 +1762,7 @@ pub(crate) mod tests {
             .unwrap();
         let bob_token = store.create_token("bob", "t").unwrap();
         let authenticator = Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into()));
-        deps.auth = InstanceAuth::Accounts {
-            users: store,
-            authenticator,
-            session: SessionPolicy::default(),
-        };
+        deps.auth = InstanceAuth::accounts(store, authenticator, SessionPolicy::default());
 
         let folder = dir.path().join("members");
         std::fs::create_dir_all(&folder).unwrap();
@@ -1827,11 +1847,11 @@ pub(crate) mod tests {
             std::fs::write(dir.path().join(directory).join("sample"), "private state").unwrap();
         }
         let authenticator = Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into()));
-        deps.auth = InstanceAuth::Accounts {
-            users: store.clone(),
-            authenticator: authenticator.clone(),
-            session: SessionPolicy::default(),
-        };
+        deps.auth = InstanceAuth::accounts(
+            store.clone(),
+            authenticator.clone(),
+            SessionPolicy::default(),
+        );
 
         let mut cfg = space_users_model(
             Binding::Prefix { prefix: "/".into() },
@@ -2039,11 +2059,7 @@ pub(crate) mod tests {
         let root_token = store.create_token("root", "t").unwrap();
         let carol_token = store.create_token("carol", "t").unwrap();
         let authenticator = Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into()));
-        deps.auth = InstanceAuth::Accounts {
-            users: store,
-            authenticator,
-            session: SessionPolicy::default(),
-        };
+        deps.auth = InstanceAuth::accounts(store, authenticator, SessionPolicy::default());
         deps.access_extension = Arc::new(CarolOnly);
 
         let folder = dir.path().join("custom");
@@ -2150,11 +2166,7 @@ pub(crate) mod tests {
         let alice_token = store.create_token("alice", "t").unwrap();
         let carol_token = store.create_token("carol", "t").unwrap();
         let authenticator = Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into()));
-        deps.auth = InstanceAuth::Accounts {
-            users: store,
-            authenticator,
-            session: SessionPolicy::default(),
-        };
+        deps.auth = InstanceAuth::accounts(store, authenticator, SessionPolicy::default());
         deps.access_extension = Arc::new(CarolLibraryLocked);
 
         let folder = dir.path().join("custom");

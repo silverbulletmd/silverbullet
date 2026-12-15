@@ -1,21 +1,40 @@
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use axum::extract::ConnectInfo;
+use axum::extract::{ConnectInfo, FromRequestParts};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::{Extension, Json};
+use axum::Json;
 use sha2::{Digest, Sha256};
 
-mod proxy;
+pub mod proxy;
 pub mod settings;
 use proxy::Proxy;
 
 const DEFAULT_MAX_KEYS: usize = 32768;
 const DEFAULT_MAX_CHECKS: usize = 4;
-pub(crate) type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
+
+/// The TCP peer of a request, as login handlers extract it. `serve_unix`
+/// reports unix-socket connections as loopback, so this is `None` only where
+/// no listener supplied an address (in-process tests).
+pub struct ClientPeer(pub Option<IpAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientPeer {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(addr)| addr.ip()),
+        ))
+    }
+}
 
 #[derive(Clone)]
 pub struct LockoutTimer(Arc<Shared>);
@@ -45,6 +64,47 @@ impl Policy {
     fn trusts(&self, ip: IpAddr) -> bool {
         self.proxies.iter().any(|proxy| proxy.matches(ip))
     }
+
+    /// Whether `ip` is in a Cloudflare network the operator opted into.
+    fn cloudflare(&self, ip: IpAddr) -> bool {
+        self.proxies.contains(&Proxy::Cloudflare) && Proxy::Cloudflare.matches(ip)
+    }
+}
+
+fn header_ip(headers: &HeaderMap, name: &str) -> Option<IpAddr> {
+    let ip: IpAddr = headers.get(name)?.to_str().ok()?.parse().ok()?;
+    Some(ip.to_canonical())
+}
+
+/// The address login limits count against. Starting at the TCP peer, it
+/// follows `X-Forwarded-For` from right to left only while the current hop is
+/// a trusted proxy. Only a direct connection from an opted-in Cloudflare
+/// network may name the client in `CF-Connecting-IP`; local Cloudflare Tunnel
+/// connectors use the configured chain instead.
+fn client_ip(policy: &Policy, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+    if policy.cloudflare(peer) {
+        return header_ip(headers, "cf-connecting-ip").unwrap_or(peer);
+    }
+    let mut ip = peer;
+    for value in headers.get_all("x-forwarded-for").iter().rev() {
+        let Ok(chain) = value.to_str() else {
+            return ip;
+        };
+        for hop in chain.rsplit(',') {
+            if !policy.trusts(ip) {
+                return ip;
+            }
+            let Ok(next) = hop.trim().parse::<IpAddr>() else {
+                return ip;
+            };
+            // Cloudflare appends the address it saw and vouches for no more.
+            if policy.cloudflare(ip) {
+                return next.to_canonical();
+            }
+            ip = next.to_canonical();
+        }
+    }
+    ip
 }
 
 #[derive(Default)]
@@ -144,7 +204,7 @@ impl LockoutTimer {
 
     fn with_settings(seconds: u64, limit: u32, get: impl Fn(&str) -> Option<String>) -> Self {
         let env = settings::Environment::read(seconds, limit, get);
-        let policy = RwLock::new(Arc::new(env.resolve(&settings::Settings::new())));
+        let policy = RwLock::new(Arc::new(env.resolve(&settings::Settings::default())));
         Self(Arc::new(Shared {
             env,
             policy,
@@ -153,64 +213,34 @@ impl LockoutTimer {
         }))
     }
 
-    // Only peel addresses supplied by a trusted hop, starting at the TCP peer.
-    fn source(&self, peer: Peer, headers: &HeaderMap) -> Option<IpAddr> {
-        let Extension(ConnectInfo(addr)) = peer?;
-        let mut ip = addr.ip().to_canonical();
+    fn source(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> Option<IpAddr> {
+        let peer = peer?.to_canonical();
         let policy = self.0.policy.read().unwrap();
-        let local = match ip {
+        self.note_possible_tunnel(&policy, peer, headers);
+        Some(client_ip(&policy, peer, headers))
+    }
+
+    /// Remembers a private peer that sends Cloudflare headers, so the
+    /// Dashboard can suggest reviewing it. These headers are only a hint and
+    /// never grant proxy trust.
+    fn note_possible_tunnel(&self, policy: &Policy, peer: IpAddr, headers: &HeaderMap) {
+        let local = match peer {
             IpAddr::V4(v) => v.is_loopback() || v.is_private(),
             IpAddr::V6(v) => v.is_loopback() || v.is_unique_local(),
         };
-        // These headers are only a hint. Never use them to grant proxy trust.
         if local
-            && !policy.trusts(ip)
+            && !policy.trusts(peer)
             && headers.contains_key("cf-ray")
-            && headers
-                .get("cf-connecting-ip")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<IpAddr>().ok())
-                .is_some()
-            && self.0.tunnel.set(ip).is_ok()
+            && header_ip(headers, "cf-connecting-ip").is_some()
+            && self.0.tunnel.set(peer).is_ok()
         {
-            tracing::warn!(peer=%ip,"Possible Cloudflare Tunnel. Review trusted proxies in Authentication settings.");
+            tracing::warn!(%peer, "Possible Cloudflare Tunnel. Review trusted proxies in Authentication settings.");
         }
-        // Only a direct connection from an opted-in Cloudflare network can
-        // supply this header. Local connectors still use the configured chain.
-        if policy.proxies.contains(&Proxy::Cloudflare) && Proxy::Cloudflare.matches(ip) {
-            return Some(
-                headers
-                    .get("cf-connecting-ip")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<IpAddr>().ok())
-                    .map(|v| v.to_canonical())
-                    .unwrap_or(ip),
-            );
-        }
-        if policy.trusts(ip) {
-            for value in headers.get_all("x-forwarded-for").iter().rev() {
-                let Ok(chain) = value.to_str() else { break };
-                for hop in chain.rsplit(',') {
-                    if !policy.trusts(ip) {
-                        return Some(ip);
-                    }
-                    let Ok(next) = hop.trim().parse::<IpAddr>() else {
-                        return Some(ip);
-                    };
-                    if policy.proxies.contains(&Proxy::Cloudflare) && Proxy::Cloudflare.matches(ip)
-                    {
-                        return Some(next.to_canonical());
-                    }
-                    ip = next.to_canonical();
-                }
-            }
-        }
-        Some(ip)
     }
 
     pub(crate) fn begin(
         &self,
-        peer: Peer,
+        peer: Option<IpAddr>,
         headers: &HeaderMap,
         username: &str,
     ) -> Result<Check, Throttled> {
@@ -530,12 +560,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let peer = |id| {
-            Some(Extension(ConnectInfo(SocketAddr::new(
-                source(id).unwrap(),
-                443,
-            ))))
-        };
+        let peer = source;
         let mut headers = HeaderMap::new();
         headers.insert(
             "x-forwarded-for",
@@ -568,7 +593,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            serde_json::Value::Object(file),
+            serde_json::to_value(&file).unwrap(),
             serde_json::json!({"limit":7})
         );
         let t = LockoutTimer::with_settings(60, 10, |name| {
@@ -581,7 +606,7 @@ mod tests {
     #[test]
     fn possible_tunnel_is_only_a_hint() {
         let t = defaults(60, 10);
-        let peer = || Some(Extension(ConnectInfo("127.0.0.1:8080".parse().unwrap())));
+        let peer = || Some(IpAddr::from([127, 0, 0, 1]));
         let mut headers = HeaderMap::new();
         headers.insert("cf-ray", "request".parse().unwrap());
         headers.insert("cf-connecting-ip", "192.0.2.5".parse().unwrap());
@@ -618,7 +643,7 @@ mod tests {
         });
         let mut h = HeaderMap::new();
         h.insert("cf-connecting-ip", "192.0.2.5".parse().unwrap());
-        let peer = |ip| Some(Extension(ConnectInfo(SocketAddr::new(ip, 443))));
+        let peer = Some;
         for ip in ["173.245.48.1", "2606:4700::1", "::ffff:104.16.0.1"] {
             let ip = ip.parse::<IpAddr>().unwrap();
             assert_eq!(
@@ -648,9 +673,9 @@ mod tests {
     }
 
     #[test]
-    fn cloudflare_requires_confirmation_and_reset_preserves_internal_storage_override() {
+    fn new_proxies_require_confirmation_and_reset_removes_them() {
         let t = defaults(60, 10);
-        let mut file = serde_json::from_value(serde_json::json!({"maxKeys":1000})).unwrap();
+        let mut file = settings::Settings::default();
         let change = |confirmed| {
             serde_json::from_value(serde_json::json!({"changes":{"trustedProxies":["cloudflare"]},"confirmProxies":confirmed})).unwrap()
         };
@@ -669,9 +694,6 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(
-            serde_json::Value::Object(file),
-            serde_json::json!({"maxKeys":1000})
-        );
+        assert!(file.is_empty());
     }
 }

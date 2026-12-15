@@ -7,9 +7,7 @@ use crate::auth::config::{
 };
 use axum::http::HeaderMap;
 
-use crate::auth::{
-    AuthContext, AuthOutcome, Authenticator, Credentials, LockoutTimer, RequestAuthorizer,
-};
+use crate::auth::{AuthContext, AuthOutcome, Authenticator, Credentials, RequestAuthorizer};
 use crate::multi::users::UserStore;
 
 /// Session policy shared by the `users.json`-backed surfaces
@@ -73,10 +71,6 @@ impl SessionPolicy {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(default.lockout_limit),
         }
-    }
-
-    pub fn lockout(&self) -> LockoutTimer {
-        LockoutTimer::from_config(self.lockout_time_secs, self.lockout_limit)
     }
 }
 
@@ -219,31 +213,6 @@ mod tests {
         assert_eq!(policy, SessionPolicy::default());
         let policy = SessionPolicy::parse(None, Some("soon"), None, None);
         assert_eq!(policy, SessionPolicy::default());
-    }
-
-    #[test]
-    fn session_policy_shares_limits_within_one_store() {
-        let policy = SessionPolicy {
-            lockout_limit: 1,
-            lockout_time_secs: 3600,
-            ..SessionPolicy::default()
-        };
-        let store = UserStore::empty_in_memory();
-        let headers = HeaderMap::new();
-        store
-            .login_limits(policy)
-            .begin(None, &headers, "ada")
-            .unwrap()
-            .finish(false);
-        assert!(store
-            .login_limits(policy)
-            .begin(None, &headers, "ada")
-            .is_err());
-        assert!(UserStore::empty_in_memory()
-            .login_limits(policy)
-            .begin(None, &headers, "ada")
-            .unwrap()
-            .finish(true));
     }
 
     /// Temp `UserStore` with admin `root`, write-member `bob`, read-member

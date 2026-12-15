@@ -77,7 +77,6 @@ pub struct MultiManager {
     /// concurrent admin calls serialize.
     state: Mutex<Inner>,
     registry: Registry,
-    login_limits: crate::auth::LockoutTimer,
     /// Usernames that `members` entries are validated against. Set at boot
     /// and refreshable via `set_known_users` as accounts are added/removed.
     known_users: RwLock<BTreeSet<String>>,
@@ -219,9 +218,9 @@ impl MultiManager {
             search: search_policy::boot(deps.search, &server_config, &config, sweep_search),
             ..deps
         };
-        let super::instance::InstanceAuth::Accounts { users, session, .. } = &deps.auth;
-        let login_limits = users.login_limits(*session);
-        login_limits.apply(&server_config.login_protection);
+        deps.auth
+            .login_limits()
+            .apply(&server_config.login_protection);
         let instances: HashMap<String, Arc<SpaceInstance>> = config
             .spaces
             .iter()
@@ -234,7 +233,6 @@ impl MultiManager {
         let table = RoutingTable::build_for_primary(instances.clone(), primary_host.as_deref());
         Ok(Arc::new(Self {
             root,
-            login_limits,
             git_connections: Mutex::new(()),
             deps,
             state: Mutex::new(Inner {
@@ -256,8 +254,14 @@ impl MultiManager {
         })
     }
 
+    /// The server-wide password sign-in budget, live-configured from
+    /// `server.json`'s `loginProtection`.
+    pub fn login_limits(&self) -> &crate::auth::LockoutTimer {
+        self.deps.auth.login_limits()
+    }
+
     pub(super) fn login_protection(&self) -> serde_json::Value {
-        self.login_limits.status()
+        self.login_limits().status()
     }
 
     pub(super) fn set_login_protection(
@@ -267,7 +271,7 @@ impl MultiManager {
         let root = self.data_root()?;
         let mut inner = self.state.lock().unwrap();
         let mut config = inner.server_config.clone();
-        self.login_limits
+        self.login_limits()
             .update_settings(&mut config.login_protection, update)
             .map_err(|message| {
                 ApiError::Validation(vec![FieldError {
@@ -278,7 +282,7 @@ impl MultiManager {
         config
             .save(&root.join("server.json"))
             .map_err(ApiError::Internal)?;
-        self.login_limits.apply(&config.login_protection);
+        self.login_limits().apply(&config.login_protection);
         inner.server_config = config;
         Ok(())
     }
@@ -1150,14 +1154,14 @@ pub(crate) mod tests {
             runtime_idle_timeout: Default::default(),
             runtime: Arc::new(|_| None),
             metrics: None,
-            auth: InstanceAuth::Accounts {
-                users: crate::multi::users::UserStore::create_empty(root).unwrap(),
-                authenticator: std::sync::Arc::new(crate::auth::Authenticator::from_secret_bytes(
+            auth: InstanceAuth::accounts(
+                crate::multi::users::UserStore::create_empty(root).unwrap(),
+                std::sync::Arc::new(crate::auth::Authenticator::from_secret_bytes(
                     vec![8; 32],
                     "v1".into(),
                 )),
-                session: crate::multi::access::SessionPolicy::default(),
-            },
+                crate::multi::access::SessionPolicy::default(),
+            ),
             version: "test".into(),
             main_port: 3000,
             disable_service_worker: true,

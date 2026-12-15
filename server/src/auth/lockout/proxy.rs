@@ -10,8 +10,11 @@ static CLOUDFLARE: LazyLock<Vec<IpNet>> = LazyLock::new(|| {
         .collect()
 });
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Proxy {
+/// A trusted proxy: an exact address, or the `cloudflare` alias for the
+/// bundled Cloudflare networks. Stored and sent as the text `parse` accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum Proxy {
     Cloudflare,
     Address(IpAddr),
 }
@@ -38,5 +41,19 @@ impl Proxy {
             Self::Cloudflare => CLOUDFLARE.iter().any(|net| net.contains(&ip)),
             Self::Address(address) => *address == ip,
         }
+    }
+}
+
+impl TryFrom<String> for Proxy {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        Self::parse(&text)
+    }
+}
+
+impl From<Proxy> for String {
+    fn from(proxy: Proxy) -> Self {
+        proxy.name()
     }
 }

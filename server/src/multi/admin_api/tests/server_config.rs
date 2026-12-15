@@ -532,10 +532,10 @@ async fn invalid_allow_host_is_rejected() {
 #[tokio::test]
 async fn login_protection_updates_are_live_atomic_and_persistent() {
     let dir = tempfile::tempdir().unwrap();
-    let (router, _manager, users) = admin_router(&dir);
+    let (router, manager, users) = admin_router(&dir);
     let cookie = session_cookie(&users, "admin");
     let path = "/api/login-protection";
-    let timer = users.login_limits(Default::default());
+    let timer = manager.login_limits().clone();
     let update = |body: &'static str| authed(&router, "PUT", path, body, &cookie);
     let response =
         update(r#"{"changes":{"limit":1,"trustedProxies":["127.0.0.1"]},"confirmProxies":true}"#)

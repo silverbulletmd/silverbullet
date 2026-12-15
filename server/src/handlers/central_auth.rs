@@ -733,7 +733,7 @@ fn check_attempt(
     Ok(())
 }
 async fn local_login(
-    peer: crate::auth::lockout::Peer,
+    crate::auth::lockout::ClientPeer(peer): crate::auth::lockout::ClientPeer,
     State(state): State<Arc<CentralAuth>>,
     headers: HeaderMap,
     Json(body): Json<LoginBody>,

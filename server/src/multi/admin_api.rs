@@ -1461,11 +1461,11 @@ pub(crate) mod tests {
             runtime_idle_timeout: Default::default(),
             runtime: Arc::new(|_| None),
             metrics: None,
-            auth: InstanceAuth::Accounts {
+            auth: InstanceAuth::accounts(
                 users,
                 authenticator,
-                session: crate::multi::access::SessionPolicy::default(),
-            },
+                crate::multi::access::SessionPolicy::default(),
+            ),
             version: "test".into(),
             main_port: 3000,
             disable_service_worker: true,

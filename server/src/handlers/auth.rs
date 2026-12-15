@@ -94,7 +94,7 @@ pub struct LoginForm {
 /// "redirect": …}` or `{"status":"error","error": …}`. Lockout and empty-field
 /// cases are JSON errors.
 pub async fn handle_auth_post(
-    peer: crate::auth::lockout::Peer,
+    crate::auth::lockout::ClientPeer(peer): crate::auth::lockout::ClientPeer,
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
     Form(form): Form<LoginForm>,

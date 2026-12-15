@@ -124,7 +124,7 @@ impl LoginManager {
 
     pub(crate) async fn check_password(
         &self,
-        peer: super::lockout::Peer,
+        peer: Option<std::net::IpAddr>,
         headers: &axum::http::HeaderMap,
         user: &str,
         password: String,

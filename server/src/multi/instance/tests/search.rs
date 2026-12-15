@@ -186,11 +186,11 @@ async fn multi_user_indexes_live_under_the_data_root_hidden_from_a_root_folder_s
         .create_user("admin", "adminpw1", true, Profile::default())
         .unwrap();
     let authenticator = Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into()));
-    deps.auth = InstanceAuth::Accounts {
-        users: store.clone(),
-        authenticator: authenticator.clone(),
-        session: SessionPolicy::default(),
-    };
+    deps.auth = InstanceAuth::accounts(
+        store.clone(),
+        authenticator.clone(),
+        SessionPolicy::default(),
+    );
     std::fs::write(dir.path().join("Fern.md"), "fern fronds\n").unwrap();
     let cfg = space_users_model(
         Binding::Prefix { prefix: "/".into() },
