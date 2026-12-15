@@ -25,6 +25,10 @@ mime_guess = { workspace = true }
 chrono = { workspace = true }
 filetime = { workspace = true }
 reqwest = { workspace = true }
+# The OS trust store, read once per process (see `http_client.rs`); the same
+# versions reqwest's `rustls-tls-native-roots` already pulls in.
+rustls-native-certs = "0.8"
+rustls-webpki = "0.103"
 tokio = { workspace = true, features = ["net"] }
 percent-encoding = { workspace = true }
 tracing = { workspace = true }
