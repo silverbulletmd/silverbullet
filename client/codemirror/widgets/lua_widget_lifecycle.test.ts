@@ -98,6 +98,7 @@ function makeClient() {
       posAtDOM: () => 0,
     },
     isReadOnlyMode: () => false,
+    config: { get: (_k: unknown, d: unknown) => d },
     ui: { flashNotification: vi.fn() },
     clientSystem: {
       localSyscall: vi.fn(async () => {}),

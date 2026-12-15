@@ -22,7 +22,7 @@ import { liveContextForClient } from "../../markdown_renderer/compose_client.ts"
 import type { ViewValue } from "../../navigator/view_value.ts";
 import type { Tracker } from "../../space_lua/dependencies.ts";
 import { isLuaWidgetError } from "../../space_lua/render_lua_markdown.ts";
-import { activeWidgets } from "./code_widget.ts";
+import { queryWidgetCalls } from "../../workbench/query/query_widgets.ts";
 import { blockDirectiveAt } from "./block_directive.ts";
 import {
   bindMenu,
@@ -33,6 +33,7 @@ import {
   widgetMenusInMargin,
 } from "./block_menu.ts";
 import { type BlockSpan, blockSpanAt } from "./block_span.ts";
+import { activeWidgets } from "./code_widget.ts";
 import {
   copyValue,
   type DirectiveTarget,
@@ -850,7 +851,10 @@ export class LuaWidget extends WidgetType {
     }
     const label =
       host.kind === "directive"
-        ? isQueryExpression(this.opts.expressionText)
+        ? isQueryExpression(
+            this.opts.expressionText,
+            queryWidgetCalls(this.opts.client),
+          )
           ? "Query"
           : "Expression"
         : host.kind === "transclusion"

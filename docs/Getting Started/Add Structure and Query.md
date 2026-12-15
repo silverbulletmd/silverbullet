@@ -71,6 +71,6 @@ Click **Insert at cursor** in Workbench, then close the panel. The table now app
 ![The index page shows the two outing pages in a table under Outings.](../Screenshots/outing-query-index.png)
 Try changing `Woodland Hike`’s status to `completed`, then return to the index page. After saving and indexing, its row should show the new status. You can change it back to `planned` to restore the example.
 
-To adjust the list later, open its menu (the ⋮ beside it on desktop) and choose **Edit in query builder**. Workbench opens the existing query and offers **Update page**. Use that to save changes instead of inserting another copy.
+To adjust the list later, open its menu (the ⋮ beside it on desktop) and choose **Edit in Workbench**. Workbench opens the existing query and offers **Update page**. Use that to save changes instead of inserting another copy.
 
 For task lists, see [[Guides/Task Management]].

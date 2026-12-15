@@ -445,7 +445,14 @@ test.describe("query builder clauses", () => {
     await orderBy.getByRole("button", { name: "Add" }).click();
 
     // Keep only the name, due and page columns
-    const select = page.getByRole("group", { name: "Select" });
+    const select = page.getByRole("group", { name: "Display as", exact: true });
+    // With room to spare, every choice keeps its label
+    const picker = page.getByRole("radiogroup", { name: "Display as" });
+    for (const name of ["Table", "List", "Widget"]) {
+      await expect(
+        picker.getByRole("radio", { name }).locator(".sb-segment-label"),
+      ).toBeVisible();
+    }
     const keep = ["Column name", "Column due", "Column page"];
     for (;;) {
       const labels = await select
@@ -488,9 +495,9 @@ test.describe("query builder clauses", () => {
       .locator(".cm-tooltip-autocomplete li", { hasText: "Query…" })
       .click();
     const bar = page.getByRole("region", { name: "Query" });
-    await expect(bar).toContainText(
-      "Insert at cursor goes where you typed /Query… on Dashboard.",
-    );
+    await expect(
+      bar.getByRole("button", { name: "Insert at cursor" }),
+    ).toBeVisible();
     // Typed to build a query, so the query editor shows straight away
     await expect(page.getByRole("group", { name: "Where" })).toBeVisible();
     // Edit the page above that spot first: the query still goes where
@@ -534,7 +541,7 @@ test.describe("query builder clauses", () => {
     await gotoSilverBulletPage(page, sbServer, "index");
     await editQuery(page, /^task\b/);
     const columns = page
-      .getByRole("group", { name: "Select" })
+      .getByRole("group", { name: "Display as", exact: true })
       .getByRole("group", { name: /^Column / });
     // The first column's text passes through the second one's on the way
     for (const [i, text] of [
@@ -663,7 +670,7 @@ test.describe("query builder round trip", () => {
       page,
       page.locator("#sb-editor .sb-lua-directive-block").first(),
     );
-    await page.getByRole("menuitem", { name: "Edit in query builder" }).click();
+    await page.getByRole("menuitem", { name: "Edit in Workbench" }).click();
 
     // The query's parts are the builder's controls again
     const where = page.getByRole("group", { name: "Where" });
@@ -673,9 +680,9 @@ test.describe("query builder round trip", () => {
       "due",
     );
     const bar = page.getByRole("region", { name: "Query" });
-    await expect(bar).toContainText(
-      "Update page replaces the query you opened on Dashboard.",
-    );
+    await expect(
+      bar.getByRole("button", { name: "Update page" }),
+    ).toBeVisible();
 
     await page
       .getByRole("group", { name: "Limit" })
@@ -695,7 +702,7 @@ test.describe("query builder round trip", () => {
       page,
       page.locator("#sb-editor .sb-lua-directive-block").first(),
     );
-    await page.getByRole("menuitem", { name: "Edit in query builder" }).click();
+    await page.getByRole("menuitem", { name: "Edit in Workbench" }).click();
     await page
       .getByRole("group", { name: "Limit" })
       .getByLabel("Limit")
@@ -757,7 +764,7 @@ test.describe("query builder list templates", () => {
   }) => {
     await gotoSilverBulletPage(page, sbServer, "index");
     await editQuery(page, /^task\b/);
-    const select = page.getByRole("group", { name: "Select" });
+    const select = page.getByRole("group", { name: "Display as", exact: true });
     await select.getByRole("radio", { name: "List" }).click();
     const options = await select
       .getByLabel("Template")

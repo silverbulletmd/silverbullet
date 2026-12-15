@@ -256,7 +256,7 @@ test.describe("a ${…} block's actions menu", () => {
       .allTextContents();
     expect(labels.map((l) => l.trim())).toEqual([
       "Show result",
-      "Edit in query builder",
+      "Edit in Workbench",
       "Bake into page",
       "Move up",
       "Move down",
@@ -284,7 +284,7 @@ test.describe("a ${…} block's actions menu", () => {
     ).map((l) => l.trim());
     expect(rendered).toEqual([
       "Edit source",
-      "Edit in query builder",
+      "Edit in Workbench",
       "Bake into page",
       "Copy as Markdown",
       "Move up",
@@ -404,7 +404,7 @@ test.describe("widget menus on mobile", () => {
     ).map((l) => l.trim());
     expect(labels).toEqual([
       "Edit source",
-      "Edit in query builder",
+      "Edit in Workbench",
       "Bake into page",
       "Copy as Markdown",
       "Move up",

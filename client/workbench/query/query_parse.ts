@@ -32,17 +32,13 @@ import {
   type TableColumn,
 } from "./query_model.ts";
 import { type Filter, filterLua, operatorsFor } from "./query_ops.ts";
+import { refuse, Unsupported } from "./query_refuse.ts";
+import { readWidgetCall, type WidgetCall } from "./query_widget_parse.ts";
+import type { QueryWidgetDef } from "./query_widgets.ts";
 
 export type ParsedQuery =
   | { ok: true; model: QueryModel; notes: string[] }
   | { ok: false; reason: string };
-
-/** Raised for what the model can't hold; becomes the refusal's reason */
-class Unsupported extends Error {}
-
-function refuse(reason: string): never {
-  throw new Unsupported(reason);
-}
 
 /** The text without a directive's `${…}` around it */
 function unwrap(text: string): string {
@@ -50,15 +46,41 @@ function unwrap(text: string): string {
   return t.startsWith("${") && t.endsWith("}") ? t.slice(2, -1) : t;
 }
 
-function parseQueryAst(text: string): LuaQueryExpression {
+/** The query, and the call around it when it is `F(query[[…]], …)` */
+function parseQueryAst(text: string): {
+  query: LuaQueryExpression;
+  call: WidgetCall | null;
+  base: number;
+} {
   let e: LuaExpression;
   try {
     e = parseExpressionString(text);
   } catch {
     refuse("The query doesn't parse");
   }
-  if (e.type !== "Query") refuse("This isn't a query[[…]]");
-  return e;
+  const base = e.ctx.from ?? 0;
+  if (e.type === "Query") return { query: e, call: null, base };
+  const name =
+    e.type === "FunctionCall" && !e.name ? dottedName(e.prefix) : null;
+  if (name && e.type === "FunctionCall" && e.args[0]?.type === "Query") {
+    const { from = 0, to = 0 } = e.ctx;
+    return {
+      query: e.args[0],
+      call: { name, args: e.args, from, to },
+      base,
+    };
+  }
+  refuse("This isn't a query[[…]]");
+}
+
+/** `a.b.c` as text, or null when `node` is something else */
+function dottedName(node: LuaExpression): string | null {
+  if (node.type === "Variable") return node.name;
+  if (node.type === "PropertyAccess") {
+    const object = dottedName(node.object);
+    return object && `${object}.${node.property}`;
+  }
+  return null;
 }
 
 /** The syntax tree without positions, to compare two trees */
@@ -105,7 +127,7 @@ function fromClause(q: LuaQueryExpression): {
 /** The source a query reads, or null when the builder can't show it */
 export function querySource(text: string): QuerySource | null {
   try {
-    return fromClause(parseQueryAst(unwrap(text))).source;
+    return fromClause(parseQueryAst(unwrap(text)).query).source;
   } catch {
     return null;
   }
@@ -114,9 +136,13 @@ export function querySource(text: string): QuerySource | null {
 export function parseQuery(
   text: string,
   attributes: AttributeInfo[],
+  widgets: QueryWidgetDef[] = [],
 ): ParsedQuery {
   try {
-    return { ok: true, ...new Reader(unwrap(text), attributes).read() };
+    return {
+      ok: true,
+      ...new Reader(unwrap(text), attributes, widgets).read(),
+    };
   } catch (e) {
     if (e instanceof Unsupported) return { ok: false, reason: e.message };
     throw e;
@@ -133,11 +159,13 @@ class Reader {
   constructor(
     private text: string,
     private attributes: AttributeInfo[],
+    private widgets: QueryWidgetDef[],
   ) {}
 
   read(): { model: QueryModel; notes: string[] } {
-    const q = parseQueryAst(this.text);
-    this.base = q.ctx.from ?? 0;
+    const { query: q, call, base } = parseQueryAst(this.text);
+    this.base = base;
+    const widget = call ? readWidgetCall(call, this.widgets, this.slice) : null;
     const { source, binding } = fromClause(q);
     this.v = binding ?? "_";
     this.model = { ...emptyModel(source, this.attributes), binding };
@@ -175,7 +203,15 @@ class Reader {
       }
     }
     const select = q.clauses.find((c) => c.type === "Select");
-    if (select) {
+    if (widget) {
+      const label = widget.def.label;
+      if (select)
+        refuse(`A ${label} needs the whole objects; remove the select`);
+      if (m.group.length) {
+        refuse(`A ${label} needs the whole objects; remove the group by`);
+      }
+      m.select = widget.select;
+    } else if (select) {
       if (
         select.fields.length !== 1 ||
         select.fields[0].type !== "ExpressionField"
@@ -197,9 +233,13 @@ class Reader {
     return { model: m, notes: this.notes };
   }
 
+  /** The text between two of the parser's positions */
+  private slice = (from: number, to: number): string =>
+    this.text.slice(from - this.base, to - this.base);
+
   private src(node: LuaExpression): string {
     const { from = 0, to = 0 } = node.ctx;
-    return this.text.slice(from - this.base, to - this.base);
+    return this.slice(from, to);
   }
 
   /** The attribute path `node` reads from the object (`t.a.b` → `a.b`), or null */

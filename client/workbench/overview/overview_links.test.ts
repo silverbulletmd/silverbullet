@@ -21,7 +21,10 @@ describe("followOverviewLink", () => {
     showView.mockClear();
     loadAttributes.mockClear();
   });
-  const client = { ui: { flashNotification: vi.fn() } } as never;
+  const client = {
+    ui: { flashNotification: vi.fn() },
+    config: { get: (_k: unknown, d: unknown) => d },
+  } as never;
 
   test("a Workbench link shows that tab", async () => {
     await followOverviewLink(client, new QueryBuilder(), LINKS.maintenance);

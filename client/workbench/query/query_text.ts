@@ -17,6 +17,7 @@ import {
   type TableColumn,
 } from "./query_model.ts";
 import { filterLua } from "./query_ops.ts";
+import { widgetOptionsLua } from "./query_widget_lua.ts";
 
 /** Whether `cond` is an `or` at its top level, which `and` would bind into */
 function isOr(cond: string): boolean {
@@ -116,6 +117,7 @@ function selectLua(m: QueryModel, v: string): string | null {
       ),
     );
   }
+  if (m.select.mode === "widget") return null;
   if (m.select.mode === "table") {
     if (!m.select.columns.length) return null;
     return block(
@@ -135,7 +137,7 @@ function selectLua(m: QueryModel, v: string): string | null {
 export function generateQuery(
   m: QueryModel,
   attributes: AttributeInfo[],
-  opts: { wrap?: boolean } = {},
+  opts: { wrap?: boolean; readOnly?: boolean } = {},
 ): string {
   const v = objectVar(m);
   const source = sourceLua(m.source);
@@ -170,6 +172,14 @@ export function generateQuery(
   if (select) lines.push(`select ${select}`);
 
   const body = lines.map((l) => `  ${l}`).join("\n");
-  const query = `query[[\n${body}\n]]`;
+  let query = `query[[\n${body}\n]]`;
+  if (m.select.mode === "widget") {
+    const sel = m.select;
+    const options = widgetOptionsLua(
+      sel,
+      opts.readOnly ? ["readOnly = true"] : [],
+    );
+    query = `${sel.call}(${query}${options ? `, ${options}` : ""})`;
+  }
   return opts.wrap === false ? query : `\${${query}}`;
 }

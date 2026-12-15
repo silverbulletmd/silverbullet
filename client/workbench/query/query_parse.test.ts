@@ -1,11 +1,18 @@
 import { describe, expect, test } from "vitest";
-import { inferAttributes } from "./query_attributes.ts";
+import { isQueryExpression } from "../../codemirror/widgets/directive_at.ts";
+import { type AttributeInfo, inferAttributes } from "./query_attributes.ts";
 import { addGroupKey } from "./query_edits.ts";
 import { sourceFor } from "./query_from.ts";
-import { emptyModel, type QueryModel } from "./query_model.ts";
+import {
+  emptyModel,
+  LuaSource,
+  type QueryModel,
+  type WidgetSelect,
+} from "./query_model.ts";
 import type { AttributeFilter } from "./query_ops.ts";
-import { parseQuery, querySource } from "./query_parse.ts";
+import { type ParsedQuery, parseQuery, querySource } from "./query_parse.ts";
 import { generateQuery } from "./query_text.ts";
+import { widgetDefs } from "./query_widgets.ts";
 
 // Made-up objects, enough to type each attribute
 const taskAttributes = inferAttributes(
@@ -61,7 +68,11 @@ function task(patch: Partial<QueryModel> = {}): QueryModel {
 }
 
 function grouped(): QueryModel {
-  let m = addGroupKey(emptyModel(sourceFor("book"), bookAttributes), "status");
+  let m = addGroupKey(
+    emptyModel(sourceFor("book"), bookAttributes),
+    "status",
+    bookAttributes,
+  );
   m = {
     ...m,
     groupColumns: [
@@ -156,7 +167,10 @@ describe("round trip of generated queries", () => {
         { by: { kind: "attribute", attribute: "meta.prefix" }, desc: false },
       ],
     };
-    const parsed = roundTrip(addGroupKey(m, "meta.prefix"), attributes);
+    const parsed = roundTrip(
+      addGroupKey(m, "meta.prefix", attributes),
+      attributes,
+    );
     expect(parsed.model.group).toEqual(["meta.prefix"]);
     expect(parsed.model.filters).toEqual([ff("meta.prefix", "is", ["x"])]);
     // Written the plain way by hand, it's still the attribute
@@ -253,7 +267,7 @@ describe("round trip of generated queries", () => {
   });
 
   test("grouped by two keys, ordered by the second", () => {
-    let m = addGroupKey(grouped(), "rating");
+    let m = addGroupKey(grouped(), "rating", bookAttributes);
     m = {
       ...m,
       sorts: [{ by: { kind: "groupKey", attribute: "rating" }, desc: true }],
@@ -427,6 +441,364 @@ describe("querySource", () => {
     );
     expect(querySource('${query[[from index.tag "page"]]}')).toEqual(
       sourceFor("page"),
+    );
+  });
+});
+
+describe("widget calls", () => {
+  const attrs: AttributeInfo[] = [];
+  const attribute = (types: string[], wrap = false) => ({
+    type: "string",
+    format: "sb-attribute",
+    types,
+    ...(wrap ? { wrap: "attribute" } : {}),
+  });
+  const defs = widgetDefs({
+    board: {
+      name: "board",
+      label: "Board",
+      call: "widgets.board",
+      options: [
+        { key: "groupBy", schema: attribute(["enum", "text"]) },
+        {
+          key: "columns",
+          schema: {
+            type: "array",
+            format: "sb-attribute-values",
+            of: "groupBy",
+            items: {
+              type: "object",
+              properties: {
+                label: { type: "string" },
+                collapsed: { type: "boolean" },
+              },
+            },
+          },
+        },
+        {
+          key: "fields",
+          schema: {
+            type: "array",
+            format: "sb-fields",
+            items: {
+              type: "object",
+              properties: {
+                label: { type: "string" },
+                editable: { type: "boolean" },
+              },
+            },
+          },
+        },
+        { key: "editable", schema: { type: "boolean" } },
+        { key: "reorder", schema: attribute(["number"], true) },
+        { key: "laneLimit", schema: { type: "number" }, off: "Show all" },
+        { key: "stateKey", schema: { type: "string" } },
+      ],
+    },
+    calendar: {
+      name: "calendar",
+      label: "Calendar",
+      call: "widgets.calendar",
+      options: [
+        {
+          key: "endDate",
+          schema: attribute(["date", "datetime"]),
+          off: "Off",
+        },
+        {
+          key: "views",
+          schema: {
+            type: "array",
+            items: { type: "string", enum: ["month", "week", "day"] },
+          },
+        },
+        { key: "view", schema: { type: "string", enum: ["month", "week"] } },
+        {
+          key: "weekStart",
+          schema: { type: "number", enum: [1, 0], labels: ["Mon", "Sun"] },
+        },
+        { key: "hours", schema: { type: "array", format: "sb-hour-range" } },
+        { key: "initialDate", schema: { type: "string", format: "date" } },
+      ],
+    },
+  });
+  const issues = 'query[[from i = index.pages("issue")]]';
+  const pagesSource = { root: "page", tag: "issue", by: "root" };
+  const widget = (p: ParsedQuery) =>
+    p.ok ? (p.model.select as WidgetSelect) : expect.fail(p.reason);
+  /** The options kept as Lua, as key and source */
+  const inLua = (sel: WidgetSelect) =>
+    Object.entries(sel.options).flatMap(([k, v]) =>
+      v instanceof LuaSource ? [[k, v.source]] : [],
+    );
+
+  test("a registered call opens in widget mode", () => {
+    const p = parseQuery(
+      `\${widgets.board(${issues}, { groupBy = "status", laneLimit = 20 })}`,
+      attrs,
+      defs,
+    );
+    expect(p.ok && p.model.select).toEqual({
+      mode: "widget",
+      widget: "board",
+      call: "widgets.board",
+      options: { groupBy: "status", laneLimit: 20 },
+    });
+    expect(p.ok && p.model.source).toEqual(pagesSource);
+    expect(p.ok && p.notes).toEqual([]);
+  });
+
+  test("a call without options opens too", () => {
+    expect(widget(parseQuery(`widgets.board(${issues})`, attrs, defs))).toEqual(
+      {
+        mode: "widget",
+        widget: "board",
+        call: "widgets.board",
+        options: {},
+      },
+    );
+  });
+
+  test("functions and wrong shapes are kept as opaque source", () => {
+    const p = parseQuery(
+      `widgets.board(${issues}, { subtitle = function(i) return i.key end, laneLimit = "20" })`,
+      attrs,
+      defs,
+    );
+    expect(inLua(widget(p))).toEqual([
+      ["subtitle", "function(i) return i.key end"],
+      ["laneLimit", '"20"'],
+    ]);
+  });
+
+  test("off and wrap read back", () => {
+    const cal = widget(
+      parseQuery(
+        `widgets.calendar(${issues}, { endDate = false })`,
+        attrs,
+        defs,
+      ),
+    );
+    expect(cal.options.endDate).toBe(false);
+    const board = widget(
+      parseQuery(
+        `widgets.board(${issues}, { reorder = { attribute = "rank" } })`,
+        attrs,
+        defs,
+      ),
+    );
+    expect(board.options.reorder).toEqual({ attribute: "rank" });
+    // `true` is the widget's own default, not a form value: kept as written
+    const bare = widget(
+      parseQuery(`widgets.board(${issues}, { reorder = true })`, attrs, defs),
+    );
+    expect(inLua(bare)).toEqual([["reorder", "true"]]);
+    // false only means "off" for an option that has that choice
+    expect(
+      inLua(
+        widget(
+          parseQuery(
+            `widgets.board(${issues}, { groupBy = false })`,
+            attrs,
+            defs,
+          ),
+        ),
+      ),
+    ).toEqual([["groupBy", "false"]]);
+  });
+
+  test("each control reads its literal shape", () => {
+    const board = widget(
+      parseQuery(
+        `widgets.board(${issues}, {
+          columns = { "todo", { value = "done", collapsed = true } },
+          fields = { { attribute = "due", label = "Due", editable = false } },
+          editable = true,
+          ["stateKey"] = "k",
+        })`,
+        attrs,
+        defs,
+      ),
+    );
+    expect(board.options).toEqual({
+      columns: ["todo", { value: "done", collapsed: true }],
+      fields: [{ attribute: "due", label: "Due", editable: false }],
+      editable: true,
+      stateKey: "k",
+    });
+    const cal = widget(
+      parseQuery(
+        `widgets.calendar(${issues}, { views = { "month", "day" }, view = "week", weekStart = 0, hours = { 8, 18 }, initialDate = "2026-01-01" })`,
+        attrs,
+        defs,
+      ),
+    );
+    expect(cal.options).toEqual({
+      views: ["month", "day"],
+      view: "week",
+      weekStart: 0,
+      hours: [8, 18],
+      initialDate: "2026-01-01",
+    });
+    expect(inLua(cal)).toEqual([]);
+  });
+
+  test("values outside a control's choices are opaque", () => {
+    const cal = widget(
+      parseQuery(
+        `widgets.calendar(${issues}, { views = { "year" }, view = "day", weekStart = 3, hours = { 8 } })`,
+        attrs,
+        defs,
+      ),
+    );
+    expect(inLua(cal).map(([k]) => k)).toEqual([
+      "views",
+      "view",
+      "weekStart",
+      "hours",
+    ]);
+    const board = widget(
+      parseQuery(
+        `widgets.board(${issues}, { fields = { { attribute = "due", color = "red" } }, columns = { { label = "x" } } })`,
+        attrs,
+        defs,
+      ),
+    );
+    expect(inLua(board).map(([k]) => k)).toEqual(["fields", "columns"]);
+  });
+
+  test("comments in the options are refused", () => {
+    expect(
+      parseQuery(
+        `widgets.board(${issues}, {\n  -- lanes\n  groupBy = "status" })`,
+        attrs,
+        defs,
+      ),
+    ).toEqual({ ok: false, reason: "its options have comments" });
+  });
+
+  test("comments anywhere around the query are refused", () => {
+    for (const text of [
+      `widgets.board(${issues}, -- c\n{ groupBy = "status" })`,
+      `widgets.board(${issues}, { groupBy = "status" } -- c\n)`,
+      `widgets.board(${issues} --[[c]])`,
+      `widgets.board( -- c\n${issues})`,
+    ]) {
+      expect(parseQuery(text, attrs, defs)).toEqual({
+        ok: false,
+        reason: "its options have comments",
+      });
+    }
+  });
+
+  test("escaped strings and unusual numbers stay as written", () => {
+    const board = widget(
+      parseQuery(
+        `widgets.board(${issues}, { groupBy = "\\65", laneLimit = 0x14 })`,
+        attrs,
+        defs,
+      ),
+    );
+    expect(inLua(board)).toEqual([
+      ["groupBy", '"\\65"'],
+      ["laneLimit", "0x14"],
+    ]);
+  });
+
+  test("a repeated option is refused", () => {
+    expect(
+      parseQuery(
+        `widgets.board(${issues}, { laneLimit = 1, laneLimit = 2 })`,
+        attrs,
+        defs,
+      ),
+    ).toEqual({ ok: false, reason: "its options repeat laneLimit" });
+  });
+
+  test("dashes inside strings aren't comments", () => {
+    const p = parseQuery(
+      `widgets.board(${issues}, { stateKey = "a--b", subtitle = [==[x--]]y]==], groupBy = 'c--' })`,
+      attrs,
+      defs,
+    );
+    expect(widget(p).options).toMatchObject({
+      stateKey: "a--b",
+      groupBy: "c--",
+    });
+    expect(inLua(widget(p))).toEqual([["subtitle", "[==[x--]]y]==]"]]);
+  });
+
+  test("a select inside a widget is refused", () => {
+    const p = parseQuery(
+      'widgets.board(query[[from i = index.pages("issue") select i.name]])',
+      attrs,
+      defs,
+    );
+    expect(p).toEqual({
+      ok: false,
+      reason: "A Board needs the whole objects; remove the select",
+    });
+  });
+
+  test("an unregistered call is refused, naming it", () => {
+    const p = parseQuery(`my.thing(${issues})`, attrs, defs);
+    expect(!p.ok && p.reason).toContain("my.thing");
+    expect(parseQuery(`widgets.board(${issues})`, attrs).ok).toBe(false);
+  });
+
+  test("other call shapes are refused", () => {
+    for (const text of [
+      `widgets.board(${issues}, {}, {})`,
+      `widgets.board(${issues}, opts)`,
+      `widgets.board(${issues}, { "status" })`,
+      `widgets.board("x", {})`,
+    ]) {
+      expect(parseQuery(text, attrs, defs).ok).toBe(false);
+    }
+  });
+
+  test("a number written with a fraction or exponent stays opaque", () => {
+    for (const n of ["50.0", "5e1", "0x32"]) {
+      const p = widget(
+        parseQuery(
+          `widgets.board(${issues}, { laneLimit = ${n} })`,
+          attrs,
+          defs,
+        ),
+      );
+      expect(inLua(p)).toEqual([["laneLimit", n]]);
+    }
+    const plain = widget(
+      parseQuery(`widgets.board(${issues}, { laneLimit = 50 })`, attrs, defs),
+    );
+    expect(plain.options.laneLimit).toBe(50);
+  });
+
+  test("round trip keeps order and opaque source", () => {
+    const text =
+      '${widgets.board(query[[\n  from i = index.pages("issue")\n]], {\n  groupBy = "status",\n  subtitle = function(i) return i.key end,\n  laneLimit = 20,\n})}';
+    const p = parseQuery(text, attrs, defs);
+    expect(p.ok && generateQuery(p.model, attrs)).toBe(text);
+  });
+
+  test("querySource sees through the call", () => {
+    expect(querySource(`\${my.thing(${issues}, { a = 1 })}`)).toEqual(
+      pagesSource,
+    );
+  });
+
+  test("isQueryExpression recognizes widget calls", () => {
+    const q = "query[[from p = index.pages()]]";
+    expect(isQueryExpression(`widgets.board(${q})`, ["widgets.board"])).toBe(
+      true,
+    );
+    expect(isQueryExpression(`widgets.board(${q})`)).toBe(false);
+    expect(isQueryExpression(`template.each(${q}, t)`, ["widgets.board"])).toBe(
+      false,
+    );
+    expect(isQueryExpression(q)).toBe(true);
+    expect(isQueryExpression("widgets.board(1)", ["widgets.board"])).toBe(
+      false,
     );
   });
 });

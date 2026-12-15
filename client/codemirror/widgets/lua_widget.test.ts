@@ -142,6 +142,7 @@ const VIEW = (rows: boolean) => ({
 function fakeClient(extra: Record<string, unknown> = {}) {
   return {
     isReadOnlyMode: () => false,
+    config: { get: (_k: unknown, d: unknown) => d },
     widgetCache: {
       prewarmResult: (_key: string, fn: () => Promise<unknown>) => fn(),
       triggers: () => [],

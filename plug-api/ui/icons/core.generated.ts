@@ -51,6 +51,12 @@ export const CORE_ICONS: IconData = {
       ["rect", { x: "3", y: "3", width: "18", height: "18", rx: "2" }],
       ["path", { d: "M3 9h18" }],
     ],
+    "chart-gantt": [
+      ["path", { d: "M10 6h8" }],
+      ["path", { d: "M12 16h6" }],
+      ["path", { d: "M3 3v16a2 2 0 0 0 2 2h16" }],
+      ["path", { d: "M8 11h7" }],
+    ],
     check: [["path", { d: "M20 6 9 17l-5-5" }]],
     "chevron-down": [["path", { d: "m6 9 6 6 6-6" }]],
     "chevron-left": [["path", { d: "m15 18-6-6 6-6" }]],
@@ -485,6 +491,13 @@ export const CORE_ICONS: IconData = {
       ["line", { x1: "8.59", x2: "15.42", y1: "13.51", y2: "17.49" }],
       ["line", { x1: "15.41", x2: "8.59", y1: "6.51", y2: "10.49" }],
     ],
+    sheet: [
+      ["rect", { width: "18", height: "18", x: "3", y: "3", rx: "2", ry: "2" }],
+      ["line", { x1: "3", x2: "21", y1: "9", y2: "9" }],
+      ["line", { x1: "3", x2: "21", y1: "15", y2: "15" }],
+      ["line", { x1: "9", x2: "9", y1: "9", y2: "21" }],
+      ["line", { x1: "15", x2: "15", y1: "9", y2: "21" }],
+    ],
     slash: [["path", { d: "M22 2 2 22" }]],
     "face-slightly-smiling": [
       ["path", { d: "M15 10V9" }],
@@ -516,6 +529,12 @@ export const CORE_ICONS: IconData = {
         },
       ],
       ["path", { d: "m9 11 3 3L22 4" }],
+    ],
+    "square-kanban": [
+      ["rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }],
+      ["path", { d: "M8 7v7" }],
+      ["path", { d: "M12 7v4" }],
+      ["path", { d: "M16 7v9" }],
     ],
     "square-minus": [
       ["rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }],
@@ -663,6 +682,7 @@ export const CORE_ICONS: IconData = {
     "help-circle": "circle-question-mark",
     home: "house",
     indent: "list-indent-increase",
+    "kanban-square": "square-kanban",
     "layers-3": "layers",
     "minus-square": "square-minus",
     "more-vertical": "ellipsis-vertical",
