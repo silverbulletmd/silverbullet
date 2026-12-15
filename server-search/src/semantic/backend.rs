@@ -44,6 +44,8 @@ pub struct SemanticBackend {
     pub(super) view: Arc<dyn SpaceView>,
     /// The model's catalog thresholds.
     thresholds: Thresholds,
+    /// Above this many pages the status warns (see [`size`]).
+    max_pages: u64,
 }
 
 /// A chunk's excerpt: its first [`EXCERPT_CHARS`] characters, starting
@@ -330,6 +332,15 @@ impl SemanticBackend {
             space: Arc::new(space),
             view,
             thresholds,
+            max_pages: size::SEMANTIC_MAX_PAGES,
+        }
+    }
+
+    /// Warns above `max` pages instead of [`size::SEMANTIC_MAX_PAGES`].
+    pub fn with_max_pages(self, max: u64) -> SemanticBackend {
+        SemanticBackend {
+            max_pages: max,
+            ..self
         }
     }
 
@@ -566,7 +577,8 @@ impl SearchBackend for SemanticBackend {
         let progress = semantic.progress().or(full.progress);
         // Logged the first time a status sees the space above the limit,
         // whatever reason it shows.
-        let oversize = size::oversize_warning_logged(self.space.id(), self.fulltext.pages());
+        let oversize =
+            size::oversize_warning_logged(self.space.id(), self.fulltext.pages(), self.max_pages);
         let reason = match semantic {
             IndexState::Failed { reason } => Some(reason),
             _ => full.reason,

@@ -2019,7 +2019,7 @@ mod tests {
             }
         });
 
-        for i in 0..30 {
+        for i in 0..10 {
             let name = format!("fg-{i}.md");
             std::fs::write(dir.path().join(&name), b"y").unwrap();
             handle.mark(

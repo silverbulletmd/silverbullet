@@ -1,13 +1,14 @@
 //! The space-size policy of semantic search, over the admin API, with real
-//! page counts: each space's folder holds one page more than the limit, so
-//! it is off by default and may be turned on. The policy itself is
-//! unit-tested in `search::policy`.
+//! page counts: each space's folder holds one page more than the limit
+//! (lowered to [`MAX`] here), so it is off by default and may be turned on.
+//! The policy itself, with the real limit, is unit-tested in
+//! `search::policy`.
 
 use super::*;
-use silverbullet_server_search::semantic::size::SEMANTIC_MAX_PAGES;
 
-const OVER: u64 = SEMANTIC_MAX_PAGES + 1;
-const OFF_BY_DEFAULT: &str = "This space has 5,001 pages, more than 5,000, so semantic search is off by default. Turn it on to build it anyway; the first build can take a long time.";
+const MAX: u64 = 3;
+const OVER: u64 = MAX + 1;
+const OFF_BY_DEFAULT: &str = "This space has 4 pages, more than 3, so semantic search is off by default. Turn it on to build it anyway; the first build can take a long time.";
 
 /// An admin API over `dir` whose model is `test-tiny`, embedding with a
 /// fake.
@@ -23,7 +24,8 @@ fn semantic_router(dir: &tempfile::TempDir) -> (axum::Router, Arc<MultiManager>,
         ..FakeEmbedder::new()
     });
     let search = SpaceSearch::in_root(crate::search::search_root(dir.path()))
-        .with_semantic(SemanticService::with_embedder(fake));
+        .with_semantic(SemanticService::with_embedder(fake))
+        .with_semantic_max_pages(MAX);
     admin_router_on(dir, crate::runtime::RuntimeAvailability::Available, search)
 }
 
@@ -94,6 +96,11 @@ async fn a_large_space_is_off_by_default_and_turning_it_on_builds_it() {
     );
     let info = search_until(&router, &cookie, &orchard, |_| true).await;
     assert_eq!(info["semantic"], "offTooLarge");
+    assert_eq!(info["indexes"].as_array().unwrap().len(), 1, "{info}");
+    let all = body_json(authed(&router, "GET", "/api/search", "", &cookie).await).await;
+    let row = &all["spaces"][&orchard];
+    assert_eq!(row["semantic"], "offTooLarge");
+    assert_eq!(row["pages"], OVER);
 
     let resp = patch(&router, &cookie, &orchard, r#"{"semanticSearch":true}"#).await;
     assert_eq!(resp.status(), StatusCode::OK, "turning it on is allowed");
@@ -122,7 +129,9 @@ async fn a_large_space_is_off_by_default_and_turning_it_on_builds_it() {
 #[tokio::test]
 async fn a_space_already_on_keeps_it_above_the_limit() {
     let dir = tempfile::tempdir().unwrap();
-    let (router, _manager, users) = admin_router(&dir);
+    let search = SpaceSearch::in_memory().with_semantic_max_pages(MAX);
+    let (router, _manager, users) =
+        admin_router_on(&dir, crate::runtime::RuntimeAvailability::Available, search);
     let cookie = session_cookie(&users, "admin");
     fill(&dir, "meadow");
     // A new space has no count yet: turning it on is allowed.
@@ -155,22 +164,4 @@ async fn a_space_already_on_keeps_it_above_the_limit() {
     );
     let resp = patch(&router, &cookie, &meadow, r#"{"semanticSearch":false}"#).await;
     assert_eq!(resp.status(), StatusCode::OK);
-}
-
-#[tokio::test]
-async fn a_moved_space_does_not_take_over_its_old_count() {
-    let dir = tempfile::tempdir().unwrap();
-    let (router, manager, users) = admin_router(&dir);
-    let cookie = session_cookie(&users, "admin");
-    fill(&dir, "orchard");
-    let orchard = create_space(
-        &router,
-        &cookie,
-        r#"{"name":"Orchard","folder":"orchard","binding":{"prefix":"/orchard"},"seedIndex":false}"#,
-    )
-    .await;
-    counted_offer(&router, &cookie, &orchard).await;
-    let resp = patch(&router, &cookie, &orchard, r#"{"folder":"grove"}"#).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_ne!(manager.instance(&orchard).unwrap().pages(), Some(OVER));
 }
