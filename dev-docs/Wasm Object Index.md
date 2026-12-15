@@ -1,0 +1,71 @@
+# Wasm Object Index: status and next steps
+
+Status as of 2026-12-15, branch `wasm-object-index`. Architecture is described in `ARCHITECTURE.md` of the app repo ("browser object index"); this page records where the work stands, what was measured, and what is left.
+
+## Where it stands
+
+The browser object index runs on `silverbullet-index` (`server-index/`), compiled to Wasm by `server-index-wasm/`. `LocalWasmTransport` (`client/data/index_engine/wasm_transport.ts`) is the browser default; `KvIndexTransport` is the fallback and what Node runtimes use. `?indexEngine=kv` forces the old path.
+
+Done on this branch:
+
+- Engine, `QueryPlan` IR, planner and hybrid executor that push filters, sorts, limits, aggregates, projections and joins into Wasm and run the rest as Space Lua.
+- `IndexedDBStore` with `pages`, `index_sections` (packs of 8), `wal` and `meta` (`head {gen, epoch}`, snapshot). Every write commits to IndexedDB before it reaches the engine, so tabs share one ordered history; `BroadcastChannel` deltas only save IDB reads.
+- Falls back to the KV index when the Wasm engine can't start.
+- The `ObjectIndex` test suite runs against both engines.
+- Performance work:
+  - Columns grow by 1/8 with headroom instead of doubling.
+  - The Wasm module is built with `opt-level = "s"` (`wasm-opt -Os`) instead of `"z"`; decoding is about 2.3× faster for ~23 KB more gzipped (197 KB vs 174 KB).
+  - The module compiles while the snapshot is read from IndexedDB.
+  - WAL records for page replacements store only `{op, page}`; the entries are read from `pages` at the same head (retrying if another tab moved it). Store format version is 4.
+
+Gates at the last commit: `make fmt`, `make check`, `make test` (6,022 passed, 8 skipped) all clean. `make test-e2e`: 144 passed; `workbench_configuration.test.ts` is flaky, and also on the commit before these changes.
+
+## Measurements
+
+KV vs Wasm on the benchmark space (`browser-bench` harness, seeded the same way for both engines):
+
+| | KV | Wasm |
+|---|---|---|
+| Seeding (Chromium) | 387 s | 15 s |
+| Linked Mentions, cold (Chromium) | 994 ms | 12 ms |
+| Linked Tasks, cold (Chromium) | 602 ms | 7 ms |
+| Top 20 due tasks, cold (Chromium) | 180 ms | 1 ms |
+| Task × project join (Chromium) | did not finish in 18 min | 4 ms |
+| Linked Mentions (WebKit) | 6.3 s | 18 ms |
+| Linked Mentions (iOS Simulator Safari) | 8.5 s | 87 ms |
+
+After the performance commits:
+
+- Cold boot in Chromium: 73–93 ms → 41–50 ms; in the iOS Simulator: 207–368 ms → 55–215 ms (noisy).
+- With slim WAL records: batch writes 12.9–17.6 s → 8.2 s, compaction 0.64–0.94 s → 0.1 s.
+- No measurable gain from IndexedDB `durability: "relaxed"`, JSON-string payloads, or skipping the duplicate check.
+
+iOS was only tested with the index-engine harness in Safari in the Simulator and by loading a test space there, not on a real device.
+
+## Testing by hand
+
+A generator for a large, interlinked test space lives outside version control (`tmp/gen-test-space.mjs`, ignored; run `node tmp/gen-test-space.mjs <folder> [notes]`): 300 people, 200 projects, 3,000 journal days and 6,000 notes, plus a `Test Queries` page with urgent tasks, soonest due, tasks per project, active priority-1 projects, a task × project join, pages per tag and recent changes. Serve it with a `spaces.json` pointing at the folder and an empty `users.json`:
+
+```
+./target/release/silverbullet -p 3311 <dataroot>
+```
+
+In the iOS Simulator use `http://127.0.0.1:3311`, not `localhost`.
+
+## Known issues
+
+- `reportError` throws "Cannot read properties of undefined (reading 'flashNotification')" when an error is reported before the UI exists. Not yet checked on `main`.
+- `workbench_configuration.test.ts` is flaky (see above).
+- Query widgets that render during a full reindex show "No results" and stay that way when indexing finishes; a reload shows the results. Seen after moving the test space (which forces a reindex); not yet checked against the KV engine or `main`.
+
+## Next steps
+
+Roughly in order:
+
+1. **Real-device iOS test.** Serve over HTTPS (service worker and crypto need it) and measure cold boot, memory and query latency on an iPhone, including a Home Screen PWA.
+2. **Measure a full reindex** of a large space end to end in the real app, not just the harness.
+3. **Further boot work:** decode snapshot packs as they are read instead of after all are read; tighten the section decode loop.
+4. **Memory:** measure steady-state memory against the ~25–35 MB target at 25k pages and cut where it's over.
+5. **Merge into Core `main`**, then commit the app repo's doc updates (`ARCHITECTURE.md`, `AGENTS.md`, `SERVER_INVARIANTS.md`).
+6. **Rebase the Lua compiler branch** onto this one once merged.
+7. **Milestone 2:** run `silverbullet-index` natively in the server and Desktop's backend, expose `/.index/query` and `/.index/snapshot`, move `nodejs-runtime` off its full-scan store onto the native index, add an HTTP transport for thin clients, and then retire `KvIndexTransport` and `TagScanCache`.
