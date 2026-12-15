@@ -1,4 +1,3 @@
-import { closeSearchPanel } from "@codemirror/search";
 import { runScopeHandlers } from "@codemirror/view";
 import { getNameFromPath } from "@silverbulletmd/silverbullet/lib/ref";
 import type {
@@ -24,6 +23,7 @@ import {
 import type { DeviceCode } from "./auth/device_flow.ts";
 import { CaptureController } from "./capture/CaptureController.tsx";
 import type { Client } from "./client.ts";
+import { closeSearchPanelLazy } from "./codemirror/search_loader.ts";
 import { AnchoredMenu } from "./components/anchored_menu.tsx";
 import {
   Confirm,
@@ -49,7 +49,7 @@ import { installKeyboardViewport } from "./lib/keyboard_viewport.ts";
 import { markupButtons, markupSurfaces } from "./lib/markup_buttons.ts";
 import { toggleMobileDock } from "./navigator/navigator.ts";
 import { resolveMeta } from "./navigator/registry.ts";
-import { RevisionPreviewModal } from "./navigator/ui/components/revision_preview.tsx";
+import { LazyRevisionPreviewModal } from "./navigator/ui/components/lazy_revision_preview.tsx";
 import { NavigatorDock, NavigatorModal } from "./navigator/ui/panels.tsx";
 import {
   useNavigatorDockTarget,
@@ -104,7 +104,7 @@ export class MainUI {
         const target = ev.target as HTMLElement;
         if (target.className === "cm-textfield" && ev.key === "Escape") {
           console.log("Closing search panel");
-          closeSearchPanel(client.editorView);
+          closeSearchPanelLazy(client.editorView);
           return;
         } else if (
           target.className === "cm-textfield" ||
@@ -775,7 +775,7 @@ export class MainUI {
           <NavigatorDock slot="rhs" state={navSlots.rhs} client={client} />
         </div>
         <NavigatorModal state={navSlots.modal} client={client} />
-        <RevisionPreviewModal />
+        <LazyRevisionPreviewModal />
         <CaptureController
           client={client}
           initialId={globalThis.sbRuntime.captureId}

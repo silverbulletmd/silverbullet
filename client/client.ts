@@ -80,7 +80,7 @@ import {
   SYNC_CONFLICT,
   SYNC_ERROR,
   SYNC_PAUSED,
-} from "./navigator/views/revisions.ts";
+} from "./navigator/views/revisions_constants.ts";
 import { PathPageNavigator, parseRefFromURI } from "./navigator.ts";
 import type { EventResultWithSource } from "./plugos/hooks/event.ts";
 import { EventHook } from "./plugos/hooks/event.ts";

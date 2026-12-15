@@ -17,13 +17,14 @@ import { RESERVED_KEYS } from "./view_spec.ts";
 import { anchorPicker } from "./views/anchors.ts";
 import { commandPalette } from "./views/commands.ts";
 import { pagePicker } from "./views/pages.ts";
-import { recentChangesView } from "./views/recent_changes.ts";
 import {
-  gitConflictsView,
-  gitStatusView,
-  pageHistoryView,
-  spaceLogView,
-} from "./views/revisions.ts";
+  type BuiltinMetaDescriptor,
+  gitConflictsDescriptor,
+  gitStatusDescriptor,
+  pageHistoryDescriptor,
+  recentChangesDescriptor,
+  spaceLogDescriptor,
+} from "./views/revisions_meta.ts";
 import { spaceTreeView } from "./views/space_tree.ts";
 import { tagPicker } from "./views/tags.ts";
 import { type BuiltinView, NoticeError } from "./views/types.ts";
@@ -42,13 +43,64 @@ const views: Record<string, BuiltinView<any>> = {
   "std.tags": tagPicker,
   "std.commands": commandPalette,
   "std.spaceTree": spaceTreeView,
-  "std.pageHistory": pageHistoryView,
-  "std.spaceLog": spaceLogView,
-  "std.recentChanges": recentChangesView,
-  "std.gitConflicts": gitConflictsView,
-  "std.gitStatus": gitStatusView,
   [WORKBENCH_VIEW]: workbenchView,
 };
+
+type LazyBuiltinView = {
+  descriptor: BuiltinMetaDescriptor;
+  load: () => Promise<BuiltinView<any>>;
+};
+
+const lazyViews: Record<string, LazyBuiltinView> = {
+  "std.pageHistory": {
+    descriptor: pageHistoryDescriptor,
+    load: () => import("./views/revisions.ts").then((m) => m.pageHistoryView),
+  },
+  "std.spaceLog": {
+    descriptor: spaceLogDescriptor,
+    load: () => import("./views/revisions.ts").then((m) => m.spaceLogView),
+  },
+  "std.recentChanges": {
+    descriptor: recentChangesDescriptor,
+    load: () =>
+      import("./views/recent_changes.ts").then((m) => m.recentChangesView),
+  },
+  "std.gitConflicts": {
+    descriptor: gitConflictsDescriptor,
+    load: () => import("./views/revisions.ts").then((m) => m.gitConflictsView),
+  },
+  "std.gitStatus": {
+    descriptor: gitStatusDescriptor,
+    load: () => import("./views/revisions.ts").then((m) => m.gitStatusView),
+  },
+};
+
+const loadingViews = new Map<string, Promise<BuiltinView<any>>>();
+
+async function resolveView(
+  name: string,
+): Promise<BuiltinView<any> | undefined> {
+  if (views[name]) return views[name];
+  const lazy = lazyViews[name];
+  if (!lazy) return undefined;
+  let promise = loadingViews.get(name);
+  if (!promise) {
+    promise = lazy
+      .load()
+      .then((view) => {
+        validateKeymaps({ [name]: view });
+        views[name] = view;
+        loadingViews.delete(name);
+        return view;
+      })
+      .catch((err) => {
+        loadingViews.delete(name);
+        throw err;
+      });
+    loadingViews.set(name, promise);
+  }
+  return promise;
+}
 
 // Validate built-ins at module load: unlike navigator.define, they have no
 // registration call that could reject keys shadowing panel navigation.
@@ -93,12 +145,31 @@ function hidden(name: string): boolean {
 }
 
 export function builtinViewNames(): string[] {
-  return Object.keys(views);
+  return [...new Set([...Object.keys(views), ...Object.keys(lazyViews)])];
+}
+
+function viewMetaFromDescriptor(
+  name: string,
+  descriptor: BuiltinMetaDescriptor,
+): ViewMeta {
+  return {
+    ...descriptor.meta,
+    name,
+    builtin: true,
+    hasMove: descriptor.hasMove ?? false,
+    hasReorder: descriptor.hasReorder ?? false,
+    keys: descriptor.keys,
+    actions: descriptor.actions,
+  } as ViewMeta;
 }
 
 export function builtinMeta(name: string): ViewMeta | undefined {
+  if (hidden(name)) return undefined;
   const view = views[name];
-  if (!view || hidden(name)) return undefined;
+  if (!view) {
+    const lazy = lazyViews[name];
+    return lazy ? viewMetaFromDescriptor(name, lazy.descriptor) : undefined;
+  }
   return {
     ...view.meta,
     name,
@@ -125,11 +196,9 @@ export function builtinMeta(name: string): ViewMeta | undefined {
 }
 
 async function builtinRows(
-  name: string,
+  view: BuiltinView<any>,
   ctx: SourceCtx = { phrase: "" },
 ): Promise<Row[] | { error: string } | { notice: ViewNotice }> {
-  const view = views[name];
-  if (!view) return [];
   try {
     const objs = await view.source(ctx);
     return objs.map((obj) => ({
@@ -155,9 +224,7 @@ async function builtinRows(
  * One pass over the whole batch, exactly as the Lua bridge does it: every
  * segment predicate and every row icon, for every object the panel may draw.
  */
-function builtinRowState(name: string, objs: any[]) {
-  const view = views[name];
-  if (!view) return [];
+function builtinRowState(view: BuiltinView<any>, objs: any[]) {
   // Source-mode views filter in their source; no segment masks are computed.
   const wantsSegments = view.segments && view.meta.search !== "source";
   const wantsActions = !!view.actions;
@@ -233,25 +300,23 @@ export async function builtinHandle(
   args: any,
 ): Promise<any> {
   if (hidden(name)) return undefined;
+  const view = await resolveView(name);
+  if (!view) return undefined;
   switch (hook) {
     case "rows":
-      return await builtinRows(name, args.ctx);
+      return await builtinRows(view, args.ctx);
     case "rowState":
-      return builtinRowState(name, args.objs ?? []);
-    case "select": {
-      const view = views[name];
-      if (!view) return undefined;
+      return builtinRowState(view, args.objs ?? []);
+    case "select":
       return await runHandler("onSelect", () =>
         view.onSelect(args.obj, { from: args.from, dock: args.dock }),
       );
-    }
     case "create": {
-      const view = views[name];
-      if (!view?.onCreate) return undefined;
+      if (!view.onCreate) return undefined;
       return await runHandler("onCreate", () => view.onCreate!(args.phrase));
     }
     case "key": {
-      const fn = views[name]?.keymap?.[args.key];
+      const fn = view.keymap?.[args.key];
       if (!fn) return undefined;
       return await runHandler("keymap", () =>
         fn(args.obj, { dock: args.dock }),
@@ -260,7 +325,7 @@ export async function builtinHandle(
     case "action": {
       // `index` is 1-based from the engine (`engine.ts`'s `action()`), same
       // as Lua's own `actions` table.
-      const action = views[name]?.actions?.[args.index - 1];
+      const action = view.actions?.[args.index - 1];
       if (!action) return undefined;
       if (action.requireMode === "rw" && (await isReadOnly())) {
         await editor.flashNotification(
@@ -274,15 +339,13 @@ export async function builtinHandle(
       );
     }
     case "move": {
-      const view = views[name];
-      if (!view?.onMove) return undefined;
+      if (!view.onMove) return undefined;
       return await runHandler("onMove", () =>
         view.onMove!(args.obj, args.newName),
       );
     }
     case "reorder": {
-      const view = views[name];
-      if (!view?.onReorder) return undefined;
+      if (!view.onReorder) return undefined;
       if (await isReadOnly()) {
         await editor.flashNotification(
           "navigator: Reorder is unavailable in read-only mode",

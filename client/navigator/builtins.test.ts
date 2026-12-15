@@ -1682,3 +1682,22 @@ describe("std.spaceTree root actions", () => {
     ).toEqual(["New page here", "New folder here", "Upload document here"]);
   });
 });
+
+describe("lazy revision views", () => {
+  test("eager metadata matches loaded view definitions", async () => {
+    setRevisionsAvailable(true, true);
+    for (const name of [
+      "std.pageHistory",
+      "std.spaceLog",
+      "std.recentChanges",
+      "std.gitStatus",
+      "std.gitConflicts",
+    ]) {
+      const eager = builtinMeta(name);
+      expect(eager).toBeDefined();
+      await builtinHandle(name, "rowState", { objs: [] });
+      const loaded = builtinMeta(name);
+      expect(loaded).toEqual(eager);
+    }
+  });
+});
