@@ -94,6 +94,7 @@ pub struct LoginForm {
 /// "redirect": …}` or `{"status":"error","error": …}`. Lockout and empty-field
 /// cases are JSON errors.
 pub async fn handle_auth_post(
+    peer: crate::auth::lockout::Peer,
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
     Form(form): Form<LoginForm>,
@@ -105,12 +106,15 @@ pub async fn handle_auth_post(
     if form.username.is_empty() || form.password.is_empty() {
         return json_error("Please enter a username and password");
     }
-    if login.is_locked() {
-        return json_error("Too many failed attempts — please wait and try again");
-    }
-    if !login.authorize(&form.username, &form.password) {
-        login.record_failure();
-        return json_error("Invalid username and/or password");
+    match login
+        .check_password(peer, &headers, &form.username, form.password)
+        .await
+    {
+        Err(blocked) => return blocked.into_response(),
+        Ok(true) => {}
+        Ok(false) => {
+            return json_error("Invalid username and/or password");
+        }
     }
 
     let shared = !form.shared_computer.is_empty();

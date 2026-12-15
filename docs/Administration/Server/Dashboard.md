@@ -25,6 +25,9 @@ A server whose `users.json` contains just `{}` has no accounts, so nobody can si
 
 # Accounts
 ![[Account]]
+# Login protection
+Under **Settings → Authentication → Login protection**, administrators can set failure thresholds and cooldowns for accounts, IP addresses and individual account and IP pairs. The same panel lists trusted proxies and advanced settings for the maximum cooldown and concurrent password checks. See [[Administration/Server/Configuration#Password sign-in limits]] for defaults, environment overrides and Cloudflare Tunnel guidance.
+
 # Spaces
 Spaces have a name and point to a folder where its content is kept. By default this will be inside the SilverBullet data folder, but you can pick any folder you like.
 

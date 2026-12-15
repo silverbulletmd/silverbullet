@@ -77,6 +77,7 @@ pub struct MultiManager {
     /// concurrent admin calls serialize.
     state: Mutex<Inner>,
     registry: Registry,
+    login_limits: crate::auth::LockoutTimer,
     /// Usernames that `members` entries are validated against. Set at boot
     /// and refreshable via `set_known_users` as accounts are added/removed.
     known_users: RwLock<BTreeSet<String>>,
@@ -218,6 +219,9 @@ impl MultiManager {
             search: search_policy::boot(deps.search, &server_config, &config, sweep_search),
             ..deps
         };
+        let super::instance::InstanceAuth::Accounts { users, session, .. } = &deps.auth;
+        let login_limits = users.login_limits(*session);
+        login_limits.apply(&server_config.login_protection);
         let instances: HashMap<String, Arc<SpaceInstance>> = config
             .spaces
             .iter()
@@ -230,6 +234,7 @@ impl MultiManager {
         let table = RoutingTable::build_for_primary(instances.clone(), primary_host.as_deref());
         Ok(Arc::new(Self {
             root,
+            login_limits,
             git_connections: Mutex::new(()),
             deps,
             state: Mutex::new(Inner {
@@ -249,6 +254,33 @@ impl MultiManager {
         self.root.as_deref().ok_or_else(|| {
             ApiError::Conflict("this server's configuration is fixed when it starts".into())
         })
+    }
+
+    pub(super) fn login_protection(&self) -> serde_json::Value {
+        self.login_limits.status()
+    }
+
+    pub(super) fn set_login_protection(
+        &self,
+        update: crate::auth::lockout::settings::Update,
+    ) -> Result<(), ApiError> {
+        let root = self.data_root()?;
+        let mut inner = self.state.lock().unwrap();
+        let mut config = inner.server_config.clone();
+        self.login_limits
+            .update_settings(&mut config.login_protection, update)
+            .map_err(|message| {
+                ApiError::Validation(vec![FieldError {
+                    field: "loginProtection".into(),
+                    message,
+                }])
+            })?;
+        config
+            .save(&root.join("server.json"))
+            .map_err(ApiError::Internal)?;
+        self.login_limits.apply(&config.login_protection);
+        inner.server_config = config;
+        Ok(())
     }
 
     pub fn primary_url(&self) -> Option<String> {

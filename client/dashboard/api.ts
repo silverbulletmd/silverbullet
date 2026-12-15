@@ -1,10 +1,9 @@
-import { describeFieldError } from "./field_errors.ts";
-import type { UpdateCheckAnswer } from "./update_notice.ts";
 import type {
   CatalogModel,
   SearchOverview,
   SpaceSearchInfo,
 } from "@silverbulletmd/silverbullet/type/search_admin";
+import { describeFieldError } from "./field_errors.ts";
 import type {
   ChromeSandbox,
   McpAvailability,
@@ -12,14 +11,15 @@ import type {
 } from "./runtime_availability.ts";
 import type {
   AuthenticationStatus,
-  GitStatus,
   GitDraft,
+  GitStatus,
   ProfileInfo,
   ProxyConfig,
-  UserInfo,
-  SpaceInfo,
   SpaceBinding,
+  SpaceInfo,
+  UserInfo,
 } from "./types.ts";
+import type { UpdateCheckAnswer } from "./update_notice.ts";
 
 export async function api(
   method: string,
@@ -37,6 +37,7 @@ export async function api(
   // would loop, since the login screen bounces a valid session straight back.
   if (resp.status === 401) throw { unauthorized: true };
   const json = await resp.json().catch(() => ({}));
+  if (resp.status === 429 && path === "api/login") return json;
   if (!resp.ok) {
     const errors = json.errors ?? [
       {

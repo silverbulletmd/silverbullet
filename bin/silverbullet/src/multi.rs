@@ -325,7 +325,7 @@ pub async fn build_multi_stack(
                 store: store.clone(),
             }),
             session.session_idle_secs,
-            session.lockout(),
+            store.login_limits(session),
             String::new(),
         )
         .with_credential_version(Arc::new(move |username| {

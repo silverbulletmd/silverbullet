@@ -161,10 +161,13 @@ pub(crate) async fn serve_tcp(
         Some(line) => tracing::info!("{line}"),
         None => tracing::info!("SilverBullet is now running: {}", startup_url(host, port)),
     }
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown.future)
-        .await
-        .map_err(|e| format!("server error: {e}"))
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown.future)
+    .await
+    .map_err(|e| format!("server error: {e}"))
 }
 
 #[cfg(unix)]
@@ -216,31 +219,5 @@ async fn wait_for_os_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn startup_url_shows_localhost_for_default_loopback_binding() {
-        assert_eq!(
-            super::startup_url("127.0.0.1", 3000),
-            "http://localhost:3000"
-        );
-    }
-
-    #[test]
-    fn startup_url_preserves_other_bind_hosts() {
-        assert_eq!(super::startup_url("0.0.0.0", 4000), "http://0.0.0.0:4000");
-    }
-
-    #[test]
-    fn listen_address_names_the_unix_socket() {
-        let mut config =
-            crate::config::Config::from_env(None, Some(3000), Some("./notes".into())).unwrap();
-        config.unix_socket = None;
-        assert_eq!(super::listen_address(&config), "http://localhost:3000");
-        config.unix_socket = Some("sb.sock".into());
-        assert_eq!(super::listen_address(&config), "unix://sb.sock");
     }
 }

@@ -449,7 +449,7 @@ fn try_build_parts(
             authenticator.clone(),
             verifier,
             session.session_idle_secs,
-            session.lockout(),
+            account_store.login_limits(*session),
             prefix.to_string(),
         )
         .with_credential_version(Arc::new(move |username| {

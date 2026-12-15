@@ -42,10 +42,42 @@ SilverBullet verifies the TLS certificates of servers it connects to, such as a 
 # Authentication
 These apply to every space and the [[Dashboard]]. Accounts and [[Authentication#API|API tokens]] are managed in the Dashboard.
 
-* `SB_LOCKOUT_LIMIT`: Specifies the number of failed login attempt before locking the user out (for a `SB_LOCKOUT_TIME` specified amount of seconds), defaults to `10`
-* `SB_LOCKOUT_TIME`: Specifies the amount of time (in seconds) a client will be blocked until attempting to log back in, defaults to `60`.
+* `SB_TRUSTED_PROXIES` accepts exact IP addresses of trusted TCP reverse proxies and the optional `cloudflare` alias, separated by commas. By default SilverBullet uses the TCP peer address for login limits. If you run a reverse proxy, configure it to overwrite or append the actual client address to `X-Forwarded-For` and list only the proxy addresses you control. SilverBullet reads the chain from right to left until the first untrusted address. Unix socket connections share one source budget and ignore this header.
+
 * `SB_SESSION_DAYS`: How many days a browser session stays signed in without being used, defaults to `30`. Every visit extends it, so you stay signed in as long as you come back within this window. Sessions started with “Shared computer” end when the browser closes, or after 12 hours without use. See [[Authentication#Staying signed in]].
 * `SB_REMEMBER_ME_HOURS` (deprecated): Used as the session length, in hours, when `SB_SESSION_DAYS` is not set. Switch to `SB_SESSION_DAYS`.
+
+## Password sign-in limits
+The Dashboard, central sign-in and spaces share in-memory counters within one server process. Restarting clears them. Successful verification clears the account and matching pair counters. The source IP retains its failure history. Clients sharing a public IP can therefore share a cooldown. A blocked request gets HTTP 429 and a `Retry-After` delay in seconds. Retrying while blocked does not extend the cooldown.
+
+Administrators can change these limits under **Dashboard → Settings → Authentication → Login protection**. Saving changes updates `loginProtection` in `server.json` and applies them immediately. Existing cooldowns continue until they expire. Checks already running finish under the previous policy.
+
+Environment variables take precedence over saved settings, which take precedence over defaults. The Dashboard shows the environment variable next to each locked field. Choose **Restore defaults** and then **Confirm restore** to remove editable overrides, including manually trusted proxies. Restart the server after changing environment variables or editing the file by hand.
+
+For a direct connection from **Cloudflare Proxy**, select **Trust Cloudflare Proxy** under **Trusted proxies**, or set `SB_TRUSTED_PROXIES=cloudflare`. SilverBullet uses `CF-Connecting-IP` for login limits only when the TCP peer belongs to a bundled [Cloudflare network](https://www.cloudflare.com/ips/). SilverBullet bundles the ranges and never downloads them at startup. Maintainers update the list manually, and servers receive changes through upgrades. Cloudflare shares these networks across customers, so restrict origin access and follow [Cloudflare’s origin authentication guidance](https://developers.cloudflare.com/fundamentals/reference/http-headers/). You can combine the alias with explicit proxies, for example `SB_TRUSTED_PROXIES=cloudflare,127.0.0.1`.
+
+For **Cloudflare Tunnel**, trust the connector’s exact IP address. When a login arrives from a private or loopback address with Cloudflare headers, SilverBullet may suggest that address as a possible tunnel connector. These headers alone cannot identify a trusted proxy. The **Trusted proxies** section opens automatically when a possible tunnel is detected. Check the address against your own configuration, then add it for review, confirm the proxy handles `X-Forwarded-For` correctly and save.
+
+All times are in seconds. The defaults in the table assume no overrides.
+
+| Variable | Default | What it controls |
+| --- | ---: | --- |
+| `SB_LOCKOUT_ENABLED` | true | Enable failure counters and cooldowns. Accepts `true`, `false`, `1` or `0` |
+| `SB_LOCKOUT_LIMIT` | 10 | Failed checks per account before a cooldown |
+| `SB_LOCKOUT_IP_LIMIT` | 30 | Failed checks per source IP, defaults to three times the account limit |
+| `SB_LOCKOUT_PAIR_LIMIT` | 5 | Failed checks for one account from one IP, defaults to half the account limit rounded up, with a minimum of two unless the account limit is one |
+| `SB_LOCKOUT_TIME` | 60 | Initial account cooldown and the quiet period needed to forget past failures |
+| `SB_LOCKOUT_IP_TIME` | 60 | Initial IP cooldown, defaults to `SB_LOCKOUT_TIME` |
+| `SB_LOCKOUT_PAIR_TIME` | 1 | Initial cooldown for an account and IP pair |
+| `SB_LOCKOUT_MAX_TIME` | 480 | Maximum cooldown, defaults to eight times `SB_LOCKOUT_TIME` and cannot be shorter than the longest initial cooldown |
+| `SB_LOGIN_MAX_CONCURRENT` | 4 | Maximum number of simultaneous credential checks |
+| `SB_LOCKOUT_MAX_KEYS` | 32768 | Internal counter storage limit across all three scopes, minimum 3. Configurable outside the Dashboard |
+
+Each further failure during recovery doubles the applicable cooldown up to the maximum. If multiple cooldowns apply, the longest one determines when you can retry. Counters expire after a quiet period of `SB_LOCKOUT_TIME` following any cooldown.
+
+Use positive integers for numeric settings. Invalid numeric environment overrides are ignored. Setting `SB_LOCKOUT_LIMIT` or `SB_LOCKOUT_TIME` to zero disables all failure counters. The concurrency cap still applies. The server returns HTTP 429 when all workers are busy or a new entry cannot fit. Session validation, session renewal, authenticated API requests and sync do not use this budget.
+
+The server logs `login_verified`, `login_failed`, `login_threshold` and `login_throttled` events with the source IP when available. Threshold and throttling events include the scope. Protect these logs as they can contain personal data.
 
 # Docker
 Configuration only relevant to docker deployments:

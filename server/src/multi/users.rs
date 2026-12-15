@@ -255,6 +255,7 @@ impl UserEntry {
 /// Live, mutable, persisted account store. Every mutation validates, persists
 /// atomically, then updates the in-memory state (mirrors `MultiManager`).
 pub struct UserStore {
+    login_limits: std::sync::OnceLock<crate::auth::LockoutTimer>,
     /// `None`: an in-memory store, which refuses every change.
     path: Option<PathBuf>,
     state: RwLock<UsersConfig>,
@@ -309,12 +310,18 @@ pub(crate) fn now_rfc3339() -> String {
 }
 
 impl UserStore {
+    /// All password entry points for this account store share one budget.
+    pub fn login_limits(&self, session: super::access::SessionPolicy) -> crate::auth::LockoutTimer {
+        self.login_limits.get_or_init(|| session.lockout()).clone()
+    }
+
     /// Open `<root>/users.json`. `Ok(None)` when absent.
     pub fn open(root: &Path) -> Result<Option<Arc<Self>>, String> {
         let path = root.join(USERS_FILE);
         Ok(UsersConfig::load(&path)?.map(|config| {
             Arc::new(Self {
                 path: Some(path),
+                login_limits: std::sync::OnceLock::new(),
                 state: RwLock::new(config),
             })
         }))
@@ -329,6 +336,7 @@ impl UserStore {
         config.save(&path)?;
         Ok(Arc::new(Self {
             path: Some(path),
+            login_limits: std::sync::OnceLock::new(),
             state: RwLock::new(config),
         }))
     }
@@ -337,6 +345,7 @@ impl UserStore {
     pub fn empty_in_memory() -> Arc<Self> {
         Arc::new(Self {
             path: None,
+            login_limits: std::sync::OnceLock::new(),
             state: RwLock::new(UsersConfig::default()),
         })
     }

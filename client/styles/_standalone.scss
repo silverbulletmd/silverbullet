@@ -429,6 +429,44 @@ body.sb-standalone.sb-page:has(.sb-auth-header) {
   background: var(--ui-surface-hover-background-color);
 }
 
+body.sb-standalone .sb-login-protection {
+  max-width: 46rem;
+  margin-top: 1.5rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--ui-surface-border-color);
+
+  h2, label { margin-top: 0; }
+  .sb-field { margin-block: 0.75rem; align-content: start; gap: 0.4rem; }
+  .sb-user-table {
+    table-layout: fixed;
+    margin-bottom: 0.5rem;
+    tbody th { background: transparent; font-weight: 500; }
+    tbody tr:last-child th { border-bottom: 0; }
+    td:last-child { width: auto; text-align: left; }
+    tbody tr:nth-child(even) td { background: transparent; }
+    .sb-input { min-width: 0; max-width: 9rem; }
+  }
+  .sb-help-text, code { overflow-wrap: anywhere; }
+  details {
+    border-bottom: 1px solid var(--ui-surface-border-color);
+    margin: 0;
+    summary { cursor: pointer; font-weight: 550; padding-block: 0.65rem; }
+    &[open] + .sb-proxy-reminder { display: none; }
+    &[open] { padding-bottom: 0.5rem; }
+  }
+  .sb-login-advanced {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+    column-gap: 1rem;
+  }
+  .sb-review-proxy { display: block; margin-top: 0.5rem; white-space: normal; overflow-wrap: anywhere; }
+  .sb-alert { margin-block: 0.75rem; }
+  @media (max-width: 480px) {
+    .sb-user-table :is(th, td) { padding: 0.45rem 0.35rem; }
+    .sb-user-table .sb-input { padding-inline: 0.45rem; }
+  }
+}
+
 /* Users table: a raised card with a tinted header, as tables in the editor. */
 .sb-standalone .sb-user-table {
   width: 100%;

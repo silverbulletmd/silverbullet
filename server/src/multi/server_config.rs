@@ -9,6 +9,8 @@ use super::validate::FieldError;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerConfig {
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub login_protection: crate::auth::lockout::settings::Settings,
     pub primary_url: Option<String>,
     #[serde(default = "default_server_name")]
     pub server_name: String,
@@ -125,6 +127,7 @@ pub fn default_server_name() -> String {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            login_protection: Default::default(),
             primary_url: None,
             server_name: default_server_name(),
             runtime_api: true,
@@ -175,6 +178,12 @@ impl ServerConfig {
     }
 
     pub fn validate(&mut self, _spaces: &MultiConfig) -> Result<(), Vec<FieldError>> {
+        crate::auth::lockout::settings::validate(&self.login_protection).map_err(|message| {
+            vec![FieldError {
+                field: "loginProtection".into(),
+                message,
+            }]
+        })?;
         self.server_name = self.server_name.trim().to_owned();
         if self.server_name.is_empty() || self.server_name.chars().count() > 100 {
             return Err(vec![FieldError {

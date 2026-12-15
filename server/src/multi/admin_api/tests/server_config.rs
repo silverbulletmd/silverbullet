@@ -528,3 +528,78 @@ async fn invalid_allow_host_is_rejected() {
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn login_protection_updates_are_live_atomic_and_persistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (router, _manager, users) = admin_router(&dir);
+    let cookie = session_cookie(&users, "admin");
+    let path = "/api/login-protection";
+    let timer = users.login_limits(Default::default());
+    let update = |body: &'static str| authed(&router, "PUT", path, body, &cookie);
+    let response =
+        update(r#"{"changes":{"limit":1,"trustedProxies":["127.0.0.1"]},"confirmProxies":true}"#)
+            .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let status = body_json(response).await;
+    assert_eq!(status["values"]["ipLimit"], 3);
+    let headers = axum::http::HeaderMap::new();
+    timer.begin(None, &headers, "reader").unwrap().finish(false);
+    assert!(timer.begin(None, &headers, "reader").is_err());
+    let file = dir.path().join("server.json");
+    let saved = std::fs::read(&file).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(
+        json["loginProtection"],
+        json!({"limit":1,"trustedProxies":["127.0.0.1"]})
+    );
+    for body in [
+        r#"{"changes":{"limit":0}}"#,
+        r#"{"changes":{"maxKeys":2}}"#,
+        r#"{"changes":{"ipTime":1.5}}"#,
+        r#"{"changes":{"enabled":"yes"}}"#,
+        r#"{"changes":{"time":10,"trustedProxies":["192.0.2.1"]}}"#,
+        r#"{"changes":{"trustedProxies":["invalid"]},"confirmProxies":true}"#,
+        r#"{"changes":{"unknown":true}}"#,
+    ] {
+        assert_eq!(
+            update(body).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{body}"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+    }
+    assert_eq!(
+        update(r#"{"changes":{"maxConcurrent":2}}"#).await.status(),
+        StatusCode::OK
+    );
+    assert!(timer.begin(None, &headers, "reader").is_err());
+    let reset = body_json(update(r#"{"reset":true}"#).await).await;
+    assert_eq!(reset["values"]["limit"], 10);
+    assert!(timer.begin(None, &headers, "reader").is_err());
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert!(json.get("loginProtection").is_none());
+}
+
+#[tokio::test]
+async fn login_protection_loads_saved_settings_at_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("server.json"),
+        r#"{"loginProtection":{"enabled":false,"limit":6}}"#,
+    )
+    .unwrap();
+    let (router, _, users) = admin_router(&dir);
+    let response = authed(
+        &router,
+        "GET",
+        "/api/login-protection",
+        "",
+        &session_cookie(&users, "admin"),
+    )
+    .await;
+    let values = &body_json(response).await["values"];
+    assert_eq!(values["enabled"], false);
+    assert_eq!(values["limit"], 6);
+    assert_eq!(values["ipLimit"], 18);
+}

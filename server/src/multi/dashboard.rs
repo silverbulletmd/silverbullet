@@ -51,9 +51,7 @@ impl DashboardState {
         session: SessionPolicy,
         client_bundle: Box<dyn SpacePrimitives>,
     ) -> Self {
-        // Lockout counts failures across all accounts, including administrators;
-        // failed attempts against any account can delay every login.
-        let lockout = session.lockout();
+        let lockout = users.login_limits(session);
         let version_store = users.clone();
         let login = Arc::new(
             LoginManager::new(
@@ -94,20 +92,22 @@ struct LoginBody {
 }
 
 async fn handle_login(
+    peer: crate::auth::lockout::Peer,
     State(state): State<Arc<DashboardState>>,
     headers: HeaderMap,
     Json(body): Json<LoginBody>,
 ) -> Response {
-    if state.login.is_locked() {
-        return Json(
-            json!({ "status": "error", "error": "Too many failed attempts — please wait" }),
-        )
-        .into_response();
-    }
-    if !state.login.authorize(&body.username, &body.password) {
-        state.login.record_failure();
-        return Json(json!({ "status": "error", "error": "Invalid username and/or password" }))
-            .into_response();
+    match state
+        .login
+        .check_password(peer, &headers, &body.username, body.password)
+        .await
+    {
+        Err(blocked) => return blocked.into_response(),
+        Ok(true) => {}
+        Ok(false) => {
+            return Json(json!({ "status": "error", "error": "Invalid username and/or password" }))
+                .into_response();
+        }
     }
     let jwt = match state
         .login
@@ -1038,8 +1038,6 @@ mod tests {
         assert_eq!(max_age(true).await, None);
     }
 
-    /// Same for the lockout thresholds: a limit of one locks the surface after
-    /// a single failure, so even correct credentials are turned away.
     #[tokio::test]
     async fn lockout_thresholds_follow_the_session_policy() {
         let (_dir, router) = setup_with(SessionPolicy {
@@ -1050,31 +1048,49 @@ mod tests {
         let attempt = |password: &'static str| {
             let router = router.clone();
             async move {
-                json_body(
-                    send(
-                        &router,
-                        Request::builder()
-                            .method("POST")
-                            .uri("/api/login")
-                            .header("host", "localhost")
-                            .header("content-type", "application/json")
-                            .body(Body::from(
-                                json!({ "username": "admin", "password": password }).to_string(),
-                            ))
-                            .unwrap(),
-                    )
-                    .await,
+                send(
+                    &router,
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/login")
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"username":"admin","password":password}).to_string(),
+                        ))
+                        .unwrap(),
                 )
-                .await["error"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string()
+                .await
             }
         };
-        assert!(attempt("wrong").await.contains("Invalid username"));
-        assert!(attempt("adminpw")
-            .await
-            .contains("Too many failed attempts"));
+        let cookie = login(&router, "admin", "adminpw").await;
+        assert!(json_body(attempt("wrong").await).await["error"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid username"));
+        let blocked = attempt("adminpw").await;
+        login(&router, "alice", "alicepw").await;
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            blocked.headers()["retry-after"]
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                > 0
+        );
+        let session = send(
+            &router,
+            Request::builder()
+                .uri("/api/session")
+                .header("host", "localhost")
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(session.status(), StatusCode::OK);
+        assert_eq!(json_body(session).await["username"], "admin");
     }
 
     #[tokio::test]
