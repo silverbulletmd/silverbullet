@@ -39,6 +39,13 @@ body {
   background-color: var(--top-background-color);
 }
 
+// Page links in widgets and rendered Markdown are `a[data-ref]` without an
+// href, which browsers give no pointer by default (in the editor they show
+// the text cursor)
+a[data-ref] {
+  cursor: pointer;
+}
+
 #sb-root {
   display: flex;
   flex-direction: column;
