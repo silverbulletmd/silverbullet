@@ -53,11 +53,6 @@ The Dashboard, central sign-in and spaces share in-memory counters within one se
 Administrators can change these limits under **Dashboard → Settings → Authentication → Login protection**. Saving changes updates `loginProtection` in `server.json` and applies them immediately. Existing cooldowns continue until they expire. Checks already running finish under the previous policy.
 
 Environment variables take precedence over saved settings, which take precedence over defaults. The Dashboard shows the environment variable next to each locked field. Choose **Restore defaults** and then **Confirm restore** to remove editable overrides, including manually trusted proxies. Restart the server after changing environment variables or editing the file by hand.
-
-For a direct connection from **Cloudflare Proxy**, select **Trust Cloudflare Proxy** under **Trusted proxies**, or set `SB_TRUSTED_PROXIES=cloudflare`. SilverBullet uses `CF-Connecting-IP` for login limits only when the TCP peer belongs to a bundled [Cloudflare network](https://www.cloudflare.com/ips/). SilverBullet bundles the ranges and never downloads them at startup. Maintainers update the list manually, and servers receive changes through upgrades. Cloudflare shares these networks across customers, so restrict origin access and follow [Cloudflare’s origin authentication guidance](https://developers.cloudflare.com/fundamentals/reference/http-headers/). You can combine the alias with explicit proxies, for example `SB_TRUSTED_PROXIES=cloudflare,127.0.0.1`.
-
-For **Cloudflare Tunnel**, trust the connector’s exact IP address. When a login arrives from a private or loopback address with Cloudflare headers, SilverBullet may suggest that address as a possible tunnel connector. These headers alone cannot identify a trusted proxy. The **Trusted proxies** section opens automatically when a possible tunnel is detected. Check the address against your own configuration, then add it for review, confirm the proxy handles `X-Forwarded-For` correctly and save.
-
 All times are in seconds. The defaults in the table assume no overrides.
 
 | Variable | Default | What it controls |

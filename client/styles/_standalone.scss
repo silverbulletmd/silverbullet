@@ -451,7 +451,6 @@ body.sb-standalone .sb-login-protection {
     border-bottom: 1px solid var(--ui-surface-border-color);
     margin: 0;
     summary { cursor: pointer; font-weight: 550; padding-block: 0.65rem; }
-    &[open] + .sb-proxy-reminder { display: none; }
     &[open] { padding-bottom: 0.5rem; }
   }
   .sb-login-advanced {

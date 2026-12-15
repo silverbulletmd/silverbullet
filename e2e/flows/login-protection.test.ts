@@ -15,11 +15,13 @@ test("admin login protection changes persist across reloads", async ({
   const cf = page.getByLabel("Trust Cloudflare Proxy");
   await expect(cf).not.toBeChecked();
   await cf.check();
+  await expect(page.getByLabel(/I confirm that these proxies/)).toHaveCount(0);
+  await cf.uncheck();
   await expect(
     page.getByRole("button", { name: "Save changes" }),
-  ).toBeDisabled();
-  await page.getByLabel(/I confirm that these proxies/).check();
-  await page.getByRole("button", { name: "Save changes" }).click();
+  ).toBeEnabled();
+  await cf.check();
+  await page.getByRole("button", { name: "Save and trust proxies" }).click();
   await expect(page.getByText("Login protection saved.")).toBeVisible();
   await page.reload();
   await expect(limit).toHaveValue("7");

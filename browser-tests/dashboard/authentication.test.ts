@@ -53,13 +53,14 @@ test("login protection respects managed fields, confirms proxy trust and restore
   await page.getByText("Advanced settings").click();
   await expect(page.getByLabel("Counter entries")).toHaveCount(0);
   await page.getByLabel("Concurrent password checks").fill("3");
-  await page.getByRole("button", { name: "Add 127.0.0.1 for review" }).click();
-  const save = page.getByRole("button", { name: "Save changes" });
-  await expect(save).toBeDisabled();
-  await page.getByLabel(/I control these proxies/).check();
+  await page.getByRole("button", { name: "Add 127.0.0.1" }).click();
+  const save = page.getByRole("button", { name: "Save and trust proxies" });
+  await expect(save).toBeEnabled();
   await page.getByLabel("Proxy IP addresses").fill("127.0.0.1, ::1");
-  await expect(save).toBeDisabled();
-  await page.getByLabel(/I control these proxies/).check();
+  await expect(save).toBeEnabled();
+  await expect(page.getByLabel(/I control these proxies/)).toHaveCount(0);
+  await page.getByLabel("Proxy IP addresses").press("Enter");
+  expect(updates).toHaveLength(0);
   await save.click();
   await expect(page.getByText("Login protection saved.")).toBeVisible();
   expect(updates).toEqual([

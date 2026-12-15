@@ -47,7 +47,6 @@ export function LoginProtection({
   const [cloudflare, setCloudflare] = useState(false);
   const [proxies, setProxies] = useState("");
   const [resetting, setResetting] = useState(false);
-  const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const notify = useNotification("login-protection");
@@ -76,7 +75,6 @@ export function LoginProtection({
           .filter((ip) => ip !== "cloudflare")
           .join(", "),
       );
-      setConfirmed(false);
       if (update)
         notify(
           update.reset
@@ -119,10 +117,6 @@ export function LoginProtection({
   const needsConfirmation = selected.some(
     (ip) => !values.trustedProxies.includes(ip),
   );
-  function editProxies(text: string) {
-    setProxies(text);
-    setConfirmed(false);
-  }
   function hint(key: keyof Values) {
     return managed[key] ? (
       <>
@@ -161,8 +155,13 @@ export function LoginProtection({
       class="sb-login-protection"
       onSubmit={(e) => {
         e.preventDefault();
-        if (!resetting && !busy && (!needsConfirmation || confirmed))
-          void request({ changes, confirmProxies: confirmed });
+        if (
+          !resetting &&
+          !busy &&
+          !needsConfirmation &&
+          Object.keys(changes).length
+        )
+          void request({ changes });
       }}
     >
       <h2>Login protection</h2>
@@ -243,9 +242,9 @@ export function LoginProtection({
               <Button
                 class="sb-review-proxy"
                 disabled={busy}
-                onClick={() => editProxies([...ips, possibleTunnel].join(", "))}
+                onClick={() => setProxies([...ips, possibleTunnel].join(", "))}
               >
-                Add {possibleTunnel} for review
+                Add {possibleTunnel}
               </Button>
             )}
           </Alert>
@@ -255,10 +254,7 @@ export function LoginProtection({
           hint="Use visitor IPs from Cloudflare’s published networks. For Cloudflare Tunnel, enter the connector’s IP address below instead."
           checked={cloudflare}
           disabled={busy || !!managed.trustedProxies}
-          onChange={(e) => {
-            setCloudflare(e.currentTarget.checked);
-            setConfirmed(false);
-          }}
+          onChange={(e) => setCloudflare(e.currentTarget.checked)}
         />
         <Field
           label="Proxy IP addresses"
@@ -270,27 +266,10 @@ export function LoginProtection({
           <Input
             value={proxies}
             disabled={busy || !!managed.trustedProxies}
-            onInput={(e) => editProxies(e.currentTarget.value)}
+            onInput={(e) => setProxies(e.currentTarget.value)}
           />
         </Field>
-        {needsConfirmation && (
-          <CheckboxField
-            label={
-              cloudflare || ips.some((ip) => ip.toLowerCase() === "cloudflare")
-                ? "I confirm that these proxies supply the visitor IP. Cloudflare’s shared addresses do not verify my domain."
-                : "I control these proxies and confirm they set or append the real client IP in X-Forwarded-For."
-            }
-            checked={confirmed}
-            disabled={busy}
-            onChange={(e) => setConfirmed(e.currentTarget.checked)}
-          />
-        )}
       </details>
-      {needsConfirmation && (
-        <p class="sb-help-text sb-proxy-reminder">
-          Confirm your changes under Trusted proxies before saving.
-        </p>
-      )}
       {error && <Alert variant="error">{error}</Alert>}
       <SaveConfirmation scope="login-protection" />
       {resetting ? (
@@ -314,17 +293,27 @@ export function LoginProtection({
         </div>
       ) : (
         <div class="row">
-          <Button
-            type="submit"
-            variant="primary"
-            disabled={
-              busy ||
-              !Object.keys(changes).length ||
-              (needsConfirmation && !confirmed)
-            }
-          >
-            Save changes
-          </Button>
+          {needsConfirmation ? (
+            <Button
+              type="button"
+              variant="primary"
+              disabled={busy}
+              onClick={(event) => {
+                if (event.currentTarget.form?.reportValidity())
+                  void request({ changes, confirmProxies: true });
+              }}
+            >
+              Save and trust proxies
+            </Button>
+          ) : (
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={busy || !Object.keys(changes).length}
+            >
+              Save changes
+            </Button>
+          )}
           <Button
             disabled={busy}
             onClick={() => {
