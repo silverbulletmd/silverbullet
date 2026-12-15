@@ -1,8 +1,6 @@
 import { syntaxTree } from "@codemirror/language";
 import { EditorSelection, Transaction } from "@codemirror/state";
 import { EditorView, ViewPlugin, type ViewUpdate } from "@codemirror/view";
-// @ts-expect-error - No type definitions available for this package
-import { tables, taskListItems } from "@joplin/turndown-plugin-gfm";
 import { maximumDocumentSize } from "@silverbulletmd/silverbullet/constants";
 import { safeRun } from "@silverbulletmd/silverbullet/lib/async";
 import { localDateString } from "@silverbulletmd/silverbullet/lib/dates";
@@ -14,22 +12,18 @@ import {
   nodeAtPos,
 } from "@silverbulletmd/silverbullet/lib/tree";
 import type { UploadFile } from "@silverbulletmd/silverbullet/type/client";
-import TurndownService from "turndown";
 import type { Client } from "../../client.ts";
 import { lezerToParseTree } from "../../markdown_parser/parse_tree.ts";
 import { handleTreeFileDrop } from "./tree_file_drop.ts";
 
-const turndownService = new TurndownService({
-  hr: "---",
-  codeBlockStyle: "fenced",
-  headingStyle: "atx",
-  emDelimiter: "*",
-  bulletListMarker: "*", // Duh!
-  strongDelimiter: "**",
-  linkStyle: "inlined",
-});
-turndownService.use(taskListItems);
-turndownService.use(tables);
+let turndownPromise: Promise<{ turndown(html: string): string }> | undefined;
+
+function getTurndownService() {
+  turndownPromise ??= import("./turndown_service.ts").then(
+    ({ createTurndownService }) => createTurndownService(),
+  );
+  return turndownPromise;
+}
 
 function striptHtmlComments(s: string): string {
   return s.replace(/<!--[\s\S]*?-->/g, "");
@@ -216,23 +210,30 @@ export function documentExtension(editor: Client) {
           }
 
           event.preventDefault();
-          const markdown = striptHtmlComments(
-            turndownService.turndown(richText),
-          ).trim();
           const view = editor.editorView;
           const selection = view.state.selection.main;
-          view.dispatch({
-            changes: [
-              {
-                from: selection.from,
-                to: selection.to,
-                insert: markdown,
+          safeRun(async () => {
+            const turndownService = await getTurndownService();
+            if (activeView !== view) return;
+            const markdown = striptHtmlComments(
+              turndownService.turndown(richText),
+            ).trim();
+            const docLen = view.state.doc.length;
+            const from = Math.min(selection.from, docLen);
+            const to = Math.min(selection.to, docLen);
+            view.dispatch({
+              changes: [
+                {
+                  from,
+                  to,
+                  insert: markdown,
+                },
+              ],
+              selection: {
+                anchor: from + markdown.length,
               },
-            ],
-            selection: {
-              anchor: selection.from + markdown.length,
-            },
-            scrollIntoView: true,
+              scrollIntoView: true,
+            });
           });
           return true;
         }
