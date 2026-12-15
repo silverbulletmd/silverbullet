@@ -13,6 +13,11 @@ import { LocalWasmTransport } from "./index_engine/wasm_transport.ts";
 import { MemoryKvPrimitives } from "./memory_kv_primitives.ts";
 import { DataStoreMQ } from "./mq.datastore.ts";
 import { ObjectIndex } from "./object_index.ts";
+import { testIndexEngine, testTransport } from "./index_engine/test_engine.ts";
+
+// Tests of the KV scan itself (memoized scans, rows read, its lock name):
+// skipped when object_index.wasm.test.ts runs this file against Wasm.
+const kvOnly = test.skipIf(testIndexEngine() !== "kv");
 
 function makeObjectIndex(): ObjectIndex {
   const kv = new MemoryKvPrimitives();
@@ -20,7 +25,7 @@ function makeObjectIndex(): ObjectIndex {
   const eventHook = new EventHook();
   const mq = new DataStoreMQ(ds, eventHook);
   const config = new Config();
-  return new ObjectIndex(ds, config, eventHook, mq);
+  return new ObjectIndex(ds, config, eventHook, mq, testTransport(ds));
 }
 
 function makeCountingObjectIndex() {
@@ -40,7 +45,13 @@ function makeCountingObjectIndex() {
   const eventHook = new EventHook();
   const mq = new DataStoreMQ(ds, eventHook);
   const config = new Config();
-  const objectIndex = new ObjectIndex(ds, config, eventHook, mq);
+  const objectIndex = new ObjectIndex(
+    ds,
+    config,
+    eventHook,
+    mq,
+    testTransport(ds),
+  );
   return {
     objectIndex,
     config,
@@ -74,17 +85,20 @@ async function queryPages(objectIndex: ObjectIndex): Promise<any[]> {
 }
 
 describe("ObjectIndex scan memoization", () => {
-  test("repeated queries within the memo window scan the store once", async () => {
-    const { objectIndex, indexScans } = makeCountingObjectIndex();
-    await objectIndex.indexObjects("TestPage", [pageObject("a")]);
-    const before = indexScans();
-    await queryPages(objectIndex);
-    await queryPages(objectIndex);
-    await objectIndex
-      .objectsWithTag("page")
-      .query({}, new LuaEnv(), LuaStackFrame.lostFrame);
-    expect(indexScans()).toBe(before + 1);
-  });
+  kvOnly(
+    "repeated queries within the memo window scan the store once",
+    async () => {
+      const { objectIndex, indexScans } = makeCountingObjectIndex();
+      await objectIndex.indexObjects("TestPage", [pageObject("a")]);
+      const before = indexScans();
+      await queryPages(objectIndex);
+      await queryPages(objectIndex);
+      await objectIndex
+        .objectsWithTag("page")
+        .query({}, new LuaEnv(), LuaStackFrame.lostFrame);
+      expect(indexScans()).toBe(before + 1);
+    },
+  );
 
   test("callers get isolated copies, not shared objects", async () => {
     const { objectIndex } = makeCountingObjectIndex();
@@ -184,7 +198,7 @@ describe("ObjectIndex scan memoization", () => {
     ]);
   });
 
-  test("a long where scan yields to other tasks", async () => {
+  kvOnly("a long where scan yields to other tasks", async () => {
     const { objectIndex } = makeCountingObjectIndex();
     for (let i = 0; i < 20; i++) {
       await objectIndex.indexObjects(`Page${i}`, [pageObject(`p${i}`)]);
@@ -241,24 +255,33 @@ describe("ObjectIndex scan memoization", () => {
     expect(results.map((p: any) => p.name)).toEqual(["Folder/A"]);
   });
 
-  test("forgetScans shows what another window sharing the store indexed", async () => {
-    const ds = new DataStore(new MemoryKvPrimitives());
-    const open = () => {
-      const eventHook = new EventHook();
-      const mq = new DataStoreMQ(ds, eventHook);
-      return new ObjectIndex(ds, new Config(), eventHook, mq);
-    };
-    const headless = open();
-    const editor = open();
-    await headless.indexObjects("TestPage", [pageObject("a")]);
-    expect((await queryPages(headless)).length).toBe(1);
-    await editor.indexObjects("OtherPage", [pageObject("b")]);
-    expect((await queryPages(headless)).length).toBe(1);
-    headless.forgetScans();
-    expect((await queryPages(headless)).length).toBe(2);
-  });
+  kvOnly(
+    "forgetScans shows what another window sharing the store indexed",
+    async () => {
+      const ds = new DataStore(new MemoryKvPrimitives());
+      const open = () => {
+        const eventHook = new EventHook();
+        const mq = new DataStoreMQ(ds, eventHook);
+        return new ObjectIndex(
+          ds,
+          new Config(),
+          eventHook,
+          mq,
+          testTransport(ds),
+        );
+      };
+      const headless = open();
+      const editor = open();
+      await headless.indexObjects("TestPage", [pageObject("a")]);
+      expect((await queryPages(headless)).length).toBe(1);
+      await editor.indexObjects("OtherPage", [pageObject("b")]);
+      expect((await queryPages(headless)).length).toBe(1);
+      headless.forgetScans();
+      expect((await queryPages(headless)).length).toBe(2);
+    },
+  );
 
-  test("the memo expires after its TTL", async () => {
+  kvOnly("the memo expires after its TTL", async () => {
     const { objectIndex, indexScans } = makeCountingObjectIndex();
     objectIndex.scanMemoTTLMs = 5;
     await objectIndex.indexObjects("TestPage", [pageObject("a")]);
@@ -268,6 +291,25 @@ describe("ObjectIndex scan memoization", () => {
     await queryPages(objectIndex);
     expect(indexScans()).toBe(before + 2);
   });
+});
+
+test("catching up shows what another window sharing the store indexed", async () => {
+  const ds = new DataStore(new MemoryKvPrimitives());
+  const open = () => {
+    const eventHook = new EventHook();
+    const mq = new DataStoreMQ(ds, eventHook);
+    return new ObjectIndex(ds, new Config(), eventHook, mq, testTransport(ds));
+  };
+  const headless = open();
+  const editor = open();
+  await headless.indexObjects("TestPage", [pageObject("a")]);
+  expect((await queryPages(headless)).length).toBe(1);
+  // Straight after the other window's write: its change message (Wasm)
+  // or the memo's expiry (KV) can't be relied on yet.
+  await editor.indexObjects("OtherPage", [pageObject("b")]);
+  await headless.catchUpWithOtherWindows();
+  expect((await queryPages(headless)).length).toBe(2);
+  await Promise.all([headless.close(), editor.close()]);
 });
 
 describe("ObjectIndex leading-rows queries", () => {
@@ -288,6 +330,7 @@ describe("ObjectIndex leading-rows queries", () => {
       new Config(),
       eventHook,
       new DataStoreMQ(ds, eventHook),
+      testTransport(ds),
     );
     return { objectIndex, rowsRead: () => rowsRead };
   }
@@ -304,7 +347,7 @@ describe("ObjectIndex leading-rows queries", () => {
     });
   }
 
-  test("a plain limit reads only the rows it returns", async () => {
+  kvOnly("a plain limit reads only the rows it returns", async () => {
     const { objectIndex, rowsRead } = makeRowCountingIndex();
     await objectIndex.indexObjects("TestPage", pages());
     const before = rowsRead();
@@ -328,7 +371,7 @@ describe("ObjectIndex leading-rows queries", () => {
     expect(limited).toEqual(all.slice(0, 3));
   });
 
-  test("a filter, sort or aggregate still reads every row", async () => {
+  kvOnly("a filter, sort or aggregate still reads every row", async () => {
     const { objectIndex, rowsRead } = makeRowCountingIndex();
     await objectIndex.indexObjects("TestPage", pages());
     for (const q of [
@@ -343,7 +386,7 @@ describe("ObjectIndex leading-rows queries", () => {
     }
   });
 
-  test("distinct rows read on until enough are left", async () => {
+  kvOnly("distinct rows read on until enough are left", async () => {
     const { objectIndex, rowsRead } = makeRowCountingIndex();
     await objectIndex.indexObjects("TestPage", pages());
     // Every page has the same `extra`: one distinct row, found only by reading all
@@ -393,7 +436,7 @@ function makeSharedStoreIndexes() {
   const eventHook = new EventHook();
   const mq = new DataStoreMQ(ds, eventHook);
   const config = new Config();
-  return () => new ObjectIndex(ds, config, eventHook, mq);
+  return () => new ObjectIndex(ds, config, eventHook, mq, testTransport(ds));
 }
 
 function makeFreshSetup() {
@@ -404,7 +447,13 @@ function makeFreshSetup() {
   system.addHook(eventHook);
   const mq = new DataStoreMQ(ds, eventHook);
   const config = new Config();
-  const objectIndex = new ObjectIndex(ds, config, eventHook, mq);
+  const objectIndex = new ObjectIndex(
+    ds,
+    config,
+    eventHook,
+    mq,
+    testTransport(ds),
+  );
   return { objectIndex, eventHook, mq };
 }
 
@@ -533,8 +582,15 @@ describe("index:ready", () => {
       new Config(),
       new EventHook(),
       mq,
+      testTransport(ds),
     ).markFullIndexComplete();
-    const objectIndex = new ObjectIndex(ds, new Config(), eventHook, mq);
+    const objectIndex = new ObjectIndex(
+      ds,
+      new Config(),
+      eventHook,
+      mq,
+      testTransport(ds),
+    );
     const fired = countReady(eventHook);
 
     await Promise.all([
@@ -643,7 +699,13 @@ async function makeIndex() {
   const eventHook = new EventHook();
   new System<EventHookT>(undefined).addHook(eventHook);
   const mq = new DataStoreMQ(ds, eventHook);
-  const index = new ObjectIndex(ds, new Config(), eventHook, mq);
+  const index = new ObjectIndex(
+    ds,
+    new Config(),
+    eventHook,
+    mq,
+    testTransport(ds),
+  );
   return { index, eventHook };
 }
 
@@ -841,7 +903,13 @@ describe("ObjectIndex tag page decorations", () => {
     const eventHook = new EventHook();
     const mq = new DataStoreMQ(ds, eventHook);
     const config = new Config();
-    const objectIndex = new ObjectIndex(ds, config, eventHook, mq);
+    const objectIndex = new ObjectIndex(
+      ds,
+      config,
+      eventHook,
+      mq,
+      testTransport(ds),
+    );
     // A tag's icon lives on the tag itself; the rest in its pageDecoration
     const decorate = (tag: string, decoration: any) => {
       const { icon, ...pageDecoration } = decoration ?? {};
@@ -1088,29 +1156,91 @@ describe("ObjectIndex withLock coordination", () => {
     }
   });
 
-  test("falls back cleanly when navigator.locks rejects with SecurityError", async () => {
-    const securityErr = Object.assign(
-      new Error("Locks disabled in insecure context"),
-      { name: "SecurityError" },
-    );
-    const requestMock = vi.fn().mockRejectedValue(securityErr);
-    vi.stubGlobal("navigator", { locks: { request: requestMock } });
+  kvOnly(
+    "falls back cleanly when navigator.locks rejects with SecurityError",
+    async () => {
+      const securityErr = Object.assign(
+        new Error("Locks disabled in insecure context"),
+        { name: "SecurityError" },
+      );
+      const requestMock = vi.fn().mockRejectedValue(securityErr);
+      vi.stubGlobal("navigator", { locks: { request: requestMock } });
 
-    const { objectIndex } = makeFreshSetup();
+      const { objectIndex } = makeFreshSetup();
+      try {
+        let listed = false;
+        await objectIndex.reindexSpace({
+          deduplicatedFileList: async () => {
+            listed = true;
+            return [];
+          },
+        } as any);
+        expect(listed).toBe(true);
+        expect(requestMock).toHaveBeenCalledTimes(1);
+        expect(requestMock.mock.calls[0][0]).toBe("sb-reindex:default");
+      } finally {
+        await objectIndex.close();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+});
+
+describe("ObjectIndex with LocalWasmTransport", () => {
+  test("findUnindexedPages and reindexChangedTagDecorations work when page objects omit .page", async () => {
+    const kv = new MemoryKvPrimitives();
+    const ds = new DataStore(kv);
+    const eventHook = new EventHook();
+    const system = new System<EventHookT>(undefined);
+    system.addHook(eventHook);
+    const mq = new DataStoreMQ(ds, eventHook);
+    const config = new Config();
+    const store = new InMemoryPayloadStore("object_index_wasm_pages");
+    const transport = new LocalWasmTransport(store, { autoCompact: false });
+    await transport.init();
+    const objectIndex = new ObjectIndex(ds, config, eventHook, mq, transport);
+
     try {
-      let listed = false;
-      await objectIndex.reindexSpace({
-        deduplicatedFileList: async () => {
-          listed = true;
-          return [];
-        },
-      } as any);
-      expect(listed).toBe(true);
-      expect(requestMock).toHaveBeenCalledTimes(1);
-      expect(requestMock.mock.calls[0][0]).toBe("sb-reindex:default");
+      await new Promise((r) => setTimeout(r, 0));
+
+      // `pageObject` omits `.page`, matching extracted Markdown pages.
+      await objectIndex.indexObjects("Alpha", [
+        { ...pageObject("Alpha"), tags: ["project"] },
+      ]);
+      await objectIndex.indexObjects("Beta", [
+        { ...pageObject("Beta"), tags: ["book"] },
+      ]);
+      await objectIndex.indexObjects("Gamma", [pageObject("Gamma")]);
+
+      // findUnindexedPages via file:listed must see Alpha & Beta & Gamma as indexed and queue only Delta.md.
+      await eventHook.dispatchEvent("file:listed", [
+        fileMeta("Alpha.md"),
+        fileMeta("Beta.md"),
+        fileMeta("Gamma.md"),
+        fileMeta("Delta.md"),
+      ]);
+      expect(await objectIndex.hasFullIndexCompleted()).toBeFalsy();
+      const firstBatch = await mq.poll("indexQueue", 10);
+      expect(firstBatch.map((m) => m.body)).toEqual([{ path: "Delta.md" }]);
+
+      await objectIndex.indexObjects("Delta", [pageObject("Delta")]);
+      await mq.batchAck(
+        "indexQueue",
+        firstBatch.map((m) => m.id),
+      );
+      await eventHook.dispatchEvent("mq:emptyQueue:indexQueue");
+      expect(await objectIndex.hasFullIndexCompleted()).toBe(true);
+
+      // reindexChangedTagDecorations must detect Alpha by owner locator page without `.page` projection.
+      await objectIndex.reindexChangedTagDecorations();
+      expect(await mq.poll("indexQueue", 10)).toEqual([]);
+
+      config.set(["tags", "project", "icon"], "briefcase");
+      await objectIndex.reindexChangedTagDecorations();
+      const decoBatch = await mq.poll("indexQueue", 10);
+      expect(decoBatch.map((m) => m.body)).toEqual([{ path: "Alpha.md" }]);
     } finally {
       await objectIndex.close();
-      vi.unstubAllGlobals();
     }
   });
 });
