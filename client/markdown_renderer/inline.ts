@@ -20,7 +20,7 @@ import {
   renderToText,
   replaceNodesMatchingAsync,
 } from "@silverbulletmd/silverbullet/lib/tree";
-import mime from "mime";
+import { getMediaMimeType } from "../lib/media_mime.ts";
 import type { CustomSyntaxSpec } from "../markdown_parser/custom_syntax.ts";
 import { parse } from "../markdown_parser/parse_tree.ts";
 import { buildExtendedMarkdownLanguage } from "../markdown_parser/parser.ts";
@@ -269,7 +269,7 @@ export function getMimeTypeFromUrl(
   if (!isLocalURL(url) && allowExternal) {
     const extension = URL.parse(url)?.pathname.split(".").pop();
     if (extension) {
-      return mime.getType(extension);
+      return getMediaMimeType(extension);
     }
     return null;
   }
@@ -279,7 +279,7 @@ export function getMimeTypeFromUrl(
     throw Error(`Failed to parse url: ${url}`);
   }
 
-  return mime.getType(getPathExtension(ref.path));
+  return getMediaMimeType(getPathExtension(ref.path));
 }
 
 /**
