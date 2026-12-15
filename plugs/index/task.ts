@@ -160,13 +160,22 @@ async function applyTaskState(node: ParseTree, changeTo: string) {
     }
   }
 
+  await dispatchLocalStateChange(node, stateText, changeTo);
+}
+
+/** Announces a state change made in the editor buffer, with the task's editor range */
+async function dispatchLocalStateChange(
+  taskState: ParseTree,
+  oldState: string,
+  newState: string,
+) {
   await events.dispatchEvent("task:stateChange", {
     source: "local",
-    from: node.parent!.from,
-    to: node.parent!.to,
-    newState: changeTo,
-    oldState: stateText,
-    text: renderToText(node.parent),
+    from: taskState.parent!.from,
+    to: taskState.parent!.to,
+    newState,
+    oldState,
+    text: renderToText(taskState.parent),
   });
 }
 
@@ -209,13 +218,10 @@ export async function updateTaskState(
     return;
   }
 
-  const pageName = getNameFromPath(ref.path);
-  let targetPos: number;
-
   if (ref.path === currentPath) {
     const editorText = await editor.getText();
 
-    targetPos =
+    const targetPos =
       ref.details.type === "position"
         ? ref.details.pos
         : getOffsetFromLineColumn(
@@ -224,26 +230,24 @@ export async function updateTaskState(
             ref.details.column,
           );
 
-    const targetText = editorText.substring(
-      targetPos + 3, // 3 because: "* ["
-      targetPos + 3 + oldState.length,
-    );
-    if (targetText !== oldState) {
-      console.error("Reference not a task marker, out of date?", targetText);
+    // 3 because: "* ["
+    const taskState = await taskStateNodeAt(targetPos + 3, editorText);
+    const state = taskState?.children?.[1];
+    if (!taskState || !state || state.text !== oldState) {
+      console.error("Reference not a task marker, out of date?", state?.text);
       return;
     }
     await editor.dispatch({
-      changes: {
-        from: targetPos + 3,
-        to: targetPos + 3 + oldState.length,
-        insert: newState,
-      },
+      changes: { from: state.from, to: state.to, insert: newState },
     });
+    // The change lives in the editor buffer, so listeners get editor ranges
+    await dispatchLocalStateChange(taskState, oldState, newState);
   } else {
+    const pageName = getNameFromPath(ref.path);
     let text = await space.readPage(pageName);
 
     const referenceMdTree = await markdown.parseMarkdown(text);
-    targetPos =
+    const targetPos =
       ref.details.type === "position"
         ? ref.details.pos
         : getOffsetFromLineColumn(text, ref.details.line, ref.details.column);
@@ -258,6 +262,8 @@ export async function updateTaskState(
       console.error("Cannot find a task state", taskStateNode);
       return;
     }
+    // The clicked copy may be stale, so report the source's own state
+    const sourceState = taskStateNode.children![1].text!;
     taskStateNode.children![1].text = newState;
     text = renderToText(referenceMdTree);
     await space.writePage(pageName, text);
@@ -265,23 +271,25 @@ export async function updateTaskState(
     sync.performFileSync(`${pageName}.md`).catch((e) => {
       console.warn("File sync after task update failed:", e.message);
     });
+    await events.dispatchEvent("task:stateChange", {
+      source: "external",
+      ref: path,
+      page: pageName,
+      pos: targetPos,
+      oldState: sourceState,
+      newState,
+    });
   }
-
-  await events.dispatchEvent("task:stateChange", {
-    source: "external",
-    ref: path,
-    page: pageName,
-    pos: targetPos,
-    oldState,
-    newState,
-  });
 }
 
 let taskCycleLock = false;
 
-/** The TaskState node at `pos` (inside it, or in its brackets), if any */
-async function taskStateNodeAt(pos: number): Promise<ParseTree | undefined> {
-  const tree = await markdown.parseMarkdown(await editor.getText());
+/** The TaskState node at `pos` (inside it, or in its brackets) of `text`, the editor's by default */
+async function taskStateNodeAt(
+  pos: number,
+  text?: string,
+): Promise<ParseTree | undefined> {
+  const tree = await markdown.parseMarkdown(text ?? (await editor.getText()));
   addParentPointers(tree);
   let node = nodeAtPos(tree, pos);
   if (node?.type === "TaskMark") node = node.parent!;
