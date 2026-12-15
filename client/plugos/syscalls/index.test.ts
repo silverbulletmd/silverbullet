@@ -3,7 +3,7 @@ import { parseExpressionString } from "../../space_lua/parse.ts";
 import { LuaEnv, LuaTable } from "../../space_lua/runtime.ts";
 import { indexSyscalls } from "./index.ts";
 
-test("awaitPendingChanges syncs, lists files when idle, drains the index queue, then drops memoized scans", async () => {
+test("awaitPendingChanges syncs, lists files when idle, drains the index queue, then catches up with other windows", async () => {
   const calls: string[] = [];
   const client = {
     clientSystem: {
@@ -26,7 +26,9 @@ test("awaitPendingChanges syncs, lists files when idle, drains the index queue, 
     },
   } as any;
   const objectIndex = {
-    forgetScans: () => calls.push("forgetScans"),
+    catchUpWithOtherWindows: async () => {
+      calls.push("catchUpWithOtherWindows");
+    },
   } as any;
   await (indexSyscalls(objectIndex, client) as any)[
     "index.awaitPendingChanges"
@@ -35,7 +37,7 @@ test("awaitPendingChanges syncs, lists files when idle, drains the index queue, 
     "sync.performSpaceSync",
     "fetchFileListWhenIdle",
     "awaitEmptyQueue:indexQueue",
-    "forgetScans",
+    "catchUpWithOtherWindows",
   ]);
 });
 

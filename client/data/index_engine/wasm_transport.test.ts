@@ -258,7 +258,7 @@ describe("LocalWasmTransport", () => {
     // Total sections > written dirty sections (betaOnly and gammaOnly were untouched).
     const rawDb = await openDB(dbName, 1);
     try {
-      const totalStoredSections = await rawDb.count("index_sections");
+      const totalStoredSections = (await store.getMeta())?.sectionCount ?? 0;
       expect(writtenSections.length).toBeGreaterThan(0);
       expect(writtenSections.length).toBeLessThan(totalStoredSections);
       // WAL entries <= snapshotGen must be pruned.
@@ -378,13 +378,13 @@ describe("LocalWasmTransport", () => {
     await tabA.compact();
     await tabA.close();
 
-    // Corrupt snapshot section 1 directly in IDB.
+    // Corrupt the first section pack directly in IDB.
     const rawDb = await openDB(dbName, 1);
     try {
       await rawDb.put(
         "index_sections",
         new Uint8Array([9, 9, 9, 9]),
-        "sec-000001",
+        "pack-000000",
       );
     } finally {
       rawDb.close();
@@ -726,7 +726,7 @@ describe("LocalWasmTransport", () => {
     const rawDb = await openDB(dbName, 1);
     try {
       expect(await rawDb.count("wal")).toBe(0);
-      expect(await rawDb.count("index_sections")).toBeGreaterThanOrEqual(2);
+      expect(await rawDb.count("index_sections")).toBeGreaterThanOrEqual(1);
     } finally {
       rawDb.close();
     }

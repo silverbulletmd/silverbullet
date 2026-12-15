@@ -6,6 +6,7 @@ import {
   INDEX_STORE_FORMAT_VERSION,
   IndexedDBStore,
   InMemoryPayloadStore,
+  SECTIONS_PER_PACK,
 } from "./idb_store.ts";
 import type { IndexEntry } from "./query_plan.ts";
 
@@ -163,6 +164,61 @@ describe("IndexedDBStore", () => {
     expect(cold.meta?.snapshotGen).toBe(3);
     expect(cold.sections).toHaveLength(2);
     expect(cold.walTail.map((w) => w.generation)).toEqual([4]);
+  });
+
+  test("packs sections, rewrites only dirty packs, and trims packs when the snapshot shrinks", async () => {
+    const dbName = `idb_store_packs_${Math.random()}`;
+    const store = new IndexedDBStore(dbName);
+    openStores.push(store);
+    await store.init();
+    const section = (i: number, v: number) => new Uint8Array([i, v]);
+    const total = SECTIONS_PER_PACK * 2 + 4;
+
+    const all = Array.from({ length: total }, (_, i) => ({
+      index: i,
+      bytes: section(i, 0),
+    }));
+    await store.writeCompactedSnapshot(all, total, 1);
+    const countPacks = async () => {
+      const raw = await openDB(dbName);
+      try {
+        return await raw.count("index_sections");
+      } finally {
+        raw.close();
+      }
+    };
+    expect(await countPacks()).toBe(3);
+
+    // Incremental: two dirty sections in different packs, the rest kept.
+    const dirty = [SECTIONS_PER_PACK + 1, total - 1];
+    await store.writeCompactedSnapshot(
+      dirty.map((i) => ({ index: i, bytes: section(i, 1) })),
+      total,
+      2,
+      total,
+    );
+    let cold = await store.readColdBootData();
+    expect(cold.sections.map((b) => [...b])).toEqual(
+      Array.from({ length: total }, (_, i) => [i, dirty.includes(i) ? 1 : 0]),
+    );
+
+    // Shrink into the middle of the second pack: the third pack goes, the
+    // second is cut to its first two sections.
+    const shrunk = SECTIONS_PER_PACK + 2;
+    await store.writeCompactedSnapshot(
+      [{ index: 3, bytes: section(3, 2) }],
+      shrunk,
+      3,
+      total,
+    );
+    cold = await store.readColdBootData();
+    expect(cold.sections.map((b) => [...b])).toEqual(
+      Array.from({ length: shrunk }, (_, i) => [
+        i,
+        i === 3 ? 2 : dirty.includes(i) ? 1 : 0,
+      ]),
+    );
+    expect(await countPacks()).toBe(2);
   });
 
   test("test_e2ee_encryption_roundtrip: zero plaintext leaks in raw IDB and decrypts on reload", async () => {

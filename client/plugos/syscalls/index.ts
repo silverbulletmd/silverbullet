@@ -234,8 +234,9 @@ export function indexSyscalls(
         await client.eventedSpacePrimitives.fetchFileListWhenIdle();
         await client.mq.awaitEmptyQueue("indexQueue");
         // Another window on the same space may have indexed the change, which
-        // this client's memoized scans would not show until they expire
-        objectIndex.forgetScans();
+        // this client would not show until its memoized scans expire (KV) or
+        // that window's change message arrives (Wasm)
+        await objectIndex.catchUpWithOtherWindows();
       },
       description:
         "Detects files changed outside this client, such as through the HTTP API, and waits until they are indexed.",

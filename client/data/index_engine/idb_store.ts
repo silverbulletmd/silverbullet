@@ -10,13 +10,129 @@ import {
 import { type IDBPDatabase, openDB } from "idb";
 import { cleanRefKey, type IndexEntry } from "./query_plan.ts";
 
-export const INDEX_STORE_FORMAT_VERSION = 1;
+// 3: snapshot sections are stored in packs of SECTIONS_PER_PACK.
+export const INDEX_STORE_FORMAT_VERSION = 3;
 
 const PAGES_STORE = "pages";
 const SECTIONS_STORE = "index_sections";
 const WAL_STORE = "wal";
 const META_STORE = "meta";
 const META_KEY = "meta";
+// Plaintext bookkeeping records (counters and random ids only, never page
+// data), kept unencrypted so a readwrite transaction can check them without
+// awaiting WebCrypto, which would auto-commit the transaction.
+const HEAD_KEY = "head";
+const SNAP_KEY = "snap";
+
+/**
+ * The store's write position, shared by every tab. `gen` is the generation of
+ * the newest WAL record; `epoch` changes whenever the store is wiped, so a tab
+ * that slept through a wipe never mistakes a re-grown counter for its own.
+ */
+export type StoreHead = { gen: number; epoch: string };
+
+/** Which engine instance's physical layout the persisted sections hold. */
+export type SnapshotInfo = {
+  gen: number;
+  sectionCount: number;
+  lineage?: string;
+};
+
+export type CompactionGuard = {
+  epoch: string;
+  /**
+   * Incremental write: only valid if the persisted sections are still exactly
+   * the ones this engine last wrote or loaded. Omit for a full rewrite.
+   */
+  expected?: { lineage: string; gen: number };
+};
+
+/** The store's head moved since the caller last synced; catch up and retry. */
+export class IndexWriteConflictError extends Error {
+  constructor(readonly head: StoreHead) {
+    super(`Index store head moved to ${head.gen} (epoch ${head.epoch})`);
+    this.name = "IndexWriteConflictError";
+  }
+}
+
+/**
+ * A compaction would overwrite newer or foreign snapshot sections.
+ * `lineage`: the persisted sections come from another engine layout, so only
+ * a full rewrite is safe. `stale`: the store is ahead of the caller.
+ */
+export class SnapshotConflictError extends Error {
+  constructor(readonly reason: "lineage" | "stale") {
+    super(`Snapshot compaction conflict: ${reason}`);
+    this.name = "SnapshotConflictError";
+  }
+}
+
+function newStoreId(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+function toStoreHead(raw: unknown): StoreHead {
+  const r = raw as Partial<StoreHead> | undefined;
+  return {
+    gen: typeof r?.gen === "number" ? r.gen : 0,
+    epoch: typeof r?.epoch === "string" ? r.epoch : "",
+  };
+}
+
+function toSnapshotInfo(raw: unknown): SnapshotInfo {
+  const r = raw as Partial<SnapshotInfo> | undefined;
+  return {
+    gen: typeof r?.gen === "number" ? r.gen : 0,
+    sectionCount: typeof r?.sectionCount === "number" ? r.sectionCount : 0,
+    lineage: typeof r?.lineage === "string" ? r.lineage : undefined,
+  };
+}
+
+/** Plaintext snapshot info is authoritative over the encrypted meta copy. */
+function withSnapshotInfo(
+  meta: IndexStoreMeta | undefined,
+  snap: SnapshotInfo,
+): IndexStoreMeta | undefined {
+  if (!meta) return undefined;
+  return { ...meta, snapshotGen: snap.gen, sectionCount: snap.sectionCount };
+}
+
+function checkHead(
+  head: StoreHead,
+  walGen: number,
+  epoch: string | undefined,
+): void {
+  if (
+    head.gen !== walGen - 1 ||
+    (epoch !== undefined && head.epoch !== epoch)
+  ) {
+    throw new IndexWriteConflictError(head);
+  }
+}
+
+/** Returns the lineage the store holds after a guarded compaction. */
+function checkCompactionGuard(
+  snap: SnapshotInfo,
+  head: StoreHead,
+  snapshotGen: number,
+  guard: CompactionGuard | undefined,
+): string {
+  if (!guard) return snap.lineage ?? newStoreId();
+  if (head.epoch !== guard.epoch || snap.gen > snapshotGen) {
+    throw new SnapshotConflictError("stale");
+  }
+  if (!guard.expected) return newStoreId();
+  if (
+    snap.lineage !== guard.expected.lineage ||
+    snap.gen !== guard.expected.gen
+  ) {
+    throw new SnapshotConflictError("lineage");
+  }
+  return guard.expected.lineage;
+}
 const DB_VERSION = 1;
 
 const ENCODE_OPTIONS = { ignoreUndefined: true } as const;
@@ -44,6 +160,8 @@ export type ColdBootData = {
   meta: IndexStoreMeta | undefined;
   sections: Uint8Array[];
   walTail: WalEntry[];
+  head: StoreHead;
+  lineage?: string;
 };
 
 export type IndexStore = {
@@ -52,29 +170,45 @@ export type IndexStore = {
   init(): Promise<void>;
   close(): Promise<void>;
   getMeta(): Promise<IndexStoreMeta | undefined>;
+  getHead(): Promise<StoreHead>;
   setMeta(meta: IndexStoreMeta): Promise<void>;
   updateMeta(
     updater: (current: IndexStoreMeta | undefined) => IndexStoreMeta,
   ): Promise<IndexStoreMeta>;
   readColdBootData(): Promise<ColdBootData>;
   getPages(pages: string[]): Promise<Map<string, IndexEntry[]>>;
+  /**
+   * Writes the page payload and WAL record `walGen` atomically, but only if
+   * the store head is exactly `walGen - 1` (and in `epoch`, when given);
+   * otherwise throws `IndexWriteConflictError` and writes nothing. This is
+   * what serializes writers across tabs.
+   */
   writePageMutation(
     page: string,
     mode: "replace" | "upsert" | "clear" | "delete",
     entriesOrRef: IndexEntry[] | { tag: string; ref: string } | undefined,
     walGen: number,
     walRecord: WalRecord,
+    epoch?: string,
   ): Promise<IndexEntry[] | undefined>;
+  /** As `writePageMutation`, for consecutive `walGen`s starting at head + 1. */
   writeBatchReplace(
     items: { page: string; entries: IndexEntry[]; walGen: number }[],
+    epoch?: string,
   ): Promise<void>;
   readWalAfter(generation: number): Promise<WalEntry[]>;
+  /**
+   * Persists snapshot sections and prunes the WAL up to `snapshotGen`.
+   * With a `guard`, throws `SnapshotConflictError` instead of overwriting
+   * newer or foreign sections. Returns the lineage now persisted.
+   */
   writeCompactedSnapshot(
     dirtySections: { index: number; bytes: Uint8Array }[],
     totalSectionCount: number,
     snapshotGen: number,
     prevSectionCount?: number,
-  ): Promise<void>;
+    guard?: CompactionGuard,
+  ): Promise<string>;
   clearCorruptSnapshots(markReindexNeeded: boolean): Promise<void>;
   clearAll(): Promise<void>;
 };
@@ -103,8 +237,27 @@ export async function deriveIndexDbName(
   return `sb_index_${spaceHash}`;
 }
 
+/**
+ * Snapshot sections per IndexedDB record. Chromium keeps every value over
+ * ~64 KB in its own blob file, so reading a 25k-page snapshot as ~400
+ * one-section records spent ~70 ms on file reads alone; packs of 8
+ * (~0.5 MiB) read 6x faster. A compaction rewrites a whole pack when any of
+ * its sections is dirty.
+ */
+export const SECTIONS_PER_PACK = 8;
+
+/** Key of the record holding section `index`'s pack. */
 export function sectionKey(index: number): string {
-  return `sec-${String(index).padStart(6, "0")}`;
+  return `pack-${String(Math.floor(index / SECTIONS_PER_PACK)).padStart(6, "0")}`;
+}
+
+function packKey(pack: number): string {
+  return sectionKey(pack * SECTIONS_PER_PACK);
+}
+
+/** Sections in the pack whose first section is `start`, of `total` sections. */
+function packLength(start: number, total: number): number {
+  return Math.max(0, Math.min(SECTIONS_PER_PACK, total - start));
 }
 
 export function mergeUpsertEntries(
@@ -418,12 +571,28 @@ export class IndexedDBStore implements IndexStore {
   }
 
   async getMeta(): Promise<IndexStoreMeta | undefined> {
+    const { raw, snapRaw } = await this.withRecovery(async (db) => {
+      const tx = db.transaction(META_STORE, "readonly");
+      const [val, snapVal] = await Promise.all([
+        tx.store.get(META_KEY),
+        tx.store.get(SNAP_KEY),
+        tx.done,
+      ]);
+      return { raw: val, snapRaw: snapVal };
+    });
+    return withSnapshotInfo(
+      await this.decodeValue<IndexStoreMeta>(raw),
+      toSnapshotInfo(snapRaw),
+    );
+  }
+
+  async getHead(): Promise<StoreHead> {
     const raw = await this.withRecovery(async (db) => {
       const tx = db.transaction(META_STORE, "readonly");
-      const [val] = await Promise.all([tx.store.get(META_KEY), tx.done]);
+      const [val] = await Promise.all([tx.store.get(HEAD_KEY), tx.done]);
       return val;
     });
-    return this.decodeValue<IndexStoreMeta>(raw);
+    return toStoreHead(raw);
   }
 
   async setMeta(meta: IndexStoreMeta): Promise<void> {
@@ -467,7 +636,7 @@ export class IndexedDBStore implements IndexStore {
   }
 
   async readColdBootData(): Promise<ColdBootData> {
-    const { rawMeta, secKeys, secVals, walKeys, walVals } =
+    const { rawMeta, rawHead, rawSnap, secKeys, secVals, walKeys, walVals } =
       await this.withRecovery(async (db) => {
         const tx = db.transaction(
           [META_STORE, SECTIONS_STORE, WAL_STORE],
@@ -476,23 +645,43 @@ export class IndexedDBStore implements IndexStore {
         const metaStore = tx.objectStore(META_STORE);
         const secStore = tx.objectStore(SECTIONS_STORE);
         const walStore = tx.objectStore(WAL_STORE);
-        const [rawMetaVal, allSecKeys, allSecVals, allWalKeys, allWalVals] =
-          await Promise.all([
-            metaStore.get(META_KEY),
-            secStore.getAllKeys(),
-            secStore.getAll(),
-            walStore.getAllKeys(),
-            walStore.getAll(),
-            tx.done,
-          ]);
+        tx.done.catch(() => {});
+        const rawSnapVal = await metaStore.get(SNAP_KEY);
+        // Only the tail after the snapshot: compaction range-deletes the
+        // WAL, and Chromium's LevelDB keeps those deletions as tombstones a
+        // full scan has to step over (20-30 ms after a big reindex).
+        const walRange = IDBKeyRange.lowerBound(
+          toSnapshotInfo(rawSnapVal).gen,
+          true,
+        );
+        const [
+          rawMetaVal,
+          rawHeadVal,
+          allSecKeys,
+          allSecVals,
+          allWalKeys,
+          allWalVals,
+        ] = await Promise.all([
+          metaStore.get(META_KEY),
+          metaStore.get(HEAD_KEY),
+          secStore.getAllKeys(),
+          secStore.getAll(),
+          walStore.getAllKeys(walRange),
+          walStore.getAll(walRange),
+          tx.done,
+        ]);
         return {
           rawMeta: rawMetaVal,
+          rawHead: rawHeadVal,
+          rawSnap: rawSnapVal,
           secKeys: allSecKeys,
           secVals: allSecVals,
           walKeys: allWalKeys,
           walVals: allWalVals,
         };
       });
+    const head = toStoreHead(rawHead);
+    const snap = toSnapshotInfo(rawSnap);
 
     let meta: IndexStoreMeta | undefined;
     if (rawMeta !== undefined) {
@@ -505,12 +694,13 @@ export class IndexedDBStore implements IndexStore {
       }
     }
 
+    meta = withSnapshotInfo(meta, snap);
     if (meta && meta.formatVersion !== INDEX_STORE_FORMAT_VERSION) {
-      return { meta, sections: [], walTail: [] };
+      return { meta, sections: [], walTail: [], head };
     }
 
-    const snapshotGen = meta?.snapshotGen ?? 0;
-    const expectedSections = meta?.sectionCount ?? 0;
+    const snapshotGen = snap.gen;
+    const expectedSections = snap.sectionCount;
     const sections: Uint8Array[] = [];
 
     if (expectedSections > 0) {
@@ -519,7 +709,10 @@ export class IndexedDBStore implements IndexStore {
         secByKey.set(String(secKeys[i]), secVals[i]);
       }
       for (let i = 0; i < expectedSections; i++) {
-        const rawSec = secByKey.get(sectionKey(i));
+        const pack = secByKey.get(sectionKey(i));
+        const rawSec = Array.isArray(pack)
+          ? pack[i % SECTIONS_PER_PACK]
+          : undefined;
         if (rawSec === undefined) {
           throw new SnapshotCorruptError(`Missing snapshot section ${i}`);
         }
@@ -542,7 +735,7 @@ export class IndexedDBStore implements IndexStore {
     }
     const walTail = await this.decodeWalEntries(walEntries);
 
-    return { meta, sections, walTail };
+    return { meta, sections, walTail, head, lineage: snap.lineage };
   }
 
   async getPages(pages: string[]): Promise<Map<string, IndexEntry[]>> {
@@ -581,6 +774,7 @@ export class IndexedDBStore implements IndexStore {
     entriesOrRef: IndexEntry[] | { tag: string; ref: string } | undefined,
     walGen: number,
     walRecord: WalRecord,
+    epoch?: string,
   ): Promise<IndexEntry[] | undefined> {
     const nextEntries = await resolveNextPageEntries(
       page,
@@ -597,15 +791,30 @@ export class IndexedDBStore implements IndexStore {
       this.encodeValue(walRecord),
     ]);
 
+    // The payload read above happened before this transaction, but the head
+    // check makes that safe: head is monotonic within an epoch, so if it is
+    // still `walGen - 1` here, no other writer touched the page in between.
     await this.withRecovery(async (db) => {
-      const tx = db.transaction([PAGES_STORE, WAL_STORE], "readwrite");
+      const tx = db.transaction(
+        [PAGES_STORE, WAL_STORE, META_STORE],
+        "readwrite",
+      );
       const pagesStore = tx.objectStore(PAGES_STORE);
       const walStore = tx.objectStore(WAL_STORE);
+      const metaStore = tx.objectStore(META_STORE);
+      const head = toStoreHead(await metaStore.get(HEAD_KEY));
+      try {
+        checkHead(head, walGen, epoch);
+      } catch (err) {
+        await tx.done;
+        throw err;
+      }
       await Promise.all([
         nextEntries !== undefined
           ? pagesStore.put(encPageVal, encPageKey)
           : pagesStore.delete(encPageKey),
         walStore.put(encWalVal, walGen),
+        metaStore.put({ gen: walGen, epoch: head.epoch }, HEAD_KEY),
         tx.done,
       ]);
     });
@@ -615,8 +824,11 @@ export class IndexedDBStore implements IndexStore {
 
   async writeBatchReplace(
     items: { page: string; entries: IndexEntry[]; walGen: number }[],
+    epoch?: string,
   ): Promise<void> {
     if (items.length === 0) return;
+    const firstGen = items[0].walGen;
+    const lastGen = items[items.length - 1].walGen;
 
     const prepared = await Promise.all(
       items.map(async ({ page, entries, walGen }) => {
@@ -641,10 +853,22 @@ export class IndexedDBStore implements IndexStore {
     );
 
     await this.withRecovery(async (db) => {
-      const tx = db.transaction([PAGES_STORE, WAL_STORE], "readwrite");
+      const tx = db.transaction(
+        [PAGES_STORE, WAL_STORE, META_STORE],
+        "readwrite",
+      );
       const pagesStore = tx.objectStore(PAGES_STORE);
       const walStore = tx.objectStore(WAL_STORE);
+      const metaStore = tx.objectStore(META_STORE);
+      const head = toStoreHead(await metaStore.get(HEAD_KEY));
+      try {
+        checkHead(head, firstGen, epoch);
+      } catch (err) {
+        await tx.done;
+        throw err;
+      }
       await Promise.all([
+        metaStore.put({ gen: lastGen, epoch: head.epoch }, HEAD_KEY),
         ...prepared.map((p) =>
           p.hasEntries
             ? pagesStore.put(p.encVal, p.encKey)
@@ -678,7 +902,8 @@ export class IndexedDBStore implements IndexStore {
     totalSectionCount: number,
     snapshotGen: number,
     prevSectionCount = 0,
-  ): Promise<void> {
+    guard?: CompactionGuard,
+  ): Promise<string> {
     const curMeta = await this.getMeta();
     const nextMeta: IndexStoreMeta = {
       formatVersion: INDEX_STORE_FORMAT_VERSION,
@@ -692,18 +917,13 @@ export class IndexedDBStore implements IndexStore {
       this.encodeValue(nextMeta),
       Promise.all(
         dirtySections.map(async ({ index, bytes }) => ({
-          key: sectionKey(index),
+          index,
           value: await this.encodeSection(bytes),
         })),
       ),
     ]);
 
-    const obsoleteKeys: string[] = [];
-    for (let i = totalSectionCount; i < prevSectionCount; i++) {
-      obsoleteKeys.push(sectionKey(i));
-    }
-
-    await this.withRecovery(async (db) => {
+    return await this.withRecovery(async (db) => {
       const tx = db.transaction(
         [SECTIONS_STORE, WAL_STORE, META_STORE],
         "readwrite",
@@ -711,14 +931,83 @@ export class IndexedDBStore implements IndexStore {
       const secStore = tx.objectStore(SECTIONS_STORE);
       const walStore = tx.objectStore(WAL_STORE);
       const metaStore = tx.objectStore(META_STORE);
+      const [rawSnap, rawHead] = await Promise.all([
+        metaStore.get(SNAP_KEY),
+        metaStore.get(HEAD_KEY),
+      ]);
+      const snap = toSnapshotInfo(rawSnap);
+      let lineage: string;
+      try {
+        lineage = checkCompactionGuard(
+          snap,
+          toStoreHead(rawHead),
+          snapshotGen,
+          guard,
+        );
+      } catch (err) {
+        await tx.done;
+        throw err;
+      }
+
+      const prevCount = Math.max(prevSectionCount, snap.sectionCount);
+      const total = totalSectionCount;
+      // Packs to rewrite: those with a dirty section, and the last pack when
+      // the section count shrinks into it.
+      const touched = new Map<number, Map<number, unknown>>();
+      for (const { index, value } of encodedSections) {
+        const pack = Math.floor(index / SECTIONS_PER_PACK);
+        if (!touched.has(pack)) touched.set(pack, new Map());
+        touched.get(pack)!.set(index % SECTIONS_PER_PACK, value);
+      }
+      if (total > 0 && total < prevCount && total % SECTIONS_PER_PACK !== 0) {
+        const last = Math.floor((total - 1) / SECTIONS_PER_PACK);
+        if (!touched.has(last)) touched.set(last, new Map());
+      }
+      const packPuts: { key: string; value: unknown[] }[] = [];
+      for (const [pack, updates] of touched) {
+        const start = pack * SECTIONS_PER_PACK;
+        const len = packLength(start, total);
+        if (len === 0) continue;
+        let existing: unknown[] = [];
+        if (updates.size < len) {
+          const old = await secStore.get(packKey(pack));
+          existing = Array.isArray(old) ? old : [];
+        }
+        const value: unknown[] = [];
+        for (let j = 0; j < len; j++) {
+          const v = updates.has(j) ? updates.get(j) : existing[j];
+          if (v === undefined) {
+            // The persisted packs don't hold this engine's layout after all:
+            // the caller reloads them and retries.
+            tx.done.catch(() => {});
+            tx.abort();
+            throw new SnapshotConflictError("lineage");
+          }
+          value.push(v);
+        }
+        packPuts.push({ key: packKey(pack), value });
+      }
+      const obsoleteKeys: string[] = [];
+      const firstObsoletePack = Math.ceil(total / SECTIONS_PER_PACK);
+      const prevPacks = Math.ceil(prevCount / SECTIONS_PER_PACK);
+      for (let pack = firstObsoletePack; pack < prevPacks; pack++) {
+        obsoleteKeys.push(packKey(pack));
+      }
+      const nextSnap: SnapshotInfo = {
+        gen: snapshotGen,
+        sectionCount: totalSectionCount,
+        lineage,
+      };
 
       await Promise.all([
-        ...encodedSections.map((s) => secStore.put(s.value, s.key)),
+        ...packPuts.map((p) => secStore.put(p.value, p.key)),
         ...obsoleteKeys.map((k) => secStore.delete(k)),
         metaStore.put(encodedMeta, META_KEY),
+        metaStore.put(nextSnap, SNAP_KEY),
         walStore.delete(IDBKeyRange.upperBound(snapshotGen, false)),
         tx.done,
       ]);
+      return lineage;
     });
   }
 
@@ -751,6 +1040,10 @@ export class IndexedDBStore implements IndexStore {
         tx.objectStore(SECTIONS_STORE).clear(),
         tx.objectStore(WAL_STORE).clear(),
         tx.objectStore(META_STORE).put(encodedMeta, META_KEY),
+        tx.objectStore(META_STORE).put({ gen: 0, sectionCount: 0 }, SNAP_KEY),
+        tx
+          .objectStore(META_STORE)
+          .put({ gen: 0, epoch: newStoreId() }, HEAD_KEY),
         tx.done,
       ]);
     });
@@ -767,6 +1060,10 @@ export class IndexedDBStore implements IndexStore {
         tx.objectStore(SECTIONS_STORE).clear(),
         tx.objectStore(WAL_STORE).clear(),
         tx.objectStore(META_STORE).clear(),
+        // Requests run in order: the fresh epoch lands after the clear.
+        tx
+          .objectStore(META_STORE)
+          .put({ gen: 0, epoch: newStoreId() }, HEAD_KEY),
         tx.done,
       ]);
     });
@@ -802,6 +1099,8 @@ export class InMemoryPayloadStore implements IndexStore {
   private sections = new Map<number, Uint8Array>();
   private wal = new Map<number, WalRecord>();
   private meta?: IndexStoreMeta;
+  private head: StoreHead = { gen: 0, epoch: "" };
+  private snap: SnapshotInfo = { gen: 0, sectionCount: 0 };
 
   constructor(readonly dbName = "ephemeral") {}
 
@@ -810,7 +1109,14 @@ export class InMemoryPayloadStore implements IndexStore {
   async close(): Promise<void> {}
 
   async getMeta(): Promise<IndexStoreMeta | undefined> {
-    return this.meta ? structuredClone(this.meta) : undefined;
+    return withSnapshotInfo(
+      this.meta ? structuredClone(this.meta) : undefined,
+      this.snap,
+    );
+  }
+
+  async getHead(): Promise<StoreHead> {
+    return { ...this.head };
   }
 
   async setMeta(meta: IndexStoreMeta): Promise<void> {
@@ -826,8 +1132,8 @@ export class InMemoryPayloadStore implements IndexStore {
   }
 
   async readColdBootData(): Promise<ColdBootData> {
-    const snapshotGen = this.meta?.snapshotGen ?? 0;
-    const sectionCount = this.meta?.sectionCount ?? 0;
+    const snapshotGen = this.snap.gen;
+    const sectionCount = this.snap.sectionCount;
     const sections: Uint8Array[] = [];
     for (let i = 0; i < sectionCount; i++) {
       const bytes = this.sections.get(i);
@@ -840,6 +1146,8 @@ export class InMemoryPayloadStore implements IndexStore {
       meta: await this.getMeta(),
       sections,
       walTail,
+      head: { ...this.head },
+      lineage: this.snap.lineage,
     };
   }
 
@@ -860,7 +1168,9 @@ export class InMemoryPayloadStore implements IndexStore {
     entriesOrRef: IndexEntry[] | { tag: string; ref: string } | undefined,
     walGen: number,
     walRecord: WalRecord,
+    epoch?: string,
   ): Promise<IndexEntry[] | undefined> {
+    checkHead(this.head, walGen, epoch);
     const resolved = await resolveNextPageEntries(
       page,
       mode,
@@ -875,18 +1185,25 @@ export class InMemoryPayloadStore implements IndexStore {
       this.pages.delete(page);
     }
     this.wal.set(walGen, structuredClone(walRecord));
+    this.head = { gen: walGen, epoch: this.head.epoch };
     return nextEntries ? structuredClone(nextEntries) : undefined;
   }
 
   async writeBatchReplace(
     items: { page: string; entries: IndexEntry[]; walGen: number }[],
+    epoch?: string,
   ): Promise<void> {
+    if (items.length === 0) return;
+    checkHead(this.head, items[0].walGen, epoch);
     for (const { page, entries, walGen } of items) {
-      await this.writePageMutation(page, "replace", entries, walGen, {
-        op: "replace_page",
+      await this.writePageMutation(
         page,
+        "replace",
         entries,
-      });
+        walGen,
+        { op: "replace_page", page, entries },
+        epoch,
+      );
     }
   }
 
@@ -906,13 +1223,22 @@ export class InMemoryPayloadStore implements IndexStore {
     totalSectionCount: number,
     snapshotGen: number,
     prevSectionCount = 0,
-  ): Promise<void> {
+    guard?: CompactionGuard,
+  ): Promise<string> {
+    const lineage = checkCompactionGuard(
+      this.snap,
+      this.head,
+      snapshotGen,
+      guard,
+    );
     for (const { index, bytes } of dirtySections) {
       this.sections.set(index, bytes.slice());
     }
-    for (let i = totalSectionCount; i < prevSectionCount; i++) {
+    const prevCount = Math.max(prevSectionCount, this.snap.sectionCount);
+    for (let i = totalSectionCount; i < prevCount; i++) {
       this.sections.delete(i);
     }
+    this.snap = { gen: snapshotGen, sectionCount: totalSectionCount, lineage };
     this.meta = {
       formatVersion: INDEX_STORE_FORMAT_VERSION,
       indexVersion: this.meta?.indexVersion,
@@ -925,11 +1251,14 @@ export class InMemoryPayloadStore implements IndexStore {
         this.wal.delete(gen);
       }
     }
+    return lineage;
   }
 
   async clearCorruptSnapshots(markReindexNeeded: boolean): Promise<void> {
     this.sections.clear();
     this.wal.clear();
+    this.snap = { gen: 0, sectionCount: 0 };
+    this.head = { gen: 0, epoch: newStoreId() };
     this.meta = {
       formatVersion: INDEX_STORE_FORMAT_VERSION,
       indexVersion: undefined,
@@ -946,5 +1275,7 @@ export class InMemoryPayloadStore implements IndexStore {
     this.sections.clear();
     this.wal.clear();
     this.meta = undefined;
+    this.snap = { gen: 0, sectionCount: 0 };
+    this.head = { gen: 0, epoch: newStoreId() };
   }
 }

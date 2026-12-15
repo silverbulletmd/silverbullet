@@ -14,6 +14,7 @@ import { TagScanCache } from "../tag_scan_cache.ts";
 import {
   type AggregateOp,
   cleanRefKey,
+  DESIRED_INDEX_VERSION,
   type DocLocator,
   type ExecuteOptions,
   type HavingPredicate,
@@ -34,8 +35,6 @@ export const KV_INDEX_KEY = "idx";
 export const KV_PAGE_KEY = "ridx";
 export const KV_INDEX_VERSION_KEY: KvKey = ["$indexVersion"];
 export const KV_REINDEX_IN_PROGRESS_KEY: KvKey = ["$reindexInProgress"];
-
-const DEFAULT_DESIRED_INDEX_VERSION = 16;
 
 export type KvScanLimits = {
   readonly scanMemoTTLMs: number;
@@ -461,7 +460,7 @@ export class KvIndexTransport implements IndexTransport {
       scanMemoTTLMs: 5000,
       scanMemoMaxRows: Number.POSITIVE_INFINITY,
     },
-    private readonly desiredIndexVersion = DEFAULT_DESIRED_INDEX_VERSION,
+    private readonly desiredIndexVersion = DESIRED_INDEX_VERSION,
   ) {
     this.limits = limits;
     this.scans = new TagScanCache((tag) => this.readTagStream(tag), {

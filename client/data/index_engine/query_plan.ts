@@ -201,9 +201,21 @@ export type IndexTransport = {
   tagNames(): Promise<string[]>;
   onChanged(listener: (event: IndexChangeEvent) => void): () => void;
   getReindexLockName?(): string;
+  /**
+   * Brings this engine up to date with what other windows committed to a
+   * store it shares with them, without waiting for their change messages.
+   */
+  catchUp?(): Promise<void>;
 };
 
 /** Normalize a ref relative to its owning page to match `IndexEngine::clean_key`. */
+/**
+ * The index format generation every transport builds to. Bump it every time a
+ * full reindex is needed.
+ * 16: slash templates gained displayName, icon, aliases and group
+ */
+export const DESIRED_INDEX_VERSION = 16;
+
 export function cleanRefKey(ref: string, page: string): string {
   if (ref.startsWith(`${page}@`)) {
     return ref.substring(page.length + 1);

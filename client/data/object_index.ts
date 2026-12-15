@@ -38,8 +38,10 @@ import { executeHybridQuery } from "./index_engine/hybrid_executor.ts";
 import { KvIndexTransport } from "./index_engine/kv_transport.ts";
 import {
   cleanRefKey,
+  DESIRED_INDEX_VERSION,
   type IndexEntry,
   type IndexTransport,
+  type QueryResponse,
 } from "./index_engine/query_plan.ts";
 import type {
   IndexQueryCollection,
@@ -50,9 +52,8 @@ import type { DataStoreMQ } from "./mq.datastore.ts";
 // The tag page decorations the index was last built with, so a change re-indexes only the pages with that tag
 const tagDecorationsKey = ["$tagDecorations"];
 
-// Bump this one every time a full reindex is needed
-// 16: slash templates gained displayName, icon, aliases and group
-const desiredIndexVersion = 16;
+// Bump `DESIRED_INDEX_VERSION` (in index_engine/query_plan.ts) every time a full reindex is needed
+const desiredIndexVersion = DESIRED_INDEX_VERSION;
 
 type TagDefinition = {
   tagPage?: string;
@@ -793,26 +794,9 @@ export class ObjectIndex {
     const indexedPages = new Set<string>();
     const resp = await this.transport.execute({
       kind: "single",
-      pred: { kind: "tag", tag: "page" },
-      project: [{ alias: "page", field: "page" }],
-      distinct: true,
+      pred: { kind: "root_tag", tag: "page" },
     });
-    if (resp.kind === "projected") {
-      for (const row of resp.rows) {
-        if (typeof row.page === "string") indexedPages.add(row.page);
-      }
-      for (const loc of resp.overflow_candidates) {
-        indexedPages.add(loc.page);
-      }
-    } else if (resp.kind === "overflow_bailout") {
-      for (const loc of resp.docs) {
-        indexedPages.add(loc.page);
-      }
-    } else if (resp.kind === "locators") {
-      for (const loc of [...resp.docs, ...resp.overflow_candidates]) {
-        indexedPages.add(loc.page);
-      }
-    }
+    collectResponsePages(resp, indexedPages);
 
     const missing: string[] = [];
     for (const file of files) {
@@ -853,6 +837,16 @@ export class ObjectIndex {
    */
   forgetScans(tags?: Iterable<string>): void {
     this.kvTransport?.forgetScans(tags);
+  }
+
+  /**
+   * Makes the next query see everything other windows or runtimes sharing
+   * the index have written: drops memoized KV scans, and brings the Wasm
+   * engine up to date with the store instead of waiting for broadcasts.
+   */
+  async catchUpWithOtherWindows(): Promise<void> {
+    this.forgetScans();
+    await this.transport.catchUp?.();
   }
 
   private scheduleTagNotifications(tags: Iterable<string>): void {
@@ -1206,25 +1200,8 @@ export class ObjectIndex {
             { kind: "root_tag", tag: "page" },
           ],
         },
-        project: [{ alias: "page", field: "page" }],
-        distinct: true,
       });
-      if (resp.kind === "projected") {
-        for (const row of resp.rows) {
-          if (typeof row.page === "string") pages.add(row.page);
-        }
-        for (const loc of resp.overflow_candidates) {
-          pages.add(loc.page);
-        }
-      } else if (resp.kind === "overflow_bailout") {
-        for (const loc of resp.docs) {
-          pages.add(loc.page);
-        }
-      } else if (resp.kind === "locators") {
-        for (const loc of [...resp.docs, ...resp.overflow_candidates]) {
-          pages.add(loc.page);
-        }
-      }
+      collectResponsePages(resp, pages);
     }
     if (pages.size > 0) {
       await this.mq.batchSend(
@@ -1238,6 +1215,20 @@ export class ObjectIndex {
   async deleteObject(page: string, tag: string, ref: string): Promise<void> {
     const res = await this.transport.deleteObject(page, tag, ref);
     this.scheduleTagNotifications(res.changed_tags);
+  }
+}
+
+function collectResponsePages(resp: QueryResponse, out: Set<string>): void {
+  if (resp.kind === "locators") {
+    for (const loc of resp.docs) out.add(loc.page);
+    for (const loc of resp.overflow_candidates) out.add(loc.page);
+  } else if (resp.kind === "overflow_bailout") {
+    for (const loc of resp.docs) out.add(loc.page);
+  } else if (resp.kind === "projected") {
+    for (const row of resp.rows) {
+      if (typeof row.page === "string") out.add(row.page);
+    }
+    for (const loc of resp.overflow_candidates) out.add(loc.page);
   }
 }
 

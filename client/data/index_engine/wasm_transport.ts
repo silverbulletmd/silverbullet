@@ -4,13 +4,17 @@ import {
   INDEX_STORE_FORMAT_VERSION,
   type IndexStore,
   type IndexStoreMeta,
+  IndexWriteConflictError,
   mergeUpsertEntries,
+  SnapshotConflictError,
   SnapshotCorruptError,
+  type StoreHead,
   type WalEntry,
   type WalRecord,
 } from "./idb_store.ts";
 import {
   cleanRefKey,
+  DESIRED_INDEX_VERSION,
   type DocLocator,
   type ExecuteOptions,
   type IndexChangeEvent,
@@ -90,6 +94,7 @@ type IndexBroadcastMessage =
   | {
       senderId: string;
       kind: "mutation";
+      epoch: string;
       generation: number;
       prevGeneration: number;
       record: WalRecord;
@@ -98,6 +103,12 @@ type IndexBroadcastMessage =
       senderId: string;
       kind: "clear";
       generation: 0;
+    }
+  | {
+      senderId: string;
+      kind: "compacted";
+      epoch: string;
+      snapshotGen: number;
     };
 
 type CachedPage = {
@@ -106,10 +117,13 @@ type CachedPage = {
   bytes: number;
 };
 
-const DEFAULT_DESIRED_INDEX_VERSION = 16;
 const DEFAULT_WAL_COMPACTION_THRESHOLD = 200;
 const DEFAULT_WAL_COMPACTION_BYTES = 1024 * 1024;
 const DEFAULT_IDLE_COMPACTION_DELAY_MS = 100;
+/** Store-head conflicts a single write retries before giving up. */
+const MAX_WRITE_ATTEMPTS = 8;
+/** Lineage conflicts a single compaction retries before giving up. */
+const MAX_COMPACTION_ATTEMPTS = 3;
 const DESKTOP_LRU_BYTES = 16 * 1024 * 1024;
 const MOBILE_LRU_BYTES = 8 * 1024 * 1024;
 
@@ -278,19 +292,21 @@ async function loadDefaultWasmBytes(): Promise<Uint8Array> {
   // Non-literal dynamic import keeps ESBuild browser bundles free of node:* shims.
   const fsModule = "node:fs/promises";
   const pathModule = "node:path";
-  const { readFile } = (await import(
-    /* @vite-ignore */ fsModule
-  )) as typeof import("node:fs/promises");
-  const { resolve } = (await import(
-    /* @vite-ignore */ pathModule
-  )) as typeof import("node:path");
+  // Typed by hand: this file is also checked without Node's types (Desktop).
+  const { readFile } = (await import(/* @vite-ignore */ fsModule)) as {
+    readFile(path: string): Promise<Uint8Array>;
+  };
+  const { resolve } = (await import(/* @vite-ignore */ pathModule)) as {
+    resolve(...segments: string[]): string;
+  };
+  const cwd = (globalThis as { process?: { cwd(): string } }).process?.cwd();
+  if (cwd === undefined) {
+    throw new Error("No way to load silverbullet_index.wasm here");
+  }
 
   const candidates = [
-    resolve(
-      process.cwd(),
-      "client_bundle/client/.client/silverbullet_index.wasm",
-    ),
-    resolve(process.cwd(), "dist/silverbullet_index.wasm"),
+    resolve(cwd, "client_bundle/client/.client/silverbullet_index.wasm"),
+    resolve(cwd, "dist/silverbullet_index.wasm"),
   ];
   let lastErr: unknown;
   for (const path of candidates) {
@@ -427,6 +443,12 @@ export class LocalWasmTransport implements IndexTransport {
   private closed = false;
 
   private currentGeneration = 0;
+  /** The store epoch this engine's state belongs to (see `StoreHead`). */
+  private epoch = "";
+  /** Layout id of the persisted sections this engine loaded or last wrote. */
+  private lineage?: string;
+  /** Set once the engine trapped and could not be rebuilt from the store. */
+  private failure?: unknown;
   private persistedSectionCount = 0;
   private lastSnapshotGen = 0;
   private walPendingCount = 0;
@@ -443,7 +465,7 @@ export class LocalWasmTransport implements IndexTransport {
       options.maxCacheBytes ?? defaultLruMaxBytes(),
     );
     this.desiredIndexVersion =
-      options.desiredIndexVersion ?? DEFAULT_DESIRED_INDEX_VERSION;
+      options.desiredIndexVersion ?? DESIRED_INDEX_VERSION;
     this.walCompactionThreshold =
       options.walCompactionThreshold ?? DEFAULT_WAL_COMPACTION_THRESHOLD;
     this.walCompactionBytes =
@@ -473,6 +495,10 @@ export class LocalWasmTransport implements IndexTransport {
     const wasm = this.requireWasm();
     wasm.exports.get_stats();
     return wasm.readLastJson<IndexStats>();
+  }
+
+  wasmMemoryBytes(): number {
+    return this.requireWasm().exports.memory.buffer.byteLength;
   }
 
   async init(): Promise<void> {
@@ -559,10 +585,14 @@ export class LocalWasmTransport implements IndexTransport {
     meta: IndexStoreMeta | undefined;
     sections: Uint8Array[];
     walTail: WalEntry[];
+    head: StoreHead;
+    lineage?: string;
   }): Promise<string[]> {
     const wasm = this.requireWasm();
     wasm.exports.reset();
     this.currentGeneration = 0;
+    this.epoch = cold.head.epoch;
+    this.lineage = undefined;
 
     if (cold.meta && cold.meta.formatVersion !== INDEX_STORE_FORMAT_VERSION) {
       console.warn(
@@ -601,15 +631,26 @@ export class LocalWasmTransport implements IndexTransport {
           }
         }
         this.currentGeneration = this.readWasmGeneration();
+        const snapshotGen = cold.meta?.snapshotGen ?? 0;
+        if (this.currentGeneration !== snapshotGen) {
+          throw new SnapshotCorruptError(
+            `Snapshot sections are at generation ${this.currentGeneration}, metadata says ${snapshotGen}`,
+          );
+        }
       }
 
       const changedTags = new Set<string>();
       for (const entry of cold.walTail) {
-        const res = this.applyWalRecordToWasm(entry.record);
-        this.currentGeneration = res.generation;
+        const res = this.applyWalEntry(entry);
         for (const t of res.changed_tags) changedTags.add(t);
       }
+      if (this.currentGeneration !== cold.head.gen) {
+        throw new SnapshotCorruptError(
+          `WAL ends at generation ${this.currentGeneration}, store head is ${cold.head.gen}`,
+        );
+      }
 
+      this.lineage = cold.sections.length > 0 ? cold.lineage : undefined;
       this.persistedSectionCount = cold.sections.length;
       this.lastSnapshotGen = cold.meta?.snapshotGen ?? 0;
       this.walPendingCount = cold.walTail.length;
@@ -630,11 +671,124 @@ export class LocalWasmTransport implements IndexTransport {
     wasm.exports.reset();
     this.lru.clear();
     this.currentGeneration = 0;
+    this.lineage = undefined;
     this.persistedSectionCount = 0;
     this.lastSnapshotGen = 0;
     this.walPendingCount = 0;
     this.walPendingBytes = 0;
     await this.store.clearCorruptSnapshots(true);
+    this.epoch = (await this.store.getHead()).epoch;
+  }
+
+  /**
+   * Applies a WAL entry that must be the very next generation. A gap means
+   * this engine and the store disagree, which `loadFromColdBootData` and
+   * `syncFromStore` turn into a clean reload.
+   */
+  private applyWalEntry(entry: WalEntry): MutationResult {
+    if (entry.generation !== this.currentGeneration + 1) {
+      throw new SnapshotCorruptError(
+        `WAL gap: expected generation ${this.currentGeneration + 1}, found ${entry.generation}`,
+      );
+    }
+    const res = this.applyWalRecordToWasm(entry.record);
+    if (res.generation !== entry.generation) {
+      throw new SnapshotCorruptError(
+        `Engine generation ${res.generation} after applying WAL generation ${entry.generation}`,
+      );
+    }
+    this.currentGeneration = res.generation;
+    return res;
+  }
+
+  /**
+   * Runs one guarded store write at the next generation, catching up with
+   * other tabs' writes and retrying whenever the store head moved. Writing to
+   * the store before touching the engine means a failed write leaves both
+   * unchanged, and two tabs can never claim the same generation.
+   */
+  private async commitToStore<T>(
+    write: (firstGen: number) => Promise<T>,
+  ): Promise<{ firstGen: number; value: T }> {
+    for (let attempt = 1; ; attempt++) {
+      const firstGen = this.currentGeneration + 1;
+      try {
+        const value = await write(firstGen);
+        return { firstGen, value };
+      } catch (err) {
+        if (
+          !(err instanceof IndexWriteConflictError) ||
+          attempt >= MAX_WRITE_ATTEMPTS
+        ) {
+          throw err;
+        }
+        await this.catchUpWithStore(err.head);
+      }
+    }
+  }
+
+  private async catchUpWithStore(head: StoreHead): Promise<void> {
+    if (head.epoch !== this.epoch || head.gen < this.currentGeneration) {
+      // The store was wiped (or reset) behind this engine's back.
+      await this.reloadSnapshotFromStore();
+    } else {
+      await this.syncFromStore(head.gen);
+    }
+  }
+
+  /**
+   * Applies records this tab just committed at `firstGen..`. The engine was
+   * at `firstGen - 1`, so its generations must line up; if not, rebuild from
+   * the store, which already holds the records.
+   */
+  private async applyCommitted(
+    records: WalRecord[],
+    firstGen: number,
+    apply: () => MutationResult,
+  ): Promise<MutationResult> {
+    const expected = firstGen + records.length - 1;
+    let res: MutationResult;
+    try {
+      res = apply();
+    } catch (err) {
+      if (!(err instanceof WebAssembly.RuntimeError)) throw err;
+      await this.rebuildEngine(err);
+      return { generation: this.currentGeneration, changed_tags: [] };
+    }
+    if (res.generation !== expected) {
+      console.error(
+        `[index] Engine generation ${res.generation} after commit, expected ${expected}; reloading from store`,
+      );
+      await this.reloadSnapshotFromStore();
+      return { generation: this.currentGeneration, changed_tags: [] };
+    }
+    this.currentGeneration = res.generation;
+    return res;
+  }
+
+  /**
+   * A Wasm trap leaves the instance in an undefined state. The store is the
+   * source of truth, so start a fresh instance and cold boot from it. If that
+   * traps too, the engine is unusable: every later call fails loudly.
+   */
+  private async rebuildEngine(cause: unknown): Promise<void> {
+    console.error("[index] Wasm engine trapped; rebuilding from store", cause);
+    try {
+      this.wasm = await this.instantiateWasm();
+      this.wasm.exports.reset();
+      this.lru.clear();
+      await this.coldBootFromStore();
+      this.emitChanged({
+        generation: this.currentGeneration,
+        changedTags: [],
+        remote: false,
+        fullReload: true,
+      });
+    } catch (err) {
+      this.failure = err;
+      console.error("[index] Rebuilding the Wasm engine failed", err);
+      throw err;
+    }
   }
 
   private readWasmGeneration(): number {
@@ -644,6 +798,11 @@ export class LocalWasmTransport implements IndexTransport {
   }
 
   private requireWasm(): WasmInstanceWrapper {
+    if (this.failure !== undefined) {
+      throw new Error("Wasm index engine failed and could not be rebuilt", {
+        cause: this.failure,
+      });
+    }
     if (!this.wasm) {
       throw new Error("LocalWasmTransport not initialized; call init() first");
     }
@@ -771,21 +930,19 @@ export class LocalWasmTransport implements IndexTransport {
   ): Promise<MutationResult> {
     return this.enqueueWrite(async () => {
       this.assertOpen();
-      const wasm = this.requireWasm();
-      const prevGeneration = this.currentGeneration;
-      const res = wasm.callJson<MutationResult>(
-        wasm.exports.replace_pages_batch,
-        [{ page, entries }],
-      );
-      this.currentGeneration = res.generation;
-
       const record: WalRecord = { op: "replace_page", page, entries };
-      await this.store.writePageMutation(
-        page,
-        "replace",
-        entries,
-        res.generation,
-        record,
+      const { firstGen } = await this.commitToStore((gen) =>
+        this.store.writePageMutation(
+          page,
+          "replace",
+          entries,
+          gen,
+          record,
+          this.epoch,
+        ),
+      );
+      const res = await this.applyCommitted([record], firstGen, () =>
+        this.applyWalRecordToWasm(record),
       );
 
       if (entries.length > 0) {
@@ -794,7 +951,7 @@ export class LocalWasmTransport implements IndexTransport {
         this.lru.delete(page);
       }
 
-      this.recordMutationEffects(prevGeneration, res, record);
+      this.recordMutationEffects(firstGen - 1, res, record);
       return res;
     });
   }
@@ -804,23 +961,31 @@ export class LocalWasmTransport implements IndexTransport {
   ): Promise<MutationResult> {
     return this.enqueueWrite(async () => {
       this.assertOpen();
-      const wasm = this.requireWasm();
       if (pages.length === 0) {
         return { generation: this.currentGeneration, changed_tags: [] };
       }
-      const startGen = this.currentGeneration;
-      const res = wasm.callJson<MutationResult>(
-        wasm.exports.replace_pages_batch,
-        pages,
-      );
-      this.currentGeneration = res.generation;
-
-      const walItems = pages.map((p, idx) => ({
+      const records: WalRecord[] = pages.map((p) => ({
+        op: "replace_page",
         page: p.page,
         entries: p.entries,
-        walGen: startGen + idx + 1,
       }));
-      await this.store.writeBatchReplace(walItems);
+      const { firstGen } = await this.commitToStore((gen) =>
+        this.store.writeBatchReplace(
+          pages.map((p, idx) => ({
+            page: p.page,
+            entries: p.entries,
+            walGen: gen + idx,
+          })),
+          this.epoch,
+        ),
+      );
+      const res = await this.applyCommitted(records, firstGen, () => {
+        const wasm = this.requireWasm();
+        return wasm.callJson<MutationResult>(
+          wasm.exports.replace_pages_batch,
+          pages,
+        );
+      });
 
       for (const p of pages) {
         if (p.entries.length > 0) {
@@ -832,33 +997,22 @@ export class LocalWasmTransport implements IndexTransport {
 
       // Broadcast each page step so peers track exact per-generation sequence.
       let batchBytes = 0;
-      for (let i = 0; i < pages.length; i++) {
-        const gen = startGen + i + 1;
-        const record: WalRecord = {
-          op: "replace_page",
-          page: pages[i].page,
-          entries: pages[i].entries,
-        };
-        batchBytes += estimateValueBytes(record);
+      for (let i = 0; i < records.length; i++) {
+        const gen = firstGen + i;
+        batchBytes += estimateValueBytes(records[i]);
         this.postBroadcast({
           senderId: this.instanceId,
           kind: "mutation",
+          epoch: this.epoch,
           generation: gen,
           prevGeneration: gen - 1,
-          record,
+          record: records[i],
         });
       }
 
       this.walPendingCount += pages.length;
       this.walPendingBytes += batchBytes;
-      if (
-        this.autoCompact &&
-        this.store.isPersistent &&
-        (this.walPendingCount >= this.walCompactionThreshold ||
-          this.walPendingBytes >= this.walCompactionBytes)
-      ) {
-        this.scheduleCompaction();
-      }
+      this.maybeScheduleCompaction();
       this.emitChanged({
         generation: res.generation,
         changedTags: res.changed_tags,
@@ -874,21 +1028,20 @@ export class LocalWasmTransport implements IndexTransport {
   ): Promise<MutationResult> {
     return this.enqueueWrite(async () => {
       this.assertOpen();
-      const wasm = this.requireWasm();
-      const prevGeneration = this.currentGeneration;
-      const res = wasm.callJson<MutationResult>(
-        wasm.exports.upsert_page_objects,
-        { page, entries },
-      );
-      this.currentGeneration = res.generation;
-
       const record: WalRecord = { op: "upsert_page_objects", page, entries };
-      const storedEntries = await this.store.writePageMutation(
-        page,
-        "upsert",
-        entries,
-        res.generation,
-        record,
+      const { firstGen, value: storedEntries } = await this.commitToStore(
+        (gen) =>
+          this.store.writePageMutation(
+            page,
+            "upsert",
+            entries,
+            gen,
+            record,
+            this.epoch,
+          ),
+      );
+      const res = await this.applyCommitted([record], firstGen, () =>
+        this.applyWalRecordToWasm(record),
       );
 
       if (storedEntries && storedEntries.length > 0) {
@@ -897,7 +1050,7 @@ export class LocalWasmTransport implements IndexTransport {
         this.lru.delete(page);
       }
 
-      this.recordMutationEffects(prevGeneration, res, record);
+      this.recordMutationEffects(firstGen - 1, res, record);
       return res;
     });
   }
@@ -905,22 +1058,23 @@ export class LocalWasmTransport implements IndexTransport {
   async clearPage(page: string): Promise<MutationResult> {
     return this.enqueueWrite(async () => {
       this.assertOpen();
-      const wasm = this.requireWasm();
-      const prevGeneration = this.currentGeneration;
-      const res = wasm.callStr<MutationResult>(wasm.exports.clear_page, page);
-      this.currentGeneration = res.generation;
-
       const record: WalRecord = { op: "clear_page", page };
-      await this.store.writePageMutation(
-        page,
-        "clear",
-        undefined,
-        res.generation,
-        record,
+      const { firstGen } = await this.commitToStore((gen) =>
+        this.store.writePageMutation(
+          page,
+          "clear",
+          undefined,
+          gen,
+          record,
+          this.epoch,
+        ),
+      );
+      const res = await this.applyCommitted([record], firstGen, () =>
+        this.applyWalRecordToWasm(record),
       );
       this.lru.delete(page);
 
-      this.recordMutationEffects(prevGeneration, res, record);
+      this.recordMutationEffects(firstGen - 1, res, record);
       return res;
     });
   }
@@ -932,22 +1086,19 @@ export class LocalWasmTransport implements IndexTransport {
   ): Promise<MutationResult> {
     return this.enqueueWrite(async () => {
       this.assertOpen();
-      const wasm = this.requireWasm();
-      const prevGeneration = this.currentGeneration;
-      const res = wasm.callJson<MutationResult>(wasm.exports.delete_object, {
-        page,
-        tag,
-        ref,
-      });
-      this.currentGeneration = res.generation;
-
       const record: WalRecord = { op: "delete_object", page, tag, ref };
-      const updated = await this.store.writePageMutation(
-        page,
-        "delete",
-        { tag, ref },
-        res.generation,
-        record,
+      const { firstGen, value: updated } = await this.commitToStore((gen) =>
+        this.store.writePageMutation(
+          page,
+          "delete",
+          { tag, ref },
+          gen,
+          record,
+          this.epoch,
+        ),
+      );
+      const res = await this.applyCommitted([record], firstGen, () =>
+        this.applyWalRecordToWasm(record),
       );
       if (updated && updated.length > 0) {
         this.lru.set(page, updated);
@@ -955,9 +1106,20 @@ export class LocalWasmTransport implements IndexTransport {
         this.lru.delete(page);
       }
 
-      this.recordMutationEffects(prevGeneration, res, record);
+      this.recordMutationEffects(firstGen - 1, res, record);
       return res;
     });
+  }
+
+  private maybeScheduleCompaction(): void {
+    if (
+      this.autoCompact &&
+      this.store.isPersistent &&
+      (this.walPendingCount >= this.walCompactionThreshold ||
+        this.walPendingBytes >= this.walCompactionBytes)
+    ) {
+      this.scheduleCompaction();
+    }
   }
 
   private recordMutationEffects(
@@ -967,17 +1129,11 @@ export class LocalWasmTransport implements IndexTransport {
   ): void {
     this.walPendingCount += 1;
     this.walPendingBytes += estimateValueBytes(record);
-    if (
-      this.autoCompact &&
-      this.store.isPersistent &&
-      (this.walPendingCount >= this.walCompactionThreshold ||
-        this.walPendingBytes >= this.walCompactionBytes)
-    ) {
-      this.scheduleCompaction();
-    }
+    this.maybeScheduleCompaction();
     this.postBroadcast({
       senderId: this.instanceId,
       kind: "mutation",
+      epoch: this.epoch,
       generation: res.generation,
       prevGeneration,
       record,
@@ -1032,74 +1188,108 @@ export class LocalWasmTransport implements IndexTransport {
   ): Promise<CompactionResult | undefined> {
     return this.withReindexLock(ifAvailableLock, () =>
       this.enqueueWrite(async () => {
-        if (this.closed) {
-          return {
-            compacted: false,
-            sectionsWritten: [],
-            snapshotGen: this.lastSnapshotGen,
-          };
+        for (let attempt = 1; ; attempt++) {
+          if (this.closed) return this.notCompacted();
+          try {
+            return await this.compactOnce();
+          } catch (err) {
+            if (!(err instanceof SnapshotConflictError)) throw err;
+            // `stale`: another tab is ahead and its snapshot already covers
+            // ours. Out of retries: leave it to the next idle compaction.
+            if (err.reason === "stale" || attempt >= MAX_COMPACTION_ATTEMPTS) {
+              return this.notCompacted();
+            }
+            // The persisted sections are another engine's layout. Adopt it
+            // (same logical state, rebuilt from that snapshot + WAL tail) so
+            // the next attempt is a cheap incremental write, not a full one.
+            await this.reloadSnapshotFromStore(false);
+          }
         }
-        const wasm = this.requireWasm();
-        wasm.exports.compact_if_needed();
-
-        const totalSections = wasm.exports.snapshot_section_count() >>> 0;
-        wasm.exports.dirty_sections();
-        const dirty = wasm.readLastJson<number[]>();
-
-        const toWriteSet = new Set<number>(dirty);
-        for (let idx = this.persistedSectionCount; idx < totalSections; idx++) {
-          toWriteSet.add(idx);
-        }
-        const sectionsWritten = [...toWriteSet].sort((a, b) => a - b);
-
-        if (
-          sectionsWritten.length === 0 &&
-          this.walPendingCount === 0 &&
-          this.currentGeneration === this.lastSnapshotGen
-        ) {
-          return {
-            compacted: false,
-            sectionsWritten: [],
-            snapshotGen: this.lastSnapshotGen,
-          };
-        }
-
-        // No-op mutations bump engine generation without dirtying any section.
-        // Persist section 0 (`SEC_META_POOL`) so its header matches `snapshotGen`
-        // on next cold boot; otherwise WAL entries up to `snapshotGen` would be lost.
-        if (
-          sectionsWritten.length === 0 &&
-          this.currentGeneration !== this.lastSnapshotGen
-        ) {
-          sectionsWritten.push(0);
-        }
-
-        const dirtySections = sectionsWritten.map((index) => ({
-          index,
-          bytes: wasm.saveSnapshotSection(index),
-        }));
-
-        const snapshotGen = this.currentGeneration;
-        await this.store.writeCompactedSnapshot(
-          dirtySections,
-          totalSections,
-          snapshotGen,
-          this.persistedSectionCount,
-        );
-        wasm.exports.clear_dirty_sections();
-
-        this.persistedSectionCount = totalSections;
-        this.lastSnapshotGen = snapshotGen;
-        this.walPendingCount = 0;
-        this.walPendingBytes = 0;
-
-        return {
-          compacted: true,
-          sectionsWritten,
-          snapshotGen,
-        };
       }),
     );
+  }
+
+  private notCompacted(): CompactionResult {
+    return {
+      compacted: false,
+      sectionsWritten: [],
+      snapshotGen: this.lastSnapshotGen,
+    };
+  }
+
+  private async compactOnce(): Promise<CompactionResult> {
+    const wasm = this.requireWasm();
+    wasm.exports.compact_if_needed();
+
+    const totalSections = wasm.exports.snapshot_section_count() >>> 0;
+    wasm.exports.dirty_sections();
+    const dirty = wasm.readLastJson<number[]>();
+
+    // Without a known lineage the persisted sections (if any) are not this
+    // engine's layout, so only a full rewrite is safe.
+    const full = this.lineage === undefined;
+    const toWriteSet = new Set<number>(dirty);
+    const firstNew = full ? 0 : this.persistedSectionCount;
+    for (let idx = firstNew; idx < totalSections; idx++) {
+      toWriteSet.add(idx);
+    }
+    const sectionsWritten = [...toWriteSet].sort((a, b) => a - b);
+
+    if (
+      sectionsWritten.length === 0 &&
+      this.walPendingCount === 0 &&
+      this.currentGeneration === this.lastSnapshotGen
+    ) {
+      return this.notCompacted();
+    }
+
+    // No-op mutations bump engine generation without dirtying any section.
+    // Persist section 0 (`SEC_META_POOL`) so its header matches `snapshotGen`
+    // on next cold boot; otherwise WAL entries up to `snapshotGen` would be lost.
+    if (
+      sectionsWritten.length === 0 &&
+      this.currentGeneration !== this.lastSnapshotGen
+    ) {
+      sectionsWritten.push(0);
+    }
+
+    const dirtySections = sectionsWritten.map((index) => ({
+      index,
+      bytes: wasm.saveSnapshotSection(index),
+    }));
+
+    const snapshotGen = this.currentGeneration;
+    const lineage = await this.store.writeCompactedSnapshot(
+      dirtySections,
+      totalSections,
+      snapshotGen,
+      this.persistedSectionCount,
+      {
+        epoch: this.epoch,
+        expected: this.lineage
+          ? { lineage: this.lineage, gen: this.lastSnapshotGen }
+          : undefined,
+      },
+    );
+    wasm.exports.clear_dirty_sections();
+
+    this.lineage = lineage;
+    this.persistedSectionCount = totalSections;
+    this.lastSnapshotGen = snapshotGen;
+    this.walPendingCount = 0;
+    this.walPendingBytes = 0;
+    this.postBroadcast({
+      senderId: this.instanceId,
+      kind: "compacted",
+      epoch: this.epoch,
+      snapshotGen,
+    });
+
+    return {
+      compacted: true,
+      sectionsWritten,
+      snapshotGen,
+    };
   }
 
   private applyWalRecordToWasm(record: WalRecord): MutationResult {
@@ -1180,21 +1370,45 @@ export class LocalWasmTransport implements IndexTransport {
     msg: IndexBroadcastMessage,
   ): Promise<void> {
     if (this.closed) return;
+    try {
+      await this.applyBroadcastMessage(msg);
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        await this.rebuildEngine(err);
+      } else if (err instanceof SnapshotCorruptError) {
+        // This engine and the store disagree; the store is the truth.
+        await this.reloadSnapshotFromStore();
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  private async applyBroadcastMessage(
+    msg: IndexBroadcastMessage,
+  ): Promise<void> {
     if (msg.kind === "clear") {
-      const wasm = this.requireWasm();
-      wasm.exports.reset();
-      this.lru.clear();
-      this.currentGeneration = 0;
-      this.persistedSectionCount = 0;
-      this.lastSnapshotGen = 0;
-      this.walPendingCount = 0;
-      this.walPendingBytes = 0;
-      this.emitChanged({
-        generation: 0,
-        changedTags: [],
-        remote: true,
-        fullReload: true,
-      });
+      // Reload rather than reset: the sender may already have written to the
+      // wiped store, and the reload also picks up the store's new epoch.
+      await this.reloadSnapshotFromStore();
+      return;
+    }
+
+    if (msg.kind === "compacted") {
+      // Another tab persisted a snapshot; WAL entries it covers no longer
+      // count towards this tab's compaction threshold.
+      if (
+        msg.epoch === this.epoch &&
+        msg.snapshotGen <= this.currentGeneration
+      ) {
+        this.walPendingCount = this.currentGeneration - msg.snapshotGen;
+        this.walPendingBytes = 0;
+      }
+      return;
+    }
+
+    if (msg.epoch !== this.epoch) {
+      await this.reloadSnapshotFromStore();
       return;
     }
 
@@ -1205,8 +1419,10 @@ export class LocalWasmTransport implements IndexTransport {
 
     if (msg.prevGeneration === localGen) {
       // Fast path: sequential delta applies purely in memory with zero IDB reads.
-      const res = this.applyWalRecordToWasm(msg.record);
-      this.currentGeneration = res.generation;
+      const res = this.applyWalEntry({
+        generation: msg.generation,
+        record: msg.record,
+      });
       this.applyWalRecordToLru(msg.record);
       this.walPendingCount += 1;
       this.walPendingBytes += estimateValueBytes(msg.record);
@@ -1250,11 +1466,16 @@ export class LocalWasmTransport implements IndexTransport {
     }
 
     const changedTags = new Set<string>();
-    for (const entry of walTail) {
-      const res = this.applyWalRecordToWasm(entry.record);
-      this.currentGeneration = res.generation;
-      this.applyWalRecordToLru(entry.record);
-      for (const t of res.changed_tags) changedTags.add(t);
+    try {
+      for (const entry of walTail) {
+        const res = this.applyWalEntry(entry);
+        this.applyWalRecordToLru(entry.record);
+        for (const t of res.changed_tags) changedTags.add(t);
+      }
+    } catch (err) {
+      if (!(err instanceof SnapshotCorruptError)) throw err;
+      await this.reloadSnapshotFromStore();
+      return;
     }
     this.walPendingCount += walTail.length;
     this.walPendingBytes += estimateValueBytes(walTail);
@@ -1265,7 +1486,7 @@ export class LocalWasmTransport implements IndexTransport {
     });
   }
 
-  private async reloadSnapshotFromStore(): Promise<void> {
+  private async reloadSnapshotFromStore(emit = true): Promise<void> {
     this.lru.clear();
     let cold;
     try {
@@ -1284,6 +1505,7 @@ export class LocalWasmTransport implements IndexTransport {
       throw err;
     }
     const changedTags = await this.loadFromColdBootData(cold);
+    if (!emit) return;
     this.emitChanged({
       generation: this.currentGeneration,
       changedTags,
@@ -1299,12 +1521,13 @@ export class LocalWasmTransport implements IndexTransport {
   ): Promise<ObjectValue | undefined> {
     this.assertOpen();
     await this.writeQueue.catch(() => {});
-    const wasm = this.requireWasm();
-    const locator = wasm.callJson<DocLocator | null>(wasm.exports.get_by_ref, {
-      page,
-      tag,
-      ref,
-    });
+    const locator = await this.queryEngine((wasm) =>
+      wasm.callJson<DocLocator | null>(wasm.exports.get_by_ref, {
+        page,
+        tag,
+        ref,
+      }),
+    );
     if (!locator) return undefined;
     const [obj] = await this.hydrateLocators([locator]);
     return obj;
@@ -1326,8 +1549,26 @@ export class LocalWasmTransport implements IndexTransport {
         }
       });
     }
+    return this.queryEngine((wasm) =>
+      wasm.callJson<QueryResponse>(wasm.exports.execute_query, plan),
+    );
+  }
+
+  /** Runs a read against the engine, rebuilding it once if it traps. */
+  private async queryEngine<T>(
+    read: (wasm: WasmInstanceWrapper) => T,
+  ): Promise<T> {
     const wasm = this.requireWasm();
-    return wasm.callJson<QueryResponse>(wasm.exports.execute_query, plan);
+    try {
+      return read(wasm);
+    } catch (err) {
+      if (!(err instanceof WebAssembly.RuntimeError)) throw err;
+      await this.enqueueWrite(async () => {
+        // Concurrent reads may all trap on the same instance; rebuild once.
+        if (this.wasm === wasm) await this.rebuildEngine(err);
+      });
+      return read(this.requireWasm());
+    }
   }
 
   async hydrateLocators(locators: DocLocator[]): Promise<ObjectValue[]> {
@@ -1391,7 +1632,9 @@ export class LocalWasmTransport implements IndexTransport {
       wasm.exports.reset();
       this.lru.clear();
       await this.store.clearAll();
+      this.epoch = (await this.store.getHead()).epoch;
       this.currentGeneration = 0;
+      this.lineage = undefined;
       this.persistedSectionCount = 0;
       this.lastSnapshotGen = 0;
       this.walPendingCount = 0;
@@ -1421,6 +1664,16 @@ export class LocalWasmTransport implements IndexTransport {
       return 0;
     }
     return resp.count + resp.overflow_candidates.length;
+  }
+
+  catchUp(): Promise<void> {
+    return this.enqueueWrite(async () => {
+      if (this.closed || !this.wasm || this.failure) return;
+      const head = await this.store.getHead();
+      if (head.epoch !== this.epoch || head.gen !== this.currentGeneration) {
+        await this.catchUpWithStore(head);
+      }
+    });
   }
 
   async tagNames(): Promise<string[]> {
