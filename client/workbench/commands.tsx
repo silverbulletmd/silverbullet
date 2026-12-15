@@ -1,85 +1,77 @@
+import { useEffect, useState } from "preact/hooks";
 import type { Client } from "../client.ts";
 import { showView, toggleView } from "../navigator/navigator.ts";
-import { registerNativeView } from "../navigator/ui/native_views.ts";
+import {
+  type NativeViewProps,
+  registerNativeView,
+} from "../navigator/ui/native_views.ts";
 import {
   EDIT_QUERY_COMMAND,
   WORKBENCH_TABS,
   WORKBENCH_VIEW,
 } from "../navigator/views/workbench.ts";
 import type { CommandHook } from "../plugos/hooks/command.ts";
-import { lintPages } from "../space_lint.ts";
-import { spaceLintDeps } from "../space_lint_deps.ts";
-import { LuaEnv } from "../space_lua/runtime.ts";
 import type { SlashCommand } from "../types/command.ts";
-import {
-  configurationModel,
-  registerConfigurationCommands,
-} from "./configuration/configuration_commands.ts";
-import { consoleLog } from "./console/console_log.ts";
-import { ConsoleSession } from "./console/console_session.ts";
-import { dataModel, schemaDrafts } from "./data/data_commands.ts";
-import { DeepCheck } from "./maintenance/deep_check.ts";
-import {
-  MaintenanceMonitor,
-  maintenanceWatch,
-} from "./maintenance/maintenance_sources.ts";
-import { updateByName } from "./libraries/libraries_backend.ts";
-import {
-  LIBRARY_COMMANDS,
-  runLibraryUpdate,
-} from "./libraries/libraries_commands.ts";
-import { QueryBuilder } from "./query/query_builder.ts";
-import {
-  openQuery,
-  type QuerySpan,
-  showQueryEditor,
-} from "./query/query_open.ts";
-import { WorkbenchView } from "./workbench.tsx";
+import { LIBRARY_COMMANDS } from "./libraries/libraries_commands.ts";
+import type { WorkbenchRuntime } from "./workbench_runtime.tsx";
+import { ensureWorkbenchStyles } from "./workbench_styles.ts";
 import { openWorkbench, type WorkbenchTarget } from "./workbench_target.ts";
+
+const runtimePromises = new WeakMap<Client, Promise<WorkbenchRuntime>>();
+const resolvedRuntimes = new WeakMap<Client, WorkbenchRuntime>();
+
+function loadWorkbenchRuntime(client: Client): Promise<WorkbenchRuntime> {
+  let promise = runtimePromises.get(client);
+  if (!promise) {
+    promise = Promise.all([
+      import("./workbench_runtime.tsx"),
+      ensureWorkbenchStyles(),
+    ]).then(([{ createWorkbenchRuntime }]) => {
+      const runtime = createWorkbenchRuntime(client);
+      resolvedRuntimes.set(client, runtime);
+      return runtime;
+    });
+    runtimePromises.set(client, promise);
+  }
+  return promise;
+}
+
+function LazyWorkbenchView(props: NativeViewProps) {
+  const [runtime, setRuntime] = useState<WorkbenchRuntime | undefined>(() =>
+    resolvedRuntimes.get(props.client),
+  );
+  useEffect(() => {
+    let active = true;
+    void loadWorkbenchRuntime(props.client).then((loaded) => {
+      if (active) setRuntime(loaded);
+    });
+    return () => {
+      active = false;
+    };
+  }, [props.client]);
+
+  if (!runtime) {
+    return <div className="sb-wb-tabs" />;
+  }
+  const WorkbenchView = runtime.WorkbenchView;
+  return (
+    <WorkbenchView
+      {...props}
+      session={runtime.session}
+      builder={runtime.builder}
+      maintenance={runtime.maintenance}
+      configuration={runtime.configuration}
+      data={runtime.data}
+      schemas={runtime.schemas}
+    />
+  );
+}
 
 export function registerWorkbenchCommands(
   client: Client,
   hook: CommandHook,
-): { builder: QueryBuilder } {
-  // Called while the client is still being set up, so its parts are read when used
-  const session = new ConsoleSession({
-    spaceEnv: () => client.clientSystem.spaceLuaEnv.env,
-    currentPage: () => client.currentName(),
-    pageContext: async (page) => {
-      const scope = await client.clientSystem.pageScopes.get(page);
-      if (scope?.firstError) throw new Error(scope.firstError);
-      return {
-        env:
-          scope?.env ??
-          new LuaEnv(client.clientSystem.spaceLuaEnv.env, { boundary: true }),
-        meta: {
-          ...(await client.objectIndex.getObjectByRef(page, "page", page)),
-          name: page,
-        },
-      };
-    },
-    log: consoleLog,
-    ui: () => client.ui,
-  });
-  const builder = new QueryBuilder();
-  const maintenance = new MaintenanceMonitor(
-    maintenanceWatch(client),
-    new DeepCheck((opts) => lintPages(spaceLintDeps(client), undefined, opts)),
-  );
-  const configuration = configurationModel(client);
-  const data = dataModel(client, builder);
-  const schemas = schemaDrafts(client);
-  registerNativeView(WORKBENCH_VIEW, (props) => (
-    <WorkbenchView
-      {...props}
-      session={session}
-      builder={builder}
-      maintenance={maintenance}
-      configuration={configuration}
-      data={data}
-      schemas={schemas}
-    />
-  ));
+): void {
+  registerNativeView(WORKBENCH_VIEW, LazyWorkbenchView);
   hook.registerCommand({
     name: "Workbench: Toggle",
     key: "Ctrl-Alt-j",
@@ -126,7 +118,58 @@ export function registerWorkbenchCommands(
       },
     });
   }
-  registerConfigurationCommands(hook, configuration);
+  hook.registerCommand({
+    name: "Configuration: Open",
+    key: "Ctrl-,",
+    mac: "Cmd-,",
+    requireMode: "rw",
+    menuMac: {
+      location: "app",
+      group: "2_prefs",
+      order: 1,
+      label: "Settings…",
+    },
+    menu: {
+      location: "file",
+      group: "2_prefs",
+      order: 1,
+      label: "Settings…",
+    },
+    run: async () => {
+      const runtime = await loadWorkbenchRuntime(client);
+      runtime.openConfiguration("configuration");
+      await showView(WORKBENCH_VIEW, { segment: "Configuration" });
+      return false;
+    },
+  });
+  hook.registerCommand({
+    name: "Configuration: Keyboard Shortcuts",
+    requireMode: "rw",
+    menu: {
+      location: "edit",
+      group: "8_preferences",
+      label: "Keyboard Shortcuts…",
+    },
+    run: async () => {
+      const runtime = await loadWorkbenchRuntime(client);
+      runtime.openConfiguration("keyBindings");
+      await showView(WORKBENCH_VIEW, { segment: "Configuration" });
+      return false;
+    },
+  });
+  hook.registerCommand({
+    name: "Navigate: Save Layout as Default",
+    requireMode: "rw",
+    menu: {
+      location: "view",
+      group: "7_layout",
+      label: "Save Layout as Default",
+    },
+    run: async () => {
+      const runtime = await loadWorkbenchRuntime(client);
+      await runtime.saveLayout();
+    },
+  });
   for (const { name, focus, requireMode, menu, menuMac } of LIBRARY_COMMANDS) {
     hook.registerCommand({
       name,
@@ -146,9 +189,8 @@ export function registerWorkbenchCommands(
     hide: true,
     requireMode: "rw",
     run: async (args?: unknown[]) => {
-      await runLibraryUpdate(args, updateByName, (message, type) =>
-        client.ui.flashNotification(message, type),
-      );
+      const runtime = await loadWorkbenchRuntime(client);
+      await runtime.runLibraryUpdate(args);
       return false;
     },
   });
@@ -156,11 +198,13 @@ export function registerWorkbenchCommands(
   hook.registerCommand({
     name: EDIT_QUERY_COMMAND,
     run: async (args?: unknown[]) => {
-      await openQuery(client, builder, args?.[0] as QuerySpan | undefined);
+      const runtime = await loadWorkbenchRuntime(client);
+      await runtime.openQuery(
+        args?.[0] as { from: number; to: number; expr: string } | undefined,
+      );
       return false;
     },
   });
-  return { builder };
 }
 
 /**
@@ -168,10 +212,7 @@ export function registerWorkbenchCommands(
  * showing, bound to where it was typed. The hook has already removed the
  * typed text when this runs.
  */
-export function querySlashCommand(
-  client: Client,
-  builder: QueryBuilder,
-): SlashCommand {
+export function querySlashCommand(client: Client): SlashCommand {
   return {
     name: "Query…",
     description: "Build a query in the Workbench and insert it here",
@@ -182,11 +223,8 @@ export function querySlashCommand(
     exceptContexts: ["FencedCode", "FrontMatter", "LuaDirective"],
     run: async () => {
       const head = client.editorView.state.selection.main.head;
-      await showQueryEditor(client, builder, {
-        page: client.currentName(),
-        from: head,
-        to: head,
-      });
+      const runtime = await loadWorkbenchRuntime(client);
+      await runtime.showQueryEditor(head, head);
       return { options: [] };
     },
   };

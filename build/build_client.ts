@@ -160,6 +160,7 @@ async function copyAssets(dist: string) {
     ["main.scss", "main.css"],
     ["app.scss", "app.css"],
     ["components_bundle.scss", "components.css"],
+    ["workbench_bundle.scss", "workbench.css"],
   ]) {
     const scss = await readFile(`client/styles/${entry}`, "utf-8");
     const compiled = sass.compileString(scss, {
