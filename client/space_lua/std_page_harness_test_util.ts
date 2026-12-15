@@ -1,5 +1,7 @@
-import { readFile } from "node:fs/promises";
-import { extractSpaceLuaFromPageText } from "../space_lua_blocks_test_util.ts";
+import {
+  memoizeParseBlock,
+  pageSpaceLua,
+} from "../space_lua_blocks_test_util.ts";
 import { evalStatement } from "./eval.ts";
 import { parseBlock } from "./parse.ts";
 import {
@@ -10,6 +12,8 @@ import {
   luaValueToJS,
 } from "./runtime.ts";
 import { luaBuildStandardEnv } from "./stdlib.ts";
+
+const parseOnce = memoizeParseBlock(parseBlock);
 
 /** A service as registered through `service.define` (plus the assigned id). */
 export type ServiceSpec = {
@@ -131,11 +135,7 @@ export async function loadStdPages(
   }
 
   for (const path of paths) {
-    const source = await readFile(
-      new URL(`../../${path}`, import.meta.url),
-      "utf8",
-    );
-    const block = parseBlock(extractSpaceLuaFromPageText(source));
+    const block = parseOnce(pageSpaceLua(path));
     const frame = LuaStackFrame.createWithGlobalEnv(env, block.ctx);
     await evalStatement(block, env, frame);
   }

@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { wikiLink } from "../lib/wiki_link.ts";
 import { viewRowsMarkdown } from "../navigator/rows_markdown.ts";
@@ -14,7 +14,10 @@ import {
 } from "../space_lua/runtime.ts";
 import { luaBuildStandardEnv } from "../space_lua/stdlib.ts";
 import type { SpaceLuaEnvironment } from "../space_lua.ts";
-import { extractSpaceLuaFromPageText } from "../space_lua_blocks_test_util.ts";
+import {
+  memoizeParseBlock,
+  pageSpaceLua,
+} from "../space_lua_blocks_test_util.ts";
 import {
   createRenderContext,
   type RenderHost,
@@ -30,12 +33,22 @@ export type TestEnv = {
   pages: Record<string, string>;
 };
 
-async function stdLua(page: string): Promise<string> {
-  const text = await readFile(
-    path.resolve("libraries/Library/Std", page),
-    "utf8",
-  );
-  return extractSpaceLuaFromPageText(text);
+const parseOnce = memoizeParseBlock(parseBlock);
+
+const stdLua = (page: string) => pageSpaceLua(`libraries/Library/Std/${page}`);
+
+// Buttons only: the rest of Widgets.md needs a full client.
+let buttonBlock: string | undefined;
+function widgetsButtonLua(): string {
+  buttonBlock ??= [
+    ...readFileSync(
+      path.resolve("libraries/Library/Std/Widgets/Widgets.md"),
+      "utf8",
+    ).matchAll(/```space-lua\n([\s\S]*?)```/g),
+  ]
+    .map((m) => m[1])
+    .find((b) => b.includes("function widgets.button"))!;
+  return buttonBlock;
 }
 
 // Helpers used by the corpus and the matrix; names mirror the investigation pages.
@@ -70,7 +83,7 @@ export async function buildTestEnv(
     }),
   );
   const run = async (lua: string) => {
-    const block = parseBlock(lua);
+    const block = parseOnce(lua);
     try {
       await evalStatement(
         block,
@@ -81,19 +94,11 @@ export async function buildTestEnv(
       throw new Error(String(e?.message ?? e));
     }
   };
-  await run(await stdLua("APIs/DOM.md"));
-  await run(await stdLua("APIs/Widget.md"));
-  await run(await stdLua("APIs/Template.md"));
-  await run(await stdLua("Infrastructure/Query Templates.md"));
-  // Buttons only: the rest of Widgets.md needs a full client.
-  const widgetsPage = await readFile(
-    path.resolve("libraries/Library/Std/Widgets/Widgets.md"),
-    "utf8",
-  );
-  const buttonBlock = [...widgetsPage.matchAll(/```space-lua\n([\s\S]*?)```/g)]
-    .map((m) => m[1])
-    .find((b) => b.includes("function widgets.button"))!;
-  await run(buttonBlock);
+  await run(stdLua("APIs/DOM.md"));
+  await run(stdLua("APIs/Widget.md"));
+  await run(stdLua("APIs/Template.md"));
+  await run(stdLua("Infrastructure/Query Templates.md"));
+  await run(widgetsButtonLua());
   await run(HELPERS);
   const space = {
     readRef: async (ref: { path: string }) => {
