@@ -1,23 +1,39 @@
 import {
   iconNames,
   iconSvgOrNull,
+  iconsLoaded,
   loadIcons,
 } from "../../../plug-api/ui/icons/registry.ts";
 import type { SysCallMapping } from "../system.ts";
 
 async function svg(name: unknown): Promise<string | null> {
   if (typeof name !== "string" || !name) return null;
+  const cached = iconSvgOrNull(name);
+  if (cached || iconsLoaded()) return cached;
   await loadIcons();
   return iconSvgOrNull(name);
 }
 
 async function resolve(names: unknown): Promise<Record<string, string>> {
-  await loadIcons();
   const out: Record<string, string> = {};
-  for (const name of Array.isArray(names) ? names : []) {
+  const list = Array.isArray(names) ? names : [];
+  let missing = false;
+  for (const name of list) {
     if (typeof name !== "string") continue;
     const markup = iconSvgOrNull(name);
-    if (markup) out[name] = markup;
+    if (markup) {
+      out[name] = markup;
+    } else {
+      missing = true;
+    }
+  }
+  if (missing && !iconsLoaded()) {
+    await loadIcons();
+    for (const name of list) {
+      if (typeof name !== "string" || name in out) continue;
+      const markup = iconSvgOrNull(name);
+      if (markup) out[name] = markup;
+    }
   }
   return out;
 }

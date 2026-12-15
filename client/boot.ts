@@ -21,11 +21,11 @@ import { exportKey, importKey } from "@silverbulletmd/silverbullet/lib/crypto";
 import { BoxProxy } from "./lib/box_proxy.ts";
 import type { BootConfig } from "./types/ui.ts";
 import "./debug.ts";
+import { configureIcons } from "../plug-api/ui/icons/registry.ts";
 import { hideBootIndicator } from "./lib/boot_indicator.ts";
 import { recordMark } from "./lib/perf.ts";
 import { bootBlocks } from "./tooling.ts";
 import { bootToolingCache } from "./tooling_cache.ts";
-import { configureIcons, loadIcons } from "../plug-api/ui/icons/registry.ts";
 import {
   fetchTooling,
   resolveBootTooling,
@@ -296,7 +296,6 @@ safeRun(async () => {
     url: ".client/icons.json",
     keywordsUrl: ".client/icon-tags.json",
   });
-  void loadIcons();
   const client = new Client(
     document.getElementById("sb-root")!,
     bootConfig!,

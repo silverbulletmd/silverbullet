@@ -1,5 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { iconSvg, iconsLoaded, onIconsLoaded } from "./icons/registry.ts";
+import {
+  iconSvg,
+  iconsLoaded,
+  isIconPending,
+  loadIcons,
+  onIconsLoaded,
+} from "./icons/registry.ts";
 
 export type IconProps = {
   /** A Lucide icon name */
@@ -16,6 +22,9 @@ export function Icon({ name, class: extra, size, title, node }: IconProps) {
   useEffect(() => {
     if (iconsLoaded()) return;
     const off = onIconsLoaded(() => setGeneration((n) => n + 1));
+    if (isIconPending(name)) {
+      void loadIcons();
+    }
     // The set may have finished loading between render and this effect
     if (iconsLoaded()) setGeneration((n) => n + 1);
     return off;

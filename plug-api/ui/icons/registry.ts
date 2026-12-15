@@ -113,6 +113,10 @@ function lookup(value: unknown): Lookup {
   return { kind: "unknown" };
 }
 
+export function isIconPending(value: unknown): boolean {
+  return lookup(value).kind === "pending";
+}
+
 /** The canonical Lucide name for an icon value, or undefined when it has none. */
 export function resolveIconName(value: unknown): string | undefined {
   const result = lookup(value);
@@ -191,6 +195,7 @@ export function iconElement(
       off();
       render();
     });
+    void loadIcons();
   }
   return span;
 }
