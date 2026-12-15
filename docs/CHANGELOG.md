@@ -20,6 +20,7 @@ An attempt at documenting the changes/new features introduced in each release.
 * `view.define` takes a `priority` to order views that share a page dock: higher draws first, so a library can put its own page-bottom view above Linked Mentions ([[API/view]]).
 * Links, URLs and bookmarks to a page's `aliases` now open that page ([[Frontmatter]]), and renaming a page that read-only pages link to offers to keep the old name as an alias (new [[API/editor|editor.choose]] dialog).
 * Wiki links built with `markdown.link` now show the target's `displayName` when no alias is given.
+* Performance: a bunch of optimization of bundle size, lazy loading of code.
 * Fix: `assert` now behaves as in standard Lua: it returns all its arguments (so `local n = assert(tonumber(s))` works), only `nil` and `false` fail it (no longer `0` or `""`), and it raises its message as given, or `assertion failed!`.
 * Fix: pages with queries, other widgets, or page-docked views such as Linked Mentions no longer jump around and resize the scrollbar as you scroll through them on first open. Opening a page now waits briefly for its widgets and measures those further down before showing it. In Safari, scrolling such a page with a mouse wheel no longer throws you back hundreds of pixels, which could make its end unreachable.
 * Spaces can have a description, set in a space's **General** settings in the admin dashboard. [[Integrations/MCP]]'s `help` shows it next to each space, so an AI assistant knows which space to use for what; public spaces also use it as their page description.
