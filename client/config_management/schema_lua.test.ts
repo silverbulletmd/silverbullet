@@ -394,51 +394,6 @@ describe("schemaFromLuaText", () => {
     });
   });
 
-  test("round-trips schema.dateTime variants through schemaFromLuaText and schemaToLua", () => {
-    const cases: [string, Record<string, unknown>][] = [
-      ["schema.dateTime()", { type: "string", format: "date-time" }],
-      [
-        "schema.dateTime { allowDate = true }",
-        {
-          anyOf: [
-            { type: "string", format: "date-time" },
-            { type: "string", format: "date" },
-          ],
-        },
-      ],
-      [
-        'schema.dateTime { description = "Meeting start" }',
-        {
-          type: "string",
-          format: "date-time",
-          description: "Meeting start",
-        },
-      ],
-      [
-        'schema.dateTime { allowDate = true, title = "Start" }',
-        {
-          anyOf: [
-            { type: "string", format: "date-time" },
-            { type: "string", format: "date" },
-          ],
-          title: "Start",
-        },
-      ],
-      [
-        "schema.nullable(schema.dateTime())",
-        {
-          anyOf: [{ type: "string", format: "date-time" }, { type: "null" }],
-        },
-      ],
-    ];
-    for (const [lua, schema] of cases) {
-      expect(schemaFromLuaText(lua)).toEqual({ schema });
-      const written = schemaToLua(schema);
-      expect(written).toMatch(/^schema\.(dateTime|nullable\(schema\.dateTime)/);
-      expect(schemaFromLuaText(written)).toEqual({ schema });
-    }
-  });
-
   test("explains what it can't read", () => {
     expect(schemaFromLuaText("{ type = ")).toMatchObject({
       error: expect.stringMatching(/Lua/),

@@ -667,22 +667,13 @@ describe("widget calls", () => {
     expect(inLua(board).map(([k]) => k)).toEqual(["fields", "columns"]);
   });
 
-  test("comments in the options are refused", () => {
-    expect(
-      parseQuery(
-        `widgets.board(${issues}, {\n  -- lanes\n  groupBy = "status" })`,
-        attrs,
-        defs,
-      ),
-    ).toEqual({ ok: false, reason: "its options have comments" });
-  });
-
   test("comments anywhere around the query are refused", () => {
     for (const text of [
       `widgets.board(${issues}, -- c\n{ groupBy = "status" })`,
       `widgets.board(${issues}, { groupBy = "status" } -- c\n)`,
       `widgets.board(${issues} --[[c]])`,
       `widgets.board( -- c\n${issues})`,
+      `widgets.board(${issues}, {\n  -- lanes\n  groupBy = "status" })`,
     ]) {
       expect(parseQuery(text, attrs, defs)).toEqual({
         ok: false,
@@ -703,6 +694,20 @@ describe("widget calls", () => {
       ["groupBy", '"\\65"'],
       ["laneLimit", "0x14"],
     ]);
+    for (const n of ["50.0", "5e1"]) {
+      const p = widget(
+        parseQuery(
+          `widgets.board(${issues}, { laneLimit = ${n} })`,
+          attrs,
+          defs,
+        ),
+      );
+      expect(inLua(p)).toEqual([["laneLimit", n]]);
+    }
+    const plain = widget(
+      parseQuery(`widgets.board(${issues}, { laneLimit = 50 })`, attrs, defs),
+    );
+    expect(plain.options.laneLimit).toBe(50);
   });
 
   test("a repeated option is refused", () => {
@@ -755,23 +760,6 @@ describe("widget calls", () => {
     ]) {
       expect(parseQuery(text, attrs, defs).ok).toBe(false);
     }
-  });
-
-  test("a number written with a fraction or exponent stays opaque", () => {
-    for (const n of ["50.0", "5e1", "0x32"]) {
-      const p = widget(
-        parseQuery(
-          `widgets.board(${issues}, { laneLimit = ${n} })`,
-          attrs,
-          defs,
-        ),
-      );
-      expect(inLua(p)).toEqual([["laneLimit", n]]);
-    }
-    const plain = widget(
-      parseQuery(`widgets.board(${issues}, { laneLimit = 50 })`, attrs, defs),
-    );
-    expect(plain.options.laneLimit).toBe(50);
   });
 
   test("round trip keeps order and opaque source", () => {

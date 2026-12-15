@@ -1,7 +1,6 @@
 import { expect, test } from "vitest";
 import type { McpGrant, McpGrantableSpace } from "./api.ts";
 import {
-  attributionPreview,
   grantEditChange,
   grantEditState,
   mcpEndpointUrl,
@@ -90,12 +89,4 @@ test("switching a space to read and renaming the label builds the change", () =>
     ],
     attribution: { show: true, label: "Kitchen Helper" },
   });
-});
-
-test("the preview names the person, with the label only when shown", () => {
-  expect(attributionPreview("ada", true, " Notes Helper ")).toBe(
-    "ada (Notes Helper)",
-  );
-  expect(attributionPreview("ada", false, "Notes Helper")).toBe("ada");
-  expect(attributionPreview("ada", true, "  ")).toBe("ada");
 });

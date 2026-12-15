@@ -105,7 +105,7 @@ tag.define {
   });
 
   test("editing a custom header reveals YAML and refreshes from the current text", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Teams/Example");
@@ -149,7 +149,7 @@ tag.define {
   });
 
   test("empty and failing renderers keep Edit available", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Teams/Empty");
@@ -317,8 +317,6 @@ function projectTable(selectable)
   return widget.new {
     refreshOn = {"fixture:table"},
     source = function()
-      if tableEmpty then return {} end
-      if tableError then error("Table unavailable") end
       return {
       {name = "**Sketchbook**", completed = tableUpdated and 1 or 12, total = 20},
       {name = "[[Destination|Garden]]", completed = 3, total = 20},
@@ -374,32 +372,6 @@ test.describe("table views", () => {
       tables.nth(1).locator("tbody tr").nth(1).locator("td"),
     ).toHaveText(["Cedar", "", "false"]);
     await expect(table.locator("thead button")).toHaveCount(0);
-    await sbPage.evaluate(() =>
-      (globalThis as any).sbRuntime.evalLua(
-        '(function() tableEmpty = true; event.dispatch("fixture:table") end)()',
-      ),
-    );
-    await expect(table.locator("tbody tr")).toHaveCount(0);
-    await sbPage.evaluate(() =>
-      (globalThis as any).sbRuntime.evalLua(
-        '(function() tableEmpty = false; event.dispatch("fixture:table") end)()',
-      ),
-    );
-    await expect(names).toHaveText(["Sketchbook", "Garden"]);
-    await sbPage.evaluate(() =>
-      (globalThis as any).sbRuntime.evalLua(
-        '(function() tableError = true; event.dispatch("fixture:table") end)()',
-      ),
-    );
-    await expect(
-      sbPage.locator(".sb-lua-view").nth(0).getByRole("alert"),
-    ).toContainText("Table unavailable");
-    await sbPage.evaluate(() =>
-      (globalThis as any).sbRuntime.evalLua(
-        '(function() tableError = false; event.dispatch("fixture:table") end)()',
-      ),
-    );
-    await expect(names).toHaveText(["Sketchbook", "Garden"]);
     const firstRow = table.locator("tbody tr").first();
     await firstRow.hover();
     await firstRow

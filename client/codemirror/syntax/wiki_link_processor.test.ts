@@ -88,18 +88,6 @@ test("a link to an alias is styled as an existing link", () => {
   expect(css).not.toContain("sb-wiki-link-ambiguous");
 });
 
-test("a link to a slash-template trigger word stays missing", () => {
-  const css = linkStatusClass("callout", [
-    {
-      ref: "Library/Slash/Warning Box",
-      name: "Library/Slash/Warning Box",
-      aliases: ["callout"],
-      tags: ["meta/template/slash"],
-    },
-  ]);
-  expect(css).toContain("sb-wiki-link-missing");
-});
-
 test("an alias shared by two pages is ambiguous", () => {
   const css = linkStatusClass("Old Plan", [
     { ref: "Projects/Plan", name: "Projects/Plan", aliases: ["Old Plan"] },

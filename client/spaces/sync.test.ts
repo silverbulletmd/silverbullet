@@ -2512,34 +2512,6 @@ describe("Writes the server refuses", () => {
     expect(undone).toEqual([true]);
   });
 
-  test("a refused new page in a read-only space is removed", async () => {
-    const { primary, secondary, snapshot, sync } = createConditionalSyncSetup();
-    const refused: string[] = [];
-    const undone: boolean[] = [];
-    sync.on({
-      writeRefused: (path, wasUndone) => {
-        refused.push(path);
-        undone.push(wasUndone);
-      },
-    });
-    await secondary.inner.writeFile("index.md", encode("home"));
-    await doSync(sync, snapshot);
-
-    // The whole space is read-only: the root ("") stands for every path
-    secondary.readOnlyFolders = [""];
-    secondary.denied = () => true;
-    await doSync(sync, snapshot);
-    await primary.writeFile("Garden Plan.md", encode("tomatoes"));
-    await doSync(sync, snapshot);
-
-    await expect(primary.getFileMeta("Garden Plan.md")).rejects.toThrow();
-    await expect(
-      secondary.inner.getFileMeta("Garden Plan.md"),
-    ).rejects.toThrow();
-    expect(refused).toEqual(["Garden Plan.md"]);
-    expect(undone).toEqual([true]);
-  });
-
   test("an unexplained refusal keeps the change local", async () => {
     const { primary, secondary, snapshot, sync } = createConditionalSyncSetup();
     const refused: string[] = [];

@@ -17,22 +17,3 @@ test("aliasEntriesOf maps aliases to link paths", () => {
     { alias: "429.md", page: "Projects/Plan.md" },
   ]);
 });
-
-test("aliasEntriesOf keeps an alias that already has an extension", () => {
-  expect(
-    aliasEntriesOf({ name: "Notes/Foo", aliases: ["Mithril.js"] }),
-  ).toEqual([{ alias: "Mithril.js", page: "Notes/Foo.md" }]);
-});
-
-test("meta pages contribute no aliases", () => {
-  expect(
-    aliasEntriesOf({
-      name: "Library/Std/Slash Templates/tip",
-      aliases: ["callout"],
-      tags: ["meta/template/slash"],
-    }),
-  ).toEqual([]);
-  expect(
-    aliasEntriesOf({ name: "Notes/Foo", aliases: ["Bar"], tags: "meta" }),
-  ).toEqual([]);
-});

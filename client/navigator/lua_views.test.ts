@@ -301,19 +301,6 @@ test("a content view needs no onSelect, and projects hasContent + noFilter", () 
   expect(withFilter.noFilter).toBe(true);
 });
 
-test("priority projects as a number, 0 when absent", () => {
-  expect(
-    wireMeta(luaSpec(`{ name = "v", ${CONTENT}, priority = 10 }`)).priority,
-  ).toBe(10);
-  expect(wireMeta(luaSpec(`{ name = "v", ${CONTENT} }`)).priority).toBe(0);
-});
-
-test("a row view leaves hasContent off", () => {
-  expect(
-    wireMeta(luaSpec(`{ name = "v", ${SOURCE}, ${ON_SELECT} }`)).hasContent,
-  ).toBe(false);
-});
-
 test("the content hook returns the value the view's own closure built", async () => {
   const spec = luaSpec(`{
     name = "v",

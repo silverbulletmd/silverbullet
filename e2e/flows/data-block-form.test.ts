@@ -66,7 +66,7 @@ test.describe("data block form", () => {
   test.use({ spaceFiles });
 
   test("an empty block is a form; + add item adds the next one", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Empty");
@@ -114,7 +114,7 @@ test.describe("data block form", () => {
   });
 
   test("the block's ⋮ deletes an item from its submenu, and the whole block", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await openContacts(sbPage, sbServer);
@@ -150,7 +150,7 @@ test.describe("data block form", () => {
   });
 
   test("editing the second document writes only that document, and undo restores it", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await openContacts(sbPage, sbServer);

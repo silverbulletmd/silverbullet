@@ -52,7 +52,7 @@ test.describe("context-aware line menus", () => {
   test.use({ spaceFiles });
 
   test("a heading's Heading menu ticks its level; picking Heading 3 changes it", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Notes/Doc");
@@ -78,7 +78,7 @@ test.describe("context-aware line menus", () => {
   });
 
   test("the submenu opens and closes from the keyboard", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Notes/Doc");
@@ -100,7 +100,7 @@ test.describe("context-aware line menus", () => {
   });
 
   test("a task's Set state submenu lists the states and sets one", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Notes/Doc");
@@ -122,7 +122,7 @@ test.describe("context-aware line menus", () => {
   });
 
   test("Delete removes a text line's block: a paragraph, then a list item", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Notes/Doc");
@@ -139,7 +139,7 @@ test.describe("context-aware line menus", () => {
   });
 
   test("a blank line lists the slash menu's blocks, one submenu per group", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Notes/Doc");
@@ -184,7 +184,7 @@ test.describe("context-aware line menus", () => {
   });
 
   test("Escape after a click hands focus back to the editor and frees the handle; from the keyboard it stays on the handle", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Notes/Doc");
@@ -231,7 +231,7 @@ test.describe("a ${…} block's actions menu", () => {
   });
 
   test("the ⋮ shows on its first line only, with the editing items; Move down, Show result, then the ⋯ moves and deletes it", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Notes/Query");
@@ -320,7 +320,7 @@ test.describe("widget menus behind the ⋮ on desktop", () => {
   }
 
   test("a rendered table's ⋮ edits, copies, moves and deletes it", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Notes/Widgets");
@@ -341,7 +341,7 @@ test.describe("widget menus behind the ⋮ on desktop", () => {
   });
 
   test("a baked section's ⋮ has its actions and moves it whole; it has no ⋯", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Notes/Widgets");
@@ -383,7 +383,7 @@ test.describe("widget menus on mobile", () => {
   });
 
   test("a rendered ${…} keeps its ⋯, with the same menu; no ⋮", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Notes/Query");

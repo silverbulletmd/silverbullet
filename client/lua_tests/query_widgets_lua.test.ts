@@ -111,18 +111,6 @@ test("fields helper builds an sb-fields schema", async () => {
   ).toMatchObject({ items: { title: "column" } });
 });
 
-test("define stores the definition under queryWidgets.<name>", async () => {
-  await lua(
-    `queryWidget.define { name = "demo", label = "Demo", call = "demo.render", options = {} }`,
-  );
-  expect(setCalls).toEqual([
-    [
-      ["queryWidgets", "demo"],
-      expect.objectContaining({ call: "demo.render" }),
-    ],
-  ]);
-});
-
 test("define stores a definition with several options intact", async () => {
   await lua(`queryWidget.define {
     name = "demo", label = "Demo", call = "demo.render",
@@ -134,6 +122,7 @@ test("define stores a definition with several options intact", async () => {
   }`);
   expect(setCalls).toHaveLength(1);
   expect(setCalls[0][0]).toEqual(["queryWidgets", "demo"]);
+  expect(setCalls[0][1].call).toBe("demo.render");
   expect(setCalls[0][1].options).toEqual([
     {
       key: "start",

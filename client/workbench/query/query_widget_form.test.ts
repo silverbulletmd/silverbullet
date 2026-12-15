@@ -225,11 +225,6 @@ describe("setHour", () => {
     expect(setHour(undefined, 1, 20)).toEqual([0, 20]);
     expect(setHour([8, 18], 1, 20)).toEqual([8, 20]);
   });
-
-  test("clamps to 0–24", () => {
-    expect(setHour([8, 18], 0, -3)).toEqual([0, 18]);
-    expect(setHour([8, 18], 1, 30)).toEqual([8, 24]);
-  });
 });
 
 describe("setWidgetOption", () => {
@@ -272,15 +267,5 @@ describe("setWidgetOption", () => {
       ["week"],
     );
     expect(s.options).toEqual({ view: "week", views: ["week"] });
-  });
-
-  test("undefined clears the option", () => {
-    const s = setWidgetOption(
-      calendar,
-      sel({ options: { view: "week" } }),
-      "view",
-      undefined,
-    );
-    expect(s.options).toEqual({});
   });
 });

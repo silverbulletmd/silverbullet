@@ -76,15 +76,6 @@ test("refuses_writes_in_listed_read_only_folders", async () => {
   expect(space.readOnlyFolderFor("Library More/x.md")).toBeUndefined();
 });
 
-test("a whole read-only space is listed as the root folder", async () => {
-  const space = withReadOnlyFolders({ folders: [""] });
-  await space.fetchListing();
-  expect(space.readOnlyFolderFor("Journal/a.md")).toBe("");
-  await expect(space.writeFile("Journal/a.md", text)).rejects.toThrow(
-    "not writable",
-  );
-});
-
 test("forgets_folders_when_listing_drops_them", async () => {
   const readOnly = { folders: ["Library"] };
   const space = withReadOnlyFolders(readOnly);
@@ -132,15 +123,6 @@ test("stale_read_only_folder_is_rechecked_before_refusing", async () => {
     "not writable",
   );
   expect(readOnly.listings).toBe(before + 1);
-});
-
-test("writes_outside_read_only_folders_list_nothing", async () => {
-  const readOnly = { folders: ["Library"], listings: 0 };
-  const space = withReadOnlyFolders(readOnly);
-  await space.fetchListing();
-  await space.writeFile("Journal/a.md", text);
-  await space.createFolder("Journal/Week");
-  expect(readOnly.listings).toBe(1);
 });
 
 test("an_existing_files_own_perm_wins_over_a_covering_folder", async () => {

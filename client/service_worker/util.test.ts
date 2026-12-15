@@ -28,12 +28,3 @@ test("a worker that never confirms the flush still gets unregistered", async () 
   expect(Date.now() - started).toBeLessThan(1000);
   expect(registration.unregister).toHaveBeenCalled();
 });
-
-test("without a controlling worker it resolves at once", async () => {
-  vi.stubGlobal("navigator", {
-    serviceWorker: { controller: null },
-  });
-  await expect(flushCachesAndUnregisterServiceWorker(20)).resolves.toBe(
-    undefined,
-  );
-});

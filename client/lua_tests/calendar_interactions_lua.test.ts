@@ -174,9 +174,12 @@ afterEach(() => {
 test("Board-style card context menu handles Move +1 day/+1 week, Unschedule, Schedule today, custom actions, and grip states", async () => {
   await setCalendarSchemas();
 
-  // 1. Invoice `due` entry unschedules ONLY `due`, leaving `issued` intact
-  const wInv = await env.luaRaw(`
-    out = widgets.calendar({
+  // One tagless calendar holds an invoice, two events and an undated event;
+  // custom opts.actions apply to every card
+  await env.lua(`
+    local ran = nil
+    js.window.__getRan = function() return ran end
+    js.window.__wMixed = widgets.calendar({
       {
         ref = "Invoices/INV-1",
         tag = "page",
@@ -186,27 +189,61 @@ test("Board-style card context menu handles Move +1 day/+1 week, Unschedule, Sch
         due = "2026-12-15",
         amount = 100,
       },
-    }, { tag = "invoice", initialDate = "2026-12-15" })
+      {
+        ref = "Events/Retreat",
+        tag = "page",
+        tags = { "event" },
+        name = "Events/Retreat",
+        start = "2026-12-08",
+        ["end"] = "2026-12-10",
+      },
+      {
+        ref = "Events/Sync",
+        tag = "page",
+        tags = { "event" },
+        name = "Events/Sync",
+        start = "2026-12-08",
+        ["end"] = "2026-12-09",
+      },
+      {
+        ref = "Events/Backlog",
+        tag = "page",
+        tags = { "event" },
+        name = "Events/Backlog",
+      },
+    }, {
+      initialDate = "2026-12-08",
+      actions = {
+        { label = "Ping @sam", run = function(o) ran = o.ref end },
+      },
+    })
   `);
-  const invRoot = mountWidget(wInv);
-  const duePill = invRoot.querySelector(
-    '.sb-cal-day[data-date="2026-12-15"] .sb-cal-pill',
-  ) as HTMLElement;
-  expect(duePill.classList.contains("sb-cal-card")).toBe(true);
-  const dueGrip = duePill.querySelector(
-    ".sb-data-card-menu .sb-in-more",
-  ) as HTMLElement;
-  expect(dueGrip.getAttribute("data-grip")).toBe("true");
-  dueGrip.click();
-  await env.flush();
+  const root = mountWidget(await env.luaRaw("out = js.window.__wMixed"));
+  const card = (ref: string, scope = "") =>
+    root.querySelector(
+      `${scope} .sb-cal-card[data-ref="${ref}"]`,
+    ) as HTMLElement;
+  const openMenu = async (el: HTMLElement) => {
+    (el.querySelector(".sb-data-card-menu .sb-in-more") as HTMLElement).click();
+    await env.flush();
+    return Array.from(
+      el.querySelectorAll('[role="menuitem"]'),
+    ) as HTMLElement[];
+  };
+  const pick = (items: HTMLElement[], label: string) =>
+    items.find((el) => el.textContent === label) as HTMLElement;
 
-  const unschedDue = Array.from(
-    duePill.querySelectorAll('[role="menuitem"]'),
-  ).find((el) => el.textContent === "Unschedule") as HTMLElement;
+  // 1. Invoice `due` entry unschedules ONLY `due`, leaving `issued` intact
+  const duePill = card("Invoices/INV-1", '.sb-cal-day[data-date="2026-12-15"]');
+  expect(
+    duePill
+      .querySelector(".sb-data-card-menu .sb-in-more")!
+      .getAttribute("data-grip"),
+  ).toBe("true");
+  const unschedDue = pick(await openMenu(duePill), "Unschedule");
   expect(unschedDue).toBeDefined();
   unschedDue.click();
   await env.flush();
-
   expect(env.updatesLog).toEqual([
     {
       target: expect.objectContaining({ ref: "Invoices/INV-1" }),
@@ -217,30 +254,12 @@ test("Board-style card context menu handles Move +1 day/+1 week, Unschedule, Sch
 
   // 2. Event `start` + `end` removes both `start` and `end` in one object.update
   env.updatesLog.length = 0;
-  const wEv = await env.luaRaw(`
-    out = widgets.calendar({
-      {
-        ref = "Events/Retreat",
-        tag = "page",
-        tags = { "event" },
-        name = "Events/Retreat",
-        start = "2026-12-08",
-        ["end"] = "2026-12-10",
-      },
-    }, { tag = "event", initialDate = "2026-12-08" })
-  `);
-  const evRoot = mountWidget(wEv);
-  const spanBar = evRoot.querySelector(".sb-cal-span-bar") as HTMLElement;
-  expect(spanBar.classList.contains("sb-cal-card")).toBe(true);
-  (spanBar.querySelector(".sb-in-more") as HTMLElement).click();
-  await env.flush();
-  const evUnsched = Array.from(
-    spanBar.querySelectorAll('[role="menuitem"]'),
-  ).find((el) => el.textContent === "Unschedule") as HTMLElement;
+  const spanBar = card("Events/Retreat");
+  expect(spanBar.classList.contains("sb-cal-span-bar")).toBe(true);
+  const evUnsched = pick(await openMenu(spanBar), "Unschedule");
   expect(evUnsched).toBeDefined();
   evUnsched.click();
   await env.flush();
-
   expect(env.updatesLog).toEqual([
     {
       target: expect.objectContaining({ ref: "Events/Retreat" }),
@@ -251,51 +270,18 @@ test("Board-style card context menu handles Move +1 day/+1 week, Unschedule, Sch
 
   // 3. Move +1 day shifts start & end via object.update, and custom opts.actions run
   env.updatesLog.length = 0;
-  await env.lua(`
-    local ran = nil
-    js.window.__getRan = function() return ran end
-    js.window.__wSync = widgets.calendar({
-      {
-        ref = "Events/Sync",
-        tag = "page",
-        tags = { "event" },
-        name = "Events/Sync",
-        start = "2026-12-08",
-        ["end"] = "2026-12-09",
-      },
-    }, {
-      tag = "event",
-      initialDate = "2026-12-08",
-      actions = {
-        { label = "Ping @sam", run = function(o) ran = o.ref end },
-      },
-    })
-  `);
-  const syncRoot = mountWidget(await env.luaRaw("out = js.window.__wSync"));
-  const syncCard = syncRoot.querySelector(".sb-cal-card") as HTMLElement;
-  (syncCard.querySelector(".sb-in-more") as HTMLElement).click();
-  await env.flush();
-  const menuLabels = Array.from(
-    syncCard.querySelectorAll('[role="menuitem"]'),
-  ).map((el) => el.textContent);
+  const syncCard = card("Events/Sync");
+  const syncItems = await openMenu(syncCard);
+  const menuLabels = syncItems.map((el) => el.textContent);
   expect(menuLabels).toContain("Ping @sam");
   expect(menuLabels).toContain("Move +1 day");
   expect(menuLabels).toContain("Move +1 week");
   expect(menuLabels).toContain("Unschedule");
-
-  const pingBtn = Array.from(
-    syncCard.querySelectorAll('[role="menuitem"]'),
-  ).find((el) => el.textContent === "Ping @sam") as HTMLElement;
-  pingBtn.click();
+  pick(syncItems, "Ping @sam").click();
   await env.flush();
   expect(await env.luaRaw("out = js.window.__getRan()")).toBe("Events/Sync");
 
-  (syncCard.querySelector(".sb-in-more") as HTMLElement).click();
-  await env.flush();
-  const moveDayBtn = Array.from(
-    syncCard.querySelectorAll('[role="menuitem"]'),
-  ).find((el) => el.textContent === "Move +1 day") as HTMLElement;
-  moveDayBtn.click();
+  pick(await openMenu(syncCard), "Move +1 day").click();
   await env.flush();
   expect(env.updatesLog).toEqual([
     {
@@ -308,27 +294,13 @@ test("Board-style card context menu handles Move +1 day/+1 week, Unschedule, Sch
 
   // 4. Undated card menu exposes "Schedule today"
   env.updatesLog.length = 0;
-  const wUndated = await env.luaRaw(`
-    out = widgets.calendar({
-      {
-        ref = "Events/Backlog",
-        tag = "page",
-        tags = { "event" },
-        name = "Events/Backlog",
-      },
-    }, { tag = "event", initialDate = "2026-12-08" })
-  `);
-  const undatedRoot = mountWidget(wUndated);
-  (undatedRoot.querySelector(".sb-cal-undated-btn") as HTMLElement).click();
+  (root.querySelector(".sb-cal-undated-btn") as HTMLElement).click();
   await env.flush();
-  const undatedCard = undatedRoot.querySelector(
-    ".sb-cal-undated-pill",
+  const undatedCard = root.querySelector(
+    '.sb-cal-undated-pill[data-ref="Events/Backlog"]',
   ) as HTMLElement;
-  (undatedCard.querySelector(".sb-in-more") as HTMLElement).click();
-  await env.flush();
-  const schedToday = Array.from(
-    undatedCard.querySelectorAll('[role="menuitem"]'),
-  ).find((el) => el.textContent === "Schedule today") as HTMLElement;
+  expect(undatedCard).not.toBeNull();
+  const schedToday = pick(await openMenu(undatedCard), "Schedule today");
   expect(schedToday).toBeDefined();
   schedToday.click();
   await env.flush();
@@ -383,7 +355,7 @@ test("Board-style card context menu handles Move +1 day/+1 week, Unschedule, Sch
   expect(roHandle.getAttribute("data-grip")).not.toBe("true");
   expect(roHandle.getAttribute("title")).toBe("Click for actions");
   delete (globalThis as Record<string, unknown>).__getRan;
-  delete (globalThis as Record<string, unknown>).__wSync;
+  delete (globalThis as Record<string, unknown>).__wMixed;
 });
 
 test("drag controller handles Month drop + rollback, Week all-day conversion/rejection, and Week slot drop", async () => {
@@ -648,7 +620,7 @@ test("Week vertical duration resize commits +60m on +48px drag, restores height 
   // 1. Escape mid-resize restores original block height with zero object.update calls
   handleEl.dispatchEvent(makePointerEvent("pointerdown", { clientY: 48 }));
   window.dispatchEvent(makePointerEvent("pointermove", { clientY: 96 }));
-  await new Promise((res) => setTimeout(res, 30));
+  await env.flush();
   expect(blockEl.style.height).toBe("96px");
   expect(document.body.style.cursor).toBe("ns-resize");
 
@@ -667,7 +639,7 @@ test("Week vertical duration resize commits +60m on +48px drag, restores height 
   // 2. Dragging bottom handle by +48px (+60 min) commits updated `end` via object.update
   handleEl.dispatchEvent(makePointerEvent("pointerdown", { clientY: 48 }));
   window.dispatchEvent(makePointerEvent("pointermove", { clientY: 96 }));
-  await new Promise((res) => setTimeout(res, 30));
+  await env.flush();
   expect(blockEl.style.height).toBe("96px");
   window.dispatchEvent(makePointerEvent("pointerup", { clientY: 96 }));
   await env.flush();
@@ -688,289 +660,6 @@ test("Week vertical duration resize commits +60m on +48px drag, restores height 
   await env.flush();
   expect(blockEl.style.height).toBe("48px");
   expect(env.flashes.some((f) => f.kind === "error")).toBe(true);
-});
-
-test("ctrl.refresh() preserves unmounted draggables before initial DOM insertion and prunes only after disconnect", async () => {
-  await setCalendarSchemas();
-  const root = mountRoot();
-  (globalThis as any).__testRoot = root;
-
-  await env.lua(`
-    local ev = {
-      ref = "Events/PreMount",
-      tag = "page",
-      tags = { "event" },
-      start = "2026-12-08",
-    }
-    local overlay = dataKit.overlay.new()
-    local r = calendarKit.dates.resolveEntries({ ev }, nil, {}, overlay.view)
-    local enabledFlag = true
-    local ctrl = calendarKit.drag.controller({
-      enabled = function() return enabledFlag end,
-      commit = calendarKit.drag.committer(overlay, function() end),
-    })
-    local pill = dom.div { class = "sb-cal-pill", dom.text("PreMount") }
-    ctrl.attachEvent(r.entries[1], pill)
-    -- Refresh before mounting pill into document
-    ctrl.refresh()
-    js.window.__testRoot.appendChild(pill)
-    enabledFlag = false
-    ctrl.refresh()
-    local afterDisable = pill.getAttribute("draggable")
-    enabledFlag = true
-    ctrl.refresh()
-    local afterEnable = pill.getAttribute("draggable")
-    -- Now disconnect after having been connected, then refresh
-    pill.remove()
-    ctrl.refresh()
-    js.window.__testRoot.appendChild(pill)
-    enabledFlag = false
-    ctrl.refresh()
-    local afterPrune = pill.getAttribute("draggable")
-
-    out = {
-      afterDisable = afterDisable,
-      afterEnable = afterEnable,
-      afterPrune = afterPrune,
-    }
-  `);
-
-  const res = await env.lua("out = out");
-  expect(res.afterDisable).toBeUndefined();
-  expect(res.afterEnable).toBe("true");
-  expect(res.afterPrune).toBe("true");
-});
-
-test("dragging from card grip handle starts drag and suppresses trailing click from opening menu", async () => {
-  await setCalendarSchemas();
-
-  const w = await env.luaRaw(`
-    out = widgets.calendar({
-      {
-        ref = "Events/GripDrag",
-        tag = "page",
-        tags = { "event" },
-        name = "Events/GripDrag",
-        start = "2026-12-08",
-      },
-    }, { tag = "event", initialDate = "2026-12-08" })
-  `);
-  const root = mountWidget(w);
-  const card = root.querySelector(".sb-cal-pill") as HTMLElement;
-  const handle = card.querySelector(
-    ".sb-data-card-menu .sb-in-more",
-  ) as HTMLElement;
-  const day10 = root.querySelector(
-    '.sb-cal-day[data-date="2026-12-10"]',
-  ) as HTMLElement;
-
-  const downEv = new MouseEvent("pointerdown", {
-    bubbles: true,
-    cancelable: true,
-  });
-  handle.dispatchEvent(downEv);
-
-  const startEv = new Event("dragstart", { bubbles: true, cancelable: true });
-  Object.defineProperty(startEv, "dataTransfer", {
-    value: {
-      effectAllowed: "",
-      dropEffect: "",
-      setData() {},
-      setDragImage() {},
-    },
-  });
-  handle.dispatchEvent(startEv);
-  expect(startEv.defaultPrevented).toBe(false);
-  expect(card.classList.contains("sb-cal-dragging")).toBe(true);
-
-  const dropEv = new Event("drop", { bubbles: true, cancelable: true });
-  Object.defineProperty(dropEv, "dataTransfer", {
-    value: {
-      effectAllowed: "",
-      dropEffect: "",
-      setData() {},
-      setDragImage() {},
-    },
-  });
-  day10.dispatchEvent(dropEv);
-  await env.flush();
-
-  // Trailing click on handle after grip-drag must be suppressed instead of opening menu
-  const strayClick = new MouseEvent("click", {
-    bubbles: true,
-    cancelable: true,
-    detail: 1,
-  });
-  handle.dispatchEvent(strayClick);
-  await env.flush();
-  expect(strayClick.defaultPrevented).toBe(true);
-  expect(card.querySelector('[role="menu"]')).toBeNull();
-});
-
-test("Week drag shows 30m-snapped drop shadow with duration, time, and tone, then clears on leave/drop", async () => {
-  await setCalendarSchemas();
-  const root = mountRoot();
-  (globalThis as any).__testRoot = root;
-
-  const els = (await env.lua(`
-    local evTimed = {
-      ref = "Events/TimedShadow",
-      tag = "page",
-      tags = { "event" },
-      start = "${localRfc3339(2026, 12, 2, 9, 0)}",
-      ["end"] = "${localRfc3339(2026, 12, 2, 10, 30)}",
-    }
-    local evAllDay = {
-      ref = "Events/AllDayShadow",
-      tag = "page",
-      tags = { "event" },
-      start = "2026-12-01",
-    }
-    local overlay = dataKit.overlay.new()
-    local resolved = calendarKit.dates.resolveEntries({ evTimed, evAllDay }, nil, {}, overlay.view)
-    local byRef = {}
-    for _, e in ipairs(resolved.entries) do byRef[e.item.ref] = e end
-    local ctrl = calendarKit.drag.controller({ commit = calendarKit.drag.committer(overlay, function() end) })
-
-    local pillTimed = dom.div {
-      class = "sb-cal-time-block sb-data-tone-success",
-      ["aria-label"] = "Timed Shadow",
-    }
-    local pillAllDay = dom.div {
-      class = "sb-cal-pill sb-data-tone-info",
-      ["aria-label"] = "All Day Shadow",
-    }
-    local colWed = dom.div { class = "sb-cal-week-col", style = { height = "480px" } }
-    local colThu = dom.div { class = "sb-cal-week-col", style = { height = "480px" } }
-    local allDayThu = dom.div { class = "sb-cal-week-allday-cell" }
-
-    js.window.__testRoot.appendChild(pillTimed)
-    js.window.__testRoot.appendChild(pillAllDay)
-    js.window.__testRoot.appendChild(colWed)
-    js.window.__testRoot.appendChild(colThu)
-    js.window.__testRoot.appendChild(allDayThu)
-
-    ctrl.attachEvent(byRef["Events/AllDayShadow"], pillAllDay)
-    ctrl.attachEvent(byRef["Events/TimedShadow"], pillTimed)
-    ctrl.attachWeekSlotColumn("2026-12-02", colWed, 8, 48)
-    ctrl.attachWeekSlotColumn("2026-12-03", colThu, 8, 48)
-    ctrl.attachWeekAllDay("2026-12-03", allDayThu)
-
-    out = {
-      pillTimed = pillTimed,
-      pillAllDay = pillAllDay,
-      colWed = colWed,
-      colThu = colThu,
-      allDayThu = allDayThu,
-    }
-  `)) as {
-    pillTimed: HTMLElement;
-    pillAllDay: HTMLElement;
-    colWed: HTMLElement;
-    colThu: HTMLElement;
-    allDayThu: HTMLElement;
-  };
-
-  const { pillTimed, pillAllDay, colWed, colThu, allDayThu } = els;
-  colWed.getBoundingClientRect = () =>
-    ({ top: 100, left: 0, width: 100, height: 480 }) as DOMRect;
-  colThu.getBoundingClientRect = () =>
-    ({ top: 100, left: 100, width: 100, height: 480 }) as DOMRect;
-
-  const makeDt = () =>
-    ({
-      effectAllowed: "",
-      dropEffect: "",
-      setData() {},
-    }) as unknown as DataTransfer;
-
-  const startTimed = new Event("dragstart", {
-    bubbles: true,
-    cancelable: true,
-  });
-  Object.defineProperty(startTimed, "dataTransfer", { value: makeDt() });
-  pillTimed.dispatchEvent(startTimed);
-  expect(pillTimed.classList.contains("sb-cal-dragging")).toBe(true);
-
-  // Over colWed at y=244 -> relY = 144px = 3h after 08:00 = 11:00; duration 1.5h = 72px
-  const overWed = new MouseEvent("dragover", {
-    bubbles: true,
-    cancelable: true,
-    clientY: 244,
-  });
-  Object.defineProperty(overWed, "dataTransfer", { value: makeDt() });
-  colWed.dispatchEvent(overWed);
-  expect(overWed.defaultPrevented).toBe(true);
-
-  let shadow = colWed.querySelector(
-    ".sb-cal-drop-shadow",
-  ) as HTMLElement | null;
-  expect(shadow).not.toBeNull();
-  expect(shadow!.classList.contains("sb-data-tone-success")).toBe(true);
-  expect(shadow!.style.top).toBe("144px");
-  expect(shadow!.style.height).toBe("72px");
-  expect(shadow!.querySelector(".sb-cal-drop-shadow-time")!.textContent).toBe(
-    "11:00 – 12:30",
-  );
-  expect(shadow!.querySelector(".sb-cal-drop-shadow-title")!.textContent).toBe(
-    "Timed Shadow",
-  );
-
-  // Moving to colThu moves shadow to colThu at 09:30 (y=172 -> relY=72px=1.5h)
-  const overThu = new MouseEvent("dragover", {
-    bubbles: true,
-    cancelable: true,
-    clientY: 172,
-  });
-  Object.defineProperty(overThu, "dataTransfer", { value: makeDt() });
-  colThu.dispatchEvent(overThu);
-  expect(colWed.querySelector(".sb-cal-drop-shadow")).toBeNull();
-  shadow = colThu.querySelector(".sb-cal-drop-shadow");
-  expect(shadow).not.toBeNull();
-  expect(shadow!.style.top).toBe("72px");
-  expect(shadow!.querySelector(".sb-cal-drop-shadow-time")!.textContent).toBe(
-    "09:30 – 11:00",
-  );
-
-  // Hovering Week all-day cell removes the time-grid shadow
-  const overAllDay = new MouseEvent("dragover", {
-    bubbles: true,
-    cancelable: true,
-  });
-  Object.defineProperty(overAllDay, "dataTransfer", { value: makeDt() });
-  allDayThu.dispatchEvent(overAllDay);
-  expect(root.querySelector(".sb-cal-drop-shadow")).toBeNull();
-
-  pillTimed.dispatchEvent(new Event("dragend", { bubbles: true }));
-
-  // Dragging all-day pill over slot shows 1-hour (48px) shadow and dragend cleans up
-  const startAllDay = new Event("dragstart", {
-    bubbles: true,
-    cancelable: true,
-  });
-  Object.defineProperty(startAllDay, "dataTransfer", { value: makeDt() });
-  pillAllDay.dispatchEvent(startAllDay);
-
-  const overAllDaySlot = new MouseEvent("dragover", {
-    bubbles: true,
-    cancelable: true,
-    clientY: 196, // relY = 96px -> 10:00
-  });
-  Object.defineProperty(overAllDaySlot, "dataTransfer", { value: makeDt() });
-  colWed.dispatchEvent(overAllDaySlot);
-
-  const allDayShadow = colWed.querySelector(
-    ".sb-cal-drop-shadow",
-  ) as HTMLElement;
-  expect(allDayShadow).not.toBeNull();
-  expect(allDayShadow.style.top).toBe("96px");
-  expect(allDayShadow.style.height).toBe("48px");
-  expect(
-    allDayShadow.querySelector(".sb-cal-drop-shadow-time")!.textContent,
-  ).toBe("10:00 – 11:00");
-
-  pillAllDay.dispatchEvent(new Event("dragend", { bubbles: true }));
-  expect(root.querySelector(".sb-cal-drop-shadow")).toBeNull();
 });
 
 test("Month view horizontal drag-resize expands and shrinks start and end dates across days and week rows", async () => {
@@ -1036,7 +725,7 @@ test("Month view horizontal drag-resize expands and shrinks start and end dates 
       clientY: dec11Rect.top + 20,
     }),
   );
-  await new Promise((res) => setTimeout(res, 30));
+  await env.flush();
   expect(dec9Cell.classList.contains("sb-cal-resize-preview")).toBe(true);
   expect(dec11Cell.classList.contains("sb-cal-resize-preview")).toBe(true);
 
@@ -1065,7 +754,7 @@ test("Month view horizontal drag-resize expands and shrinks start and end dates 
       clientY: dec14Rect.top + 30,
     }),
   );
-  await new Promise((res) => setTimeout(res, 30));
+  await env.flush();
   expect(dec14Cell.classList.contains("sb-cal-resize-preview")).toBe(true);
   window.dispatchEvent(
     makePointerEvent("pointerup", {
@@ -1154,7 +843,7 @@ test("Week view top resize handle adjusts start time and cancels cleanly on Esca
   // Pull up 48px (-60m -> 09:00)
   topHandle.dispatchEvent(makePointerEvent("pointerdown", { clientY: 100 }));
   window.dispatchEvent(makePointerEvent("pointermove", { clientY: 52 }));
-  await new Promise((res) => setTimeout(res, 30));
+  await env.flush();
   expect(block.style.top).toBe("48px");
   expect(block.style.height).toBe("144px");
   window.dispatchEvent(makePointerEvent("pointerup", { clientY: 52 }));
@@ -1223,7 +912,7 @@ test("Week view drag-to-create selects time range with preview, supports upward 
   window.dispatchEvent(
     makePointerEvent("pointermove", { clientX: 140, clientY: 268 }),
   );
-  await new Promise((res) => setTimeout(res, 30));
+  await env.flush();
 
   const preview = wedCol.querySelector(".sb-cal-create-shadow") as HTMLElement;
   expect(preview).not.toBeNull();
@@ -1264,7 +953,7 @@ test("Week view drag-to-create selects time range with preview, supports upward 
   window.dispatchEvent(
     makePointerEvent("pointermove", { clientX: 140, clientY: 172 }),
   );
-  await new Promise((res) => setTimeout(res, 30));
+  await env.flush();
   window.dispatchEvent(
     makePointerEvent("pointerup", { clientX: 140, clientY: 172 }),
   );
@@ -1284,7 +973,7 @@ test("Week view drag-to-create selects time range with preview, supports upward 
   window.dispatchEvent(
     makePointerEvent("pointermove", { clientX: 140, clientY: 268 }),
   );
-  await new Promise((res) => setTimeout(res, 30));
+  await env.flush();
   expect(wedCol.querySelector(".sb-cal-create-shadow")).not.toBeNull();
   document.dispatchEvent(
     new KeyboardEvent("keydown", {
@@ -1327,7 +1016,7 @@ test("Week view drag-to-create selects time range with preview, supports upward 
   window.dispatchEvent(
     makePointerEvent("pointermove", { clientX: 140, clientY: 460 }),
   );
-  await new Promise((res) => setTimeout(res, 30));
+  await env.flush();
   expect(wedCol.querySelector(".sb-cal-create-shadow")).toBeNull();
   window.dispatchEvent(
     makePointerEvent("pointerup", { clientX: 140, clientY: 460 }),

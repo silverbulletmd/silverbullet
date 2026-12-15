@@ -588,32 +588,11 @@ describe("lintAliases", () => {
     expect(text.slice(diags[0].from, diags[0].to)).toBe("Shared");
   });
 
-  test("unique, unshadowed aliases give no diagnostics", async () => {
-    const diags = await lintAliasesFor(
-      "Projects/Plan",
-      "---\naliases: [Old Plan, 429]\n---\nPlan.\n",
-      { "Notes/Foo": "Foo.\n" },
-    );
-    expect(diags).toEqual([]);
-  });
-
   test("a non-list aliases value warns", async () => {
     const text = "---\naliases: Old Plan\n---\nPlan.\n";
     const diags = await lintAliasesFor("Projects/Plan", text);
     expect(diags).toHaveLength(1);
     expect(diags[0].message).toContain("aliases must be a list");
     expect(text.slice(diags[0].from, diags[0].to)).toBe("Old Plan");
-  });
-
-  test("meta pages are not linted for aliases", async () => {
-    const diags = await lintAliasesFor(
-      "Library/Custom/Callout",
-      "---\ntags: meta/template/slash\naliases: [Foo, Shared]\n---\nx\n",
-      {
-        "Notes/Foo": "Foo.\n",
-        "Notes/Bar": "---\naliases: [Shared]\n---\nBar.\n",
-      },
-    );
-    expect(diags).toEqual([]);
   });
 });

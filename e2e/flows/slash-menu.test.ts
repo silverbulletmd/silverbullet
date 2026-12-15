@@ -76,7 +76,7 @@ test.describe("slash menu", () => {
   test.use({ spaceFiles });
 
   test("/ on a blank line lists Basic blocks first, by display name", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await openAt(sbPage, sbServer, 2);
@@ -98,7 +98,7 @@ test.describe("slash menu", () => {
   });
 
   test("typing /h1 still turns the line into a heading", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await openAt(sbPage, sbServer, 5);
@@ -111,7 +111,7 @@ test.describe("slash menu", () => {
       .toBe("# My title");
   });
 
-  test("/heading finds Heading 1", async ({ sbPage, sbServer }) => {
+  test("/heading finds Heading 1", async ({ page: sbPage, sbServer }) => {
     await openAt(sbPage, sbServer, 2);
     await sbPage.keyboard.type("/heading");
     await expect(options(sbPage).first()).toContainText("Heading 1");
@@ -119,7 +119,10 @@ test.describe("slash menu", () => {
     await expect(menu(sbPage).locator("completion-section")).toHaveCount(0);
   });
 
-  test("a callout entry inserts that callout", async ({ sbPage, sbServer }) => {
+  test("a callout entry inserts that callout", async ({
+    page: sbPage,
+    sbServer,
+  }) => {
     await openAt(sbPage, sbServer, 2);
     await sbPage.keyboard.type("/callout");
     await menuSettled(sbPage);
@@ -239,7 +242,7 @@ test.describe("slash menu entries", () => {
   test.use({ spaceFiles: { "index.md": "Welcome", "Notes/Slash.md": BASE } });
 
   test("a representative entry per behavior works on a blank line and on a line with text", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await openAt(sbPage, sbServer, 2);
@@ -287,7 +290,10 @@ test.describe("slash menu entries", () => {
     }
   });
 
-  test("Image or file opens the file chooser", async ({ sbPage, sbServer }) => {
+  test("Image or file opens the file chooser", async ({
+    page: sbPage,
+    sbServer,
+  }) => {
     await openAt(sbPage, sbServer, 2);
     await sbPage.keyboard.type("/");
     const chooser = sbPage.waitForEvent("filechooser");
@@ -297,7 +303,7 @@ test.describe("slash menu entries", () => {
   });
 
   test("Query… opens the Workbench query editor", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await openAt(sbPage, sbServer, 3);

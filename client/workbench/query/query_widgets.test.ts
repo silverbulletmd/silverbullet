@@ -111,18 +111,7 @@ test("widgetDefs skips bad entries, sorts by label, reads options", () => {
   expect(widgetByCall(defs, "nope")).toBeUndefined();
 });
 
-test("widgetDefs accepts LuaTables", () => {
-  const t = new LuaTable();
-  const inner = new LuaTable();
-  void inner.set("name", "t");
-  void inner.set("label", "T");
-  void inner.set("call", "t");
-  void t.set("t", inner);
-  expect(widgetDefs(t).map((d) => d.name)).toEqual(["t"]);
-  expect(widgetDefs(undefined)).toEqual([]);
-});
-
-test("widgetDefs accepts a plain object of LuaTables, as config holds them", () => {
+test("widgetDefs accepts a LuaTable or a plain object of LuaTables, as config holds them", () => {
   const board = new LuaTable();
   void board.set("name", "board");
   void board.set("label", "Board");
@@ -138,6 +127,10 @@ test("widgetDefs accepts a plain object of LuaTables, as config holds them", () 
   const defs = widgetDefs({ board });
   expect(defs.map((d) => d.call)).toEqual(["widgets.board"]);
   expect(defs[0].options[0].control).toEqual({ kind: "number" });
+  const top = new LuaTable();
+  void top.set("board", board);
+  expect(widgetDefs(top).map((d) => d.name)).toEqual(["board"]);
+  expect(widgetDefs(undefined)).toEqual([]);
 });
 
 test("an option's schema default is its value while unset", () => {

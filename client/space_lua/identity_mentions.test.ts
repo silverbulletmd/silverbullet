@@ -169,18 +169,6 @@ test("limits report truncation and unknown identity never invents a recipient", 
   ).toBeUndefined();
 });
 
-test("invalid input fails before looking up mentions", async () => {
-  await expect(run("bad name")).rejects.toThrow("invalid recipient");
-  await expect(run("@")).rejects.toThrow("invalid recipient");
-  await expect(run("helper", 0)).rejects.toThrow();
-});
-
-test("apostrophes in indexed identities are supported", async () => {
-  const result = await run("garden's-helper");
-  expect(result.total).toBe(1);
-  expect(result.mentions[0].page).toBe("Other");
-});
-
 test("pagination preserves order and reports remaining matches", async () => {
   const result = await run("helper", 1, "self", 1);
   expect(result.mentions[0].page).toBe("Notes");

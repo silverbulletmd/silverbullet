@@ -37,26 +37,16 @@ test("a node's tree from its own text (textFrom) is the tree from the whole docu
     expect.arrayContaining(["Paragraph", "Table", "TableCell", "HTMLBlock"]),
   );
   for (const node of nodes) {
-    const whole = lezerToParseTree(DOC, node);
-    const own = lezerToParseTree(
-      DOC.slice(node.from, node.to),
-      node,
-      0,
-      node.from,
-    );
-    expect(own).toEqual(whole);
-  }
-});
-
-test("textFrom with an offset: positions shifted by the offset, the text read from where it starts", () => {
-  for (const node of nodesNamed(["Paragraph", "TableCell", "HTMLBlock"])) {
-    const whole = lezerToParseTree(DOC, node, 10);
-    const own = lezerToParseTree(
-      DOC.slice(node.from, node.to),
-      node,
-      10,
-      node.from,
-    );
-    expect(own).toEqual(whole);
+    // At offset 0 and shifted: positions move by the offset either way
+    for (const offset of [0, 10]) {
+      const whole = lezerToParseTree(DOC, node, offset);
+      const own = lezerToParseTree(
+        DOC.slice(node.from, node.to),
+        node,
+        offset,
+        node.from,
+      );
+      expect(own).toEqual(whole);
+    }
   }
 });

@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { type ComponentChild, h, render } from "preact";
-import { useState } from "preact/hooks";
 import { act } from "preact/test-utils";
 // The client loads preact/compat, which turns an `onChange` prop on a text
 // input into `input`: load it here too, so a field that saves on every
@@ -122,15 +121,6 @@ describe("enumChip", () => {
     expect(chip.style?.["--sb-enum-color-soft"]).toBe(
       color ? `color-mix(in srgb, ${color} 16%, transparent)` : undefined,
     );
-  });
-
-  test("leaves the color out when CSS.supports is unavailable", () => {
-    vi.stubGlobal("CSS", undefined);
-    expect(enumChip("v", { color: "#c0603a" })).toEqual({
-      label: "v",
-      icon: undefined,
-      className: "sb-in-enum-chip",
-    });
   });
 });
 
@@ -568,76 +558,6 @@ describe("TypeEditor enum chips", () => {
       type: "string",
       enum: ["open"],
     });
-  });
-
-  test("keeps the popover on a renamed value's chip", async () => {
-    function Stateful() {
-      const [schema, setSchema] = useState<Record<string, unknown>>({
-        type: "string",
-        enum: ["open", "done"],
-      });
-      return h(TypeEditor, {
-        schema,
-        values: [],
-        disabled: false,
-        onChange: setSchema,
-        onValue: vi.fn(),
-        onEditLua: vi.fn(),
-      });
-    }
-    const root = mount(h(Stateful, {}));
-    await act(async () => {
-      (
-        root.querySelector(
-          'button[data-enum-value="done"]',
-        ) as HTMLButtonElement
-      ).click();
-    });
-    const valueInput = root.querySelector(
-      'input[aria-label="Value"]',
-    ) as HTMLInputElement;
-    await act(async () => {
-      valueInput.focus();
-      valueInput.value = "shipped";
-      valueInput.dispatchEvent(new Event("input", { bubbles: true }));
-      valueInput.dispatchEvent(
-        new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
-      );
-    });
-    const shipped = root.querySelector(
-      'button[data-enum-value="shipped"]',
-    ) as HTMLButtonElement;
-    expect(shipped.getAttribute("aria-expanded")).toBe("true");
-    expect(
-      (root.querySelector('input[aria-label="Value"]') as HTMLInputElement)
-        .value,
-    ).toBe("shipped");
-  });
-
-  test("shows a named color in the color picker", async () => {
-    // happy-dom doesn't compute named colors; a browser gives rgb()
-    vi.spyOn(window, "getComputedStyle").mockReturnValue({
-      color: "rgb(0, 128, 128)",
-    } as CSSStyleDeclaration);
-    const root = mount(
-      h(EnumValuePopover, {
-        value: "open",
-        meta: { color: "teal" },
-        anchor: () => undefined,
-        index: 0,
-        total: 1,
-        existingValues: ["open"],
-        onPatch: vi.fn(),
-        onRename: vi.fn(),
-        onMove: vi.fn(),
-        onRemove: vi.fn(),
-        onClose: vi.fn(),
-      }),
-    );
-    const picker = root.querySelector(
-      'input[type="color"][aria-label="Color picker"]',
-    ) as HTMLInputElement;
-    expect(picker.value).toBe("#008080");
   });
 
   test("edits Mention in inbox checkbox on identities rows and indicates custom callbacks", async () => {

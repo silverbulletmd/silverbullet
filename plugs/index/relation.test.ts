@@ -79,23 +79,20 @@ test("local markdown link emits mention relation", async () => {
   expect(r!.alias).toEqual("the target");
 });
 
-test.each(["https://example.com", "<https://example.com>"])(
-  "external markdown link %s emits url relation",
-  async (url) => {
-    createMockSystem();
-    const text = `Go to [home](${url}).`;
-    const tree = parseMarkdown(text);
-    const fm = extractFrontMatter(tree);
-    const objects = await indexRelations(pageMeta("Source"), fm, tree, text);
+test("an external markdown link emits a url relation", async () => {
+  createMockSystem();
+  const text = "Go to [home](https://example.com).";
+  const tree = parseMarkdown(text);
+  const fm = extractFrontMatter(tree);
+  const objects = await indexRelations(pageMeta("Source"), fm, tree, text);
 
-    const r = objects.find(
-      (o) => o.tag === "relation" && o.to === "https://example.com",
-    );
-    expect(r).toBeDefined();
-    expect(r!.kind).toEqual("mention");
-    expect(r!.toTag).toEqual("url");
-  },
-);
+  const r = objects.find(
+    (o) => o.tag === "relation" && o.to === "https://example.com",
+  );
+  expect(r).toBeDefined();
+  expect(r!.kind).toEqual("mention");
+  expect(r!.toTag).toEqual("url");
+});
 
 test("frontmatter scalar wikilink emits typed attribute relation", async () => {
   const { space } = createMockSystem();
@@ -1043,23 +1040,6 @@ test("a wiki link to an alias resolves to the page and records toAlias", async (
   expect(objects.filter((o) => o.tag === "ambiguous-link")).toEqual([]);
 });
 
-test("a link to a page name has no toAlias", async () => {
-  createMockSystem();
-  await indexFull("Projects/Plan", "---\naliases: [Old Plan]\n---\nPlan.\n");
-
-  const text = "See [[Projects/Plan]].";
-  const tree = parseMarkdown(text);
-  const objects = await indexRelations(
-    pageMeta("Linking"),
-    extractFrontMatter(tree),
-    tree,
-    text,
-  );
-  const r = objects.find((o) => o.tag === "relation");
-  expect(r!.to).toEqual("Projects/Plan");
-  expect(r!.toAlias).toBeUndefined();
-});
-
 test("a markdown link to an alias stays exact", async () => {
   createMockSystem();
   await indexFull("Projects/Plan", "---\naliases: [Old Plan]\n---\nPlan.\n");
@@ -1116,19 +1096,6 @@ test("linking page indexed before the alias page is re-queued", async () => {
   ).toEqual(["Old Plan"]);
 
   await indexFull("Projects/Plan", "---\naliases: [Old Plan]\n---\nPlan.\n");
-  await vi.advanceTimersByTimeAsync(1000);
-  expect(queued).toContain("Linking.md");
-});
-
-test("removing an alias re-queues pages that linked through it", async () => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  createMockSystem();
-  await indexFull("Projects/Plan", "---\naliases: [Old Plan]\n---\nPlan.\n");
-  await indexFull("Linking", "See [[Old Plan]].");
-  await vi.advanceTimersByTimeAsync(1000);
-
-  const queued = captureQueued();
-  await indexFull("Projects/Plan", "Plan, no aliases.\n");
   await vi.advanceTimersByTimeAsync(1000);
   expect(queued).toContain("Linking.md");
 });

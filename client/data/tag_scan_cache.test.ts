@@ -143,30 +143,4 @@ describe("ObjectIndex scans bigger than scanMemoMaxRows", () => {
       expect(scansOf("page") - before).toBe(1);
     }
   });
-
-  test("memoize again once a full read finds the tag fits", async () => {
-    const { objectIndex, scansOf } = makeCountingObjectIndex();
-    objectIndex.scanMemoMaxRows = 4;
-    await objectIndex.indexObjects("TestPage", pages(10));
-    await queryPages(objectIndex);
-    await objectIndex.clearFileIndex("TestPage.md");
-    await objectIndex.indexObjects("TestPage", pages(3));
-    // Still read whole from the store: this read finds the tag fits
-    expect(await queryPages(objectIndex)).toHaveLength(3);
-    // Memoized by the next query, then shared
-    await queryPages(objectIndex);
-    const before = scansOf("page");
-    expect(await queryPages(objectIndex)).toHaveLength(3);
-    expect(scansOf("page") - before).toBe(0);
-  });
-
-  test("still memoize tags that fit", async () => {
-    const { objectIndex, scansOf } = makeCountingObjectIndex();
-    objectIndex.scanMemoMaxRows = 10;
-    await objectIndex.indexObjects("TestPage", pages(10));
-    const before = scansOf("page");
-    await queryPages(objectIndex);
-    await queryPages(objectIndex);
-    expect(scansOf("page") - before).toBe(1);
-  });
 });

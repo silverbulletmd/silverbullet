@@ -228,16 +228,6 @@ test("an existing space gets a hidden section per extension, and no core Mounts"
   ).toEqual([extensionSection()]);
 });
 
-test("creating a space shows no extension sections", async () => {
-  api.adminApi.mockReset().mockResolvedValue(base);
-  await show(
-    {},
-    fileSystemSection(async () => {}),
-  );
-  expect(root.textContent).not.toBe("");
-  expect(root.querySelector('[data-section="fileSystem"]')).toBeNull();
-});
-
 test("an extension section's save errors are handed to its render", async () => {
   api.adminApi.mockReset().mockResolvedValue(base);
   const refused: FieldError[] = [

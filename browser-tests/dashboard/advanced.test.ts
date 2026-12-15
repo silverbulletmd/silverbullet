@@ -35,9 +35,6 @@ test("Advanced lists, validates, and saves each added or removed allowed interna
   await expect(page.getByText("Added 192.168.1.20:11434.")).toBeVisible();
   await page.getByRole("button", { name: "Remove nas.test" }).click();
   await expect(page.getByText("Removed nas.test.")).toBeVisible();
-  await page.screenshot({
-    path: process.env.ADVANCED_SCREENSHOT ?? "test-results/advanced.png",
-  });
   expect(saves).toEqual([
     { proxy: { allowHosts: ["nas.test", "192.168.1.20:11434"] } },
     { proxy: { allowHosts: ["192.168.1.20:11434"] } },

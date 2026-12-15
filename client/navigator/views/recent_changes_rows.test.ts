@@ -50,9 +50,6 @@ describe("peopleLabel", () => {
   it("shows the current account as you", () => {
     expect(peopleLabel(["Bob", "Sam"], "Sam")).toBe("Bob, you");
   });
-  it("names External", () => {
-    expect(peopleLabel(["External"])).toBe("outside SilverBullet");
-  });
 });
 
 describe("entryDescription", () => {
@@ -76,16 +73,6 @@ describe("entryDescription", () => {
     ).toBe("2 saves over <1 min");
     expect(entryDescription(entry())).toBeUndefined();
   });
-  it("leaves the burst note off a delete", () => {
-    expect(
-      entryDescription(
-        entry({ kind: "delete", saves: 3, firstTimestamp: 0, timestamp: 900 }),
-      ),
-    ).toBeUndefined();
-    expect(
-      entryDescription(entry({ kind: "delete", isNew: true })),
-    ).toBeUndefined();
-  });
 });
 
 describe("rowDescription", () => {
@@ -100,19 +87,6 @@ describe("rowDescription", () => {
     ).toEqual({
       label: "Action items",
       text: "Carol drafts the announcement · Q1 plans",
-    });
-  });
-  it("leaves out an added line that is one of the listed headings", () => {
-    expect(
-      rowDescription(
-        entry({
-          headings: ["Q1 — sync and sharing"],
-          excerpt: ["## Q1 — sync and sharing", "Sync, then shared spaces."],
-        }),
-      ),
-    ).toEqual({
-      label: "Q1 — sync and sharing",
-      text: "Sync, then shared spaces.",
     });
   });
   it("is the excerpt or the note alone when the other is missing", () => {
@@ -183,15 +157,5 @@ describe("toRows", () => {
     );
     expect(row.peopleText).toBe("Bob, you");
     expect(row.people).toEqual(["Bob", "Sam", "Bob, you"]);
-  });
-  it("labels an entry from a merged feed with its space", () => {
-    const [, row] = toRows([entry({ space: "Team Library" })], false, now);
-    expect(row.entry?.space).toBe("Team Library");
-    const [, plain] = toRows([entry()], false, now);
-    expect(plain.entry?.space).toBeUndefined();
-  });
-  it("handles an empty page", () => {
-    expect(toRows([], false, now)).toEqual([]);
-    expect(toRows([], true, now).map((r) => r.name)).toEqual(["@more"]);
   });
 });

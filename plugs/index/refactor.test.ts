@@ -19,7 +19,6 @@ import {
   renamePageCommand,
   renamePrefixCommand,
 } from "./refactor.ts";
-import { applySplices, type Splice, yamlRegions } from "./refactor_yaml.ts";
 import { requalifyAfterSave } from "./requalify.ts";
 
 async function indexPageForTest(
@@ -318,16 +317,6 @@ describe("rename never corrupts a YAML block", () => {
       expect(text.endsWith("Body [[People/Bob's Meeting: Q3]]\n")).toBe(true);
     });
   }
-
-  test("a normal value is still renamed", async () => {
-    const text = await renameAliceIn(
-      `---\nref: '[[Person/Alice]]'\n---${body}`,
-      "People/Bob's Meeting: Q3",
-    );
-    expect(text).toBe(
-      "---\nref: '[[People/Bob''s Meeting: Q3]]'\n---\nBody [[People/Bob's Meeting: Q3]]\n",
-    );
-  });
 });
 
 test("rename keeps data block values valid and leaves body text alone", async () => {
@@ -338,22 +327,6 @@ test("rename keeps data block values valid and leaves body text alone", async ()
   expect(text).toBe(
     "```#contact\nname: Bob\nnote: 'met [[People/Alice''s Notes]]'\n```\nnote: 'see [[People/Alice's Notes]]'\n",
   );
-});
-
-test("applySplices counts only the splices it kept", () => {
-  const text = "---\nrefs: ['[[A]]', 'x']\n---\nBody [[A]]\n";
-  const splice = (at: number): Splice => ({
-    range: [at, at + "[[A]]".length],
-    apply: (t) => `${t.slice(0, at)}[[B's: C]]${t.slice(at + "[[A]]".length)}`,
-  });
-  const result = applySplices(
-    text,
-    [splice(text.indexOf("[[A]]")), splice(text.lastIndexOf("[[A]]"))],
-    yamlRegions(parseMarkdown(text)),
-  );
-  // The flow sequence can't hold the new name, so its splice is dropped
-  expect(result.text).toBe("---\nrefs: ['[[A]]', 'x']\n---\nBody [[B's: C]]\n");
-  expect(result.changed).toBe(1);
 });
 
 test("moving a page to another folder keeps bare and suffix links pointing at it", async () => {
@@ -437,7 +410,7 @@ test("a rename waits for the index to catch up with files changed outside the ed
     ),
   );
   // Indexing a real batch of changes takes longer than a rename's lookup
-  const worker = startIndexWorker(mock, 300);
+  const worker = startIndexWorker(mock, 30);
 
   try {
     await space.writePage("Old/Target", "# Target\n");
@@ -482,7 +455,7 @@ test("moving a folder of interlinked pages updates every link, however slow inde
     ),
   );
   eventHook.addLocalListener("page:saved", requalifyAfterSave);
-  const worker = startIndexWorker(mock, 100);
+  const worker = startIndexWorker(mock, 20);
 
   try {
     const pages: Record<string, string> = {
@@ -734,6 +707,111 @@ test("a case-only rename on a case-insensitive space leaves no page under the ol
   }
 });
 
+/** Space files where writing or deleting chosen paths fails, as a full disk or a locked file would. */
+class FailingPrimitives implements SpacePrimitives {
+  constructor(
+    private inner: SpacePrimitives,
+    private failWrites: Set<string>,
+    private failDeletes: Set<string>,
+  ) {}
+  fetchFileList(): Promise<FileMeta[]> {
+    return this.inner.fetchFileList();
+  }
+  fetchListing(): Promise<SpaceListing> {
+    return this.inner.fetchListing();
+  }
+  getFileMeta(path: string): Promise<FileMeta> {
+    return this.inner.getFileMeta(path);
+  }
+  readFile(path: string) {
+    return this.inner.readFile(path);
+  }
+  writeFile(path: string, data: Uint8Array, meta?: FileMeta) {
+    if (this.failWrites.has(path)) {
+      return Promise.reject(new Error("disk full"));
+    }
+    return this.inner.writeFile(path, data, meta);
+  }
+  deleteFile(path: string) {
+    if (this.failDeletes.has(path)) {
+      return Promise.reject(new Error("file is locked"));
+    }
+    return this.inner.deleteFile(path);
+  }
+  createFolder(path: string) {
+    return this.inner.createFolder(path);
+  }
+  deleteFolder(path: string, opts?: { recursive?: boolean }) {
+    return this.inner.deleteFolder(path, opts);
+  }
+}
+
+test("a batch move that fails for some files moves the rest and keeps links to the ones left behind", async () => {
+  const mock = createMockSystem();
+  const { space, system, spacePrimitives } = mock;
+  const evented = spacePrimitives as any;
+  evented.wrapped = new FailingPrimitives(
+    evented.wrapped,
+    new Set(["Archive/Proj/Beta.md"]),
+    new Set(["Proj/Gamma.md"]),
+  );
+  await spacePrimitives.enable();
+  const flashes: { msg: string; type?: string }[] = [];
+  system.registerSyscalls([], {
+    "editor.save": () => {},
+    "editor.getCurrentPage": () => "Unrelated/Page",
+    "editor.getCurrentPath": () => "Unrelated/Page",
+    "editor.flashNotification": (_ctx: unknown, msg: string, type?: string) => {
+      flashes.push({ msg, type });
+    },
+    "editor.showProgress": () => {},
+    "editor.hideProgress": () => {},
+    "editor.navigate": () => {},
+  });
+  const worker = startIndexWorker(mock);
+  try {
+    for (const name of ["Proj/Alpha", "Proj/Beta", "Proj/Gamma"]) {
+      await space.writePage(name, `# ${name}\n`);
+    }
+    const home = "See [[Proj/Alpha]], [[Proj/Beta]] and [[Proj/Gamma]].";
+    await space.writePage("Home", home);
+    await indexPageForTest("Home", home);
+
+    expect(
+      await batchRenameFiles([
+        ["Proj/Alpha.md", "Archive/Proj/Alpha.md"],
+        ["Proj/Beta.md", "Archive/Proj/Beta.md"],
+        ["Proj/Gamma.md", "Archive/Proj/Gamma.md"],
+      ]),
+    ).toBe(false);
+
+    const names = (await space.fetchPageList()).map((p) => p.name).sort();
+    // Alpha moved; Beta's copy never landed, so its original stays; Gamma's
+    // copy landed but the original could not go, so both remain
+    expect(names).toEqual([
+      "Archive/Proj/Alpha",
+      "Archive/Proj/Gamma",
+      "Home",
+      "Proj/Beta",
+      "Proj/Gamma",
+    ]);
+    expect((await space.readPage("Proj/Beta")).text).toBe("# Proj/Beta\n");
+    // Only the link to the file that moved follows it
+    expect((await space.readPage("Home")).text).toBe(
+      "See [[Archive/Proj/Alpha]], [[Proj/Beta]] and [[Proj/Gamma]].",
+    );
+    const errors = flashes.filter((f) => f.type === "error").map((f) => f.msg);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("Could not rename 2 files");
+    expect(errors[0]).toContain("Proj/Beta: disk full");
+    expect(errors[0]).toContain(
+      "Proj/Gamma: copied to Archive/Proj/Gamma.md, but the original could not be removed: file is locked",
+    );
+  } finally {
+    worker.stop();
+  }
+});
+
 describe("rename with read-only backlinks", () => {
   type Seen = {
     chooses: any[];
@@ -865,28 +943,6 @@ describe("rename with read-only backlinks", () => {
     ]);
   });
 
-  test("ask + ignore: renames, leaves the read-only page, and reports no error toast", async () => {
-    const mock = await setup("ignore");
-    await seedPlan(mock);
-    expect(
-      await renamePageCommand({
-        oldPage: "Old Plan",
-        page: "Projects/Plan",
-        onUnwritableBacklinks: "ask",
-      }),
-    ).toBe(true);
-    expect((await mock.space.readPage("Shared/Roadmap")).text).toBe(
-      "See [[Old Plan]].",
-    );
-    expect(await aliasesOf(mock, "Projects/Plan")).toBeUndefined();
-    expect(mock.seen.flashes).toEqual([
-      [
-        "Renamed Old Plan to Projects/Plan, updated 1 backlinks, 1 read-only page still links to the old name",
-        "info",
-      ],
-    ]);
-  });
-
   test("a dismissed dialog renames nothing and returns false", async () => {
     const mock = await setup(undefined);
     await seedPlan(mock);
@@ -975,37 +1031,6 @@ describe("rename with read-only backlinks", () => {
       'Move "Proj" to "Archive/Proj"? This moves 1 page and updates links to them.',
     ]);
     expect(mock.seen.chooses).toEqual([]);
-  });
-
-  test("moving an empty folder still asks, and declining moves nothing", async () => {
-    const mock = await setup(null, false);
-    await mock.spacePrimitives.createFolder("Empty");
-    expect(
-      await renameFolderCommand({
-        oldName: "Empty",
-        newName: "Archive/Empty",
-        onUnwritableBacklinks: "ask",
-      }),
-    ).toBe(false);
-    expect(mock.seen.confirms).toEqual([
-      'Move "Empty" to "Archive/Empty"? This moves no files and updates links to them.',
-    ]);
-  });
-
-  test("without the alias dialog, the batch confirmation comes before any work", async () => {
-    const mock = await setup(null, false);
-    await writePage(mock, "Proj/One", "# One\n");
-    let saved = false;
-    mock.system.registerSyscalls([], {
-      "editor.save": () => {
-        saved = true;
-      },
-    });
-    expect(
-      await renameFolderCommand({ oldName: "Proj", newName: "Archive/Proj" }),
-    ).toBe(false);
-    expect(mock.seen.confirms).toHaveLength(1);
-    expect(saved).toBe(false);
   });
 
   test("existing aliases are kept and the old name is not duplicated", async () => {

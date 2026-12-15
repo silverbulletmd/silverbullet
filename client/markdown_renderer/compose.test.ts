@@ -93,11 +93,6 @@ test("the same DOM node used twice renders twice", async () => {
   expect(r.node.querySelectorAll("button")).toHaveLength(2);
 });
 
-test("a stray marker without a slot renders as its original text", async () => {
-  const { r } = await live("a ￼3￼ b");
-  expect(r.node.textContent).toContain("￼3￼");
-});
-
 test("static rendering lowers widgets to HTML without listeners", async () => {
   const t = await buildTestEnv();
   const ctx = createRenderContext(testHost(t), {
@@ -141,7 +136,7 @@ test("aliases and attribute values evaluate for display", async () => {
 test("idle time before a directive isn't billed to the Lua budget", async () => {
   const t = await buildTestEnv();
   await t.run(
-    "function T.loop() local n = 0 for i = 1, 200000 do n = n + 1 end return n end",
+    "function T.loop() local n = 0 for i = 1, 10000 do n = n + 1 end return n end",
   );
   const ctx = createRenderContext(testHost(t), {
     hostPage: { name: "Host" },
@@ -149,7 +144,7 @@ test("idle time before a directive isn't billed to the Lua budget", async () => 
   // As if transclusion reads and parsing had taken 5s before this directive ran
   ctx.budget.lastCheck -= 5000;
   const r = await renderMarkdown("${T.loop()}", ctx);
-  expect(r.node.textContent).toContain("200000");
+  expect(r.node.textContent).toContain("10000");
 });
 
 test("sibling widgets can each transclude the same page", async () => {

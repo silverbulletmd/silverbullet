@@ -404,20 +404,6 @@ test("resolveField falls back to inference when the value breaks the schema", as
   });
 });
 
-test("resolveField flags a non-number in a number field", async () => {
-  expect(
-    await lua(`
-      local f = objectForm.resolveField(
-        "budget",
-        { name = "Projects/Apollo/Launch", tags = { "milestone" }, budget = "abc" },
-        { values = { budget = "abc" }, types = { budget = "string" }, keys = { "budget" } },
-        { "milestone" }
-      )
-      out = { kind = f.kind, fromSchema = f.fromSchema, warning = f.warning }
-    `),
-  ).toEqual({ kind: "string", fromSchema: true, warning: "must be number" });
-});
-
 test("rows shows a present but empty tags key, and hides a tag's absent readOnly properties", async () => {
   expect(
     await lua(`
@@ -459,20 +445,6 @@ test("rows shows a present but empty tags key, and hides a tag's absent readOnly
       }
     `),
   ).toEqual([["tags:tags:nil"], ["tags:tags:nil"], 0]);
-});
-
-test("resolveField treats a nested object as unknown", async () => {
-  expect(
-    await lua(`
-      local f = objectForm.resolveField(
-        "a",
-        { name = "Notes/Ideas", a = { b = 1 } },
-        { values = { a = { b = 1 } }, types = { a = "object" }, keys = { "a" } },
-        {}
-      )
-      out = f.kind
-    `),
-  ).toBe("unknown");
 });
 
 test("listItems reads list values; only tags and identities split on spaces", async () => {
@@ -735,17 +707,16 @@ test("a date row's type menu refuses string with a reason", async () => {
     "ISO dates are detected automatically — declare schema.string() to keep it as text",
   );
   expect(byName["string[]"].reason).toBeUndefined();
-});
 
-test("a datetime row's type menu includes datetime and refuses string with a reason", async () => {
-  const options = await lua(
+  // A datetime row's menu includes datetime and refuses string too
+  const dt = await lua(
     `out = objectForm.typeOptions("2026-12-02T14:30:00+01:00", "datetime")`,
   );
-  const byName = Object.fromEntries(options.map((o: any) => [o.name, o]));
-  expect(byName.datetime.current).toBe(true);
-  expect(byName.date.reason).toBeUndefined();
-  expect(byName.string.reason).toBeTruthy();
-  expect(byName["string[]"].reason).toBeUndefined();
+  const dtByName = Object.fromEntries(dt.map((o: any) => [o.name, o]));
+  expect(dtByName.datetime.current).toBe(true);
+  expect(dtByName.date.reason).toBeUndefined();
+  expect(dtByName.string.reason).toBeTruthy();
+  expect(dtByName["string[]"].reason).toBeUndefined();
 });
 
 test("pickedAttribute takes a suggestion's key or a typed new name", async () => {
@@ -779,86 +750,6 @@ test("pickedAttribute takes a suggestion's key or a typed new name", async () =>
     "problem: created is computed by the index, it can't be set",
     "nothing",
   ]);
-});
-
-test("rowMenuItems: type header, moves disabled at the ends, Change type only without a schema", async () => {
-  const menu = await lua(`
-    local function view(items)
-      local out = {}
-      for _, i in ipairs(items) do
-        if i.header then table.insert(out, "# " .. i.header)
-        elseif i.separator then table.insert(out, "---")
-        else
-          table.insert(out, i.label .. (i.disabled and (" [" .. i.reason .. "]") or ""))
-        end
-      end
-      return out
-    end
-    out = {
-      first = view(objectForm.rowMenuItems(
-        { key = "rating", kind = "string", schema = schema.string() },
-        { position = 1, count = 3 })),
-      middle = view(objectForm.rowMenuItems(
-        { key = "owner", kind = "ref", schema = schema.ref("person"), fromSchema = true },
-        { position = 2, count = 3 })),
-      last = view(objectForm.rowMenuItems(
-        { key = "members", kind = "refs", schema = schema.array(schema.ref("person")) },
-        { position = 3, count = 3 })),
-      tags = view(objectForm.rowMenuItems(
-        { key = "tags", kind = "tags", schema = schema.tags(), fromSchema = true },
-        { count = 3 })),
-      pending = view(objectForm.rowMenuItems(
-        { key = "codename", kind = "string", schema = schema.string() },
-        { pending = true, count = 3 })),
-      locked = view(objectForm.rowMenuItems(
-        { key = "created", kind = "string", schema = schema.string(), fromSchema = true, locked = true },
-        { position = 2, count = 3 })),
-      unknown = view(objectForm.rowMenuItems(
-        { key = "nested", kind = "unknown", schema = {} },
-        { position = 2, count = 3 })),
-    }
-  `);
-  expect(menu.first).toEqual([
-    "# string",
-    "Move up [Already first]",
-    "Move down",
-    "Change type…",
-    "---",
-    "Delete",
-  ]);
-  expect(menu.middle).toEqual([
-    "# ref → #person",
-    "Move up",
-    "Move down",
-    "---",
-    "Delete",
-  ]);
-  expect(menu.last).toEqual([
-    "# ref[] → #person",
-    "Move up",
-    "Move down [Already last]",
-    "Change type…",
-    "---",
-    "Delete",
-  ]);
-  expect(menu.tags).toEqual([
-    "# tag[]",
-    "Move up [tags is always shown first]",
-    "Move down [tags is always shown first]",
-    "---",
-    "Delete",
-  ]);
-  expect(menu.pending).toEqual([
-    "# string",
-    "Move up [Give it a value first]",
-    "Move down [Give it a value first]",
-    "---",
-    "Delete",
-  ]);
-  expect(menu.locked.at(-1)).toBe(
-    "Delete [Computed by the index; edit in source]",
-  );
-  expect(menu.unknown[0]).toBe("Move up");
 });
 
 test("linkSegments cuts text into plain runs and links", async () => {

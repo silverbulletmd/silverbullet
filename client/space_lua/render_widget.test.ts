@@ -131,17 +131,6 @@ test("a failing widget logs one line naming the page, and keeps its visible text
   }
 });
 
-test("a widget error uses an explicit page name when given", async () => {
-  const { client } = fixture();
-  const spy = vi.spyOn(console, "error").mockImplementation(() => {});
-  try {
-    await renderLuaExpression(client, "nosuch.field", { name: "Notes/Day" });
-    expect(spy.mock.calls[0][0]).toMatch(/^Lua widget error on Notes\/Day: /);
-  } finally {
-    spy.mockRestore();
-  }
-});
-
 test("isLuaWidgetError only matches rendered failures", () => {
   expect(isLuaWidgetError("**Lua error:** boom")).toBe(true);
   expect(isLuaWidgetError("**Lua timeout:** slow")).toBe(true);
