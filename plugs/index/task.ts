@@ -161,9 +161,11 @@ async function applyTaskState(node: ParseTree, changeTo: string) {
   }
 
   await events.dispatchEvent("task:stateChange", {
+    source: "local",
     from: node.parent!.from,
     to: node.parent!.to,
     newState: changeTo,
+    oldState: stateText,
     text: renderToText(node.parent),
   });
 }
@@ -207,10 +209,13 @@ export async function updateTaskState(
     return;
   }
 
+  const pageName = getNameFromPath(ref.path);
+  let targetPos: number;
+
   if (ref.path === currentPath) {
     const editorText = await editor.getText();
 
-    const targetPos =
+    targetPos =
       ref.details.type === "position"
         ? ref.details.pos
         : getOffsetFromLineColumn(
@@ -235,11 +240,10 @@ export async function updateTaskState(
       },
     });
   } else {
-    const pageName = getNameFromPath(ref.path);
     let text = await space.readPage(pageName);
 
     const referenceMdTree = await markdown.parseMarkdown(text);
-    const targetPos =
+    targetPos =
       ref.details.type === "position"
         ? ref.details.pos
         : getOffsetFromLineColumn(text, ref.details.line, ref.details.column);
@@ -262,6 +266,15 @@ export async function updateTaskState(
       console.warn("File sync after task update failed:", e.message);
     });
   }
+
+  await events.dispatchEvent("task:stateChange", {
+    source: "external",
+    ref: path,
+    page: pageName,
+    pos: targetPos,
+    oldState,
+    newState,
+  });
 }
 
 let taskCycleLock = false;
@@ -431,8 +444,5 @@ export async function cycleTaskStateByRef(
 ): Promise<string> {
   const newState = await stateAfter(oldState);
   await updateTaskState(path, oldState, newState);
-  await events.dispatchEvent("task:stateChange", {
-    newState,
-  });
   return newState;
 }
