@@ -378,7 +378,7 @@ export class Client implements ClientCore {
     }
     registerLogoutParticipant(() => saveCurrentEditor(this));
 
-    const indexEngineMode = resolveIndexEngineMode();
+    let indexEngineMode = resolveIndexEngineMode();
     let transport: IndexTransport;
     if (indexEngineMode === "kv") {
       transport = new KvIndexTransport(this.ds);
@@ -397,7 +397,26 @@ export class Client implements ClientCore {
           );
       transport = new LocalWasmTransport(indexStore);
     }
-    await timedSpan("index-init", () => transport.init());
+    try {
+      await timedSpan("index-init", () => transport.init());
+    } catch (err) {
+      if (indexEngineMode !== "wasm") throw err;
+      // An engine that cannot start (no Wasm support, a failed fetch, an
+      // engine trap on cold boot) must not take the editor down with it.
+      console.error(
+        "[index] Wasm index engine failed to start; falling back to the KV index",
+        err,
+      );
+      await transport.close().catch(() => {});
+      indexEngineMode = "kv";
+      transport = new KvIndexTransport(this.ds);
+      await timedSpan("index-init", () => transport.init());
+    }
+    if (indexEngineMode === "kv") {
+      // The KV index is about to be (re)built; let a later switch back to
+      // wasm purge it again.
+      await resetLegacyKvIndexCleanup(this.ds);
+    }
 
     this.objectIndex = new ObjectIndex(
       this.ds,
@@ -2031,6 +2050,12 @@ export function resolveIndexEngineMode(
   if (!search) return "wasm";
   const param = new URLSearchParams(search).get("indexEngine");
   return param === "kv" ? "kv" : "wasm";
+}
+
+export async function resetLegacyKvIndexCleanup(ds: DataStore): Promise<void> {
+  if (await ds.get(legacyIndexCleanedKey)) {
+    await ds.delete(legacyIndexCleanedKey);
+  }
 }
 
 export async function purgeLegacyKvIndexOnce(ds: DataStore): Promise<boolean> {

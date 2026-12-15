@@ -3,6 +3,7 @@ import { expect, test } from "vitest";
 import {
   Client,
   purgeLegacyKvIndexOnce,
+  resetLegacyKvIndexCleanup,
   resolveIndexEngineMode,
 } from "./client.ts";
 import { DataStore } from "./data/datastore.ts";
@@ -58,4 +59,15 @@ test("purgeLegacyKvIndexOnce removes legacy idx/ridx/version keys once while pre
   expect(await ds.get(["idx", "page", "Later", "Later"])).toEqual({
     tag: "page",
   });
+});
+
+test("running on the KV index re-arms the legacy purge for the next switch to wasm", async () => {
+  const ds = new DataStore(new MemoryKvPrimitives());
+  expect(await purgeLegacyKvIndexOnce(ds)).toBe(true);
+
+  // Back on kv: the KV index is rebuilt, then the user returns to wasm.
+  await resetLegacyKvIndexCleanup(ds);
+  await ds.set(["idx", "page", "Rebuilt", "Rebuilt"], { tag: "page" });
+  expect(await purgeLegacyKvIndexOnce(ds)).toBe(true);
+  expect(await ds.get(["idx", "page", "Rebuilt", "Rebuilt"])).toBeUndefined();
 });
