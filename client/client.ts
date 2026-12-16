@@ -119,6 +119,7 @@ import type {
 } from "./types/ui.ts";
 import { syncMessageNotification } from "./types/ui.ts";
 import { WidgetCache } from "./widget_cache.ts";
+import { newServiceWorkerReady } from "./service_worker/util.ts";
 import type { WriteAccess } from "./workbench/shared/write_access.ts";
 
 // Fetch the file list ever so often, this will implicitly kick off a snapshot comparison resulting in the indexing of changed pages
@@ -1770,13 +1771,17 @@ export class Client implements ClientCore {
           }
         } else if (!this.versionMismatchNotified) {
           this.versionMismatchNotified = true;
-          this.ui.flashNotification(
-            "A new version of SilverBullet client is available. A reload or two is required to update.",
-            "warning",
-            {
-              timeout: 0,
-              actions: [{ name: "Reload", run: () => location.reload() }],
-            },
+          // Only offer the reload once the new worker serves the new bundle,
+          // so a single reload is enough
+          void newServiceWorkerReady().then(() =>
+            this.ui.flashNotification(
+              "A new version of SilverBullet client is available. Reload to update.",
+              "warning",
+              {
+                timeout: 0,
+                actions: [{ name: "Reload", run: () => location.reload() }],
+              },
+            ),
           );
         }
         break;
