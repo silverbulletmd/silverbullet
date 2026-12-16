@@ -456,23 +456,37 @@ export async function evalExpressionWithAggregates(
 
 /**
  * Collect the canonical key order from an array of select results.
- * Finds the first LuaTable that has the maximum number of string keys
- * and returns its keys in insertion order.  This represents the
- * "complete" column set in the order the user wrote in `select { ... }`.
+ * Starts from the first LuaTable with the maximum number of string keys (preserving
+ * the user-written column order for homogeneous `select { ... }` projections) and
+ * appends any additional string keys present in other rows so heterogeneous rows
+ * never lose fields during normalization.
  */
 function collectCanonicalKeyOrder(results: any[]): string[] | null {
   let best: string[] | null = null;
+  const allRowKeys: string[][] = [];
   for (const item of results) {
     if (item instanceof LuaTable) {
       const keys = luaKeys(item).filter(
         (k): k is string => typeof k === "string",
       );
+      allRowKeys.push(keys);
       if (!best || keys.length > best.length) {
         best = keys;
       }
     }
   }
-  return best;
+  if (!best) return null;
+  const seen = new Set(best);
+  const canonical = [...best];
+  for (const keys of allRowKeys) {
+    for (const k of keys) {
+      if (!seen.has(k)) {
+        seen.add(k);
+        canonical.push(k);
+      }
+    }
+  }
+  return canonical;
 }
 
 function normalizeSelectResults(results: any[]): any[] {
