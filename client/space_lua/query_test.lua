@@ -3502,3 +3502,87 @@ do
   assertEquals(#r, 3)
   assertEquals(r[1].name, "Carol")
 end
+
+-- 98. Float values come back from a query as numbers
+do
+  local r = query [[
+    from
+      {1.5, 2.0, 5.0}
+  ]]
+  assertEquals(type(r[2]), "number")
+  assertEquals(r[2] + 5, 7.0)
+  assertEquals(math.type(r[2]), "float")
+end
+
+-- 99. Order by a float-valued key sorts numerically
+do
+  local r = query [[
+    from
+      {2, 3, 1}
+    order by
+      (1.0 + _)
+  ]]
+  assertEquals(r[1], 1)
+  assertEquals(r[2], 2)
+  assertEquals(r[3], 3)
+end
+
+-- 100. Order by mixed integer and float keys
+do
+  local r = query [[
+    from
+      {3.0, 1, 2.5, 2.0}
+    order by
+      _ desc
+  ]]
+  assertEquals(r[1], 3.0)
+  assertEquals(r[2], 2.5)
+  assertEquals(r[3], 2.0)
+  assertEquals(r[4], 1)
+end
+
+-- 101. Intra-aggregate order by a float-valued key sorts numerically
+do
+  local r = query [[
+    from
+      {2, 3, 1}
+    select {
+      lo = first(_ order by (1.0 + _) asc),
+      hi = last(_ order by (1.0 + _) asc),
+    }
+  ]]
+  assertEquals(r[1].lo, 1)
+  assertEquals(r[1].hi, 3)
+end
+
+-- 102. Group by and distinct treat 2 and 2.0 as the same value
+do
+  local g = query [[
+    from
+      {2, 2.0, 3}
+    group by
+      _
+    select {
+      k = key,
+      n = count(),
+    }
+    order by
+      k
+  ]]
+  assertEquals(#g, 2)
+  assertEquals(g[1].k, 2)
+  assertEquals(g[1].n, 2)
+  local d = query [[
+    from
+      {2, 2.0, 3}
+  ]]
+  assertEquals(#d, 2)
+  local rows = query [[
+    from
+      {2, 2.0}
+    select {
+      v = _,
+    }
+  ]]
+  assertEquals(#rows, 1)
+end

@@ -1813,7 +1813,7 @@ export function jsToLuaValue(value: any): any {
   if (isPromise(value)) {
     return (value as Promise<any>).then(jsToLuaValue);
   }
-  if (value instanceof LuaTable) {
+  if (value instanceof LuaTable || isTaggedFloat(value)) {
     return value;
   }
   if (value instanceof Uint8Array || value instanceof ArrayBuffer) {

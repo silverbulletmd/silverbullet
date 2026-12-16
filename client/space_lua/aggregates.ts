@@ -715,8 +715,8 @@ export async function executeAggregate(
       for (const ob of orderBy) {
         const envA = buildItemEnv(objectVariable, a, env, sf);
         const envB = buildItemEnv(objectVariable, b, env, sf);
-        const valA = await evalExprFn(ob.expression, envA, sf);
-        const valB = await evalExprFn(ob.expression, envB, sf);
+        const valA = unboxValue(await evalExprFn(ob.expression, envA, sf));
+        const valB = unboxValue(await evalExprFn(ob.expression, envB, sf));
         const aNull = valA === null || valA === undefined || isSqlNull(valA);
         const bNull = valB === null || valB === undefined || isSqlNull(valB);
         if (aNull && bNull) continue;
