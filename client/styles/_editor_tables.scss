@@ -63,6 +63,20 @@
     }
   }
 
+  // A widget held at its last size (holdSize in lua_widget.ts) sits in the
+  // same centred frame as a table breaking out of the column, above
+  .cm-line > .sb-lua-wrapper.sb-lua-held-width {
+    display: inline-flex;
+    justify-content: center;
+    vertical-align: top;
+    width: 100%;
+
+    > .sb-lua-directive-block {
+      flex: none;
+      max-width: calc(100cqw - 56px);
+    }
+  }
+
   .sb-html-widget {
     font-weight: normal;
   }

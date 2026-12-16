@@ -11,6 +11,8 @@ import type { Tracker } from "./space_lua/dependencies.ts";
 export type WidgetMeta = {
   height: number;
   block: boolean;
+  /** A block's width: a wide table breaks out of the text column */
+  width?: number;
 };
 
 type Prewarm = {
@@ -85,7 +87,8 @@ export class WidgetCache {
     if (
       existing &&
       existing.height === meta.height &&
-      existing.block === meta.block
+      existing.block === meta.block &&
+      existing.width === meta.width
     ) {
       return;
     }

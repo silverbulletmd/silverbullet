@@ -6,6 +6,7 @@ export type { EventPayLoad } from "./widget_body.ts";
 
 import { encodeRef, type Ref } from "@silverbulletmd/silverbullet/lib/ref";
 import type { Client } from "../../client.ts";
+import type { WidgetMeta } from "../../widget_cache.ts";
 import {
   type PopupEntry,
   togglePopupMenu,
@@ -68,14 +69,32 @@ export { OccurrenceKeys } from "../decoration_regions.ts";
  * includes the frame's border, so it is held as a border-box size: a
  * content-box min-height would add the border again and grow the widget.
  */
-function holdHeight(div: HTMLElement, height: number): void {
+export function holdHeight(div: HTMLElement, height: number): void {
   div.style.boxSizing = "border-box";
   div.style.minHeight = `${height}px`;
 }
 
+/**
+ * Give a widget that hasn't rendered yet the size it had last time: its
+ * height, and for a block its width too, centred like a table breaking out
+ * of the text column, so the frame doesn't widen when the content arrives.
+ * The wrapper must already hold `div`.
+ */
+export function holdSize(div: HTMLElement, meta: WidgetMeta): void {
+  if (meta.height > 0) holdHeight(div, meta.height);
+  if (meta.block && meta.width) {
+    div.style.width = `${meta.width}px`;
+    div.parentElement?.classList.add(heldWidthClass);
+  }
+}
+
+const heldWidthClass = "sb-lua-held-width";
+
 function releaseHeight(div: HTMLElement): void {
   div.style.minHeight = "";
   div.style.boxSizing = "";
+  div.style.width = "";
+  div.parentElement?.classList.remove(heldWidthClass);
 }
 
 export type LuaWidgetContent = ViewValue | WidgetObject | string;
@@ -362,9 +381,7 @@ export class LuaWidget extends WidgetType {
       innerDiv.className += cachedMeta.block
         ? " sb-lua-directive-block"
         : " sb-lua-directive-inline";
-      if (cachedMeta.height > 0) {
-        holdHeight(innerDiv, cachedMeta.height);
-      }
+      holdSize(innerDiv, cachedMeta);
     }
 
     const renderStart = performance.now();
@@ -659,6 +676,7 @@ export class LuaWidget extends WidgetType {
         client.widgetCache.setCachedWidgetMeta(this.opts.cacheKey, {
           height: div.offsetHeight,
           block: true,
+          width: div.offsetWidth,
         });
         client.editorView.requestMeasure();
       });
@@ -677,6 +695,7 @@ export class LuaWidget extends WidgetType {
       client.widgetCache.setCachedWidgetMeta(this.opts.cacheKey, {
         height: div.offsetHeight,
         block,
+        width: block ? div.offsetWidth : undefined,
       });
       // Skip during IME composition to avoid caret jumps, and while a
       // completion is open: setting the selection, even to where it is,

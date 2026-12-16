@@ -407,6 +407,14 @@ export class Client implements ClientCore {
 
     this.ui = new MainUI(this);
     this.ui.render(this.parent);
+    // With an index, the page list needs no plugs or scripts: query it while
+    // they load, since widgets wait for it. Without one it comes from a
+    // listing, which must wait for the auth ping.
+    const initialPageList = this.fullIndexCompleted
+      ? this.loadPageList()
+          .then((loaded) => loaded && this.applyPageList(loaded))
+          .catch(console.error)
+      : undefined;
     // Styles only need the payload, so they don't wait for plugs or scripts
     this.spaceTheme.onChange((theme) => {
       this.spaceStyles.themeChanged();
@@ -543,7 +551,12 @@ export class Client implements ClientCore {
       effects: client.undoHistoryCompartment?.reconfigure([history()]),
     });
 
-    this.updatePageListCache().catch(console.error);
+    if (initialPageList) {
+      // Only now: the file list fetch must not run before events are enabled
+      void initialPageList.then(() => this.refreshFileList());
+    } else {
+      this.updatePageListCache().catch(console.error);
+    }
     // Off the boot path: `writeAccess` answers from these folders
     void this.refreshWriteAccess();
   }
@@ -1037,6 +1050,15 @@ export class Client implements ClientCore {
   }
 
   async updatePageListCache() {
+    const loaded = await this.loadPageList();
+    if (!loaded) return;
+    this.applyPageList(loaded);
+    this.refreshFileList();
+  }
+
+  private async loadPageList(): Promise<
+    { allPages: PageMeta[]; indexAvailable: boolean } | undefined
+  > {
     console.log("Updating page list cache");
     // Use the looser `isIndexAvailable` check: stale-but-present index
     // entries are still queryable, so we can take the index branch.
@@ -1088,7 +1110,16 @@ export class Client implements ClientCore {
       // An index-backed list landed while this listing was in flight
       if (this.pageListSource === "index") return;
     }
+    return { allPages, indexAvailable };
+  }
 
+  private applyPageList({
+    allPages,
+    indexAvailable,
+  }: {
+    allPages: PageMeta[];
+    indexAvailable: boolean;
+  }) {
     // Widgets render from either source; `adoptIndexedPageList` replaces a
     // listing once the index completes. Set before the view dispatch below:
     // widgets shouldn't wait for the page-list reducer + UI re-render.
@@ -1101,7 +1132,9 @@ export class Client implements ClientCore {
       allPages: allPages,
     });
     this.refreshDecorations();
+  }
 
+  private refreshFileList() {
     void this.space.spacePrimitives.fetchFileList().catch((error) => {
       this.reportError(error, "refreshing the file list");
     });

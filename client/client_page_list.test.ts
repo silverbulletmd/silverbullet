@@ -24,7 +24,7 @@ afterEach(() => {
 test("a failed direct page-list fetch keeps the last trustworthy list", async () => {
   const viewDispatch = vi.fn();
   const fetchFileList = vi.fn();
-  const client = {
+  const client = Object.assign(Object.create(Client.prototype), {
     objectIndex: {
       isIndexAvailable: async () => false,
     },
@@ -38,9 +38,9 @@ test("a failed direct page-list fetch keeps the last trustworthy list", async ()
       flashNotification: vi.fn(),
       viewDispatch,
     },
-  };
+  });
 
-  await Client.prototype.updatePageListCache.call(client);
+  await client.updatePageListCache();
 
   expect(viewDispatch).not.toHaveBeenCalled();
   expect(fetchFileList).not.toHaveBeenCalled();

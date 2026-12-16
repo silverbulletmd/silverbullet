@@ -8,7 +8,7 @@ import {
   isBootScript,
   isLibraryPage,
 } from "@silverbulletmd/silverbullet/lib/library_pages";
-import { parseMarkdown } from "./markdown_parser/parser.ts";
+import { parseMarkdownBlocks } from "./markdown_parser/parser.ts";
 
 export type ToolingFile = { path: string; lastModified: number; text: string };
 
@@ -47,7 +47,7 @@ export function collectTooling(files: ToolingFile[]): {
     if (!isLibraryPage(page)) {
       continue;
     }
-    const tree = parseMarkdown(file.text);
+    const tree = parseMarkdownBlocks(file.text);
     // Unparseable frontmatter yields no tags, so it stays an ordinary page
     const theme = themeInfoFromFrontmatter(page, findFrontmatter(tree));
     if (theme && theme !== "invalid") {
