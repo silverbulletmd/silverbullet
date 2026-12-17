@@ -18,11 +18,13 @@ Done on this branch:
   - The module compiles while the snapshot is read from IndexedDB.
   - WAL records for page replacements store only `{op, page}`; the entries are read from `pages` at the same head (retrying if another tab moved it). Store format version is 4.
 
-Gates at the last commit: `make fmt`, `make check`, `make test` (6,022 passed, 8 skipped) all clean. `make test-e2e`: 144 passed; `workbench_configuration.test.ts` is flaky, and also on the commit before these changes.
+Gates at the last commit: `make fmt`, `make check` clean; `npx vitest run` 6,312 passed, 9 skipped; cargo 3,030 passed; `e2e/flows/workbench.test.ts` passes on chromium and webkit.
 
 ## Explaining queries
 
-`index.explainQuery(queryText, bindings?)` (`client/plugos/syscalls/index.ts`, implemented in `client/data/index_engine/query_explain.ts`) reports how a `query[[...]]` would be planned, without running it. It returns which clauses the index engine runs, which stay in Space Lua and why, and the engine's plan printed as Lua (`plan_print.ts`). Only native `index.<name>` sources and `limit`/`offset` expressions are evaluated; nothing else in the query runs. On the KV engine (Node runtimes) everything is reported as running in Lua.
+`index.explainQuery(queryText, bindings?)` (`client/plugos/syscalls/index.ts`, implemented in `client/data/index_engine/query_explain.ts`) reports how a `query[[...]]` would be planned, without running it. It returns which clauses the index engine runs, which stay in Space Lua and why, and the engine's plan printed as Lua (`plan_print.ts`). Only native `index.<name>` sources, `limit`/`offset` expressions and the row-invariant values the planner evaluates while planning (a comparison value that doesn't depend on the object, as in `where t.due < myFn()`, just as a run evaluates it once) are evaluated; nothing else in the query runs. A source that can't be an index collection (a nested query, a table constructor) gives `kind = "lua"`; any other source the explainer doesn't evaluate (a variable, a function call, `tags.task`) gives `kind = "unknown"` with a `source_not_explainable` note, since it may well run in the engine (for `tags.X` the note suggests `index.objects("X")`). On the KV engine (Node runtimes) everything is reported as running in Lua.
+
+An `index.data()` explanation depends on the tags in the index: without a tag, `data` resolves the data root tags present when explaining, as a run does, so the plan changes as data blocks with new tags are indexed.
 
 The Data tab's query editor shows the same result in its "Plan" view (`client/workbench/query/query_plan_view.ts` and `.tsx`).
 
