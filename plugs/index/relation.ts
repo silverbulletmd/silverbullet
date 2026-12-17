@@ -749,7 +749,7 @@ async function resolvePageTargets(ctx: EmitCtx, text: string): Promise<void> {
         range: rec.range,
         name: rec.to,
       } as any);
-      console.info(
+      console.debug(
         "Link from",
         ctx.pageMeta.name,
         "to",

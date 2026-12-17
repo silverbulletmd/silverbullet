@@ -16,6 +16,6 @@ export async function openClientKv(
   }
   const kv = new IndexedDBKvPrimitives(dbName);
   await kv.init();
-  console.log("Using IndexedDB database", dbName);
+  console.debug("Using IndexedDB database", dbName);
   return kv;
 }

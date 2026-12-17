@@ -97,10 +97,13 @@ fn read_page(state: &ServerState, page: &str) -> Result<Option<String>, SpaceErr
     }
 }
 
-/// `GET /.lua-bundle`: the codegen and the path of the current space bundle.
+/// `GET /.lua-bundle`: the codegen and the path of the current space bundle,
+/// or 204 when the space keeps no compiled-script cache.
 pub async fn handle_manifest(State(state): State<Arc<ServerState>>) -> Response {
+    // 204, not 404: browsers log every 404 as a console error, and a space
+    // without a cache (a read-only one) is normal
     let Some(cache) = state.lua_cache.clone() else {
-        return not_found();
+        return StatusCode::NO_CONTENT.into_response();
     };
     let result = run_blocking(move || -> Result<Manifest, SpaceError> {
         let mut pages = Vec::new();
