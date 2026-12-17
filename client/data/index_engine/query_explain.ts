@@ -110,6 +110,7 @@ export const EXPLAINABLE_SOURCES: ReadonlySet<string> = new Set([
   "data",
   "aspiringPages",
   "ambiguousLinks",
+  "tags",
 ]);
 
 const NOT_A_QUERY = "Not a query: expected query[[...]]";

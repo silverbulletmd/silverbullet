@@ -51,6 +51,7 @@ function indexTable(objectIndex: ObjectIndex): LuaTable {
     ambiguousLinks: syscall("ambiguousLinks", () =>
       objectIndex.ambiguousLinks(),
     ),
+    tags: syscall("tags", () => objectIndex.tagRecords()),
     // A syscall under another name: not what `index.objects` should be
     objects: syscall("tag", (tagName) => objectIndex.objectsWithTag(tagName!)),
   });
@@ -557,6 +558,17 @@ describe("explainQuery on the Wasm engine", () => {
       'query[[from t = index.tag "task" select table.select(t, "due")]]',
     );
     expect(ex.lua_part.select).toBe('table.select(t, "due")');
+  });
+
+  test("index.tags() is explained", async () => {
+    const h = await makeHarness("wasm");
+    const ex = await explain(
+      h,
+      'query[[from t = index.tags() where t.name == "task" select t.name]]',
+    );
+    expect(ex.kind).toBe("single");
+    expect(ex.sources[0].indexed).toBe(true);
+    expect(ex.lua_part).toEqual({});
   });
 
   test("a grouped query is pushed whole or not at all", async () => {
