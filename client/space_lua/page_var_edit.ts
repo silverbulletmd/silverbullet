@@ -17,7 +17,6 @@ export function toLuaLiteral(value: unknown): string {
 
 function toLiteralExpression(
   value: unknown,
-  numericType?: "int" | "float",
   open = new Set<LuaTable>(),
 ): LuaExpression {
   const ctx = {};
@@ -29,7 +28,7 @@ function toLiteralExpression(
   }
   if (typeof value === "number") {
     if (!Number.isFinite(value)) throw new Error(NOT_STORABLE);
-    return { type: "Number", value, numericType: numericType ?? "int", ctx };
+    return { type: "Number", value, numericType: "int", ctx };
   }
   if (typeof value === "string") return { type: "String", value, ctx };
   if (value instanceof LuaTable && !value.metatable) {
@@ -43,8 +42,7 @@ function tableExpression(t: LuaTable, open: Set<LuaTable>): LuaExpression {
   if (open.has(t))
     throw new Error("pageVars.set: a table can't contain itself");
   open.add(t);
-  const entry = (key: unknown) =>
-    toLiteralExpression(t.rawGet(key), t.getNumericType(key), open);
+  const entry = (key: unknown) => toLiteralExpression(t.rawGet(key), open);
   const fields: LuaTableField[] = [];
   const n = t.length;
   for (let i = 1; i <= n; i++) {
@@ -65,7 +63,7 @@ function tableExpression(t: LuaTable, open: Set<LuaTable>): LuaExpression {
         ? { type: "PropField", key, value, ctx: {} }
         : {
             type: "DynamicField",
-            key: toLiteralExpression(key, t.getNumericType(key), open),
+            key: toLiteralExpression(key, open),
             value,
             ctx: {},
           },

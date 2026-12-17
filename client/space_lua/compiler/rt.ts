@@ -286,11 +286,13 @@ export function method(
   if (obj === null || obj === undefined) {
     throw nilPrefixError(fcExpr, errEnv(env, localName), sf);
   }
-  if (obj instanceof LuaTable && obj.metatable === null) {
+  if (obj instanceof LuaTable) {
     const raw = obj.rawGet(name);
-    return raw === undefined ? null : raw;
+    if (raw !== undefined && raw !== null) return raw;
+    if (obj.metatable === null) return null;
+  } else if (Array.isArray(obj)) {
+    return null;
   }
-  if (Array.isArray(obj)) return null;
   return luaIndexValue(obj, name, sf);
 }
 
@@ -342,10 +344,13 @@ export function index(
   sf: LuaStackFrame,
   localName: string | null = null,
 ): LuaValue | Promise<LuaValue> {
-  // Fast path for the overwhelmingly common plain-table field read.
-  if (obj instanceof LuaTable && obj.metatable === null && key != null) {
+  // Fast path for the overwhelmingly common table field read: a present
+  // key never consults __index, so the metatable only matters on a miss
+  if (obj instanceof LuaTable && key != null) {
     const raw = obj.rawGet(key);
-    return raw === undefined || isSqlNull(raw) ? null : raw;
+    if (raw !== undefined && raw !== null) return isSqlNull(raw) ? null : raw;
+    if (obj.metatable === null) return null;
+    return luaIndexValue(obj, key, sf);
   }
   if (obj === null || obj === undefined) {
     nonNilForIndex(obj, shape.object, errEnv(env, localName), sf, shape.ctx);

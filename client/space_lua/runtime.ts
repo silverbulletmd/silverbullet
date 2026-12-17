@@ -699,34 +699,56 @@ export class LuaBuiltinFunction implements ILuaFunction {
   }
 }
 
+/**
+ * Storage for a table's string keys: a plain object whose prototype chain
+ * ends in null, so JS's Object.prototype names (`constructor`, `toString`,
+ * `__proto__`) are not table keys, while V8 keeps it a fast-mode object
+ * (`Object.create(null)` objects are dictionaries: slower and 3x the size).
+ */
+type StringKeys = Record<string, any>;
+const STRING_KEYS_PROTO = Object.freeze(Object.create(null));
+// Object.create: 4 in-object fields, unlike `new F()`, whose size V8 picks
+// from the first instances (the stdlib's big API tables)
+const newStringKeys = (): StringKeys => Object.create(STRING_KEYS_PROTO);
+
+// Shared stand-ins until a table's first string key / array element: an
+// empty table is just the LuaTable object. Written only through the
+// `=== NO_…` checks in the setters (both are frozen).
+const NO_STRING_KEYS: StringKeys = Object.freeze(newStringKeys());
+const NO_ARRAY = Object.freeze([]) as unknown as any[];
+
+/** `init` as string-key storage, without nil values. */
+function toStringKeys(init: Record<string, any>): StringKeys {
+  if (Object.getPrototypeOf(init) === STRING_KEYS_PROTO) return init;
+  let keys: StringKeys = NO_STRING_KEYS;
+  for (const k of Object.keys(init)) {
+    const v = init[k];
+    if (v === null || v === undefined) continue;
+    if (keys === NO_STRING_KEYS) keys = newStringKeys();
+    keys[k] = v;
+  }
+  return keys;
+}
+
 export class LuaTable implements ILuaSettable, ILuaGettable {
-  public metatable: LuaTable | null;
+  public metatable: LuaTable | null = null;
 
-  private stringKeys: Record<string, any>;
-  private otherKeys: Map<any, any> | null;
+  // Integer keys 1..n with n = arrayPart.length; a constructor can leave
+  // nils (null) inside it
   private arrayPart: any[];
-
-  // Numeric type metadata at storage boundaries (lazily allocated)
-  private stringKeyTypes: Map<string, NumericType> | null = null;
-  private otherKeyTypes: Map<any, NumericType> | null = null;
-  private arrayTypes: (NumericType | undefined)[] | null = null;
+  private stringKeys: StringKeys;
+  // Everything else: sparse integers, floats, booleans, tables, functions.
+  // Never holds arrayPart.length + 1 (it is promoted when the array reaches it)
+  private otherKeys: Map<any, any> | null = null;
 
   constructor(init?: any[] | Record<string, any>) {
-    // For efficiency and performance reasons we pre-allocate these (modern JS engines are very good at optimizing this)
-    this.arrayPart = Array.isArray(init) ? init : [];
-    this.stringKeys = init && !Array.isArray(init) ? init : {};
-    this.otherKeys = null;
-    this.metatable = null;
-  }
-
-  private static numKeyValue(key: any): number | null {
-    if (isTaggedFloat(key)) {
-      return key.value;
+    if (Array.isArray(init)) {
+      this.arrayPart = init;
+      this.stringKeys = NO_STRING_KEYS;
+    } else {
+      this.arrayPart = NO_ARRAY;
+      this.stringKeys = init ? toStringKeys(init) : NO_STRING_KEYS;
     }
-    if (typeof key === "number") {
-      return key;
-    }
-    return null;
   }
 
   // Normalize numeric keys for table indexing:
@@ -734,32 +756,9 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
   // * integer-valued floats become plain integers,
   // * non-integer floats stay as-is.
   static normalizeNumericKey(key: any): any {
-    if (typeof key === "string") {
-      return key;
-    }
-
-    const numVal = LuaTable.numKeyValue(key);
-    if (numVal !== null) {
-      if (isNegativeZero(numVal)) {
-        return 0;
-      }
-      if (Number.isInteger(numVal)) {
-        return numVal;
-      }
-      return numVal;
-    }
+    if (isTaggedFloat(key)) key = key.value;
+    if (typeof key === "number" && isNegativeZero(key)) return 0;
     return key;
-  }
-
-  private static isIntegerKey(key: any): boolean {
-    const norm = LuaTable.normalizeNumericKey(key);
-    return typeof norm === "number" && Number.isInteger(norm) && norm >= 1;
-  }
-
-  private static toIndex(key: any): number {
-    const norm = LuaTable.normalizeNumericKey(key);
-    const k = typeof norm === "number" ? norm : (norm as number);
-    return k - 1;
   }
 
   get rawLength(): number {
@@ -767,263 +766,142 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
   }
 
   get length(): number {
-    let n = this.arrayPart.length;
-    while (n > 0) {
-      const v = this.arrayPart[n - 1];
-      if (v === null || v === undefined) {
-        n--;
-        continue;
-      }
-      break;
-    }
+    const arr = this.arrayPart;
+    let n = arr.length;
+    while (n > 0 && (arr[n - 1] === null || arr[n - 1] === undefined)) n--;
     return n;
   }
 
   keys(): any[] {
     const keys: any[] = [];
-    for (const k in this.stringKeys) {
-      if (Object.hasOwn(this.stringKeys, k)) {
-        keys.push(k);
-      }
-    }
-    for (let i = 0; i < this.arrayPart.length; i++) {
-      keys.push(i + 1);
+    for (const k in this.stringKeys) keys.push(k);
+    const arr = this.arrayPart;
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i] !== null && arr[i] !== undefined) keys.push(i + 1);
     }
     if (this.otherKeys) {
-      for (const key of this.otherKeys.keys()) {
-        keys.push(key);
-      }
+      for (const key of this.otherKeys.keys()) keys.push(key);
     }
     return keys;
   }
 
-  empty(): boolean {
-    for (const k in this.stringKeys) {
-      if (Object.hasOwn(this.stringKeys, k)) {
-        return false;
-      }
-    }
-    if (this.arrayPart.length !== 0) {
-      return false;
-    }
-    if (this.otherKeys && this.otherKeys.size !== 0) {
-      return false;
-    }
-    return true;
-  }
-
-  has(key: LuaValue) {
-    if (typeof key === "string") {
-      return this.stringKeys[key] !== undefined;
-    }
-
-    if (typeof key === "number") {
-      if (key >= 1 && (key | 0) === key) {
-        if (this.arrayPart[key - 1] !== undefined) return true;
-        return this.otherKeys ? this.otherKeys.has(key) : false;
-      }
-      return this.otherKeys ? this.otherKeys.has(key) : false;
-    }
-
-    const normalizedKey = LuaTable.normalizeNumericKey(key);
-
-    if (
-      typeof normalizedKey === "number" &&
-      Number.isInteger(normalizedKey) &&
-      normalizedKey >= 1
-    ) {
-      const idx = normalizedKey - 1;
-      const v = this.arrayPart[idx];
-      if (v !== undefined) {
-        return true;
-      }
-      return this.otherKeys ? this.otherKeys.has(normalizedKey) : false;
-    }
-    if (typeof normalizedKey === "string") {
-      return this.stringKeys[normalizedKey] !== undefined;
+  /** `keys()[0]` without building the list (`next(t)`); undefined if empty */
+  firstKey(): LuaValue | undefined {
+    for (const k in this.stringKeys) return k;
+    const arr = this.arrayPart;
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i] !== null && arr[i] !== undefined) return i + 1;
     }
     if (this.otherKeys) {
-      return this.otherKeys.has(normalizedKey);
+      for (const key of this.otherKeys.keys()) return key;
     }
+    return undefined;
+  }
 
-    return false;
+  empty(): boolean {
+    for (const _ in this.stringKeys) return false;
+    return (
+      this.arrayPart.length === 0 &&
+      (this.otherKeys === null || this.otherKeys.size === 0)
+    );
+  }
+
+  has(key: LuaValue): boolean {
+    const v = this.rawGet(key);
+    return v !== undefined && v !== null;
   }
 
   // Used by table constructors to preserve positional semantics
   // including nils and ensure the array part grows to the final
   // constructor size.
-  rawSetArrayIndex(
-    index1: number,
-    value: LuaValue,
-    numType?: NumericType,
-  ): void {
-    const idx = index1 - 1;
+  rawSetArrayIndex(index1: number, value: LuaValue): void {
+    if (this.arrayPart === NO_ARRAY) this.arrayPart = [];
+    this.arrayPart[index1 - 1] = value;
+  }
 
-    this.arrayPart[idx] = value;
-    if (isLuaNumber(value) && numType) {
-      if (!this.arrayTypes) this.arrayTypes = [];
-      this.arrayTypes[idx] = numType;
-    } else if (this.arrayTypes) {
-      this.arrayTypes[idx] = undefined;
+  rawSet(key: LuaValue, value: LuaValue): void | Promise<void> {
+    if (typeof key === "string") {
+      if (isPromise(value)) return value.then((v) => this.rawSet(key, v));
+      this.setString(key, value);
+      return;
     }
+    if (isPromise(key)) {
+      return key.then((key) => this.rawSet(key, value));
+    }
+    if (isPromise(value)) {
+      return value.then((v) => this.rawSet(key, v));
+    }
+    if (typeof key !== "number") {
+      key = LuaTable.normalizeNumericKey(key);
+      if (typeof key === "string") {
+        this.setString(key, value);
+        return;
+      }
+    }
+    if (typeof key === "number" && key >= 1 && Number.isInteger(key)) {
+      this.setInteger(key, value);
+      return;
+    }
+    // Map keys compare -0 and 0 as equal (SameValueZero) and store 0
+    this.setOther(key, value);
+  }
+
+  private setString(key: string, value: LuaValue): void {
+    if (value === null || value === undefined) {
+      if (this.stringKeys !== NO_STRING_KEYS) delete this.stringKeys[key];
+      return;
+    }
+    if (this.stringKeys === NO_STRING_KEYS) this.stringKeys = newStringKeys();
+    this.stringKeys[key] = value;
+  }
+
+  private setInteger(key: number, value: LuaValue): void {
+    const arr = this.arrayPart;
+    const idx = key - 1;
+    const isNil = value === null || value === undefined;
+    if (idx < arr.length) {
+      arr[idx] = value;
+      // Dropping the last element: drop the nils before it too, so `#t`
+      // never ends in a hole
+      if (isNil && idx === arr.length - 1) {
+        let n = idx;
+        while (n > 0 && (arr[n - 1] === null || arr[n - 1] === undefined)) {
+          n--;
+        }
+        arr.length = n;
+      }
+      return;
+    }
+    if (idx === arr.length) {
+      if (isNil) return; // not in otherKeys either (see otherKeys)
+      if (arr === NO_ARRAY) this.arrayPart = [value];
+      else arr.push(value);
+      if (this.otherKeys !== null) this.promoteIntegerKeysFromHash();
+      return;
+    }
+    // Sparse writes (e.g. `a[7]=4` when length is 3) go to the hash
+    // part so that `#a` does not jump across holes.
+    this.setOther(key, value);
+  }
+
+  private setOther(key: LuaValue, value: LuaValue): void {
+    if (value === null || value === undefined) {
+      if (this.otherKeys !== null) this.otherKeys.delete(key);
+      return;
+    }
+    if (this.otherKeys === null) this.otherKeys = new Map();
+    this.otherKeys.set(key, value);
   }
 
   private promoteIntegerKeysFromHash(): void {
-    if (!this.otherKeys) return;
-
-    while (true) {
-      const nextIndex1 = this.arrayPart.length + 1;
-      if (!this.otherKeys.has(nextIndex1)) {
-        break;
-      }
-
-      const v = this.otherKeys.get(nextIndex1);
-      const nt = this.otherKeyTypes
-        ? this.otherKeyTypes.get(nextIndex1)
-        : undefined;
-
-      this.otherKeys.delete(nextIndex1);
-      if (this.otherKeyTypes) {
-        this.otherKeyTypes.delete(nextIndex1);
-      }
-
-      this.arrayPart.push(v);
-      if (nt) {
-        if (!this.arrayTypes) this.arrayTypes = [];
-        this.arrayTypes.push(nt);
-      } else if (this.arrayTypes) {
-        this.arrayTypes.push(undefined);
-      }
-    }
-  }
-
-  rawSet(
-    key: LuaValue,
-    value: LuaValue,
-    numType?: NumericType,
-  ): void | Promise<void> {
-    if (isPromise(key)) {
-      return key.then((key) => this.rawSet(key, value, numType));
-    }
-    if (isPromise(value)) {
-      return value.then((v) => this.rawSet(key, v, numType));
-    }
-
-    if (typeof key === "string") {
-      if (value === null || value === undefined) {
-        delete this.stringKeys[key];
-        if (this.stringKeyTypes) this.stringKeyTypes.delete(key);
-      } else {
-        this.stringKeys[key] = value;
-        if (numType) {
-          if (!this.stringKeyTypes) this.stringKeyTypes = new Map();
-          this.stringKeyTypes.set(key, numType);
-        } else if (this.stringKeyTypes) {
-          this.stringKeyTypes.delete(key);
-        }
-      }
-      return;
-    }
-
-    const normalizedKey = LuaTable.normalizeNumericKey(key);
-
-    if (typeof normalizedKey === "string") {
-      if (value === null || value === undefined) {
-        delete this.stringKeys[normalizedKey];
-        if (this.stringKeyTypes) this.stringKeyTypes.delete(normalizedKey);
-      } else {
-        this.stringKeys[normalizedKey] = value;
-        if (isLuaNumber(value) && numType) {
-          if (!this.stringKeyTypes) this.stringKeyTypes = new Map();
-          this.stringKeyTypes.set(normalizedKey, numType);
-        } else if (this.stringKeyTypes) {
-          this.stringKeyTypes.delete(normalizedKey);
-        }
-      }
-      return;
-    }
-
-    if (
-      typeof normalizedKey === "number" &&
-      Number.isInteger(normalizedKey) &&
-      normalizedKey >= 1
-    ) {
-      const idx = normalizedKey - 1;
-
-      // Sparse writes (e.g. `a[7]=4` when length is 3) go to the hash
-      // part so that `#a` does not jump across holes.
-      if (idx <= this.arrayPart.length) {
-        this.arrayPart[idx] = value;
-        if (isLuaNumber(value) && numType) {
-          if (!this.arrayTypes) this.arrayTypes = [];
-          this.arrayTypes[idx] = numType;
-        } else if (this.arrayTypes) {
-          this.arrayTypes[idx] = undefined;
-        }
-
-        // If we extended the array by appending, we may now be able to
-        // promote subsequent integer keys from the hash part.
-        if (idx === this.arrayPart.length - 1) {
-          this.promoteIntegerKeysFromHash();
-        }
-
-        if (value === null || value === undefined) {
-          let n = this.arrayPart.length;
-          while (n > 0) {
-            const v = this.arrayPart[n - 1];
-            if (v === null || v === undefined) {
-              n--;
-              continue;
-            }
-            break;
-          }
-          if (n !== this.arrayPart.length) {
-            this.arrayPart.length = n;
-            if (this.arrayTypes) this.arrayTypes.length = n;
-          }
-        }
-
-        return;
-      }
-
-      if (!this.otherKeys) {
-        this.otherKeys = new Map();
-      }
-      if (!this.otherKeyTypes) {
-        this.otherKeyTypes = new Map();
-      }
-
-      if (value === null || value === undefined) {
-        this.otherKeys.delete(normalizedKey);
-        this.otherKeyTypes.delete(normalizedKey);
-      } else {
-        this.otherKeys.set(normalizedKey, value);
-        if (isLuaNumber(value) && numType) {
-          this.otherKeyTypes.set(normalizedKey, numType);
-        } else {
-          this.otherKeyTypes.delete(normalizedKey);
-        }
-      }
-      return;
-    }
-
-    if (!this.otherKeys) {
-      this.otherKeys = new Map();
-    }
-    if (!this.otherKeyTypes) {
-      this.otherKeyTypes = new Map();
-    }
-
-    if (value === null || value === undefined) {
-      this.otherKeys.delete(normalizedKey);
-      this.otherKeyTypes.delete(normalizedKey);
-    } else {
-      this.otherKeys.set(normalizedKey, value);
-      if (isLuaNumber(value) && numType) {
-        this.otherKeyTypes.set(normalizedKey, numType);
-      } else {
-        this.otherKeyTypes.delete(normalizedKey);
-      }
+    const other = this.otherKeys!;
+    const arr = this.arrayPart;
+    while (other.size > 0) {
+      const next = arr.length + 1;
+      const v = other.get(next);
+      if (v === undefined) break;
+      other.delete(next);
+      arr.push(v);
     }
   }
 
@@ -1031,7 +909,6 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
     key: LuaValue,
     value: LuaValue,
     sf?: LuaStackFrame,
-    numType?: NumericType,
   ): Promise<void> | void {
     if (key === null || key === undefined) {
       throw new LuaRuntimeError(
@@ -1048,24 +925,23 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
     }
 
     if (this.metatable === null) {
-      return this.rawSet(key, value, numType);
+      return this.rawSet(key, value);
     }
 
     if (this.has(key)) {
-      return this.rawSet(key, value, numType);
+      return this.rawSet(key, value);
     }
 
     const newIndexMM = this.metatable.rawGet("__newindex");
 
     if (newIndexMM === undefined || newIndexMM === null) {
-      return this.rawSet(key, value, numType);
+      return this.rawSet(key, value);
     }
 
     const errSf = sf || LuaStackFrame.lostFrame;
     const ctx = sf?.astCtx ?? EMPTY_CTX;
     const k: LuaValue = key;
     const v: LuaValue = value;
-    const nt: NumericType | undefined = numType;
 
     let target: LuaValue | null = null;
 
@@ -1074,19 +950,19 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
 
       if (t instanceof LuaTable) {
         if (t.has(k)) {
-          return t.rawSet(k, v, nt);
+          return t.rawSet(k, v);
         }
 
         const mt = t.metatable;
         if (!mt) {
-          return t.rawSet(k, v, nt);
+          return t.rawSet(k, v);
         }
 
         const mm = mt.rawGet("__newindex");
         const hasMM = !(mm === undefined || mm === null);
 
         if (!hasMM) {
-          return t.rawSet(k, v, nt);
+          return t.rawSet(k, v);
         }
 
         if (typeof mm === "function" || isILuaFunction(mm)) {
@@ -1118,73 +994,27 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
     );
   }
 
-  getNumericType(key: LuaValue): NumericType | undefined {
-    if (typeof key === "string") {
-      return this.stringKeyTypes ? this.stringKeyTypes.get(key) : undefined;
-    }
-    if (typeof key === "number") {
-      if (key >= 1 && (key | 0) === key) {
-        return this.arrayTypes ? this.arrayTypes[key - 1] : undefined;
-      }
-      return this.otherKeyTypes ? this.otherKeyTypes.get(key) : undefined;
-    }
-    if (LuaTable.isIntegerKey(key)) {
-      return this.arrayTypes
-        ? this.arrayTypes[LuaTable.toIndex(key)]
-        : undefined;
-    }
-    if (this.otherKeyTypes) {
-      return this.otherKeyTypes.get(key);
-    }
-    return undefined;
-  }
-
   rawGet(key: LuaValue): LuaValue | null {
     if (typeof key === "string") {
       return this.stringKeys[key];
     }
-
-    if (typeof key === "number") {
-      if (key >= 1 && (key | 0) === key) {
-        const v = this.arrayPart[key - 1];
-        if (v !== undefined) return v;
-        if (this.otherKeys) return this.otherKeys.get(key);
-        return undefined;
-      }
-      if (this.otherKeys) return this.otherKeys.get(key);
-      return undefined;
+    if (typeof key !== "number") {
+      key = LuaTable.normalizeNumericKey(key);
+      if (typeof key === "string") return this.stringKeys[key];
     }
-
-    const normalizedKey = LuaTable.normalizeNumericKey(key);
-
-    if (typeof normalizedKey === "string") {
-      return this.stringKeys[normalizedKey];
+    if (typeof key === "number" && key >= 1) {
+      const v = this.arrayPart[key - 1];
+      if (v !== undefined) return v;
     }
-
-    if (
-      typeof normalizedKey === "number" &&
-      Number.isInteger(normalizedKey) &&
-      normalizedKey >= 1
-    ) {
-      const idx = normalizedKey - 1;
-      const v = this.arrayPart[idx];
-      if (v !== undefined) {
-        return v;
-      }
-      // Sparse integer keys can live in the hash part.
-      if (this.otherKeys) {
-        return this.otherKeys.get(normalizedKey);
-      }
-      return undefined;
-    }
-
-    if (this.otherKeys) {
-      return this.otherKeys.get(normalizedKey);
-    }
+    return this.otherKeys === null ? undefined : this.otherKeys.get(key);
   }
 
   get(key: LuaValue, sf?: LuaStackFrame): LuaValue | Promise<LuaValue> | null {
     if (this.metatable === null) {
+      if (typeof key === "string") {
+        const v = this.stringKeys[key];
+        return v !== undefined ? v : null;
+      }
       const raw = this.rawGet(key);
       return raw !== undefined ? raw : null;
     }
@@ -1192,20 +1022,19 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
   }
 
   insert(value: LuaValue, pos: number) {
+    if (this.arrayPart === NO_ARRAY) this.arrayPart = [];
     this.arrayPart.splice(pos - 1, 0, value);
   }
 
   remove(pos: number) {
+    if (this.arrayPart.length === 0) return;
     this.arrayPart.splice(pos - 1, 1);
   }
 
   toJSObject(sf = LuaStackFrame.lostFrame): Record<string, any> {
     const result: Record<string, any> = {};
-    // Direct access to stringKeys avoids keys() allocation and get() metatable checks
     for (const k in this.stringKeys) {
-      if (Object.hasOwn(this.stringKeys, k)) {
-        result[k] = luaValueToJS(this.stringKeys[k], sf);
-      }
+      result[k] = luaValueToJS(this.stringKeys[k], sf);
     }
     for (let i = 0; i < this.arrayPart.length; i++) {
       result[i + 1] = luaValueToJS(this.arrayPart[i], sf);
@@ -1302,18 +1131,21 @@ export function luaIndexValue(
   let t: LuaValue = value;
 
   for (let loop = 0; loop < MAX_TAG_LOOP; loop++) {
+    let mt: LuaTable | null;
     if (t instanceof LuaTable) {
       const raw = t.rawGet(key);
-      if (raw !== undefined) {
+      if (raw !== undefined && raw !== null) {
         if (isSqlNull(raw)) return null;
         return raw;
       }
-      if (t.metatable === null) {
+      mt = t.metatable;
+      if (mt === null) {
         return null;
       }
+    } else {
+      mt = getMetatable(t, errSf);
     }
 
-    const mt = getMetatable(t, errSf);
     const mm = mt ? mt.rawGet("__index") : null;
 
     if (mm === undefined || mm === null) {
@@ -1895,9 +1727,10 @@ export function jsToLuaValue(value: any): any {
     return new LuaTable(converted);
   }
   if (typeof value === "object") {
-    const converted: Record<string, any> = {};
+    const converted = newStringKeys();
     for (const key in value) {
-      converted[key] = jsToLuaValue((value as any)[key]);
+      const v = jsToLuaValue((value as any)[key]);
+      if (v !== null && v !== undefined) converted[key] = v;
     }
     return new LuaTable(converted);
   }

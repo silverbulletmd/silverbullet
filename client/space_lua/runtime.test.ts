@@ -3,11 +3,11 @@ import {
   jsToLuaValue,
   LuaBuiltinFunction,
   LuaEnv,
-  luaLen,
   LuaMultiRes,
   LuaNativeJSFunction,
   LuaStackFrame,
   LuaTable,
+  luaLen,
   luaToString,
   luaValueToJS,
   singleResult,
@@ -29,6 +29,12 @@ test("Test Lua Rutime", async () => {
   luaVal = jsToLuaValue({ name: "Pete", age: 10 });
   expect(luaVal.get("name")).toEqual("Pete");
   expect(luaVal.get("age")).toEqual(10);
+  // Missing values are not keys; JSON's own "__proto__" is an ordinary key
+  luaVal = jsToLuaValue({ name: "Pete", age: undefined, nick: null });
+  expect(luaVal.keys()).toEqual(["name"]);
+  luaVal = jsToLuaValue(JSON.parse('{"__proto__": 1}'));
+  expect(luaVal.get("__proto__")).toEqual(1);
+  expect(luaVal.get("constructor")).toEqual(null);
   luaVal = jsToLuaValue({ name: "Pete", list: [1, 2, 3] });
   expect(luaVal.get("name")).toEqual("Pete");
   expect(luaLen(luaVal.get("list"))).toEqual(3);
