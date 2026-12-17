@@ -28,6 +28,7 @@ export type PlanNoteReason =
   | "unsupported_expression"
   | "nested_too_deep"
   | "order_using"
+  | "order_by_projected"
   | "collation"
   | "select_shape"
   | "aggregate_overridden"
@@ -42,6 +43,9 @@ export type PlanNoteReason =
   | "after_lua_select"
   | "no_join_edge"
   | "join_source_unsupported"
+  | "unsupported_join_condition"
+  | "throws_in_join"
+  | "join_rows_in_lua"
   | "source_not_index"
   | "kv_engine"
   | "kv_join";
@@ -68,6 +72,8 @@ export const REASON_MESSAGES: Record<PlanNoteReason, string> = {
     "Reads a field nested more than three levels deep, which the index engine doesn't follow.",
   order_using:
     "Sorts with a custom `using` comparison, which only Lua can run.",
+  order_by_projected:
+    "Sorts by a name that `select` also defines, which the index engine can't map back to a group key or aggregate.",
   collation: "Sorts text with the space's collation, which only Lua applies.",
   select_shape:
     "Builds a table with positional or repeated keys, which the index engine can't project.",
@@ -92,6 +98,12 @@ export const REASON_MESSAGES: Record<PlanNoteReason, string> = {
     "No condition links the sources in a way the index engine can join on, so the join runs in Lua.",
   join_source_unsupported:
     "One of the sources can't be joined in the index engine, so the join runs in Lua.",
+  unsupported_join_condition:
+    "Relates the sources in a way the index engine can't join on: it joins on `==`, `table.includes` or `startsWith` between top-level fields.",
+  throws_in_join:
+    "Can raise an error on some objects, which the index engine doesn't report while filtering a join source, so it runs in Lua.",
+  join_rows_in_lua:
+    "The index engine only filters, joins and sorts the rows of a join; grouping and `select` on them run in Lua.",
   source_not_index:
     "The source isn't an index query, so the whole query runs in Lua.",
   kv_engine:

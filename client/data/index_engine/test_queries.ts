@@ -19,7 +19,11 @@ export function parseCollectionQuery(luaQueryExpr: string): {
   const fromClause = ast.clauses.find((c) => c.type === "From");
   expect(fromClause).toBeDefined();
   const field = fromClause!.fields[0];
-  const objectVariable = field.type === "PropField" ? field.key : undefined;
+  // A cross join (`from a = ..., b = ...`) has no single object variable.
+  const objectVariable =
+    fromClause!.fields.length === 1 && field.type === "PropField"
+      ? field.key
+      : undefined;
 
   const query: LuaCollectionQuery = {
     objectVariable,

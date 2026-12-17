@@ -8,7 +8,11 @@ import {
   PlanTrace,
   REASON_MESSAGES,
 } from "./plan_notes.ts";
-import { type IndexSourceSpec, planSingleQuery } from "./query_planner.ts";
+import {
+  type IndexSourceSpec,
+  planJoinQuery,
+  planSingleQuery,
+} from "./query_planner.ts";
 import { makeEnv, parseCollectionQuery } from "./test_queries.ts";
 import { LocalWasmTransport } from "./wasm_transport.ts";
 
@@ -19,6 +23,7 @@ const TASK: IndexSourceSpec = { kind: "tag", tag: "task", transport };
 const BOOK: IndexSourceSpec = { kind: "tag", tag: "book", transport };
 const LINKS: IndexSourceSpec = { kind: "links", transport };
 const RELATIONS: IndexSourceSpec = { kind: "relations", transport };
+const PROJECT: IndexSourceSpec = { kind: "tag", tag: "project", transport };
 
 type Expected = { clause: PlanClause; reason: PlanNoteReason }[];
 type ConfigName = "collation" | "book_metatable" | "count_alias";
@@ -218,7 +223,133 @@ const CASES: [string, IndexSourceSpec, Expected, ConfigName?][] = [
     TASK,
     [],
   ],
+  [
+    'query[[from t = index.tag "task" select t.ref, 5]]',
+    TASK,
+    [
+      { clause: "select", reason: "select_shape" },
+      { clause: "distinct", reason: "after_lua_select" },
+    ],
+  ],
+  [
+    'query[[from t = index.tag "task" group by t.status select { status = key, n = count() } order by n.x]]',
+    TASK,
+    [
+      { clause: "order_by", reason: "order_by_projected" },
+      { clause: "group_by", reason: "grouped_in_lua" },
+      { clause: "select", reason: "grouped_in_lua" },
+      { clause: "distinct", reason: "grouped_in_lua" },
+    ],
+  ],
 ];
+
+type JoinSources = { name: string; source: IndexSourceSpec }[];
+const A_B: JoinSources = [
+  { name: "a", source: TASK },
+  { name: "b", source: PROJECT },
+];
+const A_L: JoinSources = [
+  { name: "a", source: TASK },
+  { name: "l", source: LINKS },
+];
+const A_A: JoinSources = [
+  { name: "a", source: TASK },
+  { name: "a", source: PROJECT },
+];
+const FROM_AB = 'from a = index.tag "task", b = index.tag "project"';
+
+/** Join cases; `null` means `planJoinQuery` leaves the whole join to Lua. */
+const JOIN_CASES: [string, JoinSources, Expected | null][] = [
+  [`query[[${FROM_AB} where a.project == b.ref]]`, A_B, []],
+  [
+    `query[[${FROM_AB} where a.project == b.ref and string.find(a.ref, b.ref)]]`,
+    A_B,
+    [{ clause: "where", reason: "function_call" }],
+  ],
+  [
+    `query[[${FROM_AB} where a.project == b.ref and a.n < b.n]]`,
+    A_B,
+    [{ clause: "where", reason: "unsupported_join_condition" }],
+  ],
+  [
+    `query[[${FROM_AB} where a.project == b.ref and a.x.y == b.ref]]`,
+    A_B,
+    [{ clause: "where", reason: "unsupported_join_condition" }],
+  ],
+  [
+    `query[[${FROM_AB} where a.project == b.ref and a.name == b.ref]]`,
+    A_B,
+    [{ clause: "where", reason: "prose_field" }],
+  ],
+  [
+    `query[[${FROM_AB} where a.project == b.ref and a.n < 3]]`,
+    A_B,
+    [{ clause: "where", reason: "throws_in_join" }],
+  ],
+  [
+    `query[[${FROM_AB} where a.project == b.ref and string.find(a.ref, "x") and a.ref:startsWith(b.ref)]]`,
+    A_B,
+    [
+      { clause: "where", reason: "function_call" },
+      { clause: "where", reason: "short_circuit" },
+    ],
+  ],
+  [
+    `query[[${FROM_AB} where a.project == b.ref and string.find(a.ref, "x") order by a.due limit 3]]`,
+    A_B,
+    [
+      { clause: "where", reason: "function_call" },
+      { clause: "order_by", reason: "after_lua_where" },
+      { clause: "limit", reason: "after_lua_where" },
+    ],
+  ],
+  [
+    `query[[${FROM_AB} where a.project == b.ref order by a.due using cmp limit 3, 1]]`,
+    A_B,
+    [
+      { clause: "order_by", reason: "order_using" },
+      { clause: "limit", reason: "after_lua_order_by" },
+      { clause: "offset", reason: "after_lua_order_by" },
+    ],
+  ],
+  [
+    `query[[${FROM_AB} where a.project == b.ref order by a.ref select { t = a.ref } limit 3]]`,
+    A_B,
+    [
+      { clause: "select", reason: "join_rows_in_lua" },
+      { clause: "distinct", reason: "after_lua_select" },
+      { clause: "limit", reason: "after_lua_select" },
+    ],
+  ],
+  [
+    `query[[${FROM_AB} where a.project == b.ref group by b.ref select { p = key, n = count() } order by n]]`,
+    A_B,
+    [
+      { clause: "order_by", reason: "join_rows_in_lua" },
+      { clause: "group_by", reason: "join_rows_in_lua" },
+      { clause: "select", reason: "join_rows_in_lua" },
+      { clause: "distinct", reason: "after_lua_select" },
+    ],
+  ],
+  [`query[[${FROM_AB} where a.n < b.n]]`, A_B, null],
+  [
+    `query[[${FROM_AB} where string.find(a.ref, "x") and a.project == b.ref]]`,
+    A_B,
+    [{ clause: "where", reason: "function_call" }],
+  ],
+  [
+    'query[[from a = index.tag "task", l = index.links() where a.ref == l.page]]',
+    A_L,
+    null,
+  ],
+  [`query[[${FROM_AB} where a.project == b.ref]]`, A_A, null],
+];
+
+const JOIN_NULL_REASONS: Record<string, PlanNoteReason> = {
+  [`query[[${FROM_AB} where a.n < b.n]]`]: "no_join_edge",
+  'query[[from a = index.tag "task", l = index.links() where a.ref == l.page]]':
+    "join_source_unsupported",
+};
 
 async function plan(
   text: string,
@@ -237,6 +368,12 @@ async function plan(
     undefined,
     trace,
   );
+}
+
+async function planJoin(text: string, sources: JoinSources, trace?: PlanTrace) {
+  const { env, sf } = makeEnv({ cmp: new LuaTable() });
+  const { query } = parseCollectionQuery(text);
+  return planJoinQuery(sources, query, env, sf, makeConfig(), trace);
 }
 
 describe("plan notes", () => {
@@ -304,6 +441,69 @@ describe("plan notes", () => {
             `${text}: ${clause}`,
           ).toBe(true);
         }
+      }
+    }
+  });
+
+  test.each(JOIN_CASES)("join: %s", async (text, sources, expected) => {
+    const trace = new PlanTrace();
+    const planned = await planJoin(text, sources, trace);
+    const notes = trace.notes.map(({ clause, reason }) => ({ clause, reason }));
+    if (expected === null) {
+      expect(planned).toBeNull();
+      const dup = sources[0].name === sources[1].name;
+      expect(notes).toEqual([
+        {
+          clause: "join",
+          reason: dup ? "join_source_unsupported" : JOIN_NULL_REASONS[text],
+        },
+      ]);
+    } else {
+      expect(planned).not.toBeNull();
+      expect(notes).toEqual(expected);
+    }
+    for (const note of trace.notes) {
+      expect(note.message).toBe(REASON_MESSAGES[note.reason]);
+    }
+  });
+
+  test("planning a join with a trace gives the same plan", async () => {
+    for (const [text, sources] of JOIN_CASES) {
+      const without = await planJoin(text, sources);
+      const withTrace = await planJoin(text, sources, new PlanTrace());
+      expect(withTrace, text).toEqual(without);
+    }
+  });
+
+  test("every part of a join left to Lua has a note", async () => {
+    const clauses: [string, PlanClause][] = [
+      ["where", "where"],
+      ["orderBy", "order_by"],
+      ["select", "select"],
+      ["groupBy", "group_by"],
+      ["having", "having"],
+      ["limit", "limit"],
+      ["offset", "offset"],
+    ];
+    for (const [text, sources, expected] of JOIN_CASES) {
+      if (expected === null) continue;
+      const trace = new PlanTrace();
+      const planned = await planJoin(text, sources, trace);
+      const residual = planned!.residual as Record<string, unknown>;
+      for (const [key, clause] of clauses) {
+        const value = residual[key];
+        const present = Array.isArray(value)
+          ? value.length > 0
+          : value !== undefined;
+        if (present) {
+          expect(
+            trace.notes.some((n) => n.clause === clause),
+            `${text}: ${clause}`,
+          ).toBe(true);
+        }
+      }
+      if (residual.distinct) {
+        expect(trace.notes.some((n) => n.clause === "distinct")).toBe(true);
       }
     }
   });
