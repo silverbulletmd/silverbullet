@@ -2,7 +2,12 @@
 // running it. The explanation comes from the planner itself (its notes), so
 // it can't disagree with what a run would do.
 import type { Config } from "../../config.ts";
-import type { LuaExpression, LuaQueryExpression } from "../../space_lua/ast.ts";
+import type {
+  LuaExpression,
+  LuaFunctionCallExpression,
+  LuaPropertyAccessExpression,
+  LuaQueryExpression,
+} from "../../space_lua/ast.ts";
 import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import { parseExpressionString } from "../../space_lua/parse.ts";
 import { prettyPrintExpression } from "../../space_lua/pretty_print.ts";
@@ -11,13 +16,11 @@ import type {
   LuaGroupByEntry,
   LuaOrderBy,
 } from "../../space_lua/query_collection.ts";
-import {
-  buildQuery,
-  queryFrom,
-  queryLimitExpressions,
-} from "../../space_lua/query_build.ts";
+import { buildQuery, queryFrom } from "../../space_lua/query_build.ts";
 import {
   LuaEnv,
+  LuaNativeJSFunction,
+  LuaTable,
   type LuaStackFrame,
   type LuaValue,
 } from "../../space_lua/runtime.ts";
@@ -120,7 +123,7 @@ export function parseQueryText(text: string): LuaQueryExpression {
 const LITERALS = new Set(["Nil", "Boolean", "Number", "String"]);
 
 /** `index.<name>(...)` with a known name and literal or variable arguments. */
-function isExplainableSource(e: LuaExpression): boolean {
+function isExplainableSource(e: LuaExpression): e is LuaFunctionCallExpression {
   if (e.type !== "FunctionCall" || e.name || e.orderBy) return false;
   const p = e.prefix;
   return (
@@ -132,25 +135,40 @@ function isExplainableSource(e: LuaExpression): boolean {
   );
 }
 
-/** Arithmetic over literals and variables: safe to evaluate for `limit`. */
-function isPlainArithmetic(e: LuaExpression): boolean {
-  switch (e.type) {
-    case "Number":
-    case "Variable":
-      return true;
-    case "Parenthesized":
-      return isPlainArithmetic(e.expression);
-    case "Unary":
-      return e.operator === "-" && isPlainArithmetic(e.argument);
-    case "Binary":
-      return (
-        ["+", "-", "*", "/", "//", "%"].includes(e.operator) &&
-        isPlainArithmetic(e.left) &&
-        isPlainArithmetic(e.right)
-      );
-    default:
-      return false;
+/**
+ * The native `index.<name>` syscall a source calls, read from `env` without
+ * metamethods, or undefined when Space Lua (or anything else) replaced it.
+ * Space Lua can't construct native functions or change their `info`.
+ */
+function indexSyscall(
+  call: LuaFunctionCallExpression,
+  env: LuaEnv,
+): LuaNativeJSFunction | undefined {
+  const name = (call.prefix as LuaPropertyAccessExpression).property;
+  const index = env.get("index");
+  if (!(index instanceof LuaTable)) return undefined;
+  const fn = index.rawGet(name);
+  return fn instanceof LuaNativeJSFunction &&
+    fn.info.kind === "syscall" &&
+    fn.info.name === `index.${name}`
+    ? fn
+    : undefined;
+}
+
+/** The `limit` and `offset` expressions, in `queryLimitExpressions` order. */
+function limitClauses(
+  q: LuaQueryExpression,
+): { clause: "limit" | "offset"; expr: LuaExpression }[] {
+  const out: { clause: "limit" | "offset"; expr: LuaExpression }[] = [];
+  for (const c of q.clauses) {
+    if (c.type === "Limit") {
+      out.push({ clause: "limit", expr: c.limit });
+      if (c.offset) out.push({ clause: "offset", expr: c.offset });
+    } else if (c.type === "Offset") {
+      out.push({ clause: "offset", expr: c.offset });
+    }
   }
+  return out;
 }
 
 const print = (e: LuaExpression) => prettyPrintExpression(e);
@@ -298,19 +316,34 @@ export async function explainQuery(
 
   const env = new LuaEnv(opts.env);
   for (const [k, v] of Object.entries(opts.bindings ?? {})) {
-    env.setLocal(k, v);
+    // Sources resolve `index` in `opts.env`; keep the query's view the same.
+    if (k !== "index") env.setLocal(k, v);
   }
+  const trace = new PlanTrace();
 
+  // Evaluated as a run evaluates them; one that fails is noted and left out.
   const limitValues: LuaValue[] = [];
-  for (const e of queryLimitExpressions(q)) {
-    limitValues.push(
-      isPlainArithmetic(e) ? await evalExpression(e, env, sf) : undefined,
-    );
+  for (const { clause, expr } of limitClauses(q)) {
+    let value: LuaValue;
+    try {
+      value = await evalExpression(expr, env, sf);
+    } catch {
+      value = undefined;
+    }
+    if (typeof value !== "number" || Number.isNaN(value)) {
+      trace.notes.push({
+        clause,
+        reason: "limit_not_evaluated",
+        message: REASON_MESSAGES.limit_not_evaluated,
+        expr: print(expr),
+      });
+      value = undefined;
+    }
+    limitValues.push(value);
   }
   const objectVariable =
     from.kind === "single" ? from.objectVariable : undefined;
   const query = buildQuery(q, objectVariable, limitValues);
-  // A limit that couldn't be evaluated here isn't known to the plan.
   if (Number.isNaN(query.limit)) delete query.limit;
   if (Number.isNaN(query.offset)) delete query.offset;
 
@@ -318,7 +351,6 @@ export async function explainQuery(
     from.kind === "single"
       ? [{ name: from.objectVariable, expression: from.expression }]
       : from.sources;
-  const trace = new PlanTrace();
   const out: QueryExplanation = {
     engine,
     kind: "lua",
@@ -348,15 +380,23 @@ export async function explainQuery(
     return out;
   };
 
-  // Check every source before evaluating any: a source that isn't an index
-  // call may compute or read data, and explaining runs nothing.
-  const bad = fromSources.findIndex((s) => !isExplainableSource(s.expression));
-  if (bad >= 0) return notIndexed(bad);
+  // Check every source before calling any: a source that isn't a native
+  // index call may compute or read data, and explaining runs nothing.
+  const calls: [LuaFunctionCallExpression, LuaNativeJSFunction][] = [];
+  for (let i = 0; i < fromSources.length; i++) {
+    const e = fromSources[i].expression;
+    const fn = isExplainableSource(e) ? indexSyscall(e, opts.env) : undefined;
+    if (!fn) return notIndexed(i);
+    calls.push([e as LuaFunctionCallExpression, fn]);
+  }
 
   let transport: IndexTransport | undefined;
   const collections: IndexQueryCollection[] = [];
-  for (let i = 0; i < fromSources.length; i++) {
-    const value = await evalExpression(fromSources[i].expression, env, sf);
+  for (let i = 0; i < calls.length; i++) {
+    const [call, fn] = calls[i];
+    const args: LuaValue[] = [];
+    for (const a of call.args) args.push(await evalExpression(a, env, sf));
+    const value = await fn.call(sf, ...args);
     const t = isIndexQueryCollection(value)
       ? getCollectionTransport(value)
       : undefined;

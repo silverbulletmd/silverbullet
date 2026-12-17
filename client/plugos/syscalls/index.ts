@@ -12,7 +12,12 @@ import type {
   LuaQueryCollection,
 } from "../../space_lua/query_collection.ts";
 import {
+  BUSY_LIMIT_DEFAULT_MS,
+  makeLuaBudget,
+} from "../../space_lua/budget.ts";
+import {
   jsToLuaValue,
+  LuaEnv,
   LuaStackFrame,
   type LuaTable,
   type LuaValue,
@@ -198,19 +203,31 @@ export function indexSyscalls(
         text: string,
         bindings?: Record<string, unknown>,
       ): Promise<LuaValue> => {
+        // As `evalQueryText` (workbench/query/query_source.ts) evaluates queries
         const env = client.clientSystem.spaceLuaEnv.env;
-        const explanation = await explainQuery(text, {
-          engine: objectIndex.engine(),
-          env,
-          sf: LuaStackFrame.createWithGlobalEnv(env),
-          config: client.config,
-          bindings:
-            bindings &&
-            Object.fromEntries(
-              Object.entries(bindings).map(([k, v]) => [k, jsToLuaValue(v)]),
-            ),
+        const tl = new LuaEnv();
+        tl.setLocal("_GLOBAL", env);
+        const budget = makeLuaBudget({ busyLimitMs: BUSY_LIMIT_DEFAULT_MS });
+        const sf = new LuaStackFrame(tl, null, undefined, undefined, {
+          closeStack: undefined,
+          budget,
         });
-        return jsToLuaValue(explanation);
+        try {
+          const explanation = await explainQuery(text, {
+            engine: objectIndex.engine(),
+            env,
+            sf,
+            config: client.config,
+            bindings:
+              bindings &&
+              Object.fromEntries(
+                Object.entries(bindings).map(([k, v]) => [k, jsToLuaValue(v)]),
+              ),
+          });
+          return jsToLuaValue(explanation);
+        } finally {
+          budget.finished = true;
+        }
       },
       description:
         "Explains how a `query[[...]]` would be planned, without running it: which parts the index engine runs (`engine_part`) and which run in Space Lua (`lua_part`), with a reason in `notes` for each part kept in Lua. `bindings` gives values for names the query refers to. A query can still fall back to Lua at run time when the data holds values the engine can't compare.",

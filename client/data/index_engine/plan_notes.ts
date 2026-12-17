@@ -48,7 +48,8 @@ export type PlanNoteReason =
   | "join_rows_in_lua"
   | "source_not_index"
   | "kv_engine"
-  | "kv_join";
+  | "kv_join"
+  | "limit_not_evaluated";
 
 export const REASON_MESSAGES: Record<PlanNoteReason, string> = {
   metatable_field:
@@ -110,6 +111,8 @@ export const REASON_MESSAGES: Record<PlanNoteReason, string> = {
     "This space's index runs on the KV engine, which runs every query by scanning in Lua.",
   kv_join:
     "Joins run as a full cross product in Lua on the KV engine; expect this to be slow on large tags.",
+  limit_not_evaluated:
+    "Couldn't be worked out as a number while explaining, so the plan leaves it out.",
 };
 
 export type PlanNote = {

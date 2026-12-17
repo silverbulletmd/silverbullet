@@ -1,5 +1,5 @@
 import type { ObjectValue } from "@silverbulletmd/silverbullet/type/index";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, type Mock, test, vi } from "vitest";
 import { Config } from "../../config.ts";
 import { EventHook } from "../../plugos/hooks/event.ts";
 import {
@@ -21,7 +21,7 @@ type Harness = {
   env: LuaEnv;
   sf: LuaStackFrame;
   config: Config;
-  spy: ReturnType<typeof vi.fn>;
+  spy: Mock<() => LuaTable>;
 };
 
 const open: ObjectIndex[] = [];
@@ -31,21 +31,23 @@ afterEach(async () => {
   await Promise.allSettled(open.splice(0).map((i) => i.close()));
 });
 
-// `index.<name>` bound to the object index, as `syscalls/index.ts` binds it.
+// `index.<name>` bound to the object index, as `space_lua_api.ts` exposes
+// the syscalls in `syscalls/index.ts`: native functions of kind "syscall".
 function indexTable(objectIndex: ObjectIndex): LuaTable {
+  const syscall = (name: string, callback: (arg?: string) => unknown) =>
+    new LuaNativeJSFunction({
+      kind: "syscall",
+      name: `index.${name}`,
+      callback,
+    });
   return new LuaTable({
-    tag: new LuaNativeJSFunction((tagName: string) =>
-      objectIndex.objectsWithTag(tagName),
-    ),
-    pages: new LuaNativeJSFunction((tagName?: string) =>
+    tag: syscall("tag", (tagName) => objectIndex.objectsWithTag(tagName!)),
+    pages: syscall("pages", (tagName) =>
       objectIndex.rootTaggedObjects("page", tagName),
     ),
-    tasks: new LuaNativeJSFunction((tagName?: string) =>
-      objectIndex.rootTaggedObjects("task", tagName),
-    ),
-    data: new LuaNativeJSFunction((tagName?: string) =>
-      objectIndex.dataObjects(tagName),
-    ),
+    data: syscall("data", (tagName) => objectIndex.dataObjects(tagName)),
+    // A syscall under another name: not what `index.objects` should be
+    objects: syscall("tag", (tagName) => objectIndex.objectsWithTag(tagName!)),
   });
 }
 
@@ -256,12 +258,95 @@ describe("explainQuery on the Wasm engine", () => {
     const q = 'query[[from t = index.tag "task" where t.n > lim limit n]]';
     const unbound = await explain(h, q);
     expect(unbound.lua_part.where).toBe("t.n > lim");
-    expect(unbound.notes[0].clause).toBe("where");
+    expect(unbound.notes.map((n) => [n.clause, n.expr])).toEqual([
+      ["limit", "n"],
+      ["where", "t.n > lim"],
+    ]);
+    expect(unbound.notes[0].reason).toBe("limit_not_evaluated");
+    expect(unbound.engine_part.limit).toBeUndefined();
     const bound = await explain(h, q, { lim: 3, n: 2 });
     expect(bound.engine_part).toEqual({ where: "t.n > 3", limit: 2 });
     expect(bound.notes).toEqual([]);
     // Bindings live in a child env: the caller's env is untouched
     expect(h.env.has("lim")).toBe(false);
+  });
+
+  test("limit and offset evaluate as a run evaluates them", async () => {
+    const h = await makeHarness("wasm");
+    h.env.setLocal("two", new LuaNativeJSFunction(() => 2));
+    h.env.setLocal(
+      "boom",
+      new LuaNativeJSFunction(() => {
+        throw new Error("boom");
+      }),
+    );
+    const fromFn = await explain(
+      h,
+      'query[[from t = index.tag "task" limit two() offset two() + 1]]',
+    );
+    expect(fromFn.engine_part).toEqual({ limit: 2, offset: 3 });
+    expect(fromFn.notes).toEqual([]);
+    const fromBinding = await explain(
+      h,
+      'query[[from t = index.tag "task" limit n]]',
+      { n: 7 },
+    );
+    expect(fromBinding.engine_part).toEqual({ limit: 7 });
+    const failing = await explain(
+      h,
+      'query[[from t = index.tag "task" limit 4 offset boom()]]',
+    );
+    expect(failing.notes).toEqual([
+      {
+        clause: "offset",
+        reason: "limit_not_evaluated",
+        message: expect.any(String),
+        expr: "boom()",
+      },
+    ]);
+    expect(failing.engine_part).toEqual({ limit: 4 });
+  });
+
+  test("a replaced index function is never called", async () => {
+    const h = await makeHarness("wasm");
+    const q = 'query[[from t = index.tag "task" where t.done == false]]';
+    // Bindings can't shadow `index`
+    const viaBinding = await explain(h, q, {
+      index: new LuaTable({ tag: new LuaNativeJSFunction(h.spy) }),
+    });
+    expect(viaBinding.kind).toBe("single");
+    // Space Lua replacing `index.tag`, or a syscall under another name
+    const index = h.env.get("index") as LuaTable;
+    const real = index.rawGet("tag");
+    void index.rawSet("tag", new LuaNativeJSFunction(h.spy));
+    const replaced = await explain(h, q);
+    void index.rawSet("tag", real);
+    const renamed = await explain(h, 'query[[from t = index.objects "task"]]');
+    for (const ex of [replaced, renamed]) {
+      expect(ex.kind).toBe("lua");
+      expect(ex.notes.map((n) => n.reason)).toEqual(["source_not_index"]);
+    }
+    expect(h.spy).not.toHaveBeenCalled();
+  });
+
+  test("a grouped query is pushed whole or not at all", async () => {
+    const h = await makeHarness("wasm");
+    // `tryPlanGroupedQuery` gives up on the whole query when `order by`
+    // can't be pushed, so a pushed grouped query has no residual stage.
+    const pushed = await explain(
+      h,
+      'query[[from t = index.tag "task" group by t.done select {done = key, c = count()} order by c desc limit 1]]',
+    );
+    expect(pushed.lua_part).toEqual({});
+    expect(pushed.engine_part.order_by).toBe("c desc");
+    expect(pushed.engine_part.limit).toBe(1);
+    const inLua = await explain(
+      h,
+      'query[[from t = index.tag "task" group by t.done select {done = key, c = count()} order by c using cmp]]',
+    );
+    expect(inLua.engine_part).toEqual({});
+    expect(inLua.lua_part.group_by).toBe("t.done");
+    expect(inLua.lua_part.order_by).toBe("c using cmp");
   });
 
   test("an empty index explains the same as one with data", async () => {
