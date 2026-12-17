@@ -360,7 +360,7 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
       return -1;
     }
     this.isSyncing = true;
-    console.log("[sync]", "Performing a full sync cycle...");
+    console.debug("[sync]", "Performing a full sync cycle...");
     const startTime = Date.now();
 
     try {
@@ -474,7 +474,7 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
     }
 
     this.isSyncing = true;
-    console.log("[sync]", "Performing a single file sync", path);
+    console.debug("[sync]", "Performing a single file sync", path);
 
     let operations = 0;
 
@@ -729,7 +729,7 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
           primaryMeta === undefined))
     ) {
       if (syncBack) {
-        console.log(
+        console.debug(
           "[sync]",
           "New file to sync on secondary, copying from secondary to primary",
           path,
@@ -739,7 +739,7 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
         }
         operations++;
       } else {
-        console.log(
+        console.debug(
           "[sync]",
           "New file created on secondary, but only updating metadata",
           path,

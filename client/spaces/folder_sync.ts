@@ -88,7 +88,7 @@ export async function syncFolders(
   for (const path of plan.gone) known.delete(path);
 
   for (const { on, path } of plan.creates) {
-    console.log("[sync]", "New folder, creating on", on, path);
+    console.debug("[sync]", "New folder, creating on", on, path);
     await spaces[on].createFolder(path);
     known.add(path);
   }

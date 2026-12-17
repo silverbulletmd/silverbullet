@@ -39,7 +39,7 @@ export async function processIndexQueue(messages: MQMessage[]) {
     ready.map((message) => {
       const body: IndexQueueBody = message.body;
       const path = bodyPath(body);
-      console.log("[index]", `Indexing file ${path}`);
+      console.debug("[index]", `Indexing file ${path}`);
       return indexFile(path, typeof body !== "string" && body.cleared === true);
     }),
   );

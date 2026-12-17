@@ -525,7 +525,7 @@ class ScriptExecution {
         .slice(0, 3)
         .map((r) => `${r.ref} ${r.ms.toFixed(1)}ms`)
         .join(", ");
-      console.log(
+      console.debug(
         `[Lua] Loaded ${allScripts.length} scripts in ${Math.round(
           performance.now() - totalStart,
         )}ms${slowest ? ` (slowest: ${slowest})` : ""}`,

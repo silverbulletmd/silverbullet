@@ -91,11 +91,12 @@ test("falls back when space import throws", async () => {
   expect(error).toHaveBeenCalled();
 });
 
-test("a space without a cache (404) has no space bundle", async () => {
+test("a space without a cache (204) has no space bundle", async () => {
   const error = vi.spyOn(console, "error").mockImplementation(() => {});
   const bundles = await loadCompiledBundles(
     deps({
-      fetchFn: (async () => new Response("", { status: 404 })) as typeof fetch,
+      fetchFn: (async () =>
+        new Response(null, { status: 204 })) as typeof fetch,
     }),
   );
   expect(bundles.get("Library/Std/A#aa")).toBeDefined();

@@ -58,7 +58,7 @@ export class EventedSpacePrimitives implements SpacePrimitives {
   ) {}
 
   async enable() {
-    console.log("Loading snapshot and enabling events");
+    console.debug("Loading snapshot and enabling events");
     this.spaceSnapshot = (await this.ds.get(this.snapshotKey)) || {};
     this.perms = (await this.ds.get(this.permsKey())) || {};
     this.snapshotChanged = false;
@@ -140,7 +140,7 @@ export class EventedSpacePrimitives implements SpacePrimitives {
       // Some other operation (read, write, list, meta) is already going on
       // this will likely trigger events, so let's not worry about any of that and avoid race condition and inconsistent data.
       // We mark a deferred flag so the next operation completion will trigger a fetchFileList.
-      console.info(
+      console.debug(
         "deferredFetchFileList: skipping event triggering for fetchFileList.",
       );
       this.deferredFetchFileList = true;
@@ -194,7 +194,7 @@ export class EventedSpacePrimitives implements SpacePrimitives {
         deletedFiles.delete(meta.name);
       }
       if (changedFiles.length > 0) {
-        console.log(
+        console.debug(
           "Detected",
           changedFiles.length,
           "file change(s) during listing",

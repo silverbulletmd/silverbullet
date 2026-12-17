@@ -290,7 +290,7 @@ export class SyncEngine extends EventEmitter<SyncEngineEvents> {
     this.syncAccepts = config.syncIgnore
       ? gitIgnoreCompiler(config.syncIgnore).accepts
       : () => true;
-    console.log("[sync] Updated sync config:", this.syncConfig);
+    console.debug("[sync] Updated sync config:", this.syncConfig);
   }
 
   isSyncCandidate(path: string): boolean {
