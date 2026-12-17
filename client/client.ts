@@ -60,7 +60,6 @@ import {
   IndexedDBStore,
   InMemoryPayloadStore,
 } from "./data/index_engine/idb_store.ts";
-import { KvIndexTransport } from "./data/index_engine/kv_transport.ts";
 import type { IndexTransport } from "./data/index_engine/query_plan.ts";
 import { LocalWasmTransport } from "./data/index_engine/wasm_transport.ts";
 import type { KvPrimitives } from "./data/kv_primitives.ts";
@@ -381,45 +380,23 @@ export class Client implements ClientCore {
     }
     registerLogoutParticipant(() => saveCurrentEditor(this));
 
-    let indexEngineMode = resolveIndexEngineMode();
-    let transport: IndexTransport;
-    if (indexEngineMode === "kv") {
-      transport = new KvIndexTransport(this.ds);
-    } else {
-      const indexDbName = await deriveDbName(
-        "index",
-        this.bootConfig.spaceFolderPath,
-        baseUri,
-        encryptionKey,
-      );
-      const indexStore = this.bootConfig.ephemeralStorage
-        ? new InMemoryPayloadStore(indexDbName)
-        : new IndexedDBStore(
-            indexDbName,
-            encryptionKey ? { encryptionKey } : undefined,
-          );
-      transport = new LocalWasmTransport(indexStore);
-    }
-    try {
-      await timedSpan("index-init", () => transport.init());
-    } catch (err) {
-      if (indexEngineMode !== "wasm") throw err;
-      // An engine that cannot start (no Wasm support, a failed fetch, an
-      // engine trap on cold boot) must not take the editor down with it.
-      console.error(
-        "[index] Wasm index engine failed to start; falling back to the KV index",
-        err,
-      );
-      await transport.close().catch(() => {});
-      indexEngineMode = "kv";
-      transport = new KvIndexTransport(this.ds);
-      await timedSpan("index-init", () => transport.init());
-    }
-    if (indexEngineMode === "kv") {
-      // The KV index is about to be (re)built; let a later switch back to
-      // wasm purge it again.
-      await resetLegacyKvIndexCleanup(this.ds);
-    }
+    const indexDbName = await deriveDbName(
+      "index",
+      this.bootConfig.spaceFolderPath,
+      baseUri,
+      encryptionKey,
+    );
+    const indexStore = this.bootConfig.ephemeralStorage
+      ? new InMemoryPayloadStore(indexDbName)
+      : new IndexedDBStore(
+          indexDbName,
+          encryptionKey ? { encryptionKey } : undefined,
+        );
+    const transport = new LocalWasmTransport(indexStore);
+    // A rejection stops the boot; boot.ts hides the spinner in its `finally`.
+    await timedSpan("index-init", () =>
+      initIndexTransport(transport, (m) => alert(m)),
+    );
 
     this.objectIndex = new ObjectIndex(
       this.ds,
@@ -429,7 +406,7 @@ export class Client implements ClientCore {
       transport,
     );
 
-    if (indexEngineMode === "wasm" && !this.bootConfig.ephemeralStorage) {
+    if (!this.bootConfig.ephemeralStorage) {
       this.scheduleLegacyKvIndexCleanup();
     }
 
@@ -2107,19 +2084,19 @@ export class Client implements ClientCore {
 
 const legacyIndexCleanedKey: KvKey = ["$legacyIndexCleaned"];
 
-export type IndexEngineMode = "kv" | "wasm";
+export const INDEX_ENGINE_UNAVAILABLE =
+  "This browser can't run SilverBullet's index (WebAssembly failed to start). Check the browser console for details.";
 
-export function resolveIndexEngineMode(
-  search: string | undefined = globalThis.location?.search,
-): IndexEngineMode {
-  if (!search) return "wasm";
-  const param = new URLSearchParams(search).get("indexEngine");
-  return param === "kv" ? "kv" : "wasm";
-}
-
-export async function resetLegacyKvIndexCleanup(ds: DataStore): Promise<void> {
-  if (await ds.get(legacyIndexCleanedKey)) {
-    await ds.delete(legacyIndexCleanedKey);
+export async function initIndexTransport(
+  transport: IndexTransport,
+  report: (message: string) => void,
+): Promise<void> {
+  try {
+    await transport.init();
+  } catch (err) {
+    console.error("[index] Wasm index engine failed to start", err);
+    report(INDEX_ENGINE_UNAVAILABLE);
+    throw err;
   }
 }
 

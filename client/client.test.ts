@@ -2,10 +2,11 @@
 import { expect, test } from "vitest";
 import {
   Client,
+  INDEX_ENGINE_UNAVAILABLE,
+  initIndexTransport,
   purgeLegacyKvIndexOnce,
-  resetLegacyKvIndexCleanup,
-  resolveIndexEngineMode,
 } from "./client.ts";
+import type { IndexTransport } from "./data/index_engine/query_plan.ts";
 import { DataStore } from "./data/datastore.ts";
 import { MemoryKvPrimitives } from "./data/memory_kv_primitives.ts";
 
@@ -28,11 +29,25 @@ test("a completed full sync refreshes write access", async () => {
   expect(refreshes).toBe(1);
 });
 
-test("resolveIndexEngineMode defaults to wasm and honors ?indexEngine=kv", () => {
-  expect(resolveIndexEngineMode("")).toBe("wasm");
-  expect(resolveIndexEngineMode("?foo=bar")).toBe("wasm");
-  expect(resolveIndexEngineMode("?indexEngine=wasm")).toBe("wasm");
-  expect(resolveIndexEngineMode("?indexEngine=kv")).toBe("kv");
+test("initIndexTransport reports and rethrows when the engine can't start", async () => {
+  const err = new Error("no wasm");
+  const transport = {
+    init: () => Promise.reject(err),
+  } as unknown as IndexTransport;
+  const reports: string[] = [];
+  await expect(
+    initIndexTransport(transport, (m) => reports.push(m)),
+  ).rejects.toBe(err);
+  expect(reports).toEqual([INDEX_ENGINE_UNAVAILABLE]);
+});
+
+test("initIndexTransport reports nothing when the engine starts", async () => {
+  const transport = {
+    init: () => Promise.resolve(),
+  } as unknown as IndexTransport;
+  const reports: string[] = [];
+  await initIndexTransport(transport, (m) => reports.push(m));
+  expect(reports).toEqual([]);
 });
 
 test("purgeLegacyKvIndexOnce removes legacy idx/ridx/version keys once while preserving user data", async () => {
@@ -59,15 +74,4 @@ test("purgeLegacyKvIndexOnce removes legacy idx/ridx/version keys once while pre
   expect(await ds.get(["idx", "page", "Later", "Later"])).toEqual({
     tag: "page",
   });
-});
-
-test("running on the KV index re-arms the legacy purge for the next switch to wasm", async () => {
-  const ds = new DataStore(new MemoryKvPrimitives());
-  expect(await purgeLegacyKvIndexOnce(ds)).toBe(true);
-
-  // Back on kv: the KV index is rebuilt, then the user returns to wasm.
-  await resetLegacyKvIndexCleanup(ds);
-  await ds.set(["idx", "page", "Rebuilt", "Rebuilt"], { tag: "page" });
-  expect(await purgeLegacyKvIndexOnce(ds)).toBe(true);
-  expect(await ds.get(["idx", "page", "Rebuilt", "Rebuilt"])).toBeUndefined();
 });
