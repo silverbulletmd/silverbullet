@@ -444,6 +444,56 @@ describe("explainQuery on the Wasm engine", () => {
     expect(h.spy).not.toHaveBeenCalled();
   });
 
+  test("name on a tag collection with no prose objects runs in the engine", async () => {
+    const h = await makeHarness("wasm");
+    await h.index.indexObjects("Plans", [
+      {
+        ref: "Plans",
+        tag: "page",
+        name: "Plans",
+        tags: ["project"],
+        itags: ["page", "project"],
+      },
+    ]);
+    for (const text of [
+      'query[[from p = index.pages() where p.name:startsWith("W") order by p.name select p.name]]',
+      'query[[from p = index.tag "project" where p.name == "Plans" order by p.name select p.name]]',
+    ]) {
+      const ex = await explain(h, text);
+      expect(ex.lua_part, text).toEqual({});
+      expect(ex.engine_part.where, text).toContain("p.name");
+      expect(
+        ex.notes.map((n) => n.reason),
+        text,
+      ).not.toContain("prose_field");
+    }
+  });
+
+  test("a tagged task keeps name in Lua", async () => {
+    const h = await makeHarness("wasm");
+    await h.index.indexObjects("Plans", [
+      {
+        ref: "Plans@3",
+        tag: "task",
+        page: "Plans",
+        name: "a task tagged #page and #project",
+        tags: ["page", "project"],
+        itags: ["task", "page", "project"],
+      },
+    ]);
+    for (const text of [
+      'query[[from p = index.pages() where p.name:startsWith("W") order by p.name select p.name]]',
+      'query[[from p = index.tag "project" where p.name == "Plans" order by p.name select p.name]]',
+    ]) {
+      const ex = await explain(h, text);
+      expect(ex.lua_part.where, text).toContain("p.name");
+      expect(
+        ex.notes.map((n) => n.reason),
+        text,
+      ).toContain("prose_field");
+    }
+  });
+
   test("a grouped query is pushed whole or not at all", async () => {
     const h = await makeHarness("wasm");
     // `tryPlanGroupedQuery` gives up on the whole query when `order by`

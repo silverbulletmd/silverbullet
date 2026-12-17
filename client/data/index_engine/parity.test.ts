@@ -938,6 +938,14 @@ describe("Differential Parity Suite: KvIndexTransport vs LocalWasmTransport", ()
     openHarnesses.push(h);
     await seedRichCorpus(h);
 
+    // A pushed table projection drops nil fields as Lua does: no `due`
+    // column when no row has one
+    await h.expectSameUnordered(
+      `query[[from p = index.contentPages() where p.meta ~= nil select { name = p.name, owner = p.meta.owner, due = p.due }]]`,
+    );
+    await h.expectSameOrdered(
+      `query[[from p = index.contentPages() order by p.name select { name = p.name, pri = p.priority }]]`,
+    );
     await h.expectSameUnordered(
       `query[[from p = index.pages() where p.meta ~= nil select { name = p.name, owner = p.meta.owner, due = p.due }]]`,
     );
@@ -950,6 +958,19 @@ describe("Differential Parity Suite: KvIndexTransport vs LocalWasmTransport", ()
     // `select` referencing payload-only prose field + `distinct` + `limit`
     await h.expectSameOrdered(
       `query[[from t = index.tasks() order by t.ref asc limit 2 select { ref = t.ref, text = t.name, due = t.due }]]`,
+    );
+    // `name` on tag collections: pushed when no prose object carries the tag
+    await h.expectSameOrdered(
+      `query[[from p = index.pages() where p.name ~= nil order by p.name select p.name]]`,
+    );
+    await h.expectSameOrdered(
+      `query[[from p = index.tag "project" where p.name ~= "" order by p.name desc select p.name]]`,
+    );
+    await h.expectSameOrdered(
+      `query[[from t = index.tag "urgent" where t.name ~= nil order by t.name select t.name]]`,
+    );
+    await h.expectSameOrdered(
+      `query[[from t = index.tag "note" where t.text ~= nil order by t.ref select t.text]]`,
     );
     // A Lua `select` with the limit: streamed, stops once the limit is filled
     await h.expectSameOrdered(

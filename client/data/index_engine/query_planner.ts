@@ -56,6 +56,11 @@ export type IndexSourceSpec =
   | {
       kind: "tag";
       tag: string;
+      /**
+       * Set at plan time when the engine found no task, item or paragraph
+       * carrying the tag: then every row stores `name`/`text` as columns.
+       */
+      proseStored?: boolean;
       transport?: IndexTransport;
       enricher?: IndexEnricher;
     }
@@ -160,7 +165,7 @@ type SourceFieldPolicy = {
 const MAX_NESTED_DEPTH = 3;
 const INTERNAL_SCALAR_ALIAS = "__scalar";
 const ALWAYS_PAYLOAD_ONLY = new Set(["body", "content", "pageDecoration"]);
-const PROSE_ROOT_TAGS = new Set(["task", "item", "paragraph"]);
+export const PROSE_ROOT_TAGS = new Set(["task", "item", "paragraph"]);
 const PROSE_FIELDS = new Set(["name", "text"]);
 const RELATION_PAYLOAD_FIELDS = new Set(["snippet", "range"]);
 // Only `ref` and `tag` are guaranteed own properties across every indexed object;
@@ -450,8 +455,9 @@ function canPushProseFields(source: IndexSourceSpec): boolean {
         (!source.rootTags ||
           source.rootTags.every((rt) => !PROSE_ROOT_TAGS.has(rt)))
       );
-    case "all":
     case "tag":
+      return source.proseStored === true;
+    case "all":
     case "links":
       return false;
   }

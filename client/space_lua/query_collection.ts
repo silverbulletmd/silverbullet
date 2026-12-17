@@ -477,7 +477,11 @@ function collectCanonicalKeyOrder(results: any[]): string[] | null {
   return best;
 }
 
-function normalizeSelectResults(results: any[]): any[] {
+/**
+ * Lines up table results of a `select`: keys missing from a row, relative to
+ * the fullest row, become SQL nulls.
+ */
+export function normalizeSelectResults(results: any[]): any[] {
   if (results.length === 0) return results;
   const canonicalKeys = collectCanonicalKeyOrder(results);
   if (!canonicalKeys || canonicalKeys.length === 0) return results;

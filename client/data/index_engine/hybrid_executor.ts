@@ -5,6 +5,7 @@ import {
   applyQuery,
   distinctKey,
   type LuaCollectionQuery,
+  normalizeSelectResults,
   planQuery,
 } from "../../space_lua/query_collection.ts";
 import {
@@ -34,6 +35,7 @@ import {
   isIndexQueryCollection,
   type MultiKeyProjectionInfo,
   planJoinQuery,
+  PROSE_ROOT_TAGS,
   planSingleQuery,
   type ResidualPlan,
 } from "./query_planner.ts";
@@ -128,6 +130,19 @@ function buildMultiKeyTable(
     }
   }
   return kt;
+}
+
+/**
+ * A projected row as Lua's `select { k = v, ... }` builds it: a nil field
+ * leaves its key out, and `normalizeSelectResults` then fills in SQL nulls
+ * only for keys another row has.
+ */
+function projectedRowToLuaTable(row: Record<string, any>): LuaTable {
+  const tbl = new LuaTable();
+  for (const [k, v] of Object.entries(row)) {
+    if (v !== null && v !== undefined) void tbl.rawSet(k, jsToLuaValue(v));
+  }
+  return tbl;
 }
 
 function recordToSelectLuaTable(
@@ -552,6 +567,50 @@ async function executeStreamingSelectQuery(
 }
 
 /**
+ * Whether no task, item or paragraph carries `tag`: those keep `name` and
+ * `text` in their payload only, so the engine can't compare them.
+ */
+async function tagHoldsNoProseRows(
+  transport: IndexTransport,
+  tag: string,
+): Promise<boolean> {
+  const resp = await transport.execute({
+    kind: "single",
+    pred: {
+      kind: "and",
+      preds: [
+        { kind: "tag", tag },
+        {
+          kind: "or",
+          preds: [...PROSE_ROOT_TAGS].map((rt) => ({
+            kind: "root_tag" as const,
+            tag: rt,
+          })),
+        },
+      ],
+    },
+    count_only: true,
+  });
+  return (
+    resp.kind === "count" &&
+    resp.count === 0 &&
+    resp.overflow_candidates.length === 0
+  );
+}
+
+/** A `tag` source, marked when its rows all store `name`/`text` as columns. */
+async function withProseStored(
+  transport: IndexTransport,
+  source: IndexSourceSpec,
+): Promise<IndexSourceSpec> {
+  if (source.kind !== "tag" || source.proseStored !== undefined) return source;
+  return {
+    ...source,
+    proseStored: await tagHoldsNoProseRows(transport, source.tag),
+  };
+}
+
+/**
  * The source as the planner sees it: with its enricher, and for `index.data()`
  * the data root tags read from the index.
  */
@@ -560,6 +619,7 @@ export async function prepareSingleSource(
   source: IndexSourceSpec,
   enricher?: IndexEnricher,
 ): Promise<{ source: IndexSourceSpec; resolvedDataRootTags?: string[] }> {
+  source = await withProseStored(transport, source);
   const resolvedDataRootTags =
     source.kind === "data" && !source.tag && !source.rootTags
       ? await resolveDataRootTags(transport)
@@ -691,7 +751,7 @@ export async function executeHybridQuery(
       const out = resp.rows.map((row) =>
         residual.scalarProjectAlias
           ? jsToLuaValue(row[residual.scalarProjectAlias] ?? null)
-          : recordToSelectLuaTable(row),
+          : projectedRowToLuaTable(row),
       );
 
       if (resp.overflow_candidates.length > 0 && query.select) {
@@ -721,7 +781,7 @@ export async function executeHybridQuery(
           );
         }
       }
-      return out;
+      return residual.scalarProjectAlias ? out : normalizeSelectResults(out);
     }
 
     case "locators": {
@@ -798,15 +858,18 @@ export async function resolveJoinSources(
     ? await resolveDataRootTags(transport)
     : undefined;
 
-  return sources.map((s) => ({
-    ...s,
-    resolvedDataRootTags:
-      s.source.kind === "data" && !s.source.tag && !s.source.rootTags
-        ? sharedRootTags
-        : s.source.kind === "data"
-          ? s.source.rootTags
-          : undefined,
-  }));
+  return Promise.all(
+    sources.map(async (s) => ({
+      ...s,
+      source: await withProseStored(transport, s.source),
+      resolvedDataRootTags:
+        s.source.kind === "data" && !s.source.tag && !s.source.rootTags
+          ? sharedRootTags
+          : s.source.kind === "data"
+            ? s.source.rootTags
+            : undefined,
+    })),
+  );
 }
 
 async function executePlannedJoin(
