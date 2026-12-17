@@ -6,7 +6,11 @@ import type {
   LuaGroupByEntry,
 } from "../../space_lua/query_collection.ts";
 import { memoizeRowInvariants } from "../../space_lua/query_memo.ts";
-import { LuaEnv, LuaStackFrame } from "../../space_lua/runtime.ts";
+import {
+  LuaEnv,
+  LuaNativeJSFunction,
+  LuaStackFrame,
+} from "../../space_lua/runtime.ts";
 import { luaBuildStandardEnv } from "../../space_lua/stdlib.ts";
 
 /** Build a `LuaCollectionQuery` directly from a Space Lua `query[[...]]` string. */
@@ -111,4 +115,124 @@ export function makeEnv(extras?: Record<string, any>): {
   }
   const sf = new LuaStackFrame(env, null);
   return { env, sf };
+}
+
+/** A single-source query `query_planner.test.ts` plans, with its source. */
+export type PlannerQuery = {
+  text: string;
+  /** No transport: the planner tests plan these without one. */
+  source: { kind: string; [key: string]: unknown };
+  /** The config the test plans it under. */
+  config?: "collation" | "book_metatable";
+};
+
+/**
+ * The single-source queries `query_planner.test.ts` plans, for checks that
+ * should hold over all of them (`plan_notes.test.ts`). Their free names are
+ * bound by `plannerQueryEnv`. Add a query here when a planner test adds one.
+ */
+export const PLANNER_QUERIES: PlannerQuery[] = [
+  ...[
+    `query[[from r = src where r.to == page and r.kind == "link"]]`,
+    `query[[from r = src where r.to == getPage()]]`,
+    `query[[from r = src where r.to == "Target" and r.snippet == "See [[Target]]" select { to = r.to, snippet = r.snippet, range = r.range }]]`,
+    `query[[from r = src order by r.pageLastModified desc select { to = r.to, snippet = r.snippet }]]`,
+  ].map((text) => ({ text, source: { kind: "relations" } })),
+  ...[
+    `query[[from t = src where not t.done and table.includes(t.ilinks, page)]]`,
+    `query[[from t = src where myGuard(t) and t.due < "2026-12-31"]]`,
+    `query[[from t = src where myGuard(t) and not t.done]]`,
+    `query[[from t = src where t.due < "2026-12-31"]]`,
+    `query[[from t = src where t.name == "Call"]]`,
+    `query[[from t = src where table.includes(t.ilinks, "A")]]`,
+    `query[[from t = src where mod100(t.num) limit 3]]`,
+    `query[[from t = src where ge550(t.num) limit 2 offset 1]]`,
+  ].map((text) => ({ text, source: { kind: "root_tag", rootTag: "task" } })),
+  {
+    text: `query[[from p = src]]`,
+    source: { kind: "sub_pages", page: "Projects" },
+  },
+  {
+    text: `query[[from b = src]]`,
+    source: { kind: "content_pages", tag: "book" },
+  },
+  { text: `query[[from p = src]]`, source: { kind: "library_pages" } },
+  ...[
+    `query[[from src where status == "open" order by due limit 20]]`,
+    `query[[from p = src where p.status == "open" select { Name = p.name, Status = p.status }]]`,
+  ].map((text) => ({
+    text,
+    source: { kind: "root_tag", rootTag: "page", tag: "issue" },
+  })),
+  {
+    text: `query[[from b = src where b.ref == "Books/One" and b.rating >= 4 order by b.rating select { title = b.ref, computed = b.computed }]]`,
+    source: { kind: "tag", tag: "book" },
+    config: "book_metatable",
+  },
+  {
+    text: `query[[from p = src order by p.name]]`,
+    source: { kind: "tag", tag: "note" },
+    config: "collation",
+  },
+  {
+    text: `query[[from b = src order by b.name select { Name = b.name, Status = b.status }]]`,
+    source: { kind: "tag", tag: "book" },
+    config: "collation",
+  },
+  ...[
+    `query[[from p = src where p.summary == targetSummary]]`,
+    `query[[from p = src order by p.summary desc]]`,
+  ].map((text) => ({ text, source: { kind: "tag", tag: "doc" } })),
+  ...[
+    `query[[from p = src where p.name:startsWith("Projects/")]]`,
+    `query[[from p = src where p.body == "hello"]]`,
+    `query[[from p = src where p.content == "hello"]]`,
+    `query[[from p = src where p.pageDecoration.prefix == "x"]]`,
+    `query[[from p = src where p.a.b.c.d == 1]]`,
+    `query[[from p = src where p.tags[1] == "work"]]`,
+    `query[[from p = src where p.a.b.c == 42]]`,
+    `query[[from p = src order by p.name using myCmp select { name = p.name }]]`,
+    `query[[from p = src where p.page == nil select { name = p.name }]]`,
+    `query[[from p = src where p.page == "Books/One" select { name = p.name }]]`,
+  ].map((text) => ({ text, source: { kind: "root_tag", rootTag: "page" } })),
+  {
+    text: `query[[from t = src where t.name == "Call"]]`,
+    source: { kind: "tag", tag: "book" },
+  },
+  ...[
+    `query[[from i = src group by i.status having count() >= 1 select { status = key, n = count(), pts = sum(i.points) } order by pts desc]]`,
+    `query[[from i = src select count()]]`,
+    `query[[from i = src where i.kind == "none" select count()]]`,
+    `query[[from i = src group by i.kind, i.status select { k = key, n = count() }]]`,
+    `query[[from i = src group by i.kind, i.status select key]]`,
+    `query[[from i = src group by i.kind select { kind = count(), pts = sum(i.pts) } order by i.kind asc]]`,
+    `query[[from i = src group by i.kind, i.status select { kind = count(), s = key.status } order by key.kind desc]]`,
+  ].map((text) => ({ text, source: { kind: "tag", tag: "ticket" } })),
+  {
+    text: `query[[from b = src where b.ref == "Books/One@0" and b.tag == "book" and b.page == "virtual-page" and table.includes(b.tags, "virtual-tag") select { ref = b.ref, pg = b.page }]]`,
+    source: { kind: "tag", tag: "book" },
+  },
+  ...[
+    `query[[from l = src where l.toPage == "TargetPage"]]`,
+    `query[[from l = src limit 1]]`,
+  ].map((text) => ({ text, source: { kind: "links" } })),
+  { text: `query[[from t = src]]`, source: { kind: "tag_records" } },
+  {
+    text: `query[[from d = src where d.name == "Sam"]]`,
+    source: { kind: "data" },
+  },
+];
+
+/** An env binding the free names of `PLANNER_QUERIES`. */
+export function plannerQueryEnv() {
+  const fn = (f: (...args: any[]) => any) => new LuaNativeJSFunction(f);
+  return makeEnv({
+    page: "Projects/Alpha",
+    targetSummary: "s".repeat(150),
+    getPage: fn(() => "Projects/Alpha"),
+    myGuard: fn((t: any) => Array.isArray(t?.tags) && t.tags.includes("ok")),
+    mod100: fn((n: number) => n % 100 === 0),
+    ge550: fn((n: number) => n >= 550),
+    myCmp: fn((a: any, b: any) => a < b),
+  });
 }

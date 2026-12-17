@@ -13,7 +13,12 @@ import {
   planJoinQuery,
   planSingleQuery,
 } from "./query_planner.ts";
-import { makeEnv, parseCollectionQuery } from "./test_queries.ts";
+import {
+  makeEnv,
+  PLANNER_QUERIES,
+  parseCollectionQuery,
+  plannerQueryEnv,
+} from "./test_queries.ts";
 import { LocalWasmTransport } from "./wasm_transport.ts";
 
 const transport = new LocalWasmTransport(
@@ -411,6 +416,32 @@ describe("plan notes", () => {
       const without = await plan(text, source, configName);
       const withTrace = await plan(text, source, configName, new PlanTrace());
       expect(withTrace, text).toEqual(without);
+    }
+  });
+
+  test("the planner tests' queries plan the same with a trace", async () => {
+    expect(PLANNER_QUERIES.length).toBeGreaterThan(40);
+    for (const { text, source, config } of PLANNER_QUERIES) {
+      const { query } = parseCollectionQuery(text);
+      const planned = (trace?: PlanTrace) => {
+        const { env, sf } = plannerQueryEnv();
+        return planSingleQuery(
+          source as IndexSourceSpec,
+          query,
+          env,
+          sf,
+          makeConfig(config),
+          undefined,
+          trace,
+        );
+      };
+      const without = await planned();
+      const trace = new PlanTrace();
+      const withTrace = await planned(trace);
+      expect(withTrace, text).toEqual(without);
+      for (const note of trace.notes) {
+        expect(note.message, text).toBe(REASON_MESSAGES[note.reason]);
+      }
     }
   });
 
