@@ -81,7 +81,10 @@ describe("predicateToLua", () => {
 
   it("prints tag, root_tag and all", () => {
     expect(predicateToLua(TAG_TASK, "t")).toBe(
-      'table.includes(t.tags, "task")',
+      '(t.tag == "task" or table.includes(t.tags, "task"))',
+    );
+    expect(predicateToLua(TAG_TASK, undefined)).toBe(
+      '(tag == "task" or table.includes(tags, "task"))',
     );
     expect(predicateToLua({ kind: "root_tag", tag: "page" }, "t")).toBe(
       't.tag == "page"',
@@ -104,6 +107,38 @@ describe("orderByToLua", () => {
     expect(
       orderByToLua([{ field: "due" }, { field: "n", desc: true }], "t"),
     ).toBe("t.due, t.n desc");
+  });
+});
+
+describe("edge cases", () => {
+  it("indexes through _ENV when there is no row variable", () => {
+    expect(predicateToLua({ kind: "truthy", field: "my-key" }, undefined)).toBe(
+      '_ENV["my-key"]',
+    );
+  });
+
+  it("prints empty and/or as constants", () => {
+    expect(predicateToLua({ kind: "and", preds: [] }, "t")).toBe("true");
+    expect(predicateToLua({ kind: "or", preds: [] }, "t")).toBe("false");
+  });
+
+  it("spells out nulls placement only when it deviates from the default", () => {
+    expect(
+      orderByToLua([{ field: "x", desc: true, nulls_first: false }], "t"),
+    ).toBe("t.x desc nulls last");
+    expect(orderByToLua([{ field: "x", nulls_first: true }], "t")).toBe(
+      "t.x nulls first",
+    );
+    expect(
+      orderByToLua(
+        [
+          { field: "x", nulls_first: false },
+          { field: "y", desc: true, nulls_first: true },
+          { field: "z", nulls_first: null },
+        ],
+        "t",
+      ),
+    ).toBe("t.x, t.y desc, t.z");
   });
 });
 

@@ -93,10 +93,15 @@ export function predicateToLua(
   switch (pred.kind) {
     case "all":
       return "true";
-    case "tag":
-      return `table.includes(${rowVar ? `${rowVar}.tags` : "tags"}, ${quote(
-        pred.tag,
-      )})`;
+    case "tag": {
+      // The engine's tag bitmap holds each object's primary `tag` plus its
+      // explicit `tags` (see `tagsToWrite` in object_index.ts), not the
+      // page-inherited `itags`.
+      const tag = quote(pred.tag);
+      return `(${rowVar ? `${rowVar}.tag` : "tag"} == ${tag} or table.includes(${
+        rowVar ? `${rowVar}.tags` : "tags"
+      }, ${tag}))`;
+    }
     case "root_tag":
       return `${rowVar ? `${rowVar}.tag` : "tag"} == ${quote(pred.tag)}`;
     case "eq":
@@ -136,7 +141,15 @@ export function orderByToLua(
   rowVar: string | undefined,
 ): string {
   return specs
-    .map((s) => fieldToLua(s.field, rowVar) + (s.desc ? " desc" : ""))
+    .map((s) => {
+      let out = fieldToLua(s.field, rowVar) + (s.desc ? " desc" : "");
+      // The engine puts nulls first exactly when sorting descending, so only
+      // a deviation from that needs spelling out.
+      if (typeof s.nulls_first === "boolean" && s.nulls_first !== !!s.desc) {
+        out += s.nulls_first ? " nulls first" : " nulls last";
+      }
+      return out;
+    })
     .join(", ");
 }
 
@@ -152,6 +165,7 @@ export function withoutSourcePredicate(
   pred: Predicate,
   base: Predicate,
 ): Predicate | undefined {
+  // Predicates are plain JSON data built by one planner, so key order is stable.
   const drop = new Set(conjuncts(base).map((p) => JSON.stringify(p)));
   const rest = conjuncts(pred).filter((p) => !drop.has(JSON.stringify(p)));
   if (rest.length === 0) return undefined;
