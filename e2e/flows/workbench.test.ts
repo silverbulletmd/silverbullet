@@ -476,6 +476,33 @@ test.describe("query builder clauses", () => {
     // Inserting closes the workbench
     await expect(bar).toBeHidden();
   });
+
+  test("Plan shows which clauses the index engine runs and which stay in Lua", async ({
+    page,
+    sbServer,
+  }) => {
+    await gotoSilverBulletPage(page, sbServer, "index");
+    await editQuery(page, /^task\b/);
+    await addFilter(page, "done", "is false");
+
+    await page
+      .getByRole("radiogroup", { name: "Show the results as" })
+      .getByRole("radio", { name: "Plan" })
+      .click();
+    const results = page.getByRole("region", { name: "Results" });
+    const engine = results.getByRole("region", { name: "Index engine" });
+    await expect(engine).toContainText("where");
+    await expect(engine).toContainText("not t.done");
+    // The default columns read the task's text, which only Lua keeps
+    const lua = results.getByRole("region", { name: "Space Lua" });
+    await expect(lua).toContainText("select");
+    await expect(lua).toContainText("text field");
+
+    // A text search stays in Lua too
+    await addFilter(page, "name", "contains", "report");
+    await expect(lua).toContainText(':find("report", 1, true)');
+    await expect(results.getByText("Show raw plan")).toBeVisible();
+  });
 });
 
 test.describe("query builder round trip", () => {

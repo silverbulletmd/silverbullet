@@ -5,6 +5,10 @@
  */
 import { isBuiltinTag } from "@silverbulletmd/silverbullet/lib/tags";
 import type { Client } from "../../client.ts";
+import {
+  explainQuery,
+  type QueryExplanation,
+} from "../../data/index_engine/query_explain.ts";
 import { tagSchema } from "../../plugos/syscalls/schema_introspection.ts";
 import { getBuiltinAggregateEntries } from "../../space_lua/aggregates.ts";
 import {
@@ -186,6 +190,31 @@ export async function evalQueryText(
   });
   try {
     return await evalExpression(expr, client.clientSystem.spaceLuaEnv.env, sf);
+  } finally {
+    budget.finished = true;
+  }
+}
+
+/** How `evalQueryText` would plan `text`, without running it */
+export async function explainQueryText(
+  client: Client,
+  text: string,
+): Promise<QueryExplanation> {
+  const env = client.clientSystem.spaceLuaEnv.env;
+  const tl = new LuaEnv();
+  tl.setLocal("_GLOBAL", env);
+  const budget = makeLuaBudget({ busyLimitMs: BUSY_LIMIT_DEFAULT_MS });
+  const sf = new LuaStackFrame(tl, null, undefined, undefined, {
+    closeStack: undefined,
+    budget,
+  });
+  try {
+    return await explainQuery(text, {
+      engine: client.objectIndex.engine(),
+      env,
+      sf,
+      config: client.config,
+    });
   } finally {
     budget.finished = true;
   }

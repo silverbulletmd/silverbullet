@@ -635,6 +635,58 @@
     }
   }
 
+  // The Plan view: clause | its text, the reason under a clause kept in Lua
+  .sb-wbq-plan {
+    display: grid;
+    gap: 12px;
+    font-family: var(--ui-font);
+  }
+
+  .sb-wbq-plan-heading {
+    margin: 0 0 4px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .sb-wbq-plan-warning {
+    padding: 6px 10px;
+    border: 1px solid var(--ui-surface-border-color);
+    border-radius: 6px;
+    font-size: 12px;
+  }
+
+  .sb-wbq-plan-rows {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 4px 14px;
+  }
+
+  .sb-wbq-plan-row {
+    display: contents;
+  }
+
+  .sb-wbq-plan-clause {
+    color: var(--subtle-color);
+    font-size: 12px;
+    line-height: 1.6;
+  }
+
+  .sb-wbq-plan-text {
+    font-family: var(--editor-monospace-font, monospace);
+    font-size: 12px;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .sb-wbq-plan-why {
+    grid-column: 2;
+    margin-bottom: 4px;
+    color: var(--subtle-color);
+    font-size: 12px;
+    white-space: pre-line;
+  }
+
   .sb-wbq-bar {
     grid-column: 1 / -1;
     grid-row: 3;

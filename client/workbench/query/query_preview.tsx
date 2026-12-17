@@ -10,6 +10,7 @@ import { ValueTree } from "../shared/value_tree.tsx";
 import type { QueryBuilder } from "./query_builder.ts";
 import { isGrouped } from "./query_edits.ts";
 import { sourceLabel } from "./query_from.ts";
+import { QueryPlanView } from "./query_plan_view.tsx";
 import {
   fullCounts,
   type PreviewCounts,
@@ -20,6 +21,9 @@ import {
   resultsHeading,
 } from "./query_preview.ts";
 import { evalQueryText } from "./query_source.ts";
+import { generateQuery } from "./query_text.ts";
+
+const PLAN_VIEW = 2;
 
 type Result =
   | { kind: "pending" }
@@ -44,6 +48,7 @@ export function QueryPreview({
   const read = plan?.read ?? "all";
   const countText = plan?.count ?? null;
   const sliced = plan?.sliced ?? true;
+  const planShown = view === PLAN_VIEW;
 
   const lastRun = useRef(0);
   const shownValue = result.kind === "value" ? result.value : undefined;
@@ -60,7 +65,8 @@ export function QueryPreview({
   );
 
   useEffect(() => {
-    if (!first) return;
+    // While Plan shows, the results query doesn't run
+    if (!first || planShown) return;
     let canceled = false;
     const timer = setTimeout(
       async () => {
@@ -93,12 +99,19 @@ export function QueryPreview({
       clearTimeout(timer);
     };
     // A new version of the space's data runs the same query again
-  }, [client, first, read, countText, limit, builder.dataVersion]);
+  }, [client, first, read, countText, limit, builder.dataVersion, planShown]);
 
   if (!m) return <div className="sb-wbq-preview" />;
   let header = "";
   let body = null;
-  if (result.kind === "error") {
+  if (planShown) {
+    body = (
+      <QueryPlanView
+        client={client}
+        text={generateQuery(m, builder.attributes, { wrap: false })}
+      />
+    );
+  } else if (result.kind === "error") {
     body =
       result.error instanceof LuaRuntimeError ? (
         <LuaErrorDetails
@@ -139,7 +152,7 @@ export function QueryPreview({
           <Button onClick={() => builder.setEditing(true)}>Edit query</Button>
         )}
         <SegmentedControl
-          items={[{ label: "Rendered" }, { label: "Lua" }]}
+          items={[{ label: "Rendered" }, { label: "Lua" }, { label: "Plan" }]}
           activeIndex={view}
           onPick={setView}
           ariaLabel="Show the results as"
