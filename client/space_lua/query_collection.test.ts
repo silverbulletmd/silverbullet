@@ -1,7 +1,12 @@
 import { expect, test } from "vitest";
 import { parseExpressionString } from "./parse.ts";
 import { ArrayQueryCollection } from "./query_collection.ts";
-import { LuaEnv, LuaNativeJSFunction, LuaStackFrame } from "./runtime.ts";
+import {
+  LuaEnv,
+  LuaNativeJSFunction,
+  LuaStackFrame,
+  LuaTable,
+} from "./runtime.ts";
 import { Config } from "../config.ts";
 import type { QueryCollationConfig } from "../../plug-api/types/config.ts";
 
@@ -346,4 +351,56 @@ test("ArrayQueryCollection - SWO violation detection", async () => {
       LuaStackFrame.lostFrame,
     ),
   ).rejects.toThrow("strict weak ordering");
+});
+
+test("ArrayQueryCollection - normalizeSelectResults preserves heterogeneous row fields", async () => {
+  const rootEnv = new LuaEnv();
+  rootEnv.setLocal(
+    "with_key",
+    new LuaNativeJSFunction((row: Record<string, any>) => {
+      return new LuaTable({ ...row, key: 42 });
+    }),
+  );
+
+  // Row 1 has more keys than Row 2, while Row 2 has a `parent` key absent from Row 1.
+  const collection = new ArrayQueryCollection([
+    { name: "parent task", done: false, deadline: "2026-12-20", priority: 1 },
+    { name: "child task", done: false, parent: "parent task" },
+  ]);
+
+  const innerAll = await collection.query(
+    {
+      objectVariable: "t",
+      where: parseExpressionString("not t.done"),
+      select: parseExpressionString("with_key(t)"),
+    },
+    rootEnv,
+    LuaStackFrame.lostFrame,
+  );
+
+  const outerFiltered = await new ArrayQueryCollection(innerAll).query(
+    {
+      objectVariable: "t",
+      where: parseExpressionString("t.name == 'child task'"),
+    },
+    rootEnv,
+    LuaStackFrame.lostFrame,
+  );
+
+  const innerFiltered = await collection.query(
+    {
+      objectVariable: "t",
+      where: parseExpressionString("not t.done and t.name == 'child task'"),
+      select: parseExpressionString("with_key(t)"),
+    },
+    rootEnv,
+    LuaStackFrame.lostFrame,
+  );
+
+  expect(outerFiltered).toHaveLength(1);
+  expect(innerFiltered).toHaveLength(1);
+  expect(outerFiltered[0].rawGet("name")).toBe("child task");
+  expect(outerFiltered[0].rawGet("parent")).toBe("parent task");
+  expect(outerFiltered[0].rawGet("key")).toBe(42);
+  expect(innerFiltered[0].rawGet("parent")).toBe("parent task");
 });
