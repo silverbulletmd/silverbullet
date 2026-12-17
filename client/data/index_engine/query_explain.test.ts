@@ -13,6 +13,7 @@ import { DataStore } from "../datastore.ts";
 import { MemoryKvPrimitives } from "../memory_kv_primitives.ts";
 import { DataStoreMQ } from "../mq.datastore.ts";
 import { ObjectIndex } from "../object_index.ts";
+import { REASON_MESSAGES } from "./plan_notes.ts";
 import { explainQuery, parseQueryText } from "./query_explain.ts";
 import { setTestIndexEngine, testTransport } from "./test_engine.ts";
 
@@ -46,6 +47,10 @@ function indexTable(objectIndex: ObjectIndex): LuaTable {
       objectIndex.rootTaggedObjects("page", tagName),
     ),
     data: syscall("data", (tagName) => objectIndex.dataObjects(tagName)),
+    aspiringPages: syscall("aspiringPages", () => objectIndex.aspiringPages()),
+    ambiguousLinks: syscall("ambiguousLinks", () =>
+      objectIndex.ambiguousLinks(),
+    ),
     // A syscall under another name: not what `index.objects` should be
     objects: syscall("tag", (tagName) => objectIndex.objectsWithTag(tagName!)),
   });
@@ -233,16 +238,65 @@ describe("explainQuery on the Wasm engine", () => {
     expect(ex.plan).toBeUndefined();
   });
 
-  test("sources that aren't index calls are never evaluated", async () => {
+  test("a source the explainer can't look into leaves the plan unknown", async () => {
     const h = await makeHarness("wasm");
     for (const text of [
-      'query[[from t = query[[from p = index.pages()]] where t.name == "x"]]',
       'query[[from t = myFn() where t.name == "x"]]',
       'query[[from t = index.tag(myFn()) where t.name == "x"]]',
       'query[[from t = index.aggregates() where t.name == "x"]]',
+      'query[[from t = myList where t.name == "x"]]',
     ]) {
       const ex = await explain(h, text);
-      expect(ex.kind).toBe("lua");
+      expect(ex.kind, text).toBe("unknown");
+      expect(ex.notes, text).toEqual([
+        {
+          clause: "from",
+          reason: "source_not_explainable",
+          message: REASON_MESSAGES.source_not_explainable,
+          expr: ex.sources[0].source,
+        },
+      ]);
+      // Never claims where any of it runs
+      expect(ex.engine_part, text).toEqual({});
+      expect(ex.lua_part, text).toEqual({});
+      expect(ex.notes[0].message).not.toMatch(/runs in Lua/);
+      expect(ex.sources[0].indexed).toBe(false);
+    }
+    expect(h.spy).not.toHaveBeenCalled();
+  });
+
+  test("tags.X suggests the index.objects source a run uses", async () => {
+    const h = await makeHarness("wasm");
+    // `tags` (Library/Std/APIs/Tag.md) is user Lua: never evaluated
+    const tagsIndex = vi.fn(() => new LuaTable());
+    const tags = new LuaTable();
+    const mt = new LuaTable({ __index: new LuaNativeJSFunction(tagsIndex) });
+    tags.metatable = mt;
+    h.env.setLocal("tags", tags);
+    for (const text of [
+      "query[[from t = tags.task where t.done == false]]",
+      'query[[from t = tags["task"] where t.done == false]]',
+    ]) {
+      const ex = await explain(h, text);
+      expect(ex.kind, text).toBe("unknown");
+      expect(ex.notes.map((n) => n.reason)).toEqual(["source_not_explainable"]);
+      expect(ex.notes[0].message).toContain(
+        REASON_MESSAGES.source_not_explainable,
+      );
+      expect(ex.notes[0].message).toContain('index.objects("task")');
+      expect(ex.lua_part).toEqual({});
+    }
+    expect(tagsIndex).not.toHaveBeenCalled();
+  });
+
+  test("a source that is no index collection runs in Lua", async () => {
+    const h = await makeHarness("wasm");
+    for (const text of [
+      'query[[from t = query[[from p = index.pages()]] where t.name == "x"]]',
+      'query[[from t = {{name = "x"}} where t.name == "x"]]',
+    ]) {
+      const ex = await explain(h, text);
+      expect(ex.kind, text).toBe("lua");
       expect(ex.notes[0]).toMatchObject({
         clause: "from",
         reason: "source_not_index",
@@ -250,7 +304,40 @@ describe("explainQuery on the Wasm engine", () => {
       expect(ex.lua_part.where).toBe('t.name == "x"');
       expect(ex.sources[0].indexed).toBe(false);
     }
+  });
+
+  test("a join with a source the explainer can't look into is unknown", async () => {
+    const h = await makeHarness("wasm");
+    const ex = await explain(
+      h,
+      'query[[from t = index.tag "task", p = myFn() where t.page == p.ref]]',
+    );
+    expect(ex.kind).toBe("unknown");
+    expect(ex.notes.map((n) => [n.reason, n.expr])).toEqual([
+      ["source_not_explainable", "myFn()"],
+    ]);
     expect(h.spy).not.toHaveBeenCalled();
+  });
+
+  test("a source that needs an unbound name asks for bindings", async () => {
+    const h = await makeHarness("wasm");
+    const q = "query[[from t = index.tag(name) where t.done == false]]";
+    await expect(explain(h, q)).rejects.toThrow(/Tag name is required/);
+    await expect(explain(h, q)).rejects.toThrow(/bindings/);
+    expect((await explain(h, q, { name: "task" })).kind).toBe("single");
+  });
+
+  test("aspiringPages and ambiguousLinks are explained", async () => {
+    const h = await makeHarness("wasm");
+    for (const name of ["aspiringPages", "ambiguousLinks"]) {
+      const ex = await explain(
+        h,
+        `query[[from a = index.${name}() where a.page == "Work"]]`,
+      );
+      expect(ex.kind, name).toBe("single");
+      expect(ex.sources[0].indexed).toBe(true);
+      expect(ex.engine_part.where).toBe('a.page == "Work"');
+    }
   });
 
   test("bindings resolve free names; unbound names don't throw", async () => {
@@ -258,12 +345,12 @@ describe("explainQuery on the Wasm engine", () => {
     const q = 'query[[from t = index.tag "task" where t.n > lim limit n]]';
     const unbound = await explain(h, q);
     expect(unbound.lua_part.where).toBe("t.n > lim");
-    expect(unbound.notes.map((n) => [n.clause, n.expr])).toEqual([
-      ["limit", "n"],
-      ["where", "t.n > lim"],
+    expect(unbound.notes.map((n) => [n.clause, n.reason])).toEqual([
+      ["where", "unsupported_range_value"],
+      ["limit", "after_lua_where"],
     ]);
-    expect(unbound.notes[0].reason).toBe("limit_not_evaluated");
-    expect(unbound.engine_part.limit).toBeUndefined();
+    // A run reads an unbound `n` as nil, which `Number` makes a limit of 0
+    expect(unbound.lua_part.limit).toBe(0);
     const bound = await explain(h, q, { lim: 3, n: 2 });
     expect(bound.engine_part).toEqual({ where: "t.n > 3", limit: 2 });
     expect(bound.notes).toEqual([]);
@@ -307,6 +394,30 @@ describe("explainQuery on the Wasm engine", () => {
     expect(failing.engine_part).toEqual({ limit: 4 });
   });
 
+  test("limit and offset convert to numbers as a run converts them", async () => {
+    const h = await makeHarness("wasm");
+    // A run does `Number(value)`: "3" is a limit of 3
+    const fromString = await explain(
+      h,
+      'query[[from t = index.tag "task" limit "3" offset s]]',
+      { s: "1" },
+    );
+    expect(fromString.engine_part).toEqual({ limit: 3, offset: 1 });
+    expect(fromString.notes).toEqual([]);
+    // ... and a value `Number` can't convert is left out with a note: a
+    // string, or an integral float, which Space Lua boxes (`4 / 2`)
+    for (const limit of ['"three"', "4 / 2"]) {
+      const notANumber = await explain(
+        h,
+        `query[[from t = index.tag "task" limit ${limit}]]`,
+      );
+      expect(notANumber.notes.map((n) => [n.reason, n.expr])).toEqual([
+        ["limit_not_evaluated", limit],
+      ]);
+      expect(notANumber.engine_part).toEqual({});
+    }
+  });
+
   test("a replaced index function is never called", async () => {
     const h = await makeHarness("wasm");
     const q = 'query[[from t = index.tag "task" where t.done == false]]';
@@ -323,8 +434,8 @@ describe("explainQuery on the Wasm engine", () => {
     void index.rawSet("tag", real);
     const renamed = await explain(h, 'query[[from t = index.objects "task"]]');
     for (const ex of [replaced, renamed]) {
-      expect(ex.kind).toBe("lua");
-      expect(ex.notes.map((n) => n.reason)).toEqual(["source_not_index"]);
+      expect(ex.kind).toBe("unknown");
+      expect(ex.notes.map((n) => n.reason)).toEqual(["source_not_explainable"]);
     }
     expect(h.spy).not.toHaveBeenCalled();
   });

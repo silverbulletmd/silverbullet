@@ -52,7 +52,11 @@ import {
 
 export type QueryExplanation = {
   engine: "wasm" | "kv";
-  kind: "single" | "join" | "lua";
+  /**
+   * "lua" when nothing reaches the index engine; "unknown" when a source is
+   * one the explainer doesn't evaluate, so it can't tell (both parts empty).
+   */
+  kind: "single" | "join" | "lua" | "unknown";
   sources: { name?: string; source: string; indexed: boolean }[];
   engine_part: {
     where?: string;
@@ -100,6 +104,8 @@ export const EXPLAINABLE_SOURCES: ReadonlySet<string> = new Set([
   "paragraphs",
   "tables",
   "data",
+  "aspiringPages",
+  "ambiguousLinks",
 ]);
 
 const NOT_A_QUERY = "Not a query: expected query[[...]]";
@@ -133,6 +139,32 @@ function isExplainableSource(e: LuaExpression): e is LuaFunctionCallExpression {
     EXPLAINABLE_SOURCES.has(p.property) &&
     e.args.every((a) => LITERALS.has(a.type) || a.type === "Variable")
   );
+}
+
+/** Sources that never evaluate to an index collection. */
+const NEVER_INDEXED = new Set([
+  ...LITERALS,
+  "Query",
+  "TableConstructor",
+  "FunctionDefinition",
+]);
+
+/** The tag `X` of `tags.X` or `tags["X"]` (Library/Std/APIs/Tag.md). */
+function tagsSourceTag(e: LuaExpression): string | undefined {
+  if (e.type === "PropertyAccess") {
+    return e.object.type === "Variable" && e.object.name === "tags"
+      ? e.property
+      : undefined;
+  }
+  if (
+    e.type === "TableAccess" &&
+    e.object.type === "Variable" &&
+    e.object.name === "tags" &&
+    e.key.type === "String"
+  ) {
+    return e.key.value;
+  }
+  return undefined;
 }
 
 /**
@@ -296,8 +328,9 @@ function joinEnginePart(
 
 /**
  * How `text` (a `query[[...]]`) would be planned. Only `index.<name>(...)`
- * sources from EXPLAINABLE_SOURCES are evaluated; any other source makes the
- * whole query Lua. `bindings` go into a child of `env`.
+ * sources from EXPLAINABLE_SOURCES are evaluated. A source that can't be an
+ * index collection (a nested query, a table) makes the whole query Lua; any
+ * other source leaves the plan unknown. `bindings` go into a child of `env`.
  */
 export async function explainQuery(
   text: string,
@@ -321,7 +354,8 @@ export async function explainQuery(
   }
   const trace = new PlanTrace();
 
-  // Evaluated as a run evaluates them; one that fails is noted and left out.
+  // Evaluated and converted (`Number(...)` in `buildQuery`) as a run does;
+  // one that fails or isn't a number is noted and left out.
   const limitValues: LuaValue[] = [];
   for (const { clause, expr } of limitClauses(q)) {
     let value: LuaValue;
@@ -330,7 +364,7 @@ export async function explainQuery(
     } catch {
       value = undefined;
     }
-    if (typeof value !== "number" || Number.isNaN(value)) {
+    if (Number.isNaN(Number(value))) {
       trace.notes.push({
         clause,
         reason: "limit_not_evaluated",
@@ -379,14 +413,37 @@ export async function explainQuery(
     });
     return out;
   };
+  // A source that may well be an index collection, but evaluating it could
+  // run user code: say the plan is unknown rather than guess where it runs.
+  const notExplainable = (i: number) => {
+    const tag = tagsSourceTag(fromSources[i].expression);
+    let message = REASON_MESSAGES.source_not_explainable;
+    if (tag !== undefined) {
+      message += ` For this source, that's \`index.objects(${JSON.stringify(tag)})\`.`;
+    }
+    trace.notes.length = 0;
+    trace.notes.push({
+      clause: "from",
+      reason: "source_not_explainable",
+      message,
+      expr: out.sources[i].source,
+    });
+    out.kind = "unknown";
+    out.lua_part = {};
+    return out;
+  };
 
   // Check every source before calling any: a source that isn't a native
   // index call may compute or read data, and explaining runs nothing.
   const calls: [LuaFunctionCallExpression, LuaNativeJSFunction][] = [];
   for (let i = 0; i < fromSources.length; i++) {
     const e = fromSources[i].expression;
+    if (NEVER_INDEXED.has(e.type)) return notIndexed(i);
+  }
+  for (let i = 0; i < fromSources.length; i++) {
+    const e = fromSources[i].expression;
     const fn = isExplainableSource(e) ? indexSyscall(e, opts.env) : undefined;
-    if (!fn) return notIndexed(i);
+    if (!fn) return notExplainable(i);
     calls.push([e as LuaFunctionCallExpression, fn]);
   }
 
@@ -394,9 +451,16 @@ export async function explainQuery(
   const collections: IndexQueryCollection[] = [];
   for (let i = 0; i < calls.length; i++) {
     const [call, fn] = calls[i];
-    const args: LuaValue[] = [];
-    for (const a of call.args) args.push(await evalExpression(a, env, sf));
-    const value = await fn.call(sf, ...args);
+    let value: LuaValue;
+    try {
+      const args: LuaValue[] = [];
+      for (const a of call.args) args.push(await evalExpression(a, env, sf));
+      value = await fn.call(sf, ...args);
+    } catch (e: any) {
+      throw new Error(
+        `Couldn't evaluate the source ${out.sources[i].source}: ${e?.message ?? e}. Pass values for the names it uses in \`bindings\`.`,
+      );
+    }
     const t = isIndexQueryCollection(value)
       ? getCollectionTransport(value)
       : undefined;

@@ -47,6 +47,7 @@ export type PlanNoteReason =
   | "throws_in_join"
   | "join_rows_in_lua"
   | "source_not_index"
+  | "source_not_explainable"
   | "kv_engine"
   | "kv_join"
   | "limit_not_evaluated";
@@ -107,6 +108,8 @@ export const REASON_MESSAGES: Record<PlanNoteReason, string> = {
     "The index engine only filters, joins and sorts the rows of a join; grouping and `select` on them run in Lua.",
   source_not_index:
     "The source isn't an index query, so the whole query runs in Lua.",
+  source_not_explainable:
+    "The explainer only looks into `index.<name>(...)` sources with literal or variable arguments, so how this query runs is unknown. Write the source that way to see its plan.",
   kv_engine:
     "This space's index runs on the KV engine, which runs every query by scanning in Lua.",
   kv_join:
