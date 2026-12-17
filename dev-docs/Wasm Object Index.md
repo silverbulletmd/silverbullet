@@ -10,7 +10,7 @@ Done on this branch:
 
 - Engine, `QueryPlan` IR, planner and hybrid executor that push filters, sorts, limits, aggregates, projections and joins into Wasm and run the rest as Space Lua.
 - `IndexedDBStore` with `pages`, `index_sections` (packs of 8), `wal` and `meta` (`head {gen, epoch}`, snapshot). Every write commits to IndexedDB before it reaches the engine, so tabs share one ordered history; `BroadcastChannel` deltas only save IDB reads.
-- Falls back to the KV index when the Wasm engine can't start.
+- Query explanation: `index.explainQuery` and the Data tab's Plan view (see "Explaining queries").
 - The `ObjectIndex` test suite runs against both engines.
 - Performance work:
   - Columns grow by 1/8 with headroom instead of doubling.
@@ -19,6 +19,14 @@ Done on this branch:
   - WAL records for page replacements store only `{op, page}`; the entries are read from `pages` at the same head (retrying if another tab moved it). Store format version is 4.
 
 Gates at the last commit: `make fmt`, `make check`, `make test` (6,022 passed, 8 skipped) all clean. `make test-e2e`: 144 passed; `workbench_configuration.test.ts` is flaky, and also on the commit before these changes.
+
+## Explaining queries
+
+`index.explainQuery(queryText, bindings?)` (`client/plugos/syscalls/index.ts`, implemented in `client/data/index_engine/query_explain.ts`) reports how a `query[[...]]` would be planned, without running it. It returns which clauses the index engine runs, which stay in Space Lua and why, and the engine's plan printed as Lua (`plan_print.ts`). Only native `index.<name>` sources and `limit`/`offset` expressions are evaluated; nothing else in the query runs. On the KV engine (Node runtimes) everything is reported as running in Lua.
+
+The Data tab's query editor shows the same result in its "Plan" view (`client/workbench/query/query_plan_view.ts` and `.tsx`).
+
+The planner records the reasons as notes while it plans (`plan_notes.ts`), so an explanation can't disagree with what a run does. The reason codes and their messages live in `plan_notes.ts` (`PlanNoteReason`, `REASON_MESSAGES`); tools and tests match on the codes, so keep them stable. A new planner bail-out needs a reason code with a message and a test case that asserts it.
 
 ## Measurements
 
