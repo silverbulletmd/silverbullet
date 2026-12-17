@@ -4,7 +4,7 @@ Status as of 2026-12-15, branch `wasm-object-index`. Architecture is described i
 
 ## Where it stands
 
-The browser object index runs on `silverbullet-index` (`server-index/`), compiled to Wasm by `server-index-wasm/`. `LocalWasmTransport` (`client/data/index_engine/wasm_transport.ts`) is what the browser runs. When it cannot start (no WebAssembly, a failed fetch, an IndexedDB error), the client falls back to `KvIndexTransport` and shows a notice that stays until dismissed, saying queries will be slow; the console has the error. There is no `?indexEngine=kv` switch. Node runtimes and tests always use `KvIndexTransport`, until Milestone 2.
+The browser object index runs on `silverbullet-index` (`server-index/`), compiled to Wasm by `server-index-wasm/`. `LocalWasmTransport` (`client/data/index_engine/wasm_transport.ts`) is what the browser runs. When it cannot start (no WebAssembly, a failed fetch, an IndexedDB error), the client falls back to `KvIndexTransport` and shows a notice that stays until dismissed, saying queries will be slow; the console has the error. Without both WebAssembly and IndexedDB (Lockdown Mode) the KV fallback has no storage either, so the notice asks to exempt the site instead. There is no `?indexEngine=kv` switch. Node runtimes and tests always use `KvIndexTransport`, until Milestone 2.
 
 Done on this branch:
 

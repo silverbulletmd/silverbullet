@@ -454,7 +454,7 @@ export class Client implements ClientCore {
     this.ui = new MainUI(this);
     this.ui.render(this.parent);
     if (this.indexFellBack) {
-      this.ui.flashNotification(INDEX_ENGINE_FALLBACK, "error", {
+      this.ui.flashNotification(indexFallbackNotice(), "error", {
         timeout: 0,
       });
     }
@@ -2101,6 +2101,22 @@ const legacyIndexCleanedKey: KvKey = ["$legacyIndexCleaned"];
 
 export const INDEX_ENGINE_FALLBACK =
   "SilverBullet's fast index couldn't start in this browser, so it is using a slower one: queries may be slow, and the first indexing can take minutes. Check the browser console for details.";
+
+export const INDEX_ENGINE_LOCKDOWN =
+  "This browser blocks WebAssembly and local storage, as Lockdown Mode does, so SilverBullet's index can't run and queries may be slow or empty. To fix this, exempt this site from Lockdown Mode (on iPhone and iPad: Settings > Privacy & Security > Lockdown Mode > Configure Web Browsing).";
+
+/**
+ * The notice for a client that fell back to the KV index. Without both
+ * WebAssembly and IndexedDB (Lockdown Mode disables both), the KV index has
+ * no storage either: the fix is exempting the site.
+ */
+export function indexFallbackNotice(
+  env: { WebAssembly?: unknown; indexedDB?: unknown } = globalThis,
+): string {
+  return env.WebAssembly === undefined && env.indexedDB === undefined
+    ? INDEX_ENGINE_LOCKDOWN
+    : INDEX_ENGINE_FALLBACK;
+}
 
 /**
  * Starts the Wasm index, or, when it can't start (no WebAssembly, a failed

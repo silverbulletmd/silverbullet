@@ -3,6 +3,8 @@ import { expect, test, vi } from "vitest";
 import {
   Client,
   INDEX_ENGINE_FALLBACK,
+  INDEX_ENGINE_LOCKDOWN,
+  indexFallbackNotice,
   purgeLegacyKvIndexOnce,
   resetLegacyKvIndexCleanup,
   startIndexTransport,
@@ -86,6 +88,15 @@ test("startIndexTransport fails when the KV fallback can't start either", async 
 
 test("the fallback notice says queries will be slow", () => {
   expect(INDEX_ENGINE_FALLBACK).toMatch(/slow/);
+});
+
+test("without WebAssembly and IndexedDB the notice is about Lockdown Mode", () => {
+  expect(INDEX_ENGINE_LOCKDOWN).toMatch(/Lockdown Mode/);
+  expect(indexFallbackNotice({})).toBe(INDEX_ENGINE_LOCKDOWN);
+  // Either one alone is another failure: the KV-fallback notice.
+  expect(indexFallbackNotice({ WebAssembly: {} })).toBe(INDEX_ENGINE_FALLBACK);
+  expect(indexFallbackNotice({ indexedDB: {} })).toBe(INDEX_ENGINE_FALLBACK);
+  expect(indexFallbackNotice(globalThis)).toBe(INDEX_ENGINE_FALLBACK);
 });
 
 test("purgeLegacyKvIndexOnce removes legacy idx/ridx/version keys once while preserving user data", async () => {
