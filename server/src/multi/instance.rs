@@ -243,6 +243,29 @@ pub fn resolve_folder(root: &Path, id: &str, folder: &str) -> PathBuf {
     }
 }
 
+/// The space's compiled Lua cache under `<data root>/lua-cache/<id>`, for the
+/// codegen the client bundle names. `None` in memory, without a codegen, or
+/// when the folder can't be opened.
+fn open_lua_cache(
+    root: Option<&Path>,
+    id: &str,
+    client_bundle: &dyn SpacePrimitives,
+) -> Option<Arc<crate::lua_cache::LuaCache>> {
+    let root = root?;
+    let codegen = crate::handlers::lua_bundle::read_codegen(client_bundle)?;
+    let dir = root.join(crate::lua_cache::LUA_CACHE_DIR).join(id);
+    match crate::lua_cache::LuaCache::open(dir, codegen) {
+        Ok(cache) => Some(cache),
+        Err(error) => {
+            tracing::warn!(
+                space_id = id,
+                "Couldn't open the compiled Lua cache: {error}"
+            );
+            None
+        }
+    }
+}
+
 /// Session validity only: revocation on password change or account deletion.
 /// Whether the account may touch *this* space is the policy's decision, so a
 /// read-role member's token must verify here rather than being rejected.
@@ -703,9 +726,11 @@ fn try_build_parts(
             }
         });
     }
+    let client_bundle = (deps.assets.client_bundle)();
+    let lua_cache = open_lua_cache(root, id, &*client_bundle);
     let state = ServerState {
         space,
-        client_bundle: (deps.assets.client_bundle)(),
+        client_bundle,
         boot_config: BootConfig {
             space_folder_path: client_space_path.clone(),
             space_name: config.name.clone(),
@@ -767,6 +792,7 @@ fn try_build_parts(
                 .with_base(Arc::from((deps.assets.base_fs)())),
         ),
         mounts,
+        lua_cache,
     };
     Ok(BuiltParts {
         state,

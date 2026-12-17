@@ -309,6 +309,46 @@ describe("lintLua", () => {
     expect(diagnostics).toHaveLength(1);
     expect(diagnostics[0].severity).toBe("error");
   });
+
+  const lazyPage = (body: string) =>
+    "```space-lua\n-- lazy: true\n" + body + "\n```\n";
+
+  test("warns about a registration in a lazy block on a Library Page", async () => {
+    const text = lazyPage("function f() end\ncommand.define{ name = 'x' }");
+    const diagnostics = await lintLuaFor(text, "Library/A");
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0].severity).toBe("warning");
+    expect(text.slice(diagnostics[0].from, diagnostics[0].to)).toBe(
+      "command.define{ name = 'x' }",
+    );
+  });
+
+  test("warns about a root-level plain value in a lazy block", async () => {
+    const text = lazyPage("function f() end\nversion = 3");
+    const diagnostics = await lintLuaFor(text, "Library/A");
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0].severity).toBe("warning");
+    expect(diagnostics[0].message).toContain("`version`");
+    expect(text.slice(diagnostics[0].from, diagnostics[0].to)).toBe(
+      "version = 3",
+    );
+  });
+
+  test("no warning without the lazy marker", async () => {
+    const diagnostics = await lintLuaFor(
+      "```space-lua\nfunction f() end\ncommand.define{ name = 'x' }\n```\n",
+      "Library/A",
+    );
+    expect(diagnostics).toEqual([]);
+  });
+
+  test("no warning on a regular page", async () => {
+    const diagnostics = await lintLuaFor(
+      lazyPage("function f() end\ncommand.define{ name = 'x' }"),
+      "Notes",
+    );
+    expect(diagnostics).toEqual([]);
+  });
 });
 
 describe("lintRefTags", () => {

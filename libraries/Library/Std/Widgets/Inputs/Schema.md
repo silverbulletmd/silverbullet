@@ -5,6 +5,7 @@ Schema normalization and dispatch to the public input widgets. Internal implemen
 
 ```space-lua
 -- priority: 50
+-- lazy: true
 widgets = widgets or {}
 widgets.inputFormats = widgets.inputFormats or {}
 -- The non-null branch of a nullable `anyOf`, keeping the outer annotations

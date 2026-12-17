@@ -10,6 +10,7 @@ export const SCRIPT_STATUS_TITLES: Record<ScriptRecord["status"], string> = {
   failed: "Failed to load",
   stopped: "Stopped while loading; quarantined from the next load",
   quarantined: "Quarantined: skipped until re-enabled or edited",
+  lazy: "Lazy: loads on first use of a name it defines",
 };
 
 export type ScriptFilter = "all" | "loaded" | "failed" | "quarantined" | "boot";
@@ -50,7 +51,7 @@ export function scriptCounts(
   };
 }
 
-/** A quarantined script didn't run, so it has no time to show. */
+/** A quarantined or not yet loaded lazy script didn't run, so it has no time to show. */
 export function formatLoadTime(r: ScriptRecord): string {
   if (!hasRun(r)) return "–";
   return r.ms < 1 ? "<1 ms" : `${Math.round(r.ms)} ms`;

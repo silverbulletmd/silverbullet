@@ -5,6 +5,7 @@ View renderers for `widgets.calendar` (Month grid with multi-day spanning tracks
 
 ```space-lua
 -- priority: 25
+-- lazy: true
 calendarKit = calendarKit or {}
 
 local HOUR_HEIGHT = 48

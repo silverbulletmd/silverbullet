@@ -1,6 +1,6 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import type { LuaFunctionCallStatement } from "../space_lua/ast.ts";
-import { evalExpression } from "../space_lua/eval.ts";
+import { evalExpression } from "../space_lua/compiler/compile.ts";
 import { parseBlock } from "../space_lua/parse.ts";
 import {
   LuaEnv,

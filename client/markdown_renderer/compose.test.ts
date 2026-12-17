@@ -1,8 +1,18 @@
 // @vitest-environment happy-dom
-import { expect, test, vi } from "vitest";
+
 import { renderToText } from "@silverbulletmd/silverbullet/lib/tree";
+import { expect, test, vi } from "vitest";
 import { parse } from "../markdown_parser/parse_tree.ts";
 import { extendedMarkdownLanguage } from "../markdown_parser/parser.ts";
+import { newView } from "../navigator/view_value.ts";
+import { evalExpression } from "../space_lua/compiler/compile.ts";
+import { makeFragment } from "../space_lua/fragment.ts";
+import { parseExpressionString } from "../space_lua/parse.ts";
+import {
+  LuaStackFrame,
+  type LuaTable,
+  luaValueToJS,
+} from "../space_lua/runtime.ts";
 import {
   bakeMarkdown,
   createRenderContext,
@@ -14,15 +24,6 @@ import {
   renderMarkdownStatic,
   renderValue,
 } from "./compose.ts";
-import { evalExpression } from "../space_lua/eval.ts";
-import { parseExpressionString } from "../space_lua/parse.ts";
-import {
-  LuaStackFrame,
-  type LuaTable,
-  luaValueToJS,
-} from "../space_lua/runtime.ts";
-import { newView } from "../navigator/view_value.ts";
-import { makeFragment } from "../space_lua/fragment.ts";
 import { buildTestEnv, testHost } from "./compose_test_env.ts";
 
 async function evalLua(

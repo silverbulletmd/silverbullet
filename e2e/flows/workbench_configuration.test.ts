@@ -55,11 +55,11 @@ test.describe("configuration tab", () => {
       .toContain('config.set("fonts.editor", "inter")');
     // A typed size previews while typed, and saves on Enter
     const editorSize = () =>
-      page.evaluate(
-        () =>
-          getComputedStyle(document.querySelector("#sb-editor .cm-editor")!)
-            .fontSize,
-      );
+      page.evaluate(() => {
+        // The editor is briefly absent while it is rebuilt or the page reloads
+        const editor = document.querySelector("#sb-editor .cm-editor");
+        return editor ? getComputedStyle(editor).fontSize : null;
+      });
     await tab(page)
       .getByRole("spinbutton", { name: "Editor font size" })
       .fill("22");
@@ -87,11 +87,11 @@ test.describe("configuration tab", () => {
     await gotoSilverBulletPage(page, sbServer, "index");
     await runCommandViaPalette(page, "Configuration: Open");
     const editorSize = () =>
-      page.evaluate(
-        () =>
-          getComputedStyle(document.querySelector("#sb-editor .cm-editor")!)
-            .fontSize,
-      );
+      page.evaluate(() => {
+        // The editor is briefly absent while it is rebuilt or the page reloads
+        const editor = document.querySelector("#sb-editor .cm-editor");
+        return editor ? getComputedStyle(editor).fontSize : null;
+      });
     const size = tab(page).getByRole("spinbutton", {
       name: "Editor font size",
     });

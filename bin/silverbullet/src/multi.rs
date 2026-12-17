@@ -232,6 +232,8 @@ pub async fn build_multi_stack(
         elapsed_ms = started.elapsed().as_millis(),
         "multi-dashboard booted"
     );
+    // Compiled Lua caches of gone, idle or outdated spaces: now and daily.
+    manager.start_lua_cache_sweeps();
     if root.is_some() {
         tracing::info!(
             "SilverBullet multi-space mode: {} space(s) configured",

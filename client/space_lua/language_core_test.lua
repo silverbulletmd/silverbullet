@@ -889,3 +889,158 @@ do
   assertEqual(M .. "x", "A",
     "__concat must use only first return value")
 end
+
+-- `local` evaluates every initializer, also those beyond the names (their
+-- side effects and errors happen, the values are dropped)
+do
+  local calls = 0
+  local function bump() calls = calls + 1 return calls end
+  local a = 1, bump()
+  assertEqual(a, 1, "extra initializer value is dropped")
+  assertEqual(calls, 1, "extra initializer of one name is evaluated")
+  local b, c = 1, 2, bump(), bump()
+  assertEqual(c, 2, "second name gets the second value")
+  assertEqual(calls, 3, "every extra initializer is evaluated")
+  local ok = pcall(function() local x = 1, nil .. "x" end)
+  assertEqual(ok, false, "an error in an extra initializer is raised")
+end
+
+-- A call that returns nothing gives no values (not one nil)
+do
+  local function none() end
+  local function bare() return end
+  local function pass(...) return ... end
+  local function tail() return none() end
+  assertEqual(select('#', none()), 0)
+  assertEqual(select('#', bare()), 0)
+  assertEqual(select('#', pass()), 0)
+  assertEqual(select('#', tail()), 0)
+  assertEqual(select('#', pass(none())), 0)
+  assertEqual(select('#', 1, none()), 1)
+  assertEqual(select('#', (none())), 1)
+  assertEqual(select('#', pcall(none)), 1)
+  assertEqual(table.pack(none()).n, 0)
+  assertEqual(#{ 1, none() }, 1)
+  assertEqual(select('#', setmetatable({}, { __call = function() end })()), 0)
+  assertEqual(select('#', print()), 0)
+  assertEqual(select('#', table.insert({}, 1)), 0)
+  local a, b = none()
+  assertEqual(a, nil)
+  assertEqual(b, nil)
+  assertEqual(none(), nil)
+  local t = setmetatable({}, { __index = function() end })
+  assertEqual(t.x, nil)
+  local seen = 0
+  for _ in ipairs(t) do seen = seen + 1 end
+  assertEqual(seen, 0)
+end
+
+-- Decimal and \z escapes in string literals
+assertEqual(#"a\0b", 3)
+assertEqual(string.byte("a\0b", 2), 0)
+assertEqual("\65\066\0671", "ABC1")
+assertEqual("x\z   y", "xy")
+assertEqual("\\0", "\\" .. "0")
+
+-- Only tables (and strings, through their metatable) can be indexed
+do
+  local function fails(f)
+    local ok, err = pcall(f)
+    assertEqual(ok, false)
+    return string.find(tostring(err), "attempt to index a", 1, true) ~= nil
+  end
+  local n, b, s = 5, true, "abc"
+  assertEqual(fails(function() return n.x end), true)
+  assertEqual(fails(function() return b.x end), true)
+  assertEqual(fails(function() return n[1] end), true)
+  assertEqual(fails(function() return (1.5).x end), true)
+  assertEqual(fails(function() n.x = 1 end), true)
+  assertEqual(fails(function() b[1] = 1 end), true)
+  assertEqual(fails(function() s.x = 1 end), true)
+  assertEqual(s.x, nil)
+  assertEqual(s[1], nil)
+  assertEqual(s.length, nil)
+  assertEqual(s.len, string.len)
+end
+
+-- assert raises a message that is not a string as the error object
+do
+  local obj = { code = 7 }
+  local ok, err = pcall(assert, false, obj)
+  assertEqual(ok, false)
+  assertEqual(err, obj)
+  ok, err = pcall(assert, nil, 42)
+  assertEqual(err, 42)
+  ok, err = pcall(assert, false)
+  assertEqual(err, "assertion failed!")
+  ok, err = pcall(assert)
+  assertEqual(ok, false)
+  assertEqual(string.find(err, "value expected", 1, true) ~= nil, true)
+  assertEqual(select("#", assert(1, 2, 3)), 3)
+end
+
+-- ipairs returns Lua's triple: a stateless iterator, the table and 0
+do
+  local t = { 10, 20 }
+  local f, s, c = ipairs(t)
+  assertEqual(select("#", ipairs({})), 3)
+  assertEqual(s, t)
+  assertEqual(c, 0)
+  local i, v = f(t, 1)
+  assertEqual(i, 2)
+  assertEqual(v, 20)
+  assertEqual(select("#", f(t, 2)), 1)
+  assertEqual(f(t, 2), nil)
+  local sum = 0
+  for k, x in ipairs({ 1, 2, nil, 4 }) do sum = sum + k * x end
+  assertEqual(sum, 5)
+  local p = setmetatable({}, { __index = function(_, k) if k <= 3 then return k end end })
+  local n = 0
+  for _ in ipairs(p) do n = n + 1 end
+  assertEqual(n, 3)
+end
+
+-- Comparisons with a literal nil, either side (compiled inline: __eq is never
+-- consulted against nil)
+do
+  local calls = 0
+  local mt = { __eq = function() calls = calls + 1 return true end }
+  local vals = { false, 0, -0.0, "", {}, setmetatable({}, mt), print }
+  for i = 1, #vals do
+    local v = vals[i]
+    assert(not (v == nil), "value == nil " .. i)
+    assert(not (nil == v), "nil == value " .. i)
+    assert(v ~= nil, "value ~= nil " .. i)
+    assert(nil ~= v, "nil ~= value " .. i)
+    assert(not (v == (nil)), "value == (nil) " .. i)
+  end
+  local none
+  assert(none == nil and nil == none, "nil == nil")
+  assert(not (none ~= nil) and not (nil ~= none), "not nil ~= nil")
+  assert(({}).missing == nil, "missing field == nil")
+  assert(nil == nil and not (nil ~= nil), "literal nil vs literal nil")
+  local n = 0
+  local function bump() n = n + 1 return n end
+  assert(bump() ~= nil and nil ~= bump(), "operand evaluated")
+  assertEqual(n, 2, "each operand evaluated once")
+  assertEqual(calls, 0, "__eq not called against nil")
+end
+
+-- == and ~= on the same value, and across number kinds
+do
+  local calls = 0
+  local t = setmetatable({}, { __eq = function() calls = calls + 1 return false end })
+  local u = t
+  assert(t == u and not (t ~= u), "a table equals itself, __eq or not")
+  assertEqual(calls, 0, "__eq not called for the same table")
+  local nan = 0/0
+  local m = nan
+  assert(nan ~= m and not (nan == m), "nan ~= nan")
+  local one, onef = 1, 1.0
+  assert(one == onef and not (one ~= onef), "1 == 1.0")
+  local z, nz = 0.0, -0.0
+  assert(z == nz, "0.0 == -0.0")
+  local f = print
+  assert(f == print, "a function equals itself")
+  assert(not ({} == {}), "distinct tables differ")
+end

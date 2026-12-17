@@ -93,6 +93,7 @@ import {
 import { evalRuntimeLua, evalRuntimeLuaExpression } from "./runtime_eval.ts";
 import { broadcastReload } from "./sandbox/widget_sandbox_iframe.ts";
 import { registerSaveOnHide } from "./save_on_hide.ts";
+import { newServiceWorkerReady } from "./service_worker/util.ts";
 import { Space } from "./space.ts";
 import { LuaBudgetStopped } from "./space_lua/budget.ts";
 import { parseExpressionString } from "./space_lua/parse.ts";
@@ -119,7 +120,6 @@ import type {
 } from "./types/ui.ts";
 import { syncMessageNotification } from "./types/ui.ts";
 import { WidgetCache } from "./widget_cache.ts";
-import { newServiceWorkerReady } from "./service_worker/util.ts";
 import type { WriteAccess } from "./workbench/shared/write_access.ts";
 
 // Fetch the file list ever so often, this will implicitly kick off a snapshot comparison resulting in the indexing of changed pages
@@ -213,6 +213,8 @@ export class Client implements ClientCore {
   eventedSpacePrimitives!: EventedSpacePrimitives;
   httpSpacePrimitives!: HttpSpacePrimitives;
   private checkedSpacePrimitives!: CheckedSpacePrimitives;
+  /** Settled by boot's refresh of the read-only folders (`writeAccessKnown`). */
+  private bootWriteAccess = Promise.withResolvers<boolean>();
   realtimeEvents?: RealtimeEvents;
   private realtimeHealthyUntil = 0;
   private lastFileListPoll = 0;
@@ -559,7 +561,7 @@ export class Client implements ClientCore {
       this.updatePageListCache().catch(console.error);
     }
     // Off the boot path: `writeAccess` answers from these folders
-    void this.refreshWriteAccess();
+    void this.refreshWriteAccess().then(this.bootWriteAccess.resolve);
   }
 
   private registerUnsavedChangesWarning() {
@@ -1395,17 +1397,29 @@ export class Client implements ClientCore {
 
   /**
    * Brings `writeAccess` up to date with the server's read-only folders. A
-   * tool that gates on `writeAccess` calls this when it opens. Never rejects.
+   * tool that gates on `writeAccess` calls this when it opens. Never rejects:
+   * resolves to whether `writeAccess` now knows the folders (not after a
+   * failed listing, or from a service worker that hasn't synced yet).
    */
-  async refreshWriteAccess(): Promise<void> {
+  async refreshWriteAccess(): Promise<boolean> {
     if (this.bootConfig.readOnly) {
-      return;
+      return true;
     }
     try {
-      await this.checkedSpacePrimitives.refreshReadOnlyFolders();
+      return await this.checkedSpacePrimitives.refreshReadOnlyFolders();
     } catch (e: any) {
       console.warn("Could not refresh read-only folders", e.message);
+      return false;
     }
+  }
+
+  /**
+   * Resolves once boot has listed the read-only folders, to whether
+   * `writeAccess` knew them then. Until boot gets there, `writeAccess`
+   * answers writable for every path.
+   */
+  writeAccessKnown(): Promise<boolean> {
+    return this.bootWriteAccess.promise;
   }
 
   isReadOnlyMode(): boolean {
@@ -1593,6 +1607,19 @@ export class Client implements ClientCore {
       // A broken font entry must not stop styles or the editor from loading.
       console.error("Could not apply fonts", e);
     }
+    for (const fn of this.fontsAppliedListeners) fn();
+  }
+
+  private fontsAppliedListeners = new Set<() => void>();
+
+  /**
+   * Calls `fn` after the configured fonts were applied (again), e.g. after a
+   * reload of the config; returns an unsubscribe function. A font preview
+   * re-applies itself on top.
+   */
+  onFontsApplied(fn: () => void): () => void {
+    this.fontsAppliedListeners.add(fn);
+    return () => this.fontsAppliedListeners.delete(fn);
   }
 
   private applySpaceTheme(): Promise<void> {

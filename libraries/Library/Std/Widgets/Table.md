@@ -90,6 +90,7 @@ A value that doesn't satisfy a declared schema is shown as plain text and marked
 # Implementation
 ```space-lua
 -- priority: 20
+-- lazy: true
 widgets = widgets or {}
 
 -- Rows built before "Show more": the cost of a render grows with every row

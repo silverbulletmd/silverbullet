@@ -18,8 +18,10 @@ import type {
   LuaPropField,
   LuaUnaryExpression,
 } from "./ast.ts";
-import { evalExpression, luaOp } from "./eval.ts";
+import { evalExpression } from "./compiler/compile.ts";
 import { isWidgetValue } from "./fragment.ts";
+import { luaOp } from "./operators.ts";
+import { isPromise } from "./rp.ts";
 import {
   jsToLuaValue,
   LuaEnv,
@@ -594,7 +596,9 @@ async function precomputeSortKeys(
           config,
         );
       } else {
-        keys[j] = await evalExpression(orderBy[j].expr, itemEnv, sf);
+        let key = evalExpression(orderBy[j].expr, itemEnv, sf);
+        if (isPromise(key)) key = await key;
+        keys[j] = key;
       }
     }
     allKeys[i] = keys;
@@ -602,67 +606,89 @@ async function precomputeSortKeys(
   return allKeys;
 }
 
+/** Null ordering of two keys, or undefined when neither is null. */
+function compareNulls(
+  aVal: any,
+  bVal: any,
+  desc: boolean,
+  nulls: "first" | "last" | undefined,
+): number | undefined {
+  const aIsNull = aVal === null || aVal === undefined || isSqlNull(aVal);
+  const bIsNull = bVal === null || bVal === undefined || isSqlNull(bVal);
+  if (!aIsNull && !bIsNull) return undefined;
+  if (aIsNull && bIsNull) return 0;
+  // Default: nulls last for asc, nulls first for desc
+  const nullsLast = nulls === "last" || (nulls === undefined && !desc);
+  if (aIsNull) return nullsLast ? 1 : -1;
+  return nullsLast ? -1 : 1;
+}
+
+/** What sortKeyCompare needs besides the two items. */
+type SortContext = {
+  orderBy: LuaOrderBy[];
+  collation: QueryCollationConfig | undefined;
+  collator: Intl.Collator;
+  resolvedUsing: (LuaValue | null)[];
+  violated: boolean[];
+  sf: LuaStackFrame;
+};
+
 /**
- * Compare two items by their pre-computed sort keys without Lua
- * expressions evaluation.
+ * Compares two items by their pre-computed sort keys, from column `from` on.
+ * Synchronous up to the first `using` column, so an `order by` without
+ * `using` functions costs no microtask per comparison.
  */
-async function sortKeyCompare(
+function sortKeyCompare(
   a: { val: any; idx: number },
   b: { val: any; idx: number },
-  orderBy: LuaOrderBy[],
   aKeys: any[],
   bKeys: any[],
-  collation: QueryCollationConfig | undefined,
-  collator: Intl.Collator,
-  resolvedUsing: (LuaValue | null)[],
-  violated: boolean[],
-  sf: LuaStackFrame,
-): Promise<number> {
-  for (let idx = 0; idx < orderBy.length; idx++) {
-    const { desc, nulls } = orderBy[idx];
+  c: SortContext,
+  from = 0,
+): number | Promise<number> {
+  for (let idx = from; idx < c.orderBy.length; idx++) {
+    const { desc, nulls } = c.orderBy[idx];
     const aVal = aKeys[idx];
     const bVal = bKeys[idx];
-
-    const aIsNull = aVal === null || aVal === undefined || isSqlNull(aVal);
-    const bIsNull = bVal === null || bVal === undefined || isSqlNull(bVal);
-    if (aIsNull || bIsNull) {
-      if (aIsNull && bIsNull) continue;
-      // Default: nulls last for asc, nulls first for desc
-      const nullsLast = nulls === "last" || (nulls === undefined && !desc);
-      if (aIsNull) return nullsLast ? 1 : -1;
-      return nullsLast ? -1 : 1;
+    const n = compareNulls(aVal, bVal, !!desc, nulls);
+    if (n !== undefined) {
+      if (n === 0) continue;
+      return n;
     }
-
-    const usingFn = resolvedUsing[idx];
+    const usingFn = c.resolvedUsing[idx];
     if (usingFn) {
-      const cmp = await usingCompare(
+      return usingCompare(
         usingFn,
         aVal,
         bVal,
         a.idx,
         b.idx,
         desc,
-        sf,
-        violated,
+        c.sf,
+        c.violated,
         idx,
+      ).then((cmp) =>
+        cmp !== 0 ? cmp : sortKeyCompare(a, b, aKeys, bKeys, c, idx + 1),
       );
-      if (cmp !== 0) return cmp;
-    } else {
-      const order = compareCollated(aVal, bVal, collation, collator);
-      if (order !== 0) {
-        return desc ? -order : order;
-      }
     }
+    const order = compareCollated(aVal, bVal, c.collation, c.collator);
+    if (order !== 0) return desc ? -order : order;
   }
   return 0;
 }
 
-async function evalSelectExpression(
+function evalSelectExpression(
   selectExpr: LuaExpression,
   itemEnv: LuaEnv,
   sf: LuaStackFrame,
-): Promise<LuaValue> {
-  const result = await evalExpression(selectExpr, itemEnv, sf);
+): LuaValue | Promise<LuaValue> {
+  const result = evalExpression(selectExpr, itemEnv, sf);
+  return isPromise(result)
+    ? result.then(nullsToSqlNull)
+    : nullsToSqlNull(result);
+}
+
+function nullsToSqlNull(result: LuaValue): LuaValue {
   if (!(result instanceof LuaTable)) return result;
   for (const k of luaKeys(result)) {
     const v = result.rawGet(k);
@@ -679,7 +705,7 @@ async function evalSelectExpression(
  * and `finish` does the rest over the rows kept, in order.
  */
 export type QueryPlan = {
-  matches(value: any): Promise<boolean>;
+  matches(value: any): boolean | Promise<boolean>;
   select?: (value: any) => Promise<LuaValue>;
   finish(rows: any[]): Promise<any[]>;
 };
@@ -696,8 +722,13 @@ export function planQuery(
   const itemEnv = (value: any) =>
     buildItemEnvLocal(objectVariable, value, env, sf);
   return {
-    matches: async (value) =>
-      !where || !!(await evalExpression(where, itemEnv(value), sf)),
+    // Awaited only when a row's result is a promise: a scan whose
+    // clauses are synchronous then costs no microtask per row
+    matches: (value) => {
+      if (!where) return true;
+      const r = evalExpression(where, itemEnv(value), sf);
+      return isPromise(r) ? r.then((v) => !!v) : !!r;
+    },
     select:
       select && ((value) => evalSelectExpression(select, itemEnv(value), sf)),
     finish: (rows) =>
@@ -723,7 +754,9 @@ export async function applyQuery(
   if (query.where) {
     rows = [];
     for (const value of results) {
-      if (await plan.matches(value)) rows.push(value);
+      let ok = plan.matches(value);
+      if (isPromise(ok)) ok = await ok;
+      if (ok) rows.push(value);
     }
   }
   if (plan.select) {
@@ -926,19 +959,16 @@ async function finishQuery(
 
     const tagged = results.map((val, idx) => ({ val, idx }));
 
+    const sortContext: SortContext = {
+      orderBy: query.orderBy,
+      collation,
+      collator,
+      resolvedUsing,
+      violated,
+      sf,
+    };
     await asyncMergeSort(tagged, (a, b) =>
-      sortKeyCompare(
-        a,
-        b,
-        query.orderBy!,
-        sortKeys[a.idx],
-        sortKeys[b.idx],
-        collation,
-        collator,
-        resolvedUsing,
-        violated,
-        sf,
-      ),
+      sortKeyCompare(a, b, sortKeys[a.idx], sortKeys[b.idx], sortContext),
     );
 
     for (let i = 0; i < violated.length; i++) {
@@ -986,7 +1016,9 @@ async function finishQuery(
             ),
           );
         } else {
-          newResult.push(await evalSelectExpression(query.select, itemEnv, sf));
+          let selected = evalSelectExpression(query.select, itemEnv, sf);
+          if (isPromise(selected)) selected = await selected;
+          newResult.push(selected);
         }
       }
       results = newResult;

@@ -30,16 +30,22 @@ export class CheckedSpacePrimitives implements SpacePrimitives {
   }
 
   async fetchListing(): Promise<SpaceListing> {
-    const { files, folders, ...rest } = await this.wrapped.fetchListing();
-    // Absent means unknown (an unsynced service worker): keep what we know
-    if (rest.readOnlyFolders) {
-      this.readOnlyFolders = rest.readOnlyFolders;
-    }
+    const { files, folders, ...rest } = await this.wrappedListing();
     return {
       ...rest,
       files: files.filter(({ name }) => this.isReadable(name)),
       folders: folders?.filter((folder) => this.isReadable(folder)),
     };
+  }
+
+  /** The wrapped listing, keeping the read-only folders it carries. */
+  private async wrappedListing(): Promise<SpaceListing> {
+    const listing = await this.wrapped.fetchListing();
+    // Absent means unknown (an unsynced service worker): keep what we know
+    if (listing.readOnlyFolders) {
+      this.readOnlyFolders = listing.readOnlyFolders;
+    }
+    return listing;
   }
 
   /**
@@ -52,10 +58,11 @@ export class CheckedSpacePrimitives implements SpacePrimitives {
 
   /**
    * Lists the space to bring the read-only folders up to date. The browser's
-   * periodic poll uses `fetchFileList`, which doesn't carry them.
+   * periodic poll uses `fetchFileList`, which doesn't carry them. Resolves
+   * to whether the listing knew them (an unsynced service worker doesn't).
    */
-  async refreshReadOnlyFolders(): Promise<void> {
-    await this.fetchListing();
+  async refreshReadOnlyFolders(): Promise<boolean> {
+    return (await this.wrappedListing()).readOnlyFolders !== undefined;
   }
 
   /**

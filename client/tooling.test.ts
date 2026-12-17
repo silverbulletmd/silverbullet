@@ -97,6 +97,21 @@ describe("boot marker", () => {
   });
 });
 
+describe("lazy marker", () => {
+  const lazyOf = (page: string, code: string) =>
+    collectTooling([f(`${page}.md`, lua(code))]).scripts[0].lazy;
+
+  it("marks non-boot blocks with a -- lazy: true line", () => {
+    expect(lazyOf("Library/A", "-- lazy: true\nx=1")).toBe(true);
+    expect(lazyOf("Library/A", "x=1")).toBe(false);
+  });
+
+  it("never marks a boot block lazy", () => {
+    expect(lazyOf("Library/Config", "-- lazy: true\nx=1")).toBe(false);
+    expect(lazyOf("Library/A", "-- boot: true\n-- lazy: true")).toBe(false);
+  });
+});
+
 describe("bootBlocks", () => {
   it("returns only boot blocks, in tooling order", () => {
     const { scripts } = collectTooling([

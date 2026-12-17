@@ -2,6 +2,7 @@ import { FONT_VARIABLES } from "@silverbulletmd/silverbullet/lib/fonts";
 import {
   findFrontmatter,
   findToolBlocks,
+  hasLazyMarker,
   isLibraryPage,
 } from "@silverbulletmd/silverbullet/lib/library_pages";
 import {
@@ -240,6 +241,17 @@ export async function lintLua({
           message,
         });
         console.log("Lua error", e);
+        return true;
+      }
+      if (hasLazyMarker(luaCode)) {
+        for (const w of await lua.lazyWarnings(luaCode, name)) {
+          diagnostics.push({
+            from: codeText.from! + w.from,
+            to: codeText.from! + w.to,
+            severity: "warning",
+            message: w.message,
+          });
+        }
       }
       return true;
     }

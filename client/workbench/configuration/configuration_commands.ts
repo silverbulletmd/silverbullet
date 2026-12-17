@@ -10,6 +10,7 @@ import { showView } from "../../navigator/navigator.ts";
 import { setNativeBadge } from "../../navigator/ui/native_views.ts";
 import { WORKBENCH_VIEW } from "../../navigator/views/workbench.ts";
 import type { CommandHook } from "../../plugos/hooks/command.ts";
+import { unlessLazyLoad } from "../../space_lua.ts";
 import { ConfigurationModel, type Section } from "./configuration_model.ts";
 import type { Commands } from "./keys.ts";
 import { saveCurrentLayout } from "./layout.ts";
@@ -39,7 +40,7 @@ export function configurationModel(client: Client): ConfigurationModel {
     },
     save: saveManagedChanges,
     subscribeReload: (changed) =>
-      client.clientSystem.spaceLuaEnv.onLoad(changed),
+      client.clientSystem.spaceLuaEnv.onLoad(unlessLazyLoad(changed)),
     onDirty: (dirty) =>
       setNativeBadge(WORKBENCH_VIEW, "Configuration", dirty ? "•" : undefined),
   });

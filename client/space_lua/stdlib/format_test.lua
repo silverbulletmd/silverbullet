@@ -501,3 +501,69 @@ do
   assertEquals(#s >= 20, true, "%p: left width pads")
   assertEquals(s:sub(#s, #s), " ", "%p: left-justify trailing space")
 end
+
+-- Floats round the exact binary value half to even, as C's printf does
+-- (JS toFixed/toExponential round exact ties up)
+assertEquals(string.format("%.0f", 0.5), "0", "%f: tie rounds to even (0)")
+assertEquals(string.format("%.0f", 1.5), "2", "%f: tie rounds to even (2)")
+assertEquals(string.format("%.0f", 2.5), "2", "%f: tie rounds to even (2.5)")
+assertEquals(string.format("%.2f", 0.125), "0.12", "%f: exact tie 0.125")
+assertEquals(string.format("%.2f", 0.375), "0.38", "%f: exact tie 0.375")
+assertEquals(string.format("%5.1f", -0.25), " -0.2", "%f: negative tie")
+assertEquals(string.format("%.1f", 0.05), "0.1", "%f: 0.05 is above the tie")
+assertEquals(string.format("%.0e", 2.5), "2e+00", "%e: tie rounds to even")
+assertEquals(string.format("%-8.2e|", 1.125), "1.12e+00|", "%e: exact tie 1.125")
+assertEquals(string.format("%.3e", 2.5e-310), "2.500e-310", "%e: subnormal")
+assertEquals(string.format("%.20f", 0.1), "0.10000000000000000555", "%f: exact digits")
+assertEquals(tostring(-999999999999745.0), "-9.9999999999974e+14", "tostring: tie at 14 digits")
+assertEquals(tostring(123456789012345.5), "1.2345678901235e+14", "tostring: above the tie")
+
+-- %g picks its exponent after rounding
+assertEquals(string.format("%g", 999999.5), "1e+06", "%g: rounds up into the next decade")
+assertEquals(string.format("%g", 0.000099999995), "0.0001", "%g: rounds up out of e-notation")
+assertEquals(string.format("%.3g", 9995), "1e+04", "%g: 9995 at 3 digits")
+assertEquals(string.format("%g", 1e-5), "1e-05", "%g: small")
+
+-- %f prints every integer digit, however large
+assertEquals(string.format("%f", 1e22), "10000000000000000000000.000000", "%f: 1e22")
+assertEquals(string.format("%.0f", 2^70), "1180591620717411303424", "%f: 2^70")
+assertEquals(string.format("%#.3g", 0.0), "0.00", "%#g: zero keeps its zeros")
+assertEquals(string.format("%g", 0.0), "0", "%g: zero")
+
+-- Integers beyond 2^53 that a double holds exactly print every digit
+assertEquals(tostring(2147483647 * -2147483648), "-4611686016279904256", "tostring: exact big integer")
+assertEquals(string.format("%d", 2147483647 * -2147483648), "-4611686016279904256", "%d: exact big integer")
+assertEquals(2147483647 * 2147483648 .. "", "4611686016279904256", "concat: exact big integer")
+
+-- Arguments are checked and converted as in Lua
+do
+  local function fails(needle, ...)
+    local ok, err = pcall(string.format, ...)
+    assertEquals(ok, false, "expected an error: " .. needle)
+    assertEquals(string.find(tostring(err), needle, 1, true) ~= nil, true, needle .. " in " .. tostring(err))
+  end
+  fails("number expected, got string", "%d", "a")
+  fails("number has no integer representation", "%d", 2.5)
+  fails("number has no integer representation", "%d", 2^63)
+  fails("number expected, got boolean", "%e", true)
+  fails("number expected, got table", "%g", {})
+  fails("no value", "%d")
+  fails("no value", "%s")
+  fails("value has no literal form", "%q", {})
+  fails("invalid conversion '%z' to 'format'", "%z", 1)
+  fails("specifier '%q' cannot have modifiers", "%10q", "x")
+  assertEquals(string.format("%d", "10"), "10", "%d: numeric string")
+  assertEquals(string.format("%d", 3.0), "3", "%d: integral float")
+  assertEquals(string.format("%x", "16"), "10", "%x: numeric string")
+  assertEquals(string.format("%5.1f", "  2.25 "), "  2.2", "%f: numeric string")
+  assertEquals(string.format("%s", 1.0), "1.0", "%s: float keeps .0")
+  assertEquals(string.format("%s|%s", nil, true), "nil|true", "%s: nil and booleans")
+  assertEquals(string.format("%.3s", 12345), "123", "%s: precision on a number")
+  local obj = setmetatable({}, { __tostring = function() return "OBJ" end })
+  assertEquals(string.format("%s", obj), "OBJ", "%s: __tostring")
+  assertEquals(string.format("%c", 65.0), "A", "%c: integral float")
+  assertEquals(string.format("%q", 2.0), "0x1p+1", "%q: float as hex")
+  assertEquals(string.format("%q", 1/0), "1e9999", "%q: inf")
+  assertEquals(string.format("%q", "a\0b"), '"a\\0b"', "%q: NUL")
+  assertEquals(string.format(5), "5", "format: a number as the format")
+end

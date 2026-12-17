@@ -881,6 +881,7 @@ impl MultiManager {
             // worker), drop here, before the folder is deleted.
         };
         self.remove_search_index(id);
+        self.remove_lua_cache(id);
         let warning = folder.filter(|f| f.exists()).and_then(|folder| {
             let error = std::fs::remove_dir_all(&folder).err()?;
             tracing::warn!("could not delete {}: {error}", folder.display());
@@ -898,6 +899,49 @@ impl MultiManager {
         if !self.state.lock().unwrap().config.spaces.contains_key(id) {
             self.deps.search.remove_space(id);
         }
+    }
+
+    /// Removes a deleted space's compiled Lua cache, unless a space with that
+    /// id exists again. Its instance, which held the cache open, is retired.
+    fn remove_lua_cache(&self, id: &str) {
+        let Some(root) = &self.root else { return };
+        if !self.state.lock().unwrap().config.spaces.contains_key(id) {
+            crate::lua_cache::remove_space_cache(&root.join(crate::lua_cache::LUA_CACHE_DIR), id);
+        }
+    }
+
+    /// Sweeps the compiled Lua caches now and every day after
+    /// (`lua_cache::sweep`), while the manager lives. Needs a tokio runtime.
+    pub fn start_lua_cache_sweeps(self: &Arc<Self>) {
+        let manager = Arc::downgrade(self);
+        crate::lua_cache::spawn_sweeps(move || {
+            let Some(manager) = manager.upgrade() else {
+                return false;
+            };
+            manager.sweep_lua_caches();
+            true
+        });
+    }
+
+    fn sweep_lua_caches(&self) {
+        let Some(root) = &self.root else { return };
+        let live: std::collections::HashSet<String> = self
+            .state
+            .lock()
+            .unwrap()
+            .config
+            .spaces
+            .keys()
+            .cloned()
+            .collect();
+        let codegen =
+            crate::handlers::lua_bundle::read_codegen(&*(self.deps.assets.client_bundle)());
+        crate::lua_cache::sweep(
+            &root.join(crate::lua_cache::LUA_CACHE_DIR),
+            &live,
+            codegen.as_deref(),
+            crate::lua_cache::unix_ms(),
+        );
     }
 
     /// JSON view for GET /spaces: id -> { config,
@@ -1760,6 +1804,82 @@ pub(crate) mod tests {
             "files kept"
         );
         assert!(matches!(m.delete(&id), Err(ApiError::NotFound)));
+    }
+
+    /// `deps` whose client bundle names codegen `cg1`, so instances open a compiled Lua cache.
+    fn deps_with_codegen(root: &Path) -> InstanceDeps {
+        InstanceDeps {
+            assets: AssetFactories {
+                client_bundle: Box::new(|| {
+                    let bundle = MemorySpacePrimitives::new();
+                    silverbullet_server_common::SpacePrimitives::write_file(
+                        &bundle,
+                        ".client/lua-codegen.json",
+                        br#"{"codegen": "cg1"}"#,
+                        None,
+                    )
+                    .unwrap();
+                    Box::new(bundle)
+                }),
+                base_fs: Box::new(|| Box::new(MemorySpacePrimitives::new())),
+            },
+            ..deps(root)
+        }
+    }
+
+    fn create_at(m: &MultiManager, name: &str, prefix: &str) -> String {
+        m.create(
+            payload(
+                name,
+                Binding::Prefix {
+                    prefix: prefix.into(),
+                },
+            ),
+            PreparedStarter::None,
+        )
+        .unwrap()
+        .0
+    }
+
+    #[tokio::test]
+    async fn delete_removes_the_spaces_compiled_lua_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = MultiManager::boot(
+            dir.path().into(),
+            deps_with_codegen(dir.path()),
+            BTreeSet::new(),
+        )
+        .unwrap();
+        let gone = create_at(&m, "Gone", "/gone");
+        let kept = create_at(&m, "Kept", "/kept");
+        let caches = dir.path().join(crate::lua_cache::LUA_CACHE_DIR);
+        assert!(caches.join(&gone).join("cg1").is_dir());
+        m.delete(&gone).unwrap();
+        assert!(!caches.join(&gone).exists());
+        assert!(caches.join(&kept).join("cg1").is_dir());
+    }
+
+    #[tokio::test]
+    async fn lua_cache_sweep_removes_unknown_spaces_but_not_open_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = MultiManager::boot(
+            dir.path().into(),
+            deps_with_codegen(dir.path()),
+            BTreeSet::new(),
+        )
+        .unwrap();
+        let live = create_at(&m, "Live", "/live");
+        let caches = dir.path().join(crate::lua_cache::LUA_CACHE_DIR);
+        std::fs::create_dir_all(caches.join("ghost/cg1")).unwrap();
+        m.start_lua_cache_sweeps();
+        for _ in 0..200 {
+            if !caches.join("ghost").exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!caches.join("ghost").exists());
+        assert!(caches.join(&live).join("cg1").is_dir());
     }
 
     #[tokio::test]

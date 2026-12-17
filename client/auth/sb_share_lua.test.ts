@@ -6,6 +6,10 @@ const PAGES = [
   "libraries/Library/Std/Infrastructure/SilverBullet Share.md",
 ];
 
+// A Lua function called from JS returns a value or a Promise, and may throw
+// synchronously: this turns either kind of failure into a rejection
+const settle = (run: () => unknown) => (async () => run())();
+
 type Fetch = { url: string; opts: any };
 type Response = {
   status: number;
@@ -243,9 +247,9 @@ describe("SilverBullet Share.md", () => {
 
     // A failed read is an error, not empty content; a missing page is nil
     respond = () => ({ status: 500 });
-    await expect(read.run({ uri: "https://h/n/Page" })).rejects.toThrow(
-      /read failed \(500\)/,
-    );
+    await expect(
+      settle(() => read.run({ uri: "https://h/n/Page" })),
+    ).rejects.toThrow(/read failed \(500\)/);
     respond = () => ({ status: 404 });
     expect(await read.run({ uri: "https://h/n/Page" })).toBeNull();
   });
@@ -431,10 +435,12 @@ describe("SilverBullet Share.md", () => {
     pick = "Another space…";
     promptAnswers = ["https://example.com/x"];
     await expect(
-      service(h, "share:onboard", "SilverBullet space").run({
-        name: "Current",
-        text: "body",
-      }),
+      settle(() =>
+        service(h, "share:onboard", "SilverBullet space").run({
+          name: "Current",
+          text: "body",
+        }),
+      ),
     ).rejects.toThrow(/Not a SilverBullet space: https:\/\/example.com\/x/);
   });
 
@@ -550,7 +556,7 @@ describe("SilverBullet Share.md", () => {
     const h = await load();
     respond = () => ({ status: 401 });
     await expect(
-      service(h, READ).run({ uri: "https://h/n/P" }),
+      settle(() => service(h, READ).run({ uri: "https://h/n/P" })),
     ).rejects.toThrow(
       "Not connected to https://h/n: share a page to it in push or sync mode to sign in",
     );
@@ -578,7 +584,9 @@ describe("SilverBullet Share.md", () => {
     // Rejected again: an error, not another sign-in
     respond = () => ({ status: 401 });
     await expect(
-      service(h, WRITE).run({ uri: "https://h/n/P", content: "x" }),
+      settle(() =>
+        service(h, WRITE).run({ uri: "https://h/n/P", content: "x" }),
+      ),
     ).rejects.toThrow(/write failed \(401\)/);
     expect(deviceFlows).toHaveLength(2);
   });
@@ -651,9 +659,9 @@ describe("SilverBullet Share.md", () => {
     confirmAnswer = false;
     const h = await load();
     const ensure = h.services.find((s) => s.selector === "share:ensure")!;
-    await expect(ensure.run({ uri: "https://h/new/Page" })).rejects.toThrow(
-      "Not connected to https://h/new",
-    );
+    await expect(
+      settle(() => ensure.run({ uri: "https://h/new/Page" })),
+    ).rejects.toThrow("Not connected to https://h/new");
     expect(deviceFlows).toHaveLength(0);
     expect(configWrites).toEqual([]);
   });

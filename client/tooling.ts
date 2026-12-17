@@ -6,6 +6,7 @@ import {
   findFrontmatter,
   findToolBlocks,
   isBootScript,
+  isLazyScript,
   isLibraryPage,
 } from "@silverbulletmd/silverbullet/lib/library_pages";
 import { parseMarkdownBlocks } from "./markdown_parser/parser.ts";
@@ -20,6 +21,8 @@ export type ToolBlock = {
   priority: number;
   // Runs in the restricted boot pre-pass too (see bootBlocks)
   boot: boolean;
+  // Loads on first use, not at boot (never set on boot blocks)
+  lazy: boolean;
 };
 
 export function compareToolBlocks(a: ToolBlock, b: ToolBlock): number {
@@ -62,6 +65,7 @@ export function collectTooling(files: ToolingFile[]): {
         code: block.code,
         priority: block.priority ?? 0,
         boot: isLua && isBootScript(page, block.code),
+        lazy: isLua && isLazyScript(page, block.code),
       };
       if (isLua) {
         scripts.push(entry);

@@ -63,6 +63,7 @@ Returns a block widget (`widget.htmlBlock(...)`). Options:
 # Implementation
 ```space-lua
 -- priority: 20
+-- lazy: true
 widgets = widgets or {}
 
 -- Cards built per lane before "Show more": the cost of a render grows with

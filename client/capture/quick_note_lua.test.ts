@@ -1,10 +1,10 @@
 import { readFile } from "node:fs/promises";
 import { expect, test } from "vitest";
-import { extractSpaceLuaFromPageText } from "../space_lua_blocks_test_util.ts";
-import { evalStatement } from "../space_lua/eval.ts";
+import { evalStatement } from "../space_lua/compiler/compile.ts";
 import { parseBlock } from "../space_lua/parse.ts";
 import { jsToLuaValue, LuaEnv, LuaStackFrame } from "../space_lua/runtime.ts";
 import { luaBuildStandardEnv } from "../space_lua/stdlib.ts";
+import { extractSpaceLuaFromPageText } from "../space_lua_blocks_test_util.ts";
 
 test("the bundled Quick Note capture service saves the edited draft and linked files", async () => {
   const source = await readFile(

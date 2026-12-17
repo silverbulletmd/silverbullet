@@ -62,4 +62,5 @@ test("load times round, and a skipped script has none", () => {
   expect(formatLoadTime(record({ ms: 0.4 }))).toBe("<1 ms");
   expect(formatLoadTime(record({ ms: 11.6 }))).toBe("12 ms");
   expect(formatLoadTime(record({ status: "quarantined" }))).toBe("–");
+  expect(formatLoadTime(record({ status: "lazy" }))).toBe("–");
 });

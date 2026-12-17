@@ -1,4 +1,4 @@
-import { evalStatement } from "./space_lua/eval.ts";
+import { evalStatement } from "./space_lua/compiler/compile.ts";
 import { parseBlock as parseLua } from "./space_lua/parse.ts";
 import { LuaEnv, LuaStackFrame } from "./space_lua/runtime.ts";
 import { toRuntimeJSON } from "./space_lua/runtime_json.ts";

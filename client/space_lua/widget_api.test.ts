@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { expect, test } from "vitest";
 import { extractSpaceLuaFromPageText } from "../space_lua_blocks_test_util.ts";
-import { evalStatement } from "./eval.ts";
+import { evalStatement } from "./compiler/compile.ts";
 import { parseBlock } from "./parse.ts";
 import {
   jsToLuaValue,

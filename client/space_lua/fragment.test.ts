@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { evalExpression } from "./eval.ts";
+import { evalExpression } from "./compiler/compile.ts";
 import { fragmentParts, isFragmentValue, makeFragment } from "./fragment.ts";
 import { parseExpressionString } from "./parse.ts";
 import {

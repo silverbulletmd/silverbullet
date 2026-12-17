@@ -5,6 +5,7 @@ Shared field rendering, inline editor overlay, and value persistence (attribute 
 
 ```space-lua
 -- priority: 30
+-- lazy: true
 dataKit = dataKit or {}
 
 local function node(v)

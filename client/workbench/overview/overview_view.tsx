@@ -2,6 +2,7 @@ import { latestOnly } from "@silverbulletmd/silverbullet/lib/async";
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
 import { subscribeRefresh } from "../../navigator/page_widget_logic.ts";
 import { expandRefreshTriggers } from "../../navigator/refresh_triggers.ts";
+import { unlessLazyLoad } from "../../space_lua.ts";
 import {
   type GitState,
   gitSources,
@@ -91,7 +92,9 @@ export function OverviewView({ client, builder, showing }: TabProps) {
     );
     const timer = setInterval(network, NETWORK_REFRESH_MS);
     // Scripts and styles load after the first paint; follow them while showing
-    const offScripts = client.clientSystem.spaceLuaEnv.onLoad(runtime);
+    const offScripts = client.clientSystem.spaceLuaEnv.onLoad(
+      unlessLazyLoad(runtime),
+    );
     const offStyles = client.spaceStyles.onLoad(runtime);
     return () => {
       offIndex();

@@ -24,6 +24,12 @@ import "./debug.ts";
 import { configureIcons } from "../plug-api/ui/icons/registry.ts";
 import { hideBootIndicator } from "./lib/boot_indicator.ts";
 import { recordMark } from "./lib/perf.ts";
+import {
+  compilerStats,
+  setLuaSourceMaps,
+} from "./space_lua/compiler/compile.ts";
+import { runtimeStats } from "./space_lua/compiler/rt.ts";
+import { generatedScript } from "./space_lua/compiler/sourcemap.ts";
 import { bootBlocks } from "./tooling.ts";
 import { bootToolingCache } from "./tooling_cache.ts";
 import {
@@ -100,6 +106,21 @@ safeRun(async () => {
     );
   });
   recordMark("sb:boot-start");
+  // Space Lua compiles to JavaScript. ?luaDebug=1 (sticky via localStorage,
+  // ?luaDebug=0 turns it off) adds source maps, so DevTools shows, steps
+  // through and profiles the original Lua; it costs memory (each compiled
+  // function embeds its script), so it is off by default.
+  const luaDebug = new URLSearchParams(location.search).get("luaDebug");
+  if (luaDebug !== null) localStorage.setItem("luaDebug", luaDebug);
+  if (localStorage.getItem("luaDebug") === "1") {
+    setLuaSourceMaps(true);
+    console.log("[Lua] Source maps for compiled Space Lua enabled");
+  }
+  (globalThis as any).sbLuaCompiler = {
+    compilerStats,
+    runtimeStats,
+    generated: generatedScript,
+  };
   let bootConfig: BootConfig | undefined;
   let config: Config | undefined;
   // Placeholder proxy for Client object to be swapped in later

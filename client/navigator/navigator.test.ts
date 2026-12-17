@@ -330,7 +330,7 @@ test("defineView registers the view and mirrors its command into config", async 
   const { LuaEnv, LuaStackFrame } = await import("../space_lua/runtime.ts");
   const { luaBuildStandardEnv } = await import("../space_lua/stdlib.ts");
   const { parseBlock } = await import("../space_lua/parse.ts");
-  const { evalExpression } = await import("../space_lua/eval.ts");
+  const { evalExpression } = await import("../space_lua/compiler/compile.ts");
   const env = new LuaEnv(luaBuildStandardEnv());
   const node: any = parseBlock(
     `e({ name = "space.v", command = "Space: V", key = "Ctrl-j",
@@ -395,7 +395,7 @@ test("defineView mirrors a Lua `menu` table into the command's config entry inta
   const { LuaEnv, LuaStackFrame } = await import("../space_lua/runtime.ts");
   const { luaBuildStandardEnv } = await import("../space_lua/stdlib.ts");
   const { parseBlock } = await import("../space_lua/parse.ts");
-  const { evalExpression } = await import("../space_lua/eval.ts");
+  const { evalExpression } = await import("../space_lua/compiler/compile.ts");
   const env = new LuaEnv(luaBuildStandardEnv());
   const node: any = parseBlock(
     `e({ name = "space.v", command = "Space: V",

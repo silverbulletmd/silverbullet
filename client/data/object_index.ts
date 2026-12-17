@@ -28,6 +28,7 @@ import {
   leadingRowsNeeded,
   planQuery,
 } from "../space_lua/query_collection.ts";
+import { isPromise } from "../space_lua/rp.ts";
 import {
   jsToLuaValue,
   LuaEnv,
@@ -844,7 +845,9 @@ export class ObjectIndex {
       if (query.where) {
         const probe = enricher ? enricher(key, value) : value;
         if (probe === undefined) continue;
-        if (!(await plan.matches(probe))) continue;
+        let ok = plan.matches(probe);
+        if (isPromise(ok)) ok = await ok;
+        if (!ok) continue;
       }
       const clone = structuredClone(value);
       const item = enricher ? enricher(key, clone) : clone;

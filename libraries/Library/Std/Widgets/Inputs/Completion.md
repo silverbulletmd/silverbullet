@@ -5,6 +5,7 @@ Wikilink parsing, completion ranking and indexed reference candidates. Internal 
 
 ```space-lua
 -- priority: 50
+-- lazy: true
 widgets = widgets or {}
 local function isWikilink(v)
   return type(v) == "string"

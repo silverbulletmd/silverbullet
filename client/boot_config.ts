@@ -7,7 +7,7 @@ import { markdownSyscalls } from "./plugos/syscalls/markdown.ts";
 import { systemSyscalls } from "./plugos/syscalls/system.ts";
 import { System } from "./plugos/system.ts";
 import { BUSY_LIMIT_DEFAULT_MS, makeLuaBudget } from "./space_lua/budget.ts";
-import { evalStatement } from "./space_lua/eval.ts";
+import { evalStatement } from "./space_lua/compiler/compile.ts";
 import { parseBlock } from "./space_lua/parse.ts";
 import { LuaEnv, LuaStackFrame } from "./space_lua/runtime.ts";
 import { luaBuildStandardEnv } from "./space_lua/stdlib.ts";
@@ -48,7 +48,9 @@ export async function loadConfig(
   for (const { ref, code } of blocks) {
     let chunk: ReturnType<typeof parseBlock>;
     try {
-      chunk = parseBlock(code, {});
+      // The ref gives boot-time functions source positions in error
+      // frames and DevTools, like the full script load does
+      chunk = parseBlock(code, { ref });
     } catch (e: any) {
       console.error(
         `Skipping boot block ${ref}, it failed to parse:`,

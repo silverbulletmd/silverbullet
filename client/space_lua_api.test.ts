@@ -1,5 +1,10 @@
 import { expect, test } from "vitest";
+import { Config } from "./config.ts";
+import { configSyscalls } from "./plugos/syscalls/config.ts";
 import { System } from "./plugos/system.ts";
+import { evalExpression } from "./space_lua/compiler/compile.ts";
+import { parseExpressionString } from "./space_lua/parse.ts";
+import { renderThread } from "./space_lua/render_thread.ts";
 import {
   type ILuaFunction,
   LuaEnv,
@@ -8,11 +13,6 @@ import {
 } from "./space_lua/runtime.ts";
 import { luaBuildStandardEnv } from "./space_lua/stdlib.ts";
 import { exposeSyscalls } from "./space_lua_api.ts";
-import { evalExpression } from "./space_lua/eval.ts";
-import { parseExpressionString } from "./space_lua/parse.ts";
-import { renderThread } from "./space_lua/render_thread.ts";
-import { Config } from "./config.ts";
-import { configSyscalls } from "./plugos/syscalls/config.ts";
 
 test("documented syscalls retain metadata when exposed to Lua", async () => {
   const system = new System();

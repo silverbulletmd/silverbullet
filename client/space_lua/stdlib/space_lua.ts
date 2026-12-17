@@ -1,26 +1,27 @@
-import { baseUrl } from "../../client_core.ts";
-import { scanLuaDirectiveEnd } from "../directive_scan.ts";
-import { containsWidget, isWidgetValue, makeFragment } from "../fragment.ts";
 import type { LuaFunctionInfo } from "../../../plug-api/types/index.ts";
+import { baseUrl } from "../../client_core.ts";
 import { renderApiDocumentationMarkdown } from "../api_documentation.ts";
 import type { LuaBlock, LuaExpression } from "../ast.ts";
-import { evalExpression } from "../eval.ts";
+import { evalExpression } from "../compiler/compile.ts";
+import { scanLuaDirectiveEnd } from "../directive_scan.ts";
+import { containsWidget, isWidgetValue, makeFragment } from "../fragment.ts";
 import { parseBlock, parseExpressionString } from "../parse.ts";
-import {
-  classifyResult,
-  renderResultToMarkdown,
-} from "../render_lua_markdown.ts";
 import {
   type PrintOptions,
   prettyPrintBlock,
   prettyPrintExpression,
 } from "../pretty_print.ts";
 import {
+  classifyResult,
+  renderResultToMarkdown,
+} from "../render_lua_markdown.ts";
+import {
   type ILuaFunction,
   isILuaFunction,
   jsToLuaValue,
   LuaBuiltinFunction,
   LuaEnv,
+  luaRejection,
   LuaRuntimeError,
   type LuaStackFrame,
   LuaTable,
@@ -29,6 +30,7 @@ import {
   luaValueToJS,
   singleResult,
 } from "../runtime.ts";
+import { isPromise, rpRun } from "../rp.ts";
 import { isSqlNull } from "../sliq_null.ts";
 
 /**
@@ -192,11 +194,26 @@ function tableWithWidgets(v: unknown): boolean {
  * @param envAugmentation - An optional environment to augment the global environment with.
  * @returns The interpolated string.
  */
-export async function interpolateLuaString(
+export function interpolateLuaString(
   sf: LuaStackFrame,
   template: string,
   envAugmentation?: LuaTable,
-): Promise<string | LuaTable> {
+): string | LuaTable | Promise<string | LuaTable> {
+  // A plain value unless an expression (or its text) is a Promise
+  try {
+    return rpRun(interpolateBody(sf, template, envAugmentation));
+  } catch (e) {
+    return luaRejection(e);
+  }
+}
+
+// Written like an async function, for rpRun (`P(v) ? yield v : v` is
+// `await v`)
+function* interpolateBody(
+  sf: LuaStackFrame,
+  template: string,
+  envAugmentation?: LuaTable,
+): Generator<unknown, string | LuaTable, any> {
   const parts: unknown[] = [];
   let hasWidget = false;
   let currentIndex = 0;
@@ -218,7 +235,8 @@ export async function interpolateLuaString(
     try {
       const parsedExpr = parseExpressionString(expr);
       const env = createAugmentedEnv(sf, envAugmentation);
-      const luaResult = singleResult(await evalExpression(parsedExpr, env, sf));
+      const v = evalExpression(parsedExpr, env, sf);
+      const luaResult = singleResult(isPromise(v) ? yield v : v);
       if (isWidgetValue(luaResult) || tableWithWidgets(luaResult)) {
         // Rendered later, the way a page-level `${…}` renders it
         hasWidget = true;
@@ -235,7 +253,8 @@ export async function interpolateLuaString(
       } else {
         // Do `luaToString` before `luaValueToJS` to preserve tagged float
         // formatting.
-        parts.push(await luaToString(luaResult));
+        const text = luaToString(luaResult);
+        parts.push(isPromise(text) ? yield text : text);
       }
     } catch (e: any) {
       throw new LuaRuntimeError(`Error evaluating "${expr}": ${e.message}`, sf);

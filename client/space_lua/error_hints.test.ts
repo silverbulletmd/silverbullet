@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { evalStatement } from "./eval.ts";
+import { evalStatement } from "./compiler/compile.ts";
 import { parseBlock } from "./parse.ts";
 import { ArrayQueryCollection } from "./query_collection.ts";
 import { LuaEnv, LuaStackFrame } from "./runtime.ts";

@@ -1,3 +1,5 @@
+import { isPromise, rpRun } from "../rp.ts";
+
 const CH_ESC = 37; // '%'
 const CH_OPEN = 40; // '('
 const CH_CLOSE = 41; // ')'
@@ -630,12 +632,27 @@ export type GsubCallbacks = {
   replTable?: (key: string) => string | null | undefined;
 };
 
-export async function patternGsub(
+/**
+ * string.gsub's loop: synchronous unless replFunction returns a Promise (a
+ * Promise from then on).
+ */
+export function patternGsub(
   s: string,
   pattern: string,
   callbacks: GsubCallbacks,
   maxN?: number,
-): Promise<[string, number]> {
+): [string, number] | Promise<[string, number]> {
+  return rpRun(gsubBody(s, pattern, callbacks, maxN));
+}
+
+// Written like an async function, for rpRun (`P(v) ? yield v : v` is
+// `await v`)
+function* gsubBody(
+  s: string,
+  pattern: string,
+  callbacks: GsubCallbacks,
+  maxN?: number,
+): Generator<unknown, [string, number], any> {
   const max_s = maxN !== undefined ? maxN : s.length + 1;
   let p = pattern;
   let anchor = false;
@@ -659,7 +676,8 @@ export async function patternGsub(
         replStr = expandReplacementString(callbacks.replString, ms, src, e);
       } else if (callbacks.replFunction) {
         const caps = getCaptures(ms, src, e);
-        replStr = await callbacks.replFunction(...caps);
+        const r = callbacks.replFunction(...caps);
+        replStr = isPromise(r) ? yield r : r;
         if (replStr === null || replStr === undefined) {
           replStr = ms.src.substring(src, e);
         }

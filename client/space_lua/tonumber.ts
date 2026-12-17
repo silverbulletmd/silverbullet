@@ -117,6 +117,17 @@ function parseIntWithBase(
   return { ok: true, end: i, value: sign * acc };
 }
 
+/**
+ * Whether the decimal digits (no sign) fit a 64-bit integer, negated when
+ * `neg`. Compared as text: as a double, everything from 2^63 - 512 up rounds
+ * to 2^63.
+ */
+export function decimalFitsInt64(digits: string, neg: boolean): boolean {
+  const d = digits.replace(/^0+(?=.)/, "");
+  if (d.length !== 19) return d.length < 19;
+  return d <= (neg ? "9223372036854775808" : "9223372036854775807");
+}
+
 function parseInt(s: string): { ok: boolean; value: number } {
   const n = s.length;
   let i = 0;
@@ -178,6 +189,7 @@ function parseInt(s: string): { ok: boolean; value: number } {
     }
   }
 
+  const digitsFrom = i;
   while (i < n) {
     const c = s.charCodeAt(i);
     if (c < 48 || c > 57) {
@@ -188,9 +200,11 @@ function parseInt(s: string): { ok: boolean; value: number } {
     any = true;
     i++;
   }
+  const digits = s.slice(digitsFrom, i);
 
   i = skipSpace(s, i);
-  if (!any || i !== n) {
+  // A decimal integer that does not fit in 64 bits is a float in Lua.
+  if (!any || i !== n || !decimalFitsInt64(digits, neg)) {
     return { ok: false, value: 0 };
   }
   return { ok: true, value: neg ? -acc : acc };
@@ -203,21 +217,16 @@ function parseDecFloat(s: string): { ok: boolean; value: number } {
   if (i >= n) {
     return { ok: false, value: 0 };
   }
+  const start = i;
 
-  let sign = 1;
   const c0 = s.charCodeAt(i);
-  if (c0 === 45) {
-    // '-'
-    sign = -1;
-    i++;
-  } else if (c0 === 43) {
-    // '+'
+  if (c0 === 45 || c0 === 43) {
+    // '-' or '+'
     i++;
   }
 
   let intAny = false;
   let fracAny = false;
-  let val = 0;
 
   while (i < n) {
     const c = s.charCodeAt(i);
@@ -225,7 +234,6 @@ function parseDecFloat(s: string): { ok: boolean; value: number } {
       // not '0'..'9'
       break;
     }
-    val = val * 10 + (c - 48);
     intAny = true;
     i++;
   }
@@ -234,43 +242,30 @@ function parseDecFloat(s: string): { ok: boolean; value: number } {
     if (s.charCodeAt(i) === 46) {
       // '.'
       i++;
-      let scale = 1;
       while (i < n) {
         const c = s.charCodeAt(i);
         if (c < 48 || c > 57) {
           // not '0'..'9'
           break;
         }
-        scale *= 0.1;
-        val += (c - 48) * scale;
         fracAny = true;
         i++;
       }
     }
   }
 
-  let exp = 0;
-  let hasExp = false;
   if (i < n) {
     const ec = s.charCodeAt(i);
     if (ec === 101 || ec === 69) {
       // 'e' or 'E'
-      hasExp = true;
       i++;
       if (i >= n) {
         return { ok: false, value: 0 };
       }
-      let expSign = 1;
-      if (i < n) {
-        const es = s.charCodeAt(i);
-        if (es === 45) {
-          // '-'
-          expSign = -1;
-          i++;
-        } else if (es === 43) {
-          // '+'
-          i++;
-        }
+      const es = s.charCodeAt(i);
+      if (es === 45 || es === 43) {
+        // '-' or '+'
+        i++;
       }
       if (i >= n) {
         return { ok: false, value: 0 };
@@ -282,14 +277,12 @@ function parseDecFloat(s: string): { ok: boolean; value: number } {
           // not '0'..'9'
           break;
         }
-        exp = exp * 10 + (c - 48);
         anyExp = true;
         i++;
       }
       if (!anyExp) {
         return { ok: false, value: 0 };
       }
-      exp *= expSign;
     }
   }
 
@@ -297,13 +290,15 @@ function parseDecFloat(s: string): { ok: boolean; value: number } {
     return { ok: false, value: 0 };
   }
 
+  const end = i;
   i = skipSpace(s, i);
   if (i !== n) {
     return { ok: false, value: 0 };
   }
 
-  const result = sign * (hasExp ? val * 10 ** exp : val);
-  return { ok: true, value: result };
+  // The syntax is checked above; Number() gives the correctly rounded
+  // value, as the Lua lexer (and Lua's strtod) does.
+  return { ok: true, value: Number(s.slice(start, end)) };
 }
 
 function parseHexFloat(s: string): { ok: boolean; value: number } {

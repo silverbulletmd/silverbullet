@@ -95,6 +95,15 @@ test("refresh_read_only_folders_primes_the_cache", async () => {
   expect(space.readOnlyFolderFor("Library/a.md")).toBe("Library");
 });
 
+test("refresh_read_only_folders_says_whether_they_are_known", async () => {
+  // An unsynced service worker doesn't know them
+  const readOnly: { folders: string[] | undefined } = { folders: undefined };
+  const space = withReadOnlyFolders(readOnly);
+  expect(await space.refreshReadOnlyFolders()).toBe(false);
+  readOnly.folders = [];
+  expect(await space.refreshReadOnlyFolders()).toBe(true);
+});
+
 test("stale_read_only_folder_is_rechecked_before_refusing", async () => {
   const readOnly = { folders: ["Library"], listings: 0 };
   const space = withReadOnlyFolders(readOnly);

@@ -5,6 +5,7 @@ Shared DOM placement for widgets marked `.sb-data-widget`, horizontal scroll det
 
 ```space-lua
 -- priority: 30
+-- lazy: true
 dataKit = dataKit or {}
 
 local function anchorsEnd(cellLeft, editorWidth, visibleRight)

@@ -83,6 +83,15 @@ export function coerceToNumber(v: unknown): number | null {
   return null;
 }
 
+/**
+ * C pow, which Lua uses: as JS `**`, except that 1 to any power, and -1 to an
+ * infinite power, are 1 (JS gives NaN).
+ */
+export function luaPow(a: number, b: number): number {
+  if (a === 1 || (a === -1 && (b === Infinity || b === -Infinity))) return 1;
+  return a ** b;
+}
+
 export function inferNumericType(n: number): NumericType {
   if (!Number.isFinite(n)) {
     return "float";

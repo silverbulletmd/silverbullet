@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
-import { evalStatement } from "./eval.ts";
+import { declaredIdentityNames } from "../../plugs/index/identity.ts";
+import { evalStatement } from "./compiler/compile.ts";
 import { parseBlock } from "./parse.ts";
 import {
   jsToLuaValue,
@@ -9,7 +10,6 @@ import {
   LuaStackFrame,
   luaValueToJS,
 } from "./runtime.ts";
-import { declaredIdentityNames } from "../../plugs/index/identity.ts";
 import { luaBuildStandardEnv } from "./stdlib.ts";
 
 async function run(
@@ -118,7 +118,7 @@ async function run(
   }
   const sf = LuaStackFrame.createWithGlobalEnv(env);
   try {
-    const result = await evalStatement(parseBlock(code), env, sf, true);
+    const result = await evalStatement(parseBlock(code), env, sf);
     if (result?.ctrl !== "return") throw new Error("Expected a return value");
     return luaValueToJS(result.values[0], sf);
   } catch (error) {
@@ -252,7 +252,7 @@ return {
   incNil = identity.includes(nil, "sam"),
 }`;
   const sf = LuaStackFrame.createWithGlobalEnv(env);
-  const result = await evalStatement(parseBlock(code), env, sf, true);
+  const result = await evalStatement(parseBlock(code), env, sf);
   if (result?.ctrl !== "return") throw new Error("Expected a return value");
   const out = luaValueToJS(result.values[0], sf);
   identityValueCases.forEach(([value, expected], i) => {
@@ -440,7 +440,7 @@ test("schema.identities mention opt-in supports true, callback predicate, and Me
   ].join("\n");
 
   const sf = LuaStackFrame.createWithGlobalEnv(env);
-  const result = await evalStatement(parseBlock(code), env, sf, true);
+  const result = await evalStatement(parseBlock(code), env, sf);
   if (result?.ctrl !== "return") throw new Error("Expected a return value");
   const out = luaValueToJS(result.values[0], sf);
 

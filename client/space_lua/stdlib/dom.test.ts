@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { evalStatement } from "../eval.ts";
+import { evalStatement } from "../compiler/compile.ts";
 import { parseBlock } from "../parse.ts";
 import {
   LuaEnv,

@@ -348,3 +348,118 @@ do
   local fm, fe = math.frexp(orig)
   assertClose(math.ldexp(fm, fe), orig, 1e-14, "frexp/ldexp round-trip")
 end
+
+-- math.min / math.max return the winning argument itself, float or integer
+-- (the first one on a tie), and compare as Lua's < does
+do
+  local function t(v) return math.type(v) .. ":" .. tostring(v) end
+  assertEquals(t(math.min(1, -1.0)), "float:-1.0", "min keeps a float")
+  assertEquals(t(math.max(2.0, 1)), "float:2.0", "max keeps a float")
+  assertEquals(t(math.min(1.0, 1)), "float:1.0", "min: first wins a tie")
+  assertEquals(t(math.max(1, 1.0)), "integer:1", "max: first wins a tie")
+  assertEquals(t(math.max(3)), "integer:3", "max of one")
+  assertEquals(math.min("b", "a"), "a", "min compares strings")
+  assertError(function() return math.min(1, "7") end, "min of number and string")
+  assertError(function() return math.max() end, "max of nothing")
+end
+
+-- math.fmod: integer result only for two integers (and an error for an
+-- integer zero divisor), C fmod otherwise
+do
+  local function t(v) return math.type(v) .. ":" .. tostring(v) end
+  assertEquals(t(math.fmod(7, 3)), "integer:1", "fmod int")
+  assertEquals(t(math.fmod(-7, 3)), "integer:-1", "fmod takes the dividend's sign")
+  assertEquals(t(math.fmod(-6, 3)), "integer:0", "fmod int zero")
+  assertEquals(t(math.fmod(7.0, 3)), "float:1.0", "fmod float")
+  assertEquals(t(math.fmod(2147483647, 1e15)), "float:2147483647.0", "fmod float divisor")
+  assertEquals(t(math.fmod(-6.0, 3)), "float:-0.0", "fmod float keeps -0.0")
+  assertEquals(t(math.fmod(5, math.huge)), "float:5.0", "fmod by inf")
+  assertError(function() return math.fmod(1, 0) end, "fmod int by zero")
+  assertTrue(math.fmod(1, 0.0) ~= math.fmod(1, 0.0), "fmod float by zero is nan")
+end
+
+-- Result types follow Lua 5.4: the transcendental functions always give a
+-- float, abs keeps its argument's type, floor/ceil/modf give an integer when
+-- it fits (else a float)
+do
+  local function t(v) return math.type(v) .. ":" .. tostring(v) end
+  assertEquals(t(math.sqrt(4)), "float:2.0", "sqrt is float")
+  assertEquals(t(math.exp(0)), "float:1.0", "exp is float")
+  assertEquals(t(math.log(1)), "float:0.0", "log is float")
+  assertEquals(t(math.log(8, 2)), "float:3.0", "log base 2 is float")
+  assertEquals(t(math.log(100, 10)), "float:2.0", "log base 10 is float")
+  assertEquals(t(math.sin(0)), "float:0.0", "sin is float")
+  assertEquals(t(math.cos(0)), "float:1.0", "cos is float")
+  assertEquals(t(math.atan(0)), "float:0.0", "atan is float")
+  assertEquals(t(math.abs(-2.0)), "float:2.0", "abs keeps a float")
+  assertEquals(t(math.abs(0.0)), "float:0.0", "abs of float zero")
+  assertEquals(t(math.abs(-3)), "integer:3", "abs keeps an integer")
+  assertEquals(t(math.floor(-0.0)), "integer:0", "floor of -0.0")
+  assertEquals(t(math.floor(1e100)), "float:1e+100", "floor beyond integers")
+  assertEquals(t(math.ceil(-1e100)), "float:-1e+100", "ceil beyond integers")
+  assertEquals(t(math.floor(2.5)), "integer:2", "floor of a float")
+  local i, f = math.modf(1/0)
+  assertEquals(t(i) .. " " .. t(f), "float:inf float:0.0", "modf of inf")
+  i, f = math.modf(-0.0)
+  assertEquals(t(i) .. " " .. t(f), "integer:0 float:0.0", "modf of -0.0")
+  i, f = math.modf(-3.5)
+  assertEquals(t(i) .. " " .. t(f), "integer:-3 float:-0.5", "modf of -3.5")
+end
+
+-- math.tointeger: only values that fit in a 64-bit integer; -0.0 is 0
+do
+  assertEquals(math.tointeger(1e300), nil, "tointeger beyond integers")
+  assertEquals(math.tointeger(2^63), nil, "tointeger of 2^63")
+  assertEquals(math.tointeger(-2^63), -2^63, "tointeger of -2^63")
+  assertEquals(math.type(math.tointeger(-0.0)), "integer", "tointeger of -0.0")
+  assertEquals(math.tointeger(3.5), nil, "tointeger of 3.5")
+  assertEquals(math.pow and math.pow(1, 0/0) or 1.0, 1.0, "math.pow(1, nan)")
+end
+
+-- math.min/max compare with Lua's <, so __lt applies
+do
+  local mt = { __lt = function(a, b) return a.v < b.v end }
+  local one, two = setmetatable({ v = 1 }, mt), setmetatable({ v = 2 }, mt)
+  assertEquals(math.min(two, one), one, "min: __lt picks the smaller object")
+  assertEquals(math.max(one, two), two, "max: __lt picks the larger object")
+  assertEquals(math.min("b", "a"), "a", "min: strings compare")
+  assertEquals(pcall(math.min, 1, {}), false, "min: number and table do not compare")
+end
+
+-- math.tointeger converts strings as Lua does
+assertEquals(math.tointeger(""), nil, "tointeger: empty string")
+assertEquals(math.tointeger("0b11"), nil, "tointeger: not a Lua numeral")
+assertEquals(math.tointeger(" 8.0 "), 8, "tointeger: float string")
+assertEquals(math.tointeger("0x10"), 16, "tointeger: hex string")
+assertEquals(math.tointeger("8.5"), nil, "tointeger: fractional string")
+
+-- Arguments are checked as in Lua: numbers or numeric strings
+do
+  local function fails(needle, f, ...)
+    local ok, err = pcall(f, ...)
+    assertEquals(ok, false, "expected an error: " .. needle)
+    assertEquals(string.find(tostring(err), needle, 1, true) ~= nil, true, needle .. " in " .. tostring(err))
+  end
+  for _, name in ipairs({ "abs", "ceil", "floor", "sqrt", "exp", "log", "sin", "cos", "tan", "asin", "acos", "atan", "modf" }) do
+    fails("number expected, got nil", math[name], nil)
+    fails("number expected, got string", math[name], "x")
+    fails("number expected, got boolean", math[name], true)
+    fails("number expected, got table", math[name], {})
+  end
+  fails("number expected, got", math.fmod, 1)
+  fails("number expected, got string", math.log, 8, "x")
+  fails("number expected, got string", math.atan, 1, "x")
+  fails("number has no integer representation", math.ult, 1, 2.5)
+  fails("value expected", math.tointeger)
+  fails("number expected, got string", math.random, "x")
+  fails("interval is empty", math.random, 2, 1)
+  fails("wrong number of arguments", math.random, 1, 2, 3)
+  fails("number expected, got string", math.randomseed, 1, "x")
+  assertEquals(math.floor("2.5"), 2, "numeric strings convert")
+  assertEquals(math.sqrt("4"), 2.0, "numeric strings convert")
+  assertEquals(math.log(8, nil), math.log(8), "nil base is no base")
+  assertEquals(math.atan(1, nil), math.atan(1), "nil x is 1")
+  assertEquals(math.ult(1, -1), true, "ult compares unsigned")
+  assertEquals(math.ult(-1, 1), false, "ult compares unsigned")
+  assertEquals(math.ult("1", 2), true, "ult converts strings")
+end

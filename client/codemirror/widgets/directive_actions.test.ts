@@ -3,14 +3,14 @@ import { ensureSyntaxTree } from "@codemirror/language";
 import { EditorState } from "@codemirror/state";
 import { expect, test, vi } from "vitest";
 import type { Client } from "../../client.ts";
+import { extendedMarkdownLanguage } from "../../markdown_parser/parser.ts";
 import { createRenderContext } from "../../markdown_renderer/compose.ts";
 import {
   buildTestEnv,
   testHost,
 } from "../../markdown_renderer/compose_test_env.ts";
-import { extendedMarkdownLanguage } from "../../markdown_parser/parser.ts";
 import { newView } from "../../navigator/view_value.ts";
-import { evalExpression } from "../../space_lua/eval.ts";
+import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import { parseExpressionString } from "../../space_lua/parse.ts";
 import { LuaStackFrame, type LuaTable } from "../../space_lua/runtime.ts";
 import { activeWidgets, type DomWidget } from "./code_widget.ts";

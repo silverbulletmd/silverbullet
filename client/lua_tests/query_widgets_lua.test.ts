@@ -4,7 +4,7 @@ import { findToolBlocks } from "@silverbulletmd/silverbullet/lib/library_pages";
 import { beforeAll, beforeEach, expect, test } from "vitest";
 import { parseMarkdown } from "../markdown_parser/parser.ts";
 import { validateObject } from "../plugos/syscalls/jsonschema.ts";
-import { evalStatement } from "../space_lua/eval.ts";
+import { evalStatement } from "../space_lua/compiler/compile.ts";
 import { parseBlock } from "../space_lua/parse.ts";
 import {
   jsToLuaValue,

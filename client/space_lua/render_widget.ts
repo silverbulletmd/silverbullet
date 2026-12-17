@@ -1,6 +1,23 @@
+import {
+  encodeRef,
+  getNameFromPath,
+} from "@silverbulletmd/silverbullet/lib/ref";
+import type { Client } from "../client.ts";
+import type { ClientCore } from "../client_core.ts";
+import type { SpaceLuaEnvironment } from "../space_lua.ts";
+import { resolveASTReference } from "../space_lua.ts";
 import type { ASTCtx } from "./ast.ts";
-import { evalExpression } from "./eval.ts";
+import {
+  LUA_TIMEOUT_MESSAGE,
+  type LuaBudget,
+  LuaBudgetStopped,
+} from "./budget.ts";
+import { evalExpression } from "./compiler/compile.ts";
+import { openTracker, type Tracker } from "./dependencies.ts";
+import { assignmentRenderValue, type PageScope } from "./page_scope.ts";
 import { parseExpressionString } from "./parse.ts";
+import { isLuaWidgetError, WIDGET_PLACEHOLDER } from "./render_lua_markdown.ts";
+import { renderThread, toRenderValue } from "./render_thread.ts";
 import {
   type ILuaFunction,
   type LuaEnv,
@@ -9,24 +26,6 @@ import {
   type LuaValue,
   singleResult,
 } from "./runtime.ts";
-import {
-  LUA_TIMEOUT_MESSAGE,
-  type LuaBudget,
-  LuaBudgetStopped,
-} from "./budget.ts";
-import { openTracker, type Tracker } from "./dependencies.ts";
-import { assignmentRenderValue, type PageScope } from "./page_scope.ts";
-import { renderThread, toRenderValue } from "./render_thread.ts";
-import {
-  encodeRef,
-  getNameFromPath,
-} from "@silverbulletmd/silverbullet/lib/ref";
-import { resolveASTReference } from "../space_lua.ts";
-import type { Client } from "../client.ts";
-import type { ClientCore } from "../client_core.ts";
-import type { SpaceLuaEnvironment } from "../space_lua.ts";
-
-import { isLuaWidgetError, WIDGET_PLACEHOLDER } from "./render_lua_markdown.ts";
 import { causedByUiUnavailable } from "./ui_unavailable.ts";
 
 export { isLuaWidgetError };

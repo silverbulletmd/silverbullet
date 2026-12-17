@@ -6,6 +6,7 @@ pub mod control;
 pub mod events;
 pub mod fs;
 pub mod help;
+pub mod lua_bundle;
 pub mod mcp_oauth;
 pub mod merge;
 pub mod notice_page;

@@ -43,6 +43,7 @@ Returns a block widget (`widget.htmlBlock(...)`). Options:
 # Implementation
 ```space-lua
 -- priority: 20
+-- lazy: true
 widgets = widgets or {}
 
 local DEFAULT_UNDATED_LIMIT = 50

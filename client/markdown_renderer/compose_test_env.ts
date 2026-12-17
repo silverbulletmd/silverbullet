@@ -3,7 +3,7 @@ import path from "node:path";
 import { wikiLink } from "../lib/wiki_link.ts";
 import { viewRowsMarkdown } from "../navigator/rows_markdown.ts";
 import type { Space } from "../space.ts";
-import { evalStatement } from "../space_lua/eval.ts";
+import { evalStatement } from "../space_lua/compiler/compile.ts";
 import { PageScopes } from "../space_lua/page_scope.ts";
 import { parseBlock } from "../space_lua/parse.ts";
 import {

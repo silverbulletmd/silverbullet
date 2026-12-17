@@ -6,6 +6,10 @@ const PAGES = [
   "libraries/Library/Std/Infrastructure/Github.md",
 ];
 
+// A Lua function called from JS returns a value or a Promise, and may throw
+// synchronously: this turns either kind of failure into a rejection
+const settle = (run: () => unknown) => (async () => run())();
+
 // Errors as strings: Lua error objects don't survive vitest's reporting
 const threw = (run: () => unknown) =>
   (async () => run())().catch((e: Error) => `THREW ${e.message}`);
@@ -286,10 +290,12 @@ describe("Github.md", () => {
     cfg["github.token"] = "pat123";
     status = (_url, opts) => (opts?.method === "GET" ? 500 : 200);
     await expect(
-      writeService().run({
-        uri: "https://github.com/me/repo/blob/main/notes/page.md",
-        content: "hello",
-      }),
+      settle(() =>
+        writeService().run({
+          uri: "https://github.com/me/repo/blob/main/notes/page.md",
+          content: "hello",
+        }),
+      ),
     ).rejects.toThrow();
     expect(fetches.some((f) => f.opts.method === "PUT")).toBe(false);
   });

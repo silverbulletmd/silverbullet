@@ -8,7 +8,7 @@ import {
   type BudgetNotifier,
   offerStopNotification,
 } from "../../space_lua/budget_ui.ts";
-import { evalStatement } from "../../space_lua/eval.ts";
+import { evalStatement } from "../../space_lua/compiler/compile.ts";
 import { parseBlock } from "../../space_lua/parse.ts";
 import {
   LuaEnv,
@@ -176,7 +176,7 @@ export class ConsoleSession {
       let values: unknown[] = [];
       // Top-level statements run directly in the console env so `local`s persist
       for (const stmt of parsed.block.statements) {
-        const signal = await evalStatement(stmt, env, sf, true);
+        const signal = await evalStatement(stmt, env, sf);
         if (signal && typeof signal === "object" && "ctrl" in signal) {
           if (signal.ctrl === "return") values = (signal as any).values ?? [];
           break;

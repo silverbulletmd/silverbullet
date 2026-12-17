@@ -41,6 +41,7 @@ actionButton.define {
 # Implementation
 ```space-lua
 -- priority: 100
+-- boot: true
 
 actionButton = actionButton or {}
 

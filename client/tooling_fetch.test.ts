@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 import { collectTooling, type ToolingFile } from "./tooling.ts";
-import { bootToolingCache, deleteToolingCaches } from "./tooling_cache.ts";
+import { bootToolingCache, deleteSpaceCaches } from "./tooling_cache.ts";
 import {
   fetchTooling,
   resolveBootTooling,
@@ -168,14 +168,16 @@ test("with client encryption, boot neither writes nor reads the cache", async ()
   }
 });
 
-test("deleteToolingCaches removes only tooling caches", async () => {
+test("deleteSpaceCaches removes only per-space caches", async () => {
   const { names } = stubCaches([
     "silverbullet.https://a/.tooling",
+    "silverbullet.https://a/.lua-bundles",
+    "silverbullet.https://a/.lua-modules",
     "silverbullet.https://b/.tooling",
     "sb-precache-1",
   ]);
   try {
-    await deleteToolingCaches();
+    await deleteSpaceCaches();
     expect(names()).toEqual(["sb-precache-1"]);
   } finally {
     vi.unstubAllGlobals();

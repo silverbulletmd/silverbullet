@@ -12,6 +12,13 @@ export function parse(code: string): Promise<LuaBlock> {
   return syscall("lua.parseBlock", code);
 }
 
+export function lazyWarnings(
+  code: string,
+  page: string,
+): Promise<{ from: number; to: number; message: string }[]> {
+  return syscall("lua.lazyWarnings", code, page);
+}
+
 export function parseExpression(expression: string): Promise<LuaExpression> {
   return syscall("lua.parseExpression", expression);
 }

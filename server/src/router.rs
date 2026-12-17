@@ -12,7 +12,9 @@ use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Pr
 use tower_http::compression::CompressionLayer;
 
 use crate::auth::{AccessLevel, AuthOutcome};
-use crate::handlers::{accounts, bundle, control, fs, merge, revisions, search, tooling};
+use crate::handlers::{
+    accounts, bundle, control, fs, lua_bundle, merge, revisions, search, tooling,
+};
 use crate::state::ServerState;
 
 /// Run a synchronous `SpacePrimitives` operation on the blocking thread pool so
@@ -293,10 +295,16 @@ async fn refuse_non_canonical_fs_paths(
     next: Next,
 ) -> Response {
     let trimmed = path.strip_suffix('/').unwrap_or(&path);
-    if path.contains('\\') || trimmed.split('/').any(str::is_empty) {
+    if has_empty_segment_or_backslash(trimmed) {
         return axum::http::StatusCode::NOT_FOUND.into_response();
     }
     next.run(req).await
+}
+
+/// Whether `path` has an empty segment (`a//b`, a leading or trailing `/`)
+/// or a backslash: not a canonical space path.
+pub(crate) fn has_empty_segment_or_backslash(path: &str) -> bool {
+    path.contains('\\') || path.split('/').any(str::is_empty)
 }
 
 async fn default_no_store(req: Request, next: Next) -> Response {
@@ -353,6 +361,20 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route(
             "/.tooling",
             get(tooling::handle_tooling).layer(CompressionLayer::new()),
+        )
+        .route("/.lua-bundle", get(lua_bundle::handle_manifest))
+        .route(
+            "/.lua-bundle/entries",
+            post(lua_bundle::handle_upload)
+                .layer(DefaultBodyLimit::max(lua_bundle::UPLOAD_BODY_LIMIT)),
+        )
+        .route(
+            "/.lua-bundle/{codegen}/{id}",
+            get(lua_bundle::handle_bundle).layer(CompressionLayer::new()),
+        )
+        .route(
+            "/.lua-bundle/{codegen}/chunk/{file}",
+            get(lua_bundle::handle_chunk).layer(CompressionLayer::new()),
         )
         .route("/.client/manifest.json", get(control::handle_manifest))
         .route("/.accounts", get(accounts::handle_accounts))

@@ -2,7 +2,7 @@ import {
   memoizeParseBlock,
   pageSpaceLua,
 } from "../space_lua_blocks_test_util.ts";
-import { evalStatement } from "./eval.ts";
+import { evalStatement } from "./compiler/compile.ts";
 import { parseBlock } from "./parse.ts";
 import {
   jsToLuaValue,

@@ -1,7 +1,7 @@
 import type { Client, PageListSource } from "./client.ts";
 import type { ClientSystem } from "./client_system.ts";
-import type { ContentManager } from "./content_manager.ts";
 import type { Config } from "./config.ts";
+import type { ContentManager } from "./content_manager.ts";
 import type { DataStoreMQ } from "./data/mq.datastore.ts";
 import type { ObjectIndex } from "./data/object_index.ts";
 import type { EventInterest } from "./event_interest.ts";
@@ -34,6 +34,8 @@ export type ClientCore = Pick<
   | "fetchTooling"
   | "adoptIndexedPageList"
   | "settleIndexedRender"
+  | "writeAccess"
+  | "writeAccessKnown"
 > & {
   /** Like `document.baseURI`: the space's URL, with a trailing slash. */
   readonly baseUrl: string;
