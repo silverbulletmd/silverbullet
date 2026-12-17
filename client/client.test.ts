@@ -2,9 +2,10 @@
 import { expect, test, vi } from "vitest";
 import {
   Client,
-  INDEX_ENGINE_UNAVAILABLE,
-  initIndexTransport,
+  INDEX_ENGINE_FALLBACK,
   purgeLegacyKvIndexOnce,
+  resetLegacyKvIndexCleanup,
+  startIndexTransport,
 } from "./client.ts";
 import type { IndexTransport } from "./data/index_engine/query_plan.ts";
 import { DataStore } from "./data/datastore.ts";
@@ -29,19 +30,38 @@ test("a completed full sync refreshes write access", async () => {
   expect(refreshes).toBe(1);
 });
 
-test("initIndexTransport reports and rethrows when the engine can't start", async () => {
+function fakeTransport(
+  init: () => Promise<void>,
+): IndexTransport & { closed: boolean } {
+  const t = {
+    closed: false,
+    init,
+    close: async () => {
+      t.closed = true;
+    },
+  };
+  return t as unknown as IndexTransport & { closed: boolean };
+}
+
+test("startIndexTransport keeps the Wasm engine when it starts", async () => {
+  const wasm = fakeTransport(() => Promise.resolve());
+  const makeKv = vi.fn();
+  const started = await startIndexTransport(wasm, makeKv);
+  expect(started).toEqual({ transport: wasm, fellBack: false });
+  expect(makeKv).not.toHaveBeenCalled();
+});
+
+test("startIndexTransport falls back to KV when the Wasm engine can't start", async () => {
   const err = new Error("IndexedDB: QuotaExceededError");
-  const transport = {
-    init: () => Promise.reject(err),
-  } as unknown as IndexTransport;
-  const reports: string[] = [];
+  const wasm = fakeTransport(() => Promise.reject(err));
+  const kv = fakeTransport(() => Promise.resolve());
   const logged = vi.spyOn(console, "error").mockImplementation(() => {});
   try {
-    await expect(
-      initIndexTransport(transport, (m) => reports.push(m)),
-    ).rejects.toBe(err);
-    // The log names the index engine, not only Wasm, and carries the error,
-    // so an IndexedDB failure reads as one
+    const started = await startIndexTransport(wasm, () => kv);
+    expect(started).toEqual({ transport: kv, fellBack: true });
+    expect(wasm.closed).toBe(true);
+    // The log names the index engine and carries the error, so an
+    // IndexedDB failure reads as one
     expect(logged).toHaveBeenCalledTimes(1);
     const [message, logErr] = logged.mock.calls[0];
     expect(message).toMatch(/^\[index\] The index engine failed to start/);
@@ -50,16 +70,22 @@ test("initIndexTransport reports and rethrows when the engine can't start", asyn
   } finally {
     logged.mockRestore();
   }
-  expect(reports).toEqual([INDEX_ENGINE_UNAVAILABLE]);
 });
 
-test("initIndexTransport reports nothing when the engine starts", async () => {
-  const transport = {
-    init: () => Promise.resolve(),
-  } as unknown as IndexTransport;
-  const reports: string[] = [];
-  await initIndexTransport(transport, (m) => reports.push(m));
-  expect(reports).toEqual([]);
+test("startIndexTransport fails when the KV fallback can't start either", async () => {
+  const kvErr = new Error("kv broken");
+  const wasm = fakeTransport(() => Promise.reject(new Error("no wasm")));
+  const kv = fakeTransport(() => Promise.reject(kvErr));
+  const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await expect(startIndexTransport(wasm, () => kv)).rejects.toBe(kvErr);
+  } finally {
+    logged.mockRestore();
+  }
+});
+
+test("the fallback notice says queries will be slow", () => {
+  expect(INDEX_ENGINE_FALLBACK).toMatch(/slow/);
 });
 
 test("purgeLegacyKvIndexOnce removes legacy idx/ridx/version keys once while preserving user data", async () => {
@@ -86,4 +112,15 @@ test("purgeLegacyKvIndexOnce removes legacy idx/ridx/version keys once while pre
   expect(await ds.get(["idx", "page", "Later", "Later"])).toEqual({
     tag: "page",
   });
+});
+
+test("running on the KV index re-arms the legacy purge for the next Wasm boot", async () => {
+  const ds = new DataStore(new MemoryKvPrimitives());
+  expect(await purgeLegacyKvIndexOnce(ds)).toBe(true);
+
+  // Fell back to KV: the KV index is rebuilt, then a later boot runs Wasm
+  await resetLegacyKvIndexCleanup(ds);
+  await ds.set(["idx", "page", "Rebuilt", "Rebuilt"], { tag: "page" });
+  expect(await purgeLegacyKvIndexOnce(ds)).toBe(true);
+  expect(await ds.get(["idx", "page", "Rebuilt", "Rebuilt"])).toBeUndefined();
 });

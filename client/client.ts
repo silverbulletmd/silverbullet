@@ -60,6 +60,7 @@ import {
   IndexedDBStore,
   InMemoryPayloadStore,
 } from "./data/index_engine/idb_store.ts";
+import { KvIndexTransport } from "./data/index_engine/kv_transport.ts";
 import type { IndexTransport } from "./data/index_engine/query_plan.ts";
 import { LocalWasmTransport } from "./data/index_engine/wasm_transport.ts";
 import type { KvPrimitives } from "./data/kv_primitives.ts";
@@ -248,6 +249,8 @@ export class Client implements ClientCore {
   private recentSyncFlashes = new Map<string, number>();
 
   ui!: MainUI;
+  /** The Wasm index couldn't start this boot, so the KV index runs instead */
+  private indexFellBack = false;
   readonly spaceStyles = new SpaceStyles(this);
   readonly spaceTheme: SpaceTheme;
   /**
@@ -392,11 +395,18 @@ export class Client implements ClientCore {
           indexDbName,
           encryptionKey ? { encryptionKey } : undefined,
         );
-    const transport = new LocalWasmTransport(indexStore);
-    // A rejection stops the boot; boot.ts hides the spinner in its `finally`.
-    await timedSpan("index-init", () =>
-      initIndexTransport(transport, (m) => alert(m)),
+    const { transport, fellBack } = await timedSpan("index-init", () =>
+      startIndexTransport(
+        new LocalWasmTransport(indexStore),
+        () => new KvIndexTransport(this.ds),
+      ),
     );
+    this.indexFellBack = fellBack;
+    if (fellBack) {
+      // The KV index is about to be (re)built; let a later boot that runs
+      // Wasm purge it again.
+      await resetLegacyKvIndexCleanup(this.ds);
+    }
 
     this.objectIndex = new ObjectIndex(
       this.ds,
@@ -406,7 +416,7 @@ export class Client implements ClientCore {
       transport,
     );
 
-    if (!this.bootConfig.ephemeralStorage) {
+    if (!fellBack && !this.bootConfig.ephemeralStorage) {
       this.scheduleLegacyKvIndexCleanup();
     }
 
@@ -443,6 +453,11 @@ export class Client implements ClientCore {
 
     this.ui = new MainUI(this);
     this.ui.render(this.parent);
+    if (this.indexFellBack) {
+      this.ui.flashNotification(INDEX_ENGINE_FALLBACK, "error", {
+        timeout: 0,
+      });
+    }
     // With an index, the page list needs no plugs or scripts: query it while
     // they load, since widgets wait for it. Without one it comes from a
     // listing, which must wait for the auth ping.
@@ -2084,24 +2099,38 @@ export class Client implements ClientCore {
 
 const legacyIndexCleanedKey: KvKey = ["$legacyIndexCleaned"];
 
-export const INDEX_ENGINE_UNAVAILABLE =
-  "This browser can't run SilverBullet's index (WebAssembly failed to start). Check the browser console for details.";
+export const INDEX_ENGINE_FALLBACK =
+  "SilverBullet's fast index couldn't start in this browser, so it is using a slower one: queries may be slow, and the first indexing can take minutes. Check the browser console for details.";
 
-export async function initIndexTransport(
-  transport: IndexTransport,
-  report: (message: string) => void,
-): Promise<void> {
+/**
+ * Starts the Wasm index, or, when it can't start (no WebAssembly, a failed
+ * fetch, an IndexedDB error), the KV index instead, so the editor still
+ * works. `fellBack` says which one runs.
+ */
+export async function startIndexTransport(
+  wasm: IndexTransport,
+  makeKv: () => IndexTransport,
+): Promise<{ transport: IndexTransport; fellBack: boolean }> {
   try {
-    await transport.init();
+    await wasm.init();
+    return { transport: wasm, fellBack: false };
   } catch (err) {
     // `init` loads the Wasm module and reads the IndexedDB snapshot: say
     // which failed by including the error itself
     console.error(
-      `[index] The index engine failed to start: ${err instanceof Error ? err.message : String(err)}`,
+      `[index] The index engine failed to start, falling back to the KV index: ${err instanceof Error ? err.message : String(err)}`,
       err,
     );
-    report(INDEX_ENGINE_UNAVAILABLE);
-    throw err;
+    await wasm.close().catch(() => {});
+    const kv = makeKv();
+    await kv.init();
+    return { transport: kv, fellBack: true };
+  }
+}
+
+export async function resetLegacyKvIndexCleanup(ds: DataStore): Promise<void> {
+  if (await ds.get(legacyIndexCleanedKey)) {
+    await ds.delete(legacyIndexCleanedKey);
   }
 }
 

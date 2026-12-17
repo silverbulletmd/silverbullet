@@ -4,7 +4,7 @@ Status as of 2026-12-15, branch `wasm-object-index`. Architecture is described i
 
 ## Where it stands
 
-The browser object index runs on `silverbullet-index` (`server-index/`), compiled to Wasm by `server-index-wasm/`. `LocalWasmTransport` (`client/data/index_engine/wasm_transport.ts`) is what the browser always runs: there is no KV fallback and no `?indexEngine=kv`, and an engine that cannot start stops the boot with a message. `KvIndexTransport` is Node-only (Node runtimes and tests) until Milestone 2.
+The browser object index runs on `silverbullet-index` (`server-index/`), compiled to Wasm by `server-index-wasm/`. `LocalWasmTransport` (`client/data/index_engine/wasm_transport.ts`) is what the browser runs. When it cannot start (no WebAssembly, a failed fetch, an IndexedDB error), the client falls back to `KvIndexTransport` and shows a notice that stays until dismissed, saying queries will be slow; the console has the error. There is no `?indexEngine=kv` switch. Node runtimes and tests always use `KvIndexTransport`, until Milestone 2.
 
 Done on this branch:
 
@@ -72,7 +72,7 @@ In the iOS Simulator use `http://127.0.0.1:3311`, not `localhost`.
 
 Roughly in order:
 
-1. **Real-device iOS test.** Serve over HTTPS (service worker and crypto need it) and measure cold boot, memory and query latency on an iPhone, including a Home Screen PWA, and with Lockdown Mode on (it can disable WebAssembly, which now stops the boot).
+1. **Real-device iOS test.** Serve over HTTPS (service worker and crypto need it) and measure cold boot, memory and query latency on an iPhone, including a Home Screen PWA, and with Lockdown Mode on (it can disable WebAssembly, which puts the client on the slow KV fallback).
 2. **Measure a full reindex** of a large space end to end in the real app, not just the harness.
 3. **Further boot work:** decode snapshot packs as they are read instead of after all are read; tighten the section decode loop.
 4. **Memory:** measure steady-state memory against the ~25–35 MB target at 25k pages and cut where it's over.
