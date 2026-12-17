@@ -142,6 +142,7 @@
     "@types/turndown": "^5.0.6",
     "@typescript/native": "npm:typescript@^7.0.2",
     "@vitest/coverage-v8": "^4.1.11",
+    "binaryen": "132.0.0",
     "fake-indexeddb": "6.2.5",
     "happy-dom": "^20.14.5",
     "lucide-static": "1.76.0",
