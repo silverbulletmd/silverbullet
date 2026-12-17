@@ -28,6 +28,7 @@ import {
   type LuaValue,
   singleResult,
 } from "../../space_lua/runtime.ts";
+import type { PlanClause, PlanNoteReason, PlanTrace } from "./plan_notes.ts";
 import type {
   AggregateOp,
   AggregateSelect,
@@ -152,6 +153,8 @@ type SourceFieldPolicy = {
   allowProseFields: boolean;
   allowRelationPayloadFields: boolean;
   allowPageField: boolean;
+  /** Records why fields stay in Lua; absent outside `index.explainQuery`. */
+  trace?: PlanTrace;
 };
 
 const MAX_NESTED_DEPTH = 3;
@@ -515,6 +518,7 @@ function isGuaranteedStringField(
 function buildFieldPolicy(
   source: IndexSourceSpec,
   config: Config,
+  trace?: PlanTrace,
 ): SourceFieldPolicy {
   return {
     source,
@@ -522,25 +526,64 @@ function buildFieldPolicy(
     allowProseFields: canPushProseFields(source),
     allowRelationPayloadFields: canPushRelationPayloadFields(source),
     allowPageField: canPushPageField(source),
+    trace,
   };
 }
 
-function isPushableField(policy: SourceFieldPolicy, field: string): boolean {
-  if (policy.source.kind === "links" || policy.source.enricher) return false;
-  if (policy.hasMetatable && !METATABLE_SAFE_FIELDS.has(field)) return false;
+/** Why the index engine can't read `field` for this source, or `undefined` if it can. */
+function fieldBlocker(
+  policy: SourceFieldPolicy,
+  field: string,
+): PlanNoteReason | undefined {
+  if (policy.source.kind === "links" || policy.source.enricher) {
+    return "no_pushdown_for_source";
+  }
+  if (policy.hasMetatable && !METATABLE_SAFE_FIELDS.has(field)) {
+    return "metatable_field";
+  }
 
   const segments = field.split(".");
   if (segments.length === 0 || segments.length > MAX_NESTED_DEPTH) {
-    return false;
+    return "nested_too_deep";
   }
   const root = segments[0];
-  if (ALWAYS_PAYLOAD_ONLY.has(root)) return false;
-  if (root === "page" && !policy.allowPageField) return false;
-  if (PROSE_FIELDS.has(root) && !policy.allowProseFields) return false;
+  if (ALWAYS_PAYLOAD_ONLY.has(root)) return "prose_field";
+  if (root === "page" && !policy.allowPageField) return "page_field";
+  if (PROSE_FIELDS.has(root) && !policy.allowProseFields) return "prose_field";
   if (RELATION_PAYLOAD_FIELDS.has(root) && !policy.allowRelationPayloadFields) {
-    return false;
+    return "relation_payload_field";
   }
-  return true;
+  return undefined;
+}
+
+function isPushableField(policy: SourceFieldPolicy, field: string): boolean {
+  return fieldBlocker(policy, field) === undefined;
+}
+
+/** Why `expr` (whose field path is `field`, if any) isn't a pushable field. */
+function fieldReason(
+  expr: LuaExpression,
+  field: string | null,
+  policy: SourceFieldPolicy,
+): PlanNoteReason {
+  if (field) return fieldBlocker(policy, field) ?? "not_a_field";
+  const e = unwrapParens(expr);
+  return e.type === "FunctionCall" ||
+    e.type === "FilteredCall" ||
+    e.type === "AggregateCall"
+    ? "function_call"
+    : "not_a_field";
+}
+
+function isConstantExpr(expr: LuaExpression): boolean {
+  const e = unwrapParens(expr);
+  return (
+    e.type === "Nil" ||
+    e.type === "Boolean" ||
+    e.type === "Number" ||
+    e.type === "String" ||
+    e.type === "Memo"
+  );
 }
 
 function unwrapParens(expr: LuaExpression): LuaExpression {
@@ -613,8 +656,9 @@ function extractPushableField(
   env: LuaEnv,
 ): string | null {
   const field = extractFieldPath(expr, sourceVar, env);
-  if (!field) return null;
-  return isPushableField(policy, field) ? field : null;
+  if (field && isPushableField(policy, field)) return field;
+  policy.trace?.why(fieldReason(expr, field, policy));
+  return null;
 }
 
 function containsUnsafeNode(
@@ -702,14 +746,18 @@ async function evalPushableLiteral(
   rowVars: ReadonlySet<string>,
   env: LuaEnv,
   sf: LuaStackFrame,
+  trace?: PlanTrace,
 ): Promise<{ ok: true; value: PushableLiteral } | { ok: false }> {
   const unwrapped = unwrapParens(expr);
   if (unwrapped.type === "Memo") {
     const memo = unwrapped as LuaMemoExpression;
     if (memo.cell.state === "value") {
-      return normalizeLiteralValue(memo.cell.value);
+      const lit = normalizeLiteralValue(memo.cell.value);
+      if (!lit.ok) trace?.why("non_literal_value");
+      return lit;
     }
     if (memo.cell.state === "error") {
+      trace?.why("non_literal_value");
       return { ok: false };
     }
     try {
@@ -717,20 +765,27 @@ async function evalPushableLiteral(
         await evalExpression(memo.expression, env, sf),
       );
       memo.cell = { state: "value", value };
-      return normalizeLiteralValue(value);
+      const lit = normalizeLiteralValue(value);
+      if (!lit.ok) trace?.why("non_literal_value");
+      return lit;
     } catch {
+      trace?.why("non_literal_value");
       return { ok: false };
     }
   }
 
   if (!isRowInvariantExpr(unwrapped, rowVars)) {
+    trace?.why("non_literal_value");
     return { ok: false };
   }
 
   try {
     const raw = await evalExpression(unwrapped, env, sf);
-    return normalizeLiteralValue(raw);
+    const lit = normalizeLiteralValue(raw);
+    if (!lit.ok) trace?.why("non_literal_value");
+    return lit;
   } catch {
+    trace?.why("non_literal_value");
     return { ok: false };
   }
 }
@@ -917,9 +972,28 @@ async function compileSinglePredicate(
         effectiveOp = flipComparisonOp(op);
       }
 
-      if (!field) return null;
+      if (!field) {
+        if (policy.trace) {
+          // Explain the side that isn't a constant: `0 == f(t.x)` is about `f(t.x)`.
+          const side = isConstantExpr(bin.left) ? bin.right : bin.left;
+          policy.trace.why(
+            fieldReason(
+              side,
+              extractFieldPath(side, objectVariable, env),
+              policy,
+            ),
+          );
+        }
+        return null;
+      }
 
-      const lit = await evalPushableLiteral(litExpr, rowVars, env, sf);
+      const lit = await evalPushableLiteral(
+        litExpr,
+        rowVars,
+        env,
+        sf,
+        policy.trace,
+      );
       if (!lit.ok) return null;
 
       if (effectiveOp === "==") {
@@ -935,16 +1009,20 @@ async function compileSinglePredicate(
         };
       }
       if (typeof lit.value !== "string" && typeof lit.value !== "number") {
+        policy.trace?.why("unsupported_range_value");
         return null;
       }
       return rangePredicate(field, effectiveOp, lit.value);
     }
 
+    policy.trace?.why("unsupported_operator");
     return null;
   }
 
   if (e.type === "FunctionCall") {
     const fc = e as LuaFunctionCallExpression;
+    // Recognized forms below replace this with a more specific reason.
+    policy.trace?.why("function_call");
     if (fc.orderBy && fc.orderBy.length > 0) return null;
 
     // table.includes(field, stringLit)
@@ -963,7 +1041,13 @@ async function compileSinglePredicate(
           env,
         );
         if (field && !NON_ARRAY_BUILTIN_FIELDS.has(field)) {
-          const lit = await evalPushableLiteral(fc.args[1], rowVars, env, sf);
+          const lit = await evalPushableLiteral(
+            fc.args[1],
+            rowVars,
+            env,
+            sf,
+            policy.trace,
+          );
           if (lit.ok && typeof lit.value === "string") {
             return {
               pred: { kind: "includes", field, value: lit.value },
@@ -1003,7 +1087,13 @@ async function compileSinglePredicate(
           env,
         );
         if (field) {
-          const lit = await evalPushableLiteral(prefixExpr, rowVars, env, sf);
+          const lit = await evalPushableLiteral(
+            prefixExpr,
+            rowVars,
+            env,
+            sf,
+            policy.trace,
+          );
           if (lit.ok && typeof lit.value === "string") {
             return {
               pred: { kind: "prefix", field, prefix: lit.value },
@@ -1062,14 +1152,21 @@ function toOrderBySpecs(
     expr: LuaExpression,
   ) => { field: string; isNumeric: boolean } | null,
   collation: QueryCollationConfig | undefined,
+  trace?: PlanTrace,
 ): OrderBySpec[] | null {
   if (orderBy.length === 0) return [];
   const specs: OrderBySpec[] = [];
   for (const ob of orderBy) {
-    if (ob.using !== undefined) return null;
+    if (ob.using !== undefined) {
+      trace?.why("order_using");
+      return null;
+    }
     const resolved = extractField(ob.expr);
     if (!resolved) return null;
-    if (collation?.enabled && !resolved.isNumeric) return null;
+    if (collation?.enabled && !resolved.isNumeric) {
+      trace?.why("collation");
+      return null;
+    }
     const nullsFirst =
       ob.nulls === "first" ? true : ob.nulls === "last" ? false : ob.desc;
     specs.push({
@@ -1163,25 +1260,46 @@ function parseBuiltinAggCall(
     return { op: "count", field: null };
   }
 
+  const trace = policy.trace;
   if (e.type === "FilteredCall" || e.type === "AggregateCall") {
+    trace?.why("unsupported_aggregate");
     return null;
   }
   if (e.type !== "FunctionCall") return null;
 
   const fc = e as LuaFunctionCallExpression;
-  if (fc.orderBy && fc.orderBy.length > 0) return null;
-  if (fc.name || fc.prefix.type !== "Variable") return null;
+  if (fc.orderBy && fc.orderBy.length > 0) {
+    trace?.why("unsupported_aggregate");
+    return null;
+  }
+  if (fc.name || fc.prefix.type !== "Variable") {
+    trace?.why("function_call");
+    return null;
+  }
 
   const name = fc.prefix.name;
-  if (!SUPPORTED_AGGREGATES.has(name as AggregateOp)) return null;
-  if (hasBuiltinAggregateOverride(name, config)) return null;
+  if (!SUPPORTED_AGGREGATES.has(name as AggregateOp)) {
+    trace?.why(
+      getAggregateSpec(name, config)
+        ? "unsupported_aggregate"
+        : "function_call",
+    );
+    return null;
+  }
+  if (hasBuiltinAggregateOverride(name, config)) {
+    trace?.why("aggregate_overridden");
+    return null;
+  }
 
   const op = name as AggregateOp;
   if (op === "count") {
     if (fc.args.length === 0) {
       return { op: "count", field: null };
     }
-    if (fc.args.length !== 1) return null;
+    if (fc.args.length !== 1) {
+      trace?.why("unsupported_aggregate");
+      return null;
+    }
     const arg = unwrapParens(fc.args[0]);
     if (
       arg.type === "Number" ||
@@ -1194,7 +1312,10 @@ function parseBuiltinAggCall(
     return field ? { op: "count", field } : null;
   }
 
-  if (fc.args.length !== 1) return null;
+  if (fc.args.length !== 1) {
+    trace?.why("unsupported_aggregate");
+    return null;
+  }
   const field = extractPushableField(fc.args[0], objectVariable, policy, env);
   return field ? { op, field } : null;
 }
@@ -1208,11 +1329,26 @@ async function tryPlanGroupedQuery(
   config: Config,
   collation: QueryCollationConfig | undefined,
 ): Promise<GroupPlanResult | null> {
-  if (source.kind === "links" || source.enricher || policy.hasMetatable) {
+  // Each failing stage notes its own clause; the caller notes the rest.
+  const trace = policy.trace;
+  const groupClause: PlanClause = query.groupBy
+    ? "group_by"
+    : query.select
+      ? "select"
+      : "having";
+  if (source.kind === "links" || source.enricher) {
+    trace?.warn(groupClause, "no_pushdown_for_source");
+    return null;
+  }
+  if (policy.hasMetatable) {
+    trace?.warn(groupClause, "metatable_field");
     return null;
   }
   // Without `select`, Space Lua returns `{ key, group }` containing all item tables.
-  if (!query.select) return null;
+  if (!query.select) {
+    trace?.warn(groupClause, "group_without_select");
+    return null;
+  }
 
   const entries = query.groupBy ?? [];
   const groupPlan: GroupEntryPlan[] = [];
@@ -1220,13 +1356,17 @@ async function tryPlanGroupedQuery(
   const reservedAliases = new Set<string>(["key"]);
 
   for (const entry of entries) {
+    trace?.begin();
     const field = extractPushableField(
       entry.expr,
       query.objectVariable,
       policy,
       env,
     );
-    if (!field || seenFields.has(field)) return null;
+    if (!field || seenFields.has(field)) {
+      trace?.keep("group_by", "unsupported_expression", entry.expr);
+      return null;
+    }
     seenFields.add(field);
     reservedAliases.add(field);
 
@@ -1331,6 +1471,7 @@ async function tryPlanGroupedQuery(
           };
         }
       }
+      trace?.why("not_grouped_field");
       return null;
     }
 
@@ -1346,6 +1487,7 @@ async function tryPlanGroupedQuery(
           isNumeric: NUMERIC_BUILTIN_FIELDS.has(matched.rustField),
         };
       }
+      trace?.why("not_grouped_field");
       return null;
     }
 
@@ -1369,6 +1511,14 @@ async function tryPlanGroupedQuery(
       };
     }
 
+    // Calls already got their reason from `parseBuiltinAggCall`.
+    if (
+      e.type !== "FunctionCall" &&
+      e.type !== "FilteredCall" &&
+      e.type !== "AggregateCall"
+    ) {
+      trace?.why("not_grouped_field");
+    }
     return null;
   };
 
@@ -1378,8 +1528,12 @@ async function tryPlanGroupedQuery(
     const conjuncts = flattenAnd(query.having);
     having = [];
     for (const c of conjuncts) {
+      trace?.begin();
       const uc = unwrapParens(c);
-      if (uc.type !== "Binary") return null;
+      if (uc.type !== "Binary") {
+        trace?.keep("having", "unsupported_expression", c);
+        return null;
+      }
       const bin = uc as LuaBinaryExpression;
       const rawOp = bin.operator === "!=" ? "~=" : bin.operator;
       const opMap: Record<string, CompareOp> = {
@@ -1390,7 +1544,10 @@ async function tryPlanGroupedQuery(
         ">": "gt",
         ">=": "ge",
       };
-      if (!(rawOp in opMap)) return null;
+      if (!(rawOp in opMap)) {
+        trace?.keep("having", "unsupported_operator", c);
+        return null;
+      }
 
       let ref = resolveGroupRef(bin.left);
       let litExpr = bin.right;
@@ -1401,7 +1558,10 @@ async function tryPlanGroupedQuery(
         litExpr = bin.left;
         effectiveOp = flipComparisonOp(rawOp);
       }
-      if (!ref || ref.isMultiKeyWhole) return null;
+      if (!ref || ref.isMultiKeyWhole) {
+        trace?.keep("having", "not_grouped_field", c);
+        return null;
+      }
 
       const rowVars = new Set(
         query.objectVariable
@@ -1411,8 +1571,11 @@ async function tryPlanGroupedQuery(
       for (const g of groupPlan) {
         if (g.luaName) rowVars.add(g.luaName);
       }
-      const lit = await evalPushableLiteral(litExpr, rowVars, env, sf);
-      if (!lit.ok) return null;
+      const lit = await evalPushableLiteral(litExpr, rowVars, env, sf, trace);
+      if (!lit.ok) {
+        trace?.keep("having", "non_literal_value", c);
+        return null;
+      }
       if (
         (effectiveOp === "<" ||
           effectiveOp === "<=" ||
@@ -1421,6 +1584,7 @@ async function tryPlanGroupedQuery(
         typeof lit.value !== "string" &&
         typeof lit.value !== "number"
       ) {
+        trace?.keep("having", "unsupported_range_value", c);
         return null;
       }
 
@@ -1445,12 +1609,18 @@ async function tryPlanGroupedQuery(
   if (sel.type === "TableConstructor") {
     const seenAliases = new Set<string>();
     for (const field of sel.fields) {
-      if (field.type !== "PropField") return null;
-      if (seenAliases.has(field.key)) return null;
+      trace?.begin();
+      if (field.type !== "PropField" || seenAliases.has(field.key)) {
+        trace?.keep("select", "select_shape", sel);
+        return null;
+      }
       seenAliases.add(field.key);
 
       const ref = resolveGroupRef(field.value);
-      if (!ref) return null;
+      if (!ref) {
+        trace?.keep("select", "not_grouped_field", field.value);
+        return null;
+      }
       if (ref.isMultiKeyWhole) {
         multiKeyAliases.push(field.key);
       }
@@ -1461,8 +1631,12 @@ async function tryPlanGroupedQuery(
       });
     }
   } else {
+    trace?.begin();
     const ref = resolveGroupRef(sel);
-    if (!ref) return null;
+    if (!ref) {
+      trace?.keep("select", "not_grouped_field", sel);
+      return null;
+    }
     if (ref.isMultiKeyWhole) {
       multiKeyAliases.push(INTERNAL_SCALAR_ALIAS);
     }
@@ -1476,6 +1650,7 @@ async function tryPlanGroupedQuery(
     const projectedTargets = new Map<string, string>(
       project.map((p) => [p.alias, p.field]),
     );
+    trace?.begin();
     const specs = toOrderBySpecs(
       query.orderBy,
       (expr) => {
@@ -1505,8 +1680,12 @@ async function tryPlanGroupedQuery(
         return ref;
       },
       collation,
+      trace,
     );
-    if (!specs) return null;
+    if (!specs) {
+      trace?.keep("order_by", "unsupported_expression");
+      return null;
+    }
     orderBy = specs;
   }
 
@@ -1530,6 +1709,28 @@ async function tryPlanGroupedQuery(
   };
 }
 
+/** Note every clause of a grouped query left to Lua that has no note yet. */
+function noteGroupedResidual(
+  trace: PlanTrace,
+  query: LuaCollectionQuery,
+  reason: PlanNoteReason,
+): void {
+  const parts: [PlanClause, boolean][] = [
+    ["group_by", Boolean(query.groupBy?.length)],
+    ["having", query.having !== undefined],
+    ["select", query.select !== undefined],
+    ["distinct", query.select !== undefined && Boolean(query.distinct)],
+    ["order_by", Boolean(query.orderBy?.length)],
+    ["limit", query.limit !== undefined],
+    ["offset", query.offset !== undefined],
+  ];
+  for (const [clause, present] of parts) {
+    if (present && !trace.notes.some((n) => n.clause === clause)) {
+      trace.warn(clause, reason);
+    }
+  }
+}
+
 function tryPlanSelectFields(
   selectExpr: LuaExpression,
   objectVariable: string | undefined,
@@ -1541,8 +1742,10 @@ function tryPlanSelectFields(
     const seenKeys = new Set<string>();
     const project: ProjectField[] = [];
     for (const f of sel.fields) {
-      if (f.type !== "PropField") return null;
-      if (seenKeys.has(f.key)) return null;
+      if (f.type !== "PropField" || seenKeys.has(f.key)) {
+        policy.trace?.why("select_shape");
+        return null;
+      }
       seenKeys.add(f.key);
       const field = extractPushableField(f.value, objectVariable, policy, env);
       if (!field) return null;
@@ -1568,8 +1771,9 @@ export async function planSingleQuery(
   sf: LuaStackFrame,
   config: Config = new Config(),
   resolvedDataRootTags?: string[],
+  trace?: PlanTrace,
 ): Promise<{ plan: SingleQuery; residual: ResidualPlan }> {
-  const policy = buildFieldPolicy(source, config);
+  const policy = buildFieldPolicy(source, config, trace);
   const collation = config.get<QueryCollationConfig>("queryCollation", {});
   const rowVars = new Set<string>(
     query.objectVariable ? [query.objectVariable] : [],
@@ -1585,6 +1789,7 @@ export async function planSingleQuery(
   if (query.where) {
     const conjuncts = flattenAnd(query.where);
     for (const conjunct of conjuncts) {
+      trace?.begin();
       const compiled = hasPostFilterProjection
         ? null
         : await compileSinglePredicate(
@@ -1602,6 +1807,19 @@ export async function planSingleQuery(
       } else {
         seenResidual = true;
         residualConjuncts.push(conjunct);
+        if (compiled) {
+          // It compiled; drop reasons left by forms tried along the way.
+          trace?.begin();
+          trace?.keep("where", "short_circuit", conjunct);
+        } else {
+          trace?.keep(
+            "where",
+            hasPostFilterProjection
+              ? "no_pushdown_for_source"
+              : "unsupported_expression",
+            conjunct,
+          );
+        }
       }
     }
   }
@@ -1653,6 +1871,13 @@ export async function planSingleQuery(
       };
     }
 
+    if (trace) {
+      noteGroupedResidual(
+        trace,
+        query,
+        residualWhere ? "after_lua_where" : "grouped_in_lua",
+      );
+    }
     const residual: ResidualPlan = {
       where: residualWhere,
       groupBy: query.groupBy,
@@ -1675,6 +1900,7 @@ export async function planSingleQuery(
   let residualOrderBy = query.orderBy;
 
   if (!residualWhere && query.orderBy && query.orderBy.length > 0) {
+    trace?.begin();
     const specs = toOrderBySpecs(
       query.orderBy,
       (expr) => {
@@ -1691,13 +1917,18 @@ export async function planSingleQuery(
         };
       },
       collation,
+      trace,
     );
     if (specs) {
       pushedOrderBy = specs;
       residualOrderBy = undefined;
+    } else {
+      trace?.keep("order_by", "unsupported_expression");
     }
   } else if (!query.orderBy || query.orderBy.length === 0) {
     residualOrderBy = undefined;
+  } else {
+    trace?.warn("order_by", "after_lua_where");
   }
 
   // Non-grouped `select` & `distinct`
@@ -1711,6 +1942,7 @@ export async function planSingleQuery(
     // Ungrouped `orderBy` runs before `select` on full rows; if `orderBy` or
     // `where` stays residual, keep `select` residual too.
     if (!residualWhere && !residualOrderBy) {
+      trace?.begin();
       const selPlan = tryPlanSelectFields(
         query.select,
         query.objectVariable,
@@ -1722,7 +1954,14 @@ export async function planSingleQuery(
         scalarProjectAlias = selPlan.scalarProjectAlias;
         residualSelect = undefined;
         pushedDistinct = query.distinct ?? false;
+      } else {
+        trace?.keep("select", "unsupported_expression", query.select);
       }
+    } else {
+      trace?.warn(
+        "select",
+        residualWhere ? "after_lua_where" : "after_lua_order_by",
+      );
     }
     if (residualSelect) {
       residualDistinct = query.distinct ?? false;
@@ -1748,6 +1987,25 @@ export async function planSingleQuery(
       residualLimit = undefined;
       residualOffset = undefined;
     }
+  }
+
+  if (trace) {
+    // The stage that keeps `distinct`, `limit` and `offset` in Lua, first in pipeline order.
+    const after: PlanNoteReason = hasPostFilterProjection
+      ? "no_pushdown_for_source"
+      : residualWhere
+        ? "after_lua_where"
+        : residualOrderBy
+          ? "after_lua_order_by"
+          : "after_lua_select";
+    if (residualDistinct) {
+      trace.warn(
+        "distinct",
+        after === "no_pushdown_for_source" ? "after_lua_select" : after,
+      );
+    }
+    if (residualLimit !== undefined) trace.warn("limit", after);
+    if (residualOffset !== undefined) trace.warn("offset", after);
   }
 
   const residual: ResidualPlan = {

@@ -1,128 +1,20 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { Config } from "../../config.ts";
-import type { LuaQueryExpression } from "../../space_lua/ast.ts";
 import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import { parseExpressionString } from "../../space_lua/parse.ts";
-import type {
-  LuaCollectionQuery,
-  LuaGroupByEntry,
-} from "../../space_lua/query_collection.ts";
-import { memoizeRowInvariants } from "../../space_lua/query_memo.ts";
 import {
-  LuaEnv,
   LuaNativeJSFunction,
   LuaRuntimeError,
-  LuaStackFrame,
   LuaTable,
   luaValueToJS,
 } from "../../space_lua/runtime.ts";
 import { SLIQ_NULL } from "../../space_lua/sliq_null.ts";
-import { luaBuildStandardEnv } from "../../space_lua/stdlib.ts";
 import { executeHybridQuery, executeJoinQuery } from "./hybrid_executor.ts";
 import { InMemoryPayloadStore } from "./idb_store.ts";
 import type { IndexEntry, IndexTransport, QueryPlan } from "./query_plan.ts";
 import { type IndexQueryCollection, planSingleQuery } from "./query_planner.ts";
+import { makeEnv, parseCollectionQuery } from "./test_queries.ts";
 import { LocalWasmTransport } from "./wasm_transport.ts";
-
-/** Build a `LuaCollectionQuery` directly from a Space Lua `query[[...]]` string. */
-function parseCollectionQuery(luaQueryExpr: string): {
-  objectVariable?: string;
-  query: LuaCollectionQuery;
-} {
-  const ast = parseExpressionString(luaQueryExpr) as LuaQueryExpression;
-  expect(ast.type).toBe("Query");
-  const fromClause = ast.clauses.find((c) => c.type === "From");
-  expect(fromClause).toBeDefined();
-  const field = fromClause!.fields[0];
-  const objectVariable = field.type === "PropField" ? field.key : undefined;
-
-  const query: LuaCollectionQuery = {
-    objectVariable,
-    distinct: true,
-  };
-  for (const clause of ast.clauses) {
-    switch (clause.type) {
-      case "Where":
-        query.where = objectVariable
-          ? memoizeRowInvariants(clause.expression, objectVariable)
-          : clause.expression;
-        break;
-      case "OrderBy":
-        query.orderBy = clause.orderBy.map((o) => ({
-          expr: o.expression,
-          desc: o.direction === "desc",
-          nulls: o.nulls,
-          using: o.using,
-        }));
-        break;
-      case "Select": {
-        const first = clause.fields[0];
-        if (clause.fields.length === 1 && first.type === "ExpressionField") {
-          query.select = first.value;
-        } else {
-          query.select = {
-            type: "TableConstructor",
-            fields: clause.fields.map((f) => {
-              if (f.type !== "ExpressionField") return f;
-              const v = f.value;
-              const key =
-                v.type === "Variable"
-                  ? v.name
-                  : v.type === "PropertyAccess"
-                    ? v.property
-                    : v.type === "FunctionCall" && v.prefix.type === "Variable"
-                      ? v.prefix.name
-                      : undefined;
-              return key
-                ? { type: "PropField" as const, key, value: v, ctx: f.ctx }
-                : f;
-            }),
-            ctx: clause.ctx,
-          };
-        }
-        break;
-      }
-      case "Limit":
-        if (clause.limit.type === "Number") {
-          query.limit = clause.limit.value;
-        }
-        if (clause.offset && clause.offset.type === "Number") {
-          query.offset = clause.offset.value;
-        }
-        break;
-      case "Offset":
-        if (clause.offset.type === "Number") {
-          query.offset = clause.offset.value;
-        }
-        break;
-      case "GroupBy":
-        query.groupBy = clause.fields.map((f): LuaGroupByEntry => {
-          if (f.type === "PropField") return { expr: f.value, alias: f.key };
-          return { expr: f.value };
-        });
-        break;
-      case "Having":
-        query.having = clause.expression;
-        break;
-    }
-  }
-  return { objectVariable, query };
-}
-
-function makeEnv(extras?: Record<string, any>): {
-  env: LuaEnv;
-  sf: LuaStackFrame;
-} {
-  const std = luaBuildStandardEnv();
-  const env = new LuaEnv(std);
-  if (extras) {
-    for (const [k, v] of Object.entries(extras)) {
-      env.setLocal(k, v);
-    }
-  }
-  const sf = new LuaStackFrame(env, null);
-  return { env, sf };
-}
 
 function pageEntry(page: string, extra?: Record<string, any>): IndexEntry {
   const tags = extra?.tags ?? [];
