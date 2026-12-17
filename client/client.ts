@@ -2094,7 +2094,12 @@ export async function initIndexTransport(
   try {
     await transport.init();
   } catch (err) {
-    console.error("[index] Wasm index engine failed to start", err);
+    // `init` loads the Wasm module and reads the IndexedDB snapshot: say
+    // which failed by including the error itself
+    console.error(
+      `[index] The index engine failed to start: ${err instanceof Error ? err.message : String(err)}`,
+      err,
+    );
     report(INDEX_ENGINE_UNAVAILABLE);
     throw err;
   }

@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import {
   Client,
   INDEX_ENGINE_UNAVAILABLE,
@@ -30,14 +30,26 @@ test("a completed full sync refreshes write access", async () => {
 });
 
 test("initIndexTransport reports and rethrows when the engine can't start", async () => {
-  const err = new Error("no wasm");
+  const err = new Error("IndexedDB: QuotaExceededError");
   const transport = {
     init: () => Promise.reject(err),
   } as unknown as IndexTransport;
   const reports: string[] = [];
-  await expect(
-    initIndexTransport(transport, (m) => reports.push(m)),
-  ).rejects.toBe(err);
+  const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await expect(
+      initIndexTransport(transport, (m) => reports.push(m)),
+    ).rejects.toBe(err);
+    // The log names the index engine, not only Wasm, and carries the error,
+    // so an IndexedDB failure reads as one
+    expect(logged).toHaveBeenCalledTimes(1);
+    const [message, logErr] = logged.mock.calls[0];
+    expect(message).toMatch(/^\[index\] The index engine failed to start/);
+    expect(message).toContain("IndexedDB: QuotaExceededError");
+    expect(logErr).toBe(err);
+  } finally {
+    logged.mockRestore();
+  }
   expect(reports).toEqual([INDEX_ENGINE_UNAVAILABLE]);
 });
 
