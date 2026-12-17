@@ -7,6 +7,7 @@ import type {
   PlanNote,
 } from "../../data/index_engine/plan_notes.ts";
 import type { QueryExplanation } from "../../data/index_engine/query_explain.ts";
+import { previewDelay } from "./query_preview.ts";
 
 export type PlanRow = { clause: string; text: string; why?: string };
 
@@ -37,9 +38,6 @@ export function planSections(e: QueryExplanation): {
   allInEngine: boolean;
   warnings: string[];
 } {
-  const warnings = [
-    ...new Set(e.notes.filter(isWarning).map((n) => n.message)),
-  ];
   const reasons = e.notes.filter((n) => !isWarning(n));
   // `distinct` goes with `select`
   const notesFor = (clause: PlanClause) =>
@@ -50,6 +48,7 @@ export function planSections(e: QueryExplanation): {
 
   const engine: PlanRow[] = [];
   const lua: PlanRow[] = [];
+  const shown = new Set<PlanNote>();
   for (const { key, label } of CLAUSES) {
     const inEngine = e.engine_part[key];
     if (inEngine !== undefined) {
@@ -58,10 +57,62 @@ export function planSections(e: QueryExplanation): {
     const notes = notesFor(key);
     const text = luaText(e, key, notes);
     if (text === undefined) continue;
+    for (const n of notes) shown.add(n);
     const why = [...new Set(notes.map((n) => n.message))].join("\n");
     lua.push({ clause: label, text, ...(why ? { why } : {}) });
   }
+  // A reason for a clause with nothing in Lua still says something about the
+  // query; `distinct` without a Lua `select` runs in the engine with it
+  const warnings = [
+    ...new Set(
+      e.notes
+        .filter(
+          (n) => isWarning(n) || (!shown.has(n) && n.clause !== "distinct"),
+        )
+        .map((n) => n.message),
+    ),
+  ];
   return { engine, lua, allInEngine: lua.length === 0, warnings };
+}
+
+type Delivered<T> =
+  | { kind: "value"; value: T }
+  | { kind: "error"; error: unknown };
+
+/**
+ * Runs scheduled one after another with the preview's delay; only the latest
+ * scheduled run delivers, so a slow, superseded one never replaces it.
+ */
+export function latestRuns() {
+  let lastRun = 0;
+  let latest = 0;
+  return {
+    /** Returns a cancel function */
+    schedule<T>(
+      run: () => Promise<T>,
+      deliver: (r: Delivered<T>) => void,
+    ): () => void {
+      const id = ++latest;
+      let canceled = false;
+      const current = () => !canceled && id === latest;
+      const timer = setTimeout(
+        async () => {
+          lastRun = Date.now();
+          try {
+            const value = await run();
+            if (current()) deliver({ kind: "value", value });
+          } catch (error) {
+            if (current()) deliver({ kind: "error", error });
+          }
+        },
+        previewDelay(Date.now(), lastRun),
+      );
+      return () => {
+        canceled = true;
+        clearTimeout(timer);
+      };
+    },
+  };
 }
 
 /** What a clause runs in Lua, if any of it does */

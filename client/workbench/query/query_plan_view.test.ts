@@ -1,10 +1,10 @@
-import { describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   type PlanNote,
   REASON_MESSAGES,
 } from "../../data/index_engine/plan_notes.ts";
 import type { QueryExplanation } from "../../data/index_engine/query_explain.ts";
-import { planSections } from "./query_plan_view.ts";
+import { latestRuns, planSections } from "./query_plan_view.ts";
 
 const TASKS = { name: "t", source: 'index.tag("task")', indexed: true };
 
@@ -227,5 +227,73 @@ describe("planSections", () => {
       }),
     );
     expect(s.engine.map((r) => r.clause)).toEqual(["join", "where"]);
+  });
+
+  test("a note on a clause with nothing in Lua is a warning", () => {
+    const s = planSections(
+      explanation({
+        engine_part: { where: "t.done == false", select: "{ n = t.name }" },
+        notes: [
+          note("where", "unsupported_expression", "t.x"),
+          // select runs in the engine: its distinct note has nowhere to go
+          note("distinct", "after_lua_select"),
+        ],
+      }),
+    );
+    expect(s.lua).toEqual([]);
+    expect(s.warnings).toEqual([REASON_MESSAGES.unsupported_expression]);
+  });
+});
+
+describe("latestRuns", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  function deferred<T>() {
+    let resolve!: (v: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+
+  test("a run that resolves after a later one is never delivered", async () => {
+    const runs = latestRuns();
+    const delivered: unknown[] = [];
+    const first = deferred<string>();
+    const second = deferred<string>();
+    runs.schedule(
+      () => first.promise,
+      (r) => delivered.push(r),
+    );
+    await vi.runAllTimersAsync();
+    runs.schedule(
+      () => second.promise,
+      (r) => delivered.push(r),
+    );
+    await vi.runAllTimersAsync();
+    second.resolve("later");
+    first.resolve("earlier");
+    await vi.runAllTimersAsync();
+    expect(delivered).toEqual([{ kind: "value", value: "later" }]);
+  });
+
+  test("a canceled run is never delivered, errors are", async () => {
+    const runs = latestRuns();
+    const delivered: unknown[] = [];
+    const cancel = runs.schedule(
+      () => Promise.resolve("gone"),
+      (r) => delivered.push(r),
+    );
+    cancel();
+    await vi.runAllTimersAsync();
+    expect(delivered).toEqual([]);
+    const error = new Error("bad");
+    runs.schedule(
+      () => Promise.reject(error),
+      (r) => delivered.push(r),
+    );
+    await vi.runAllTimersAsync();
+    expect(delivered).toEqual([{ kind: "error", error }]);
   });
 });
