@@ -499,7 +499,8 @@ describe("table.sort's quicksort", () => {
   test("sorts 5000 reverse-sorted values with a Lua comparator, like before", async () => {
     const n = 5000;
     // A Lua comparator maps to -1 (less) or 0: reverse input makes this
-    // quicksort n - 1 ranges deep, which once overflowed the native stack
+    // quicksort n - 1 ranges deep, which once overflowed the native stack.
+    // Both sorts make 12.5 million comparisons, which can exceed 5s on CI.
     const ref: number[] = [];
     let refCount = 0;
     await referenceQuickSort(
@@ -528,7 +529,7 @@ describe("table.sort's quicksort", () => {
     );
     expect(r.result).toEqual([true, refCount]);
     expect(r.log).toEqual(ref);
-  });
+  }, 30_000);
 
   test("a NaN or undefined comparator result stops a scan, as before", async () => {
     const { rpQuickSort } = await import("../util.ts");
