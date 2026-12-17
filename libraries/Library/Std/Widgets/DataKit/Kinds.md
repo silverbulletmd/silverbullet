@@ -18,6 +18,7 @@ An entry may set:
 
 ```space-lua
 -- priority: 35
+-- lazy: true
 dataKit = dataKit or {}
 
 local function parseRef(v)

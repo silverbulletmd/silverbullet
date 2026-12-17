@@ -7,7 +7,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use silverbullet_server_common::page::is_library_page;
 use silverbullet_server_common::revision::{etag_for_hash, sha256_hex};
-use silverbullet_server_common::SpaceError;
+use silverbullet_server_common::{FileMeta, SpaceError};
 
 use crate::handlers::space_error_response;
 use crate::router::run_blocking;
@@ -21,6 +21,18 @@ struct ToolingFile {
     text: String,
 }
 
+/// Every Library Page file (`Library/...md`), sorted by name.
+fn library_files(state: &ServerState) -> Result<Vec<FileMeta>, SpaceError> {
+    let mut metas: Vec<_> = state
+        .space
+        .fetch_file_list()?
+        .into_iter()
+        .filter(|m| m.name.strip_suffix(".md").is_some_and(is_library_page))
+        .collect();
+    metas.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(metas)
+}
+
 /// `GET /.tooling`: the raw text of every Library Page in one response, so the
 /// client can load scripts and styles at boot without waiting for the index.
 pub async fn handle_tooling(
@@ -32,13 +44,7 @@ pub async fn handle_tooling(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let result = run_blocking(move || -> Result<Response, SpaceError> {
-        let mut metas: Vec<_> = state
-            .space
-            .fetch_file_list()?
-            .into_iter()
-            .filter(|m| m.name.strip_suffix(".md").is_some_and(is_library_page))
-            .collect();
-        metas.sort_by(|a, b| a.name.cmp(&b.name));
+        let metas = library_files(&state)?;
 
         // The version too: a new server may build the payload differently
         // from the same files, and a 304 would keep the old shape alive.

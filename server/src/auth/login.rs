@@ -122,14 +122,22 @@ impl LoginManager {
         &self.auth_codes
     }
 
-    pub fn is_locked(&self) -> bool {
-        self.lockout.is_locked()
+    pub(crate) async fn check_password(
+        &self,
+        peer: Option<std::net::IpAddr>,
+        headers: &axum::http::HeaderMap,
+        user: &str,
+        password: String,
+    ) -> Result<bool, super::lockout::Throttled> {
+        let check = self.lockout.begin(peer, headers, user)?;
+        let verifier = self.verifier.clone();
+        let username = user.to_owned();
+        Ok(check
+            .verify(move || verifier.verify(&username, &password))
+            .await)
     }
 
-    pub fn record_failure(&self) {
-        self.lockout.add_count();
-    }
-
+    #[cfg(test)]
     pub fn authorize(&self, user: &str, pass: &str) -> bool {
         self.verifier.verify(user, pass)
     }

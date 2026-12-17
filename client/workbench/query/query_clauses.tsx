@@ -216,7 +216,10 @@ export function GroupByRow({ builder, model }: RowProps) {
             value=""
             onChange={(e) => {
               const attribute = e.currentTarget.value;
-              if (attribute) builder.update((m) => addGroupKey(m, attribute));
+              if (attribute)
+                builder.update((m) =>
+                  addGroupKey(m, attribute, builder.attributes),
+                );
               setAdding(false);
             }}
           >

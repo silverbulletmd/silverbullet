@@ -7,9 +7,7 @@ use crate::auth::config::{
 };
 use axum::http::HeaderMap;
 
-use crate::auth::{
-    AuthContext, AuthOutcome, Authenticator, Credentials, LockoutTimer, RequestAuthorizer,
-};
+use crate::auth::{AuthContext, AuthOutcome, Authenticator, Credentials, RequestAuthorizer};
 use crate::multi::users::UserStore;
 
 /// Session policy shared by the `users.json`-backed surfaces
@@ -73,12 +71,6 @@ impl SessionPolicy {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(default.lockout_limit),
         }
-    }
-
-    /// A fresh lockout counter for this policy. Each login surface gets its
-    /// own, so the thresholds are shared but the counters are not.
-    pub fn lockout(&self) -> LockoutTimer {
-        LockoutTimer::from_config(self.lockout_time_secs, self.lockout_limit)
     }
 }
 
@@ -221,20 +213,6 @@ mod tests {
         assert_eq!(policy, SessionPolicy::default());
         let policy = SessionPolicy::parse(None, Some("soon"), None, None);
         assert_eq!(policy, SessionPolicy::default());
-    }
-
-    #[test]
-    fn session_policy_builds_a_lockout_timer_from_its_thresholds() {
-        let timer = SessionPolicy {
-            lockout_limit: 2,
-            lockout_time_secs: 3600,
-            ..SessionPolicy::default()
-        }
-        .lockout();
-        timer.add_count();
-        assert!(!timer.is_locked());
-        timer.add_count();
-        assert!(timer.is_locked());
     }
 
     /// Temp `UserStore` with admin `root`, write-member `bob`, read-member

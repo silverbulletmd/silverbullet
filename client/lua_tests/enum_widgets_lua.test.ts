@@ -3,11 +3,7 @@ import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { beforeAll, expect, test } from "vitest";
 import { wikiLink } from "../lib/wiki_link.ts";
-import {
-  CHIP_CASES,
-  chipCaseCssSupports,
-} from "../workbench/data/schema/enum_chip_cases.ts";
-import { evalStatement } from "../space_lua/eval.ts";
+import { evalStatement } from "../space_lua/compiler/compile.ts";
 import { parseBlock } from "../space_lua/parse.ts";
 import {
   jsToLuaValue,
@@ -17,9 +13,15 @@ import {
 } from "../space_lua/runtime.ts";
 import { luaBuildStandardEnv } from "../space_lua/stdlib.ts";
 import { extractSpaceLuaFromPageText } from "../space_lua_blocks_test_util.ts";
+import {
+  CHIP_CASES,
+  chipCaseCssSupports,
+} from "../workbench/data/schema/enum_chip_cases.ts";
 
 const env = new LuaEnv(luaBuildStandardEnv());
 const iconSvgCalls: string[] = [];
+// When set, icon.svg answers with a Promise, as the real syscall does
+let asyncIcons = false;
 const mockIcons: Record<string, string> = {
   calendar:
     '<svg class="lucide lucide-calendar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2"/></svg>',
@@ -119,7 +121,8 @@ beforeAll(async () => {
       svg: (name: unknown) => {
         const s = String(name ?? "");
         iconSvgCalls.push(s);
-        return mockIcons[s] ?? null;
+        const svg = mockIcons[s] ?? null;
+        return asyncIcons ? Promise.resolve(svg) : svg;
       },
     }),
   );
@@ -628,7 +631,61 @@ test("widgets.selectInput preserves legacy unknown values on Enter, clears expli
     expect(trigger.querySelector(".sb-in-enum-chip")).toBeNull();
     expect(await lua("out = legacyChanges")).toEqual(["__nil__"]);
 
-    // Rapid double keydown open does not leak listeners; reopening after clear preselects "—"
+    // Two ArrowDowns, each its own task as a browser delivers them: the
+    // first reopens with "—" preselected (the value was cleared), the second
+    // moves the selection to the next option. The outside click below checks
+    // that reopening left one listener, not two.
+    trigger.dispatchEvent(
+      new window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+    );
+    await flush();
+    expect(dropdown.hidden).toBe(false);
+    const options = Array.from(
+      dropdown.querySelectorAll(".sb-in-option"),
+    ) as HTMLButtonElement[];
+    expect(options[0].classList.contains("sb-in-selected")).toBe(true);
+    trigger.dispatchEvent(
+      new window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+    );
+    await flush();
+    expect(dropdown.hidden).toBe(false);
+    expect(options[0].classList.contains("sb-in-selected")).toBe(false);
+    expect(options[1].classList.contains("sb-in-selected")).toBe(true);
+
+    // Outside mousedown dismisses cleanly
+    document.body.dispatchEvent(
+      new window.MouseEvent("mousedown", { bubbles: true }),
+    );
+    await flush();
+    expect(dropdown.hidden).toBe(true);
+  } finally {
+    styled.remove();
+  }
+});
+
+test("widgets.selectInput ignores a second key while opening waits on icon lookups", async () => {
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+  const styled = (await luaRaw(`
+    out = widgets.selectInput {
+      options = { "open", "done" },
+      value = "open",
+      values = {
+        open = { icon = "clock", color = "#3b82f6" },
+        done = { icon = "lock", color = "#16a34a" },
+      },
+      onChange = function() end,
+    }
+  `)) as HTMLElement;
+  document.body.appendChild(styled);
+  asyncIcons = true;
+  try {
+    const trigger = styled.querySelector(
+      ".sb-in-select-trigger",
+    ) as HTMLButtonElement;
+    const dropdown = styled.querySelector(".sb-in-dropdown") as HTMLElement;
+    // Both keys in one task: rendering the options awaits icon.svg, so the
+    // second arrives while open() is still waiting and must be ignored
+    // rather than open a second time or move the selection
     trigger.dispatchEvent(
       new window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
     );
@@ -640,15 +697,22 @@ test("widgets.selectInput preserves legacy unknown values on Enter, clears expli
     const options = Array.from(
       dropdown.querySelectorAll(".sb-in-option"),
     ) as HTMLButtonElement[];
-    expect(options[0].classList.contains("sb-in-selected")).toBe(true);
+    expect(options).toHaveLength(3);
+    // "open" (the current value) stays preselected
+    expect(options.map((o) => o.classList.contains("sb-in-selected"))).toEqual([
+      false,
+      true,
+      false,
+    ]);
 
-    // Outside mousedown dismisses cleanly
+    // One outside listener: a single mousedown closes it
     document.body.dispatchEvent(
       new window.MouseEvent("mousedown", { bubbles: true }),
     );
     await flush();
     expect(dropdown.hidden).toBe(true);
   } finally {
+    asyncIcons = false;
     styled.remove();
   }
 });

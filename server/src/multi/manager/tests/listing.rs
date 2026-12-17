@@ -222,14 +222,14 @@ async fn admin_with_none_entry_is_manage_only() {
     users
         .create_user("root", "rootpw12345", true, Profile::default())
         .unwrap();
-    d.auth = InstanceAuth::Accounts {
+    d.auth = InstanceAuth::accounts(
         users,
-        authenticator: Arc::new(crate::auth::Authenticator::from_secret_bytes(
+        Arc::new(crate::auth::Authenticator::from_secret_bytes(
             vec![8; 32],
             "v1".into(),
         )),
-        session: crate::multi::access::SessionPolicy::default(),
-    };
+        crate::multi::access::SessionPolicy::default(),
+    );
     let m = MultiManager::boot(
         dir.path().to_path_buf(),
         d,

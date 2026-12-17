@@ -5,6 +5,7 @@ Shared field model for `widgets.table`, `widgets.board` and `widgets.calendar`: 
 
 ```space-lua
 -- priority: 30
+-- lazy: true
 dataKit = dataKit or {}
 
 local GENERIC_TAGS = { page = true, task = true, item = true, data = true }

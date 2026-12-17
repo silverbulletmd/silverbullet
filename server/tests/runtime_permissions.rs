@@ -141,14 +141,14 @@ impl Fixture {
             runtime_availability: silverbullet_server::runtime::RuntimeAvailability::Available,
             runtime_idle_timeout: Default::default(),
             metrics: None,
-            auth: InstanceAuth::Accounts {
-                users: users.clone(),
-                authenticator: Arc::new(Authenticator::from_secret_bytes(
+            auth: InstanceAuth::accounts(
+                users.clone(),
+                Arc::new(Authenticator::from_secret_bytes(
                     vec![19; 32],
                     "fixture".into(),
                 )),
-                session: Default::default(),
-            },
+                Default::default(),
+            ),
             version: "fixture".into(),
             main_port: 3000,
             disable_service_worker: true,

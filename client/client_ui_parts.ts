@@ -59,7 +59,7 @@ export function registerUiParts(system: ClientSystem, client: Client): void {
   const { commandHook, eventHook, readOnlyMode } = system;
 
   registerEditorCommands(client, commandHook);
-  const { builder } = registerWorkbenchCommands(client, commandHook);
+  registerWorkbenchCommands(client, commandHook);
   const gitAvailable =
     !!client.bootConfig.revisions && client.bootConfig.revisions !== "disabled";
   const revisionsAvailable = !readOnlyMode && gitAvailable;
@@ -81,7 +81,7 @@ export function registerUiParts(system: ClientSystem, client: Client): void {
   });
 
   system.slashCommandHook = new SlashCommandHook(client);
-  system.slashCommandHook.addBuiltin(querySlashCommand(client, builder));
+  system.slashCommandHook.addBuiltin(querySlashCommand(client));
 
   eventHook.addLocalListener("editor:init", () => restoreDocks());
 

@@ -286,6 +286,9 @@ async fn alias_redirect(state: &Arc<ServerState>, path: &str) -> Option<String> 
         .decode_utf8()
         .ok()?
         .into_owned();
+    if crate::router::is_hidden_path(&page_name) {
+        return None;
+    }
     let s = state.clone();
     let md_path = format!("{page_name}.md");
     match run_blocking(move || s.space.get_file_meta(&md_path)).await {
@@ -365,6 +368,9 @@ async fn server_side_content(
         .next()
         .unwrap_or(&page_name)
         .to_string();
+    if crate::router::is_hidden_path(&page_name) {
+        return (title, String::new(), StatusCode::NOT_FOUND, head);
+    }
 
     let md_path = format!("{page_name}.md");
     let s = state.clone();
@@ -899,6 +905,31 @@ mod tests {
             html.contains(r#"<div class="cm-content"></div>"#),
             "missing page → empty content: {html}"
         );
+    }
+
+    #[tokio::test]
+    async fn public_pages_never_render_hidden_files() {
+        let state = read_only_public_state();
+        seed_bundle(&state, ".client/index.html", INDEX_TPL);
+        seed_space(&state, ".draft.md", b"# hidden-marker-one");
+        seed_space(&state, ".private/note.md", b"# hidden-marker-two");
+        seed_space(&state, "Notes/.draft.md", b"# hidden-marker-three");
+        for uri in [
+            "/.draft",
+            "/.private/note",
+            "/Notes/.draft",
+            "/%2Edraft",
+            "/.private%2Fnote",
+            "/Notes%5C.draft",
+        ] {
+            let resp = crate::build_router(state.clone())
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+            let html = body_string(resp).await;
+            assert!(!html.contains("hidden-marker"), "{uri} leaked: {html}");
+        }
     }
 
     /// A space whose pages the catalog follows, seeded with `pages`, public

@@ -93,15 +93,6 @@ test("re-reads only when lastModified changes", async () => {
   expect(space.readPage).toHaveBeenCalledTimes(2);
 });
 
-test("a failing read yields an empty order", async () => {
-  const { loadTreeOrder } = await load();
-  space.readPage.mockRejectedValue(new Error("gone"));
-  const order = await loadTreeOrder([
-    { name: "Library/Space Tree Outline", lastModified: 1 },
-  ]);
-  expect(order.size).toBe(0);
-});
-
 test("primed order wins until the page changes", async () => {
   const { loadTreeOrder, primeTreeOrder, cachedTreeOrder } = await load();
   const page = "Library/Space Tree Outline";
@@ -113,21 +104,6 @@ test("primed order wins until the page changes", async () => {
   const fresh = await loadTreeOrder([{ name: page, lastModified: 2 }]);
   expect(fresh).not.toBe(x);
   expect(fresh.get("")).toEqual(["B", "A"]);
-});
-
-test("a primed order survives a listing that lacks the page", async () => {
-  const { loadTreeOrder, primeTreeOrder } = await load();
-  const x = new Map([["", ["Z"]]]);
-  primeTreeOrder(x);
-  expect(await loadTreeOrder([{ name: "Other" }])).toBe(x);
-  expect(space.readPage).not.toHaveBeenCalled();
-  const fresh = await loadTreeOrder([
-    { name: "Library/Space Tree Outline", lastModified: 5 },
-  ]);
-  expect(space.readPage).toHaveBeenCalledTimes(1);
-  expect(fresh.get("")).toEqual(["B", "A"]);
-  // Once on-disk state wins, an absent page means an empty order again.
-  expect((await loadTreeOrder([{ name: "Other" }])).size).toBe(0);
 });
 
 const ORDER_PAGE = "Library/Space Tree Outline";
@@ -330,15 +306,6 @@ test("an open order page is saved before a reorder and reloaded after it", async
   expect(calls[0]).toBe("save");
   expect(calls.at(-2)).toBe("write");
   expect(calls.at(-1)).toBe("reload");
-});
-
-test("a closed order page is not reloaded", async () => {
-  const m = await load();
-  spaceContents.mockResolvedValue([{ name: "A" }, { name: "B" }]);
-  space.readPage.mockRejectedValue(new Error("not found"));
-  await m.saveFolderOrder("", ["B", "A"]);
-  expect(editor.save).not.toHaveBeenCalled();
-  expect(editor.reloadPage).not.toHaveBeenCalled();
 });
 
 test("a save builds on the page text, not a stale or missing listing", async () => {

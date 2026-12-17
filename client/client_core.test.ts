@@ -106,6 +106,7 @@ function toolingWith(code: string): Tooling {
         code,
         priority: 0,
         boot: false,
+        lazy: false,
       },
     ],
     styles: [],

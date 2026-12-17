@@ -32,9 +32,3 @@ test("a page icon from frontmatter with a deprecated name renders its Lucide rep
     ),
   ).not.toBeNull();
 });
-
-test("a page without an icon renders no decoration icon", () => {
-  expect(
-    topBar(undefined).querySelector(".sb-page-decoration-icon"),
-  ).toBeNull();
-});

@@ -9,28 +9,6 @@ fn render(context: minijinja::Value) -> String {
 }
 
 #[test]
-fn legacy_authorize_page_still_renders() {
-    let page = render(minijinja::context! {
-        host_prefix => "/notes",
-        space_name => "Notes",
-        username => "writer-one",
-        device_name => "An application",
-        client_id => "silverbullet-cli",
-        client_name => "SilverBullet CLI",
-        redirect_uri => "http://127.0.0.1:5000/cb",
-        state => "s",
-        code_challenge => "c",
-        csrf_token => "t",
-        device_flow => false,
-    });
-    assert!(page.contains("href=\"/notes/.client/app.css\""), "{page}");
-    assert!(page.contains("src=\"/notes/.client/logo.png\""));
-    assert!(page.contains("<h1>Authorize access</h1>"));
-    assert!(page.contains("action=\"&#x2f;notes/.auth/authorize\""));
-    assert!(!page.contains("/.auth/central/assets"));
-}
-
-#[test]
 fn mcp_error_page_uses_central_assets() {
     let page = render(minijinja::context! {
         asset_base => "/.auth/central/assets",

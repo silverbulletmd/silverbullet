@@ -362,11 +362,11 @@ mod tests {
             runtime_idle_timeout: Default::default(),
             runtime: Arc::new(|_| None),
             metrics: None,
-            auth: InstanceAuth::Accounts {
-                users: crate::multi::users::UserStore::create_empty(root).unwrap(),
-                authenticator: Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into())),
-                session: SessionPolicy::default(),
-            },
+            auth: InstanceAuth::accounts(
+                crate::multi::users::UserStore::create_empty(root).unwrap(),
+                Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into())),
+                SessionPolicy::default(),
+            ),
             version: "test".into(),
             main_port: 3000,
             disable_service_worker: true,
@@ -708,11 +708,11 @@ mod tests {
             .create_user("keeper", "fixture-password", true, Default::default())
             .unwrap();
         let token = users.create_token("keeper", "fixture").unwrap();
-        dependencies.auth = InstanceAuth::Accounts {
+        dependencies.auth = InstanceAuth::accounts(
             users,
-            authenticator: Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into())),
-            session: SessionPolicy::default(),
-        };
+            Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into())),
+            SessionPolicy::default(),
+        );
         let m = MultiManager::boot(dir.path().into(), dependencies, Default::default()).unwrap();
         m.create(
             SpaceConfig {

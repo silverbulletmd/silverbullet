@@ -1,0 +1,53 @@
+import { constants, PerformanceObserver } from "node:perf_hooks";
+import { test } from "vitest";
+import { parseBlock } from "../../parse.ts";
+import { LuaBuiltinFunction, LuaEnv, LuaStackFrame } from "../../runtime.ts";
+import { luaBuildStandardEnv } from "../../stdlib.ts";
+import { evalStatement } from "../../compiler/compile.ts";
+import { programs } from "./bench_programs.ts";
+
+// Needs NODE_OPTIONS=--expose-gc; skipped otherwise.
+test.skipIf(!(globalThis as any).gc)(
+  "allocation probe",
+  async () => {
+    const gc = (globalThis as any).gc as () => void;
+    const stdEnv = luaBuildStandardEnv();
+    stdEnv.setLocal(
+      "asyncEcho",
+      new LuaBuiltinFunction((_sf, v) => Promise.resolve(v)),
+    );
+    const rows: string[] = [];
+    for (const [name, src] of Object.entries(
+      programs as Record<string, string>,
+    )) {
+      const block = parseBlock(src, {});
+      const measure = async () => {
+        const run = async () => {
+          const env = new LuaEnv(stdEnv);
+          const sf = LuaStackFrame.createWithGlobalEnv(env);
+          await evalStatement(block, env, sf);
+        };
+        await run(); // warm + compile
+        gc();
+        let scavenges = 0;
+        const obs = new PerformanceObserver((list) => {
+          for (const e of list.getEntries()) {
+            if ((e as any).detail?.kind === constants.NODE_PERFORMANCE_GC_MINOR)
+              scavenges++;
+          }
+        });
+        obs.observe({ entryTypes: ["gc"] });
+        for (let r = 0; r < 10; r++) await run();
+        await new Promise((r) => setTimeout(r, 50));
+        obs.disconnect();
+        return scavenges;
+      };
+      const c = await measure();
+      rows.push(
+        `${name.padEnd(28)} young-gen GCs per 10 runs: ${String(c).padStart(5)}`,
+      );
+    }
+    console.log(`\n${rows.join("\n")}`);
+  },
+  120000,
+);

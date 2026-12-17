@@ -3,6 +3,7 @@ import { join } from "node:path";
 import ts from "typescript";
 import { expect, test, vi } from "vitest";
 
+import { configureIcons } from "../../../plug-api/ui/icons/registry.ts";
 import { useFullIcons } from "../../../plug-api/ui/icons/test_icons.ts";
 
 const { iconSyscalls } = await import("./icon.ts");
@@ -81,4 +82,18 @@ test("client_system.ts registers the icon syscalls", () => {
   };
   visit(source);
   expect(registered).toBe(true);
+});
+
+test("icon.svg and icon.resolve serve core icons without fetching icons.json", async () => {
+  const fetchSpy = vi.fn();
+  vi.stubGlobal("fetch", fetchSpy);
+  try {
+    configureIcons({ url: "/.client/icons.json" });
+    expect(await cb("icon.svg")({}, "tag")).toContain("lucide-tag");
+    expect(Object.keys(await cb("icon.resolve")({}, ["tag"]))).toEqual(["tag"]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+    useFullIcons();
+  }
 });

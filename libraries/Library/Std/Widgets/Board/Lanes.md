@@ -5,6 +5,7 @@ Lane model for `widgets.board`: grouping attribute resolution, column constructi
 
 ```space-lua
 -- priority: 25
+-- lazy: true
 boardKit = boardKit or {}
 
 local MULTI_VALUE_KINDS = {

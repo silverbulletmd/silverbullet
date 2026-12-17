@@ -5,6 +5,7 @@ List editing and chips for tags, identities and references. Internal implementat
 
 ```space-lua
 -- priority: 35
+-- lazy: true
 widgets = widgets or {}
 local linkTarget = widgets.inputCompletion.linkTarget
 local filterOptions = widgets.inputCompletion.filterOptions

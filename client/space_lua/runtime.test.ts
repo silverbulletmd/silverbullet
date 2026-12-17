@@ -10,6 +10,7 @@ import {
   LuaTable,
   luaToString,
   luaValueToJS,
+  singleResult,
 } from "./runtime.ts";
 import { SLIQ_NULL } from "./sliq_null.ts";
 
@@ -126,4 +127,30 @@ test("non-boundary env keeps root-most assignment", () => {
   const child = new LuaEnv(root);
   child.set("x", 1);
   expect(root.variables.get("x")).toBe(1);
+});
+
+test("singleResult unwraps multi-results and passes every other value through", () => {
+  const t = new LuaTable();
+  const fn = () => 1;
+  const p = Promise.resolve(1);
+  for (const v of [
+    null,
+    undefined,
+    0,
+    1.5,
+    "",
+    "s",
+    true,
+    false,
+    t,
+    fn,
+    p,
+    [],
+  ]) {
+    expect(singleResult(v)).toBe(v);
+  }
+  expect(singleResult(new LuaMultiRes([7, 8]))).toBe(7);
+  expect(singleResult(new LuaMultiRes([]))).toBe(null);
+  const inner = new LuaMultiRes([3, 4]);
+  expect(singleResult(new LuaMultiRes([inner]))).toBe(inner);
 });

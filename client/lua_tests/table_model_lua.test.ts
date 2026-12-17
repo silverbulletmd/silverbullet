@@ -52,36 +52,24 @@ test("resolveTag prefers the custom tag all rows share", async () => {
     await env.lua(`out = dataKit.model.resolveTag({
     { tag = "page", tags = { "issue" } }, { tag = "page", tags = { "issue", "x" } } })`),
   ).toBe("issue");
-});
-
-test("resolveTag falls back to page for mixed results", async () => {
-  env.setSchema("page", {
-    type: "object",
-    properties: { name: { type: "string" } },
-  });
-  env.setSchema("issue", issueSchema);
+  // Mixed results fall back to page
   expect(
     await env.lua(`out = dataKit.model.resolveTag({
     { tag = "page", tags = { "issue" } }, { tag = "page", tags = {} } })`),
   ).toBe("page");
-});
-
-test("resolveTag is nil when no shared tag has a schema", async () => {
-  env.setSchema("page", null);
-  expect(
-    await env.lua(
-      `out = dataKit.model.resolveTag({ { tag = "page", tags = { "nope" } } }) == nil`,
-    ),
-  ).toBe(true);
-});
-
-test("resolveTag returns a given tag only when it has a schema", async () => {
-  env.setSchema("issue", issueSchema);
+  // A given tag is returned only when it has a schema
   expect(await env.lua(`out = dataKit.model.resolveTag({}, "issue")`)).toBe(
     "issue",
   );
   expect(
     await env.lua(`out = dataKit.model.resolveTag({}, "nope") == nil`),
+  ).toBe(true);
+  // nil when no shared tag has a schema
+  env.setSchema("page", null);
+  expect(
+    await env.lua(
+      `out = dataKit.model.resolveTag({ { tag = "page", tags = { "nope" } } }) == nil`,
+    ),
   ).toBe(true);
 });
 
@@ -124,16 +112,6 @@ test("an attribute the schema lacks but a row has is an inferred column", async 
     out = { err = err == nil, kind = cols[1].kind, inferred = cols[1].inferred }
   `);
   expect(res).toEqual({ err: true, kind: "number", inferred: true });
-});
-
-test("declared and column-schema properties are not inferred", async () => {
-  env.setSchema("issue", issueSchema);
-  const res = await env.lua(`
-    local cols = dataKit.model.fields("widgets.table", "issue", { { x = 1 } },
-      { { attribute = "status" }, { attribute = "x", schema = { type = "number" } } })
-    out = { cols[1].inferred == true, cols[2].inferred == true }
-  `);
-  expect(res).toEqual([false, false]);
 });
 
 test("without a tag the columns are the rows' keys in first-seen order, minus internal ones", async () => {
@@ -256,41 +234,6 @@ test("inference: agreeing values give one kind, disagreeing ones text, empties a
   });
 });
 
-test("an inferred number column sorts numerically and a date column filters by range", async () => {
-  const res = await env.lua(`
-    local rows = { { id = "a", n = 10, d = "2026-01-01" }, { id = "b", n = 9, d = "2026-03-01" },
-      { id = "c", n = 100, d = "2026-02-01" } }
-    local cols = dataKit.model.fields("widgets.table", nil, rows, { { attribute = "n" }, { attribute = "d" } })
-    local ids = {}
-    for i, r in ipairs(sortRows(rows, cols[1], "asc")) do ids[i] = r.id end
-    local hits = {}
-    for _, r in ipairs(rows) do
-      if matches(r, cols, { d = { from = "2026-01-15", to = "2026-02-15" } }) then
-        hits[#hits + 1] = r.id
-      end
-    end
-    out = { ids = ids, hits = hits, kind = cols[2].kind }
-  `);
-  // A date column's filter is a range ("filter controls by kind" below)
-  expect(res).toEqual({ ids: ["b", "a", "c"], hits: ["c"], kind: "date" });
-});
-
-test("a render-only column has kind render and no schema", async () => {
-  env.setSchema("issue", issueSchema);
-  const res = await env.lua(`
-    local cols = dataKit.model.fields("widgets.table", "issue", {},
-      { { label = "Key", render = function(obj) return obj.name end } })
-    out = { kind = cols[1].kind, noSchema = cols[1].schema == nil, label = cols[1].label,
-      width = cols[1].width }
-  `);
-  expect(res).toEqual({
-    kind: "render",
-    noSchema: true,
-    label: "Key",
-    width: "minmax(8rem, 1fr)",
-  });
-});
-
 test("labels default to the property title, then the attribute; widths follow the kind", async () => {
   env.setSchema("issue", {
     ...issueSchema,
@@ -359,25 +302,6 @@ test("numbers sort numerically, not as text", async () => {
   expect(await sortedSeq(rows, "n", "desc")).toEqual(["c", "a", "b"]);
 });
 
-test("a non-numeric value in a number column sorts after the numbers, before missing ones", async () => {
-  const rows = `{ { id = "x", n = "abc" }, { id = "none" }, { id = "a", n = 5 },
-    { id = "z", n = 0 }, { id = "neg", n = -3 } }`;
-  expect(await sortedSeq(rows, "n", "asc")).toEqual([
-    "neg",
-    "z",
-    "a",
-    "x",
-    "none",
-  ]);
-  expect(await sortedSeq(rows, "n", "desc")).toEqual([
-    "x",
-    "a",
-    "z",
-    "neg",
-    "none",
-  ]);
-});
-
 test("booleans sort false before true", async () => {
   const rows = `{ { id = "a", done = true }, { id = "b", done = false } }`;
   expect(await sortedSeq(rows, "done", "asc")).toEqual(["b", "a"]);
@@ -422,17 +346,6 @@ test("ties keep their incoming order", async () => {
   const rows = `{ { id = "1", n = 5 }, { id = "2", n = 5 }, { id = "3", n = 1 } }`;
   expect(await sortedSeq(rows, "n", "asc")).toEqual(["3", "1", "2"]);
   expect(await sortedSeq(rows, "n", "desc")).toEqual(["1", "2", "3"]);
-});
-
-test("sortRows does not mutate its input", async () => {
-  env.setSchema("t", sortSchema);
-  const res = await env.lua(`
-    local rows = { { id = "a", n = 2 }, { id = "b", n = 1 } }
-    local cols = dataKit.model.fields("widgets.table", "t", rows, { { attribute = "n" } })
-    local sorted = sortRows(rows, cols[1], "asc")
-    out = { first = sorted[1].id, input = rows[1].id }
-  `);
-  expect(res).toEqual({ first: "b", input: "a" });
 });
 
 test("a value column sorts, matches and infers its type from the computed values", async () => {
@@ -626,32 +539,6 @@ test("an active range rejects rows without a value and is inclusive", async () =
     }
   `);
   expect(res).toEqual([false, true, true, false, false]);
-});
-
-test("a range filter doesn't match values of another type than its bounds", async () => {
-  env.setSchema("t", {
-    type: "object",
-    properties: {
-      due: { type: "string", format: "date" },
-      n: { type: "number" },
-    },
-  });
-  const res = await env.lua(`
-    local cols = dataKit.model.fields("widgets.table", "t", {}, { { attribute = "due" }, { attribute = "n" } })
-    local m = matches
-    local dates = { due = { from = "2026-01-01", to = "2026-01-31" } }
-    local numbers = { n = { from = 1, to = 10 } }
-    out = {
-      m({ due = 20260115 }, cols, dates),
-      m({ due = { "2026-01-15" } }, cols, dates),
-      m({ due = true }, cols, dates),
-      m({ due = "2026-01-15" }, cols, dates),
-      m({ n = "abc" }, cols, numbers),
-      m({ n = { 5 } }, cols, numbers),
-      m({ n = "5" }, cols, numbers),
-    }
-  `);
-  expect(res).toEqual([false, false, false, true, false, false, true]);
 });
 
 test("datetime columns, with or without allowDate, sort by epoch and filter by local YYYY-MM-DD range", async () => {

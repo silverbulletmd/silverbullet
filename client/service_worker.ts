@@ -24,7 +24,7 @@ import { fsEndpoint } from "./spaces/constants.ts";
 import { DataStoreSpacePrimitives } from "./spaces/datastore_space_primitives.ts";
 import { HttpSpacePrimitives } from "./spaces/http_space_primitives.ts";
 import { decodeSafetyText } from "./sync_recovery.ts";
-import { deleteToolingCaches } from "./tooling_cache.ts";
+import { deleteSpaceCaches } from "./tooling_cache.ts";
 import type {
   ServiceWorkerSourceMessage,
   ServiceWorkerTargetMessage,
@@ -104,7 +104,7 @@ const workerLogout = new WorkerLogout(
     proxyRouter.reset();
     await (await captureStore).destroy();
     // Must not stop the unregistration below
-    await deleteToolingCaches().catch((e) =>
+    await deleteSpaceCaches().catch((e) =>
       console.error("Could not delete cached Library pages:", e),
     );
     // @ts-expect-error: service worker API
@@ -182,7 +182,7 @@ self.addEventListener("message", async (event: any) => {
     }
     case "wipe-data": {
       await (await captureStore).clear();
-      await deleteToolingCaches().catch((e) =>
+      await deleteSpaceCaches().catch((e) =>
         console.error("Could not delete cached Library pages:", e),
       );
       if (proxyRouter.syncEngine) {

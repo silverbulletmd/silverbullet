@@ -10,6 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 use silverbullet_server_common::{FileMeta, SpaceError, SpacePrimitives};
 
+use crate::lua_cache::LUA_CACHE_DIR;
 use crate::multi::config::MultiConfig;
 use crate::multi::instance::resolve_folder;
 use crate::multi::setup::canonicalize_best_effort;
@@ -19,12 +20,13 @@ use crate::search::SEARCH_DIR;
 
 /// The data root's own top-level directories, which [`ServerControlFileFilter`]
 /// hides from a space rooted there.
-pub(crate) const DATA_ROOT_DIRS: [&str; 5] = [
+pub(crate) const DATA_ROOT_DIRS: [&str; 6] = [
     "git-keys",
     "git-drafts",
     "git-connections",
     SEARCH_DIR,
     RUNTIME_PROVIDER_DIR,
+    LUA_CACHE_DIR,
 ];
 
 /// The reserved directory that `name`, one top-level path component, names:
@@ -445,6 +447,31 @@ mod tests {
     }
 
     #[test]
+    fn data_root_dirs_include_lua_cache() {
+        for path in [
+            "lua-cache",
+            "Lua-Cache/main/abc/0123.json",
+            "lua-cache/main/served.json",
+        ] {
+            assert!(reserved(path), "{path}");
+        }
+        assert!(!reserved("notes/lua-cache/x.md"));
+        let inner = MemorySpacePrimitives::new();
+        inner
+            .write_file("lua-cache/main/x.json", b"{}", None)
+            .unwrap();
+        inner.write_file("notes.md", b"n", None).unwrap();
+        let filtered = ServerControlFileFilter::new(Box::new(inner));
+        let names: Vec<String> = filtered
+            .fetch_file_list()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        assert_eq!(names, vec!["notes.md".to_string()]);
+    }
+
+    #[test]
     fn folders_overlapping_reserved_data_dirs_conflict() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("data");
@@ -510,7 +537,8 @@ mod tests {
             watcher_ignore("*.tmp"),
             "*.tmp\n/[gG][iI][tT]-[kK][eE][yY][sS]/\n/[gG][iI][tT]-[dD][rR][aA][fF][tT][sS]/\
              \n/[gG][iI][tT]-[cC][oO][nN][nN][eE][cC][tT][iI][oO][nN][sS]/\n/[sS][eE][aA][rR][cC][hH]/\
-             \n/[nN][oO][dD][eE][jJ][sS]-[rR][uU][nN][tT][iI][mM][eE]/"
+             \n/[nN][oO][dD][eE][jJ][sS]-[rR][uU][nN][tT][iI][mM][eE]/\
+             \n/[lL][uU][aA]-[cC][aA][cC][hH][eE]/"
         );
     }
 
@@ -527,6 +555,7 @@ mod tests {
             "git-drafts/x.md",
             "GIT-CONNECTIONS/x.json",
             "NodeJS-Runtime/spaces/main/store.redb",
+            "Lua-Cache/main/cg/x.json",
         ] {
             assert!(ignore.is_ignored(path, false), "{path}");
             assert!(reserved(path), "{path}");

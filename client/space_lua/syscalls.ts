@@ -1,5 +1,16 @@
+import { encodeRef } from "../../plug-api/lib/ref.ts";
+import type {
+  LuaFunctionInfo,
+  LuaPropertyInspection,
+  LuaValueInspection,
+} from "../../plug-api/types/index.ts";
+import type { SysCallMapping, System } from "../plugos/system.ts";
+import { isSendable } from "../plugos/util.ts";
+import { resolveASTReference } from "../space_lua.ts";
+import { buildThreadLocalEnv } from "../space_lua_api.ts";
 import type { ASTCtx, LuaBlock, LuaExpression } from "./ast.ts";
-import { evalExpression } from "./eval.ts";
+import { evalExpression } from "./compiler/compile.ts";
+import { lazyWarnings } from "./compiler/lazy_lint.ts";
 import { parseBlock, parseExpressionString } from "./parse.ts";
 import {
   type PrintOptions,
@@ -17,16 +28,6 @@ import {
   luaTypeOf,
   luaValueToJS,
 } from "./runtime.ts";
-import { buildThreadLocalEnv } from "../space_lua_api.ts";
-import type { SysCallMapping, System } from "../plugos/system.ts";
-import { isSendable } from "../plugos/util.ts";
-import type {
-  LuaFunctionInfo,
-  LuaPropertyInspection,
-  LuaValueInspection,
-} from "../../plug-api/types/index.ts";
-import { encodeRef } from "../../plug-api/lib/ref.ts";
-import { resolveASTReference } from "../space_lua.ts";
 
 async function inspectValue(
   value: unknown,
@@ -97,8 +98,34 @@ export function luaSyscalls(
   pageEnvironment?: (page: string) => Promise<LuaEnv | null>,
 ): SysCallMapping {
   return {
+    "lua.lazyWarnings": {
+      callback: (
+        _ctx,
+        code: string,
+        page: string,
+      ): { from: number; to: number; message: string }[] =>
+        lazyWarnings(parseBlock(code), code, page),
+      description:
+        "Lint warnings for a `-- lazy: true` Space Lua block: offsets into the code and a message each. Empty for a block that is not lazy.",
+      parameters: [
+        { name: "code", type: "string", description: "Lua code of the block." },
+        {
+          name: "page",
+          type: "string",
+          description: "Name of the page the block is on.",
+        },
+      ],
+      returns: [
+        {
+          type: "table",
+          description: "A list of {from, to, message} warnings.",
+        },
+      ],
+      see: "API/lua",
+    },
     "lua.parseBlock": {
-      callback: (_ctx, code: string): LuaBlock => parseBlock(code),
+      callback: (_ctx, code: string): LuaBlock =>
+        parseBlock(code, {}, { comments: true }),
       description:
         "Parses a Space Lua chunk and returns its AST. Blocks retain comments in source order with their exact text, kind, and source range.",
       parameters: [
@@ -114,7 +141,8 @@ export function luaSyscalls(
     },
     // Deprecated alias for `lua.parseBlock`, kept for backwards compatibility.
     "lua.parse": {
-      callback: (_ctx, code: string): LuaBlock => parseBlock(code),
+      callback: (_ctx, code: string): LuaBlock =>
+        parseBlock(code, {}, { comments: true }),
       description: "Deprecated alias for lua.parseBlock.",
       parameters: [
         { name: "code", type: "string", description: "Lua code to parse." },

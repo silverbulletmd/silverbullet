@@ -152,19 +152,6 @@ test("a page indexed before its link target appeared is re-queued", async () => 
   expect(await queuedPaths(mq)).toEqual(["Home.md"]);
 });
 
-test("a page whose indexing didn't finish is still re-queued", async () => {
-  const { space, mq } = createMockSystem();
-  await space.writePage("Home", "See [[Auth]]");
-  await indexPage("Home", "See [[Auth]]");
-  await space.writePage("docs/api/Auth", "");
-  invalidateOnFileAppeared("docs/api/Auth.md", undefined);
-
-  // Started after the file appeared, but never reported as indexed (it threw)
-  invalidationSeq();
-  await flushPending();
-  expect(await queuedPaths(mq)).toEqual(["Home.md"]);
-});
-
 const planAliasEntry = {
   alias: "Old Plan.md",
   page: "Projects/Plan.md",

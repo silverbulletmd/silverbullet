@@ -229,19 +229,29 @@ export function luaDirectivePlugin(client: Client): Extension {
             hideBlockSource(widgets, state, node.from, node.to, "start");
           };
 
+          const expressionText = directiveExpr(
+            state.sliceDoc(node.from, node.to),
+          );
+
           if (renderMode === "loading") {
+            // The key the real widget will have, scope aside: a page whose
+            // definitions aren't built yet just gets no reservation
+            const reserved = client.widgetCache.getCachedWidgetMeta(
+              keys.key(
+                directiveCacheKey(
+                  expressionText,
+                  client.currentPageMeta()?.name ?? client.currentName(),
+                ),
+              ),
+            );
             widgets.push(
               Decoration.widget({
-                widget: new LoadingWidget(false),
+                widget: new LoadingWidget(false, reserved),
               }).range(node.from),
             );
             hideSource();
             return;
           }
-
-          const expressionText = directiveExpr(
-            state.sliceDoc(node.from, node.to),
-          );
           const assignmentName = assignmentNameOf(node.node, state);
           if (awaitsPageScope(scope, assignmentName)) {
             widgets.push(

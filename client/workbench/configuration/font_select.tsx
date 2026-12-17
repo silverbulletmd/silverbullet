@@ -34,13 +34,19 @@ export function useFontPreview(
   const code = valueOf("fonts.code") as string | undefined;
   const editorSize = valueOf("fonts.editorSize") as number | undefined;
   useEffect(() => {
-    const available = client.config.get<Record<string, FontEntry>>(
-      "fonts.available",
-      {},
-    );
-    installFonts(
-      fontSelectionFor({ editor, code, editorSize, available }, theme?.fonts),
-    );
+    const install = () => {
+      const available = client.config.get<Record<string, FontEntry>>(
+        "fonts.available",
+        {},
+      );
+      installFonts(
+        fontSelectionFor({ editor, code, editorSize, available }, theme?.fonts),
+      );
+    };
+    install();
+    // A config reload (e.g. after saving another option) applies the saved
+    // fonts again; keep previewing what is being edited on top
+    return client.onFontsApplied(install);
   }, [editor, code, editorSize, theme]);
 }
 

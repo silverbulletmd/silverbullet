@@ -261,7 +261,7 @@ mod tests {
         let Some(chrome) = real_chrome() else {
             return;
         };
-        let launched = launch(chrome, false, 2);
+        let launched = launch(chrome, false, 1);
         if let Some(ChromeSandbox::Unsandboxed { reason }) = &launched.sandbox {
             // Chrome's own verdict: no user namespaces here (a container
             // under Docker's default seccomp profile, or Ubuntu's AppArmor
@@ -274,7 +274,7 @@ mod tests {
             }
         }
         assert_eq!(launched.sandbox, Some(ChromeSandbox::Sandboxed));
-        assert_eq!(launched.no_sandbox_flags, [false, false]);
+        assert_eq!(launched.no_sandbox_flags, [false]);
         assert!(launched.warnings.is_empty(), "{:?}", launched.warnings);
     }
 
@@ -319,9 +319,9 @@ mod tests {
         let Some(chrome) = real_chrome() else {
             return;
         };
-        let launched = launch(chrome, true, 2);
+        let launched = launch(chrome, true, 1);
         assert_eq!(launched.sandbox, expected);
-        assert_eq!(launched.no_sandbox_flags, [true, true]);
+        assert_eq!(launched.no_sandbox_flags, [true]);
         assert_eq!(launched.warnings.len(), 1, "{:?}", launched.warnings);
         assert!(
             launched.warnings[0].contains(&reason),

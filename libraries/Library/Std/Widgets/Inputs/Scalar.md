@@ -5,6 +5,7 @@ Scalar controls and shared text editing behavior. Internal implementation of [[L
 
 ```space-lua
 -- priority: 40
+-- lazy: true
 widgets = widgets or {}
 local linkSegments = widgets.inputCompletion.linkSegments
 local hasLinks = widgets.inputCompletion.hasLinks

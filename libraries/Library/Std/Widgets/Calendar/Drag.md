@@ -5,6 +5,7 @@ HTML5 drag-and-drop reschedule controller (Month day cells, Week all-day strip, 
 
 ```space-lua
 -- priority: 25
+-- lazy: true
 calendarKit = calendarKit or {}
 
 local dragKit = dataKit.drag

@@ -13,7 +13,7 @@ async fn an_engine_with_a_semantic_service_is_the_semantic_backend() {
         GitignoreMatcher::default(),
         Location::Memory,
         rx,
-        Some((service.clone(), "notes")),
+        Some((service.clone(), "notes", SEMANTIC_MAX_PAGES)),
     );
     assert_eq!(backend.status().backend.as_deref(), Some("semantic"));
     let (_tx, rx) = broadcast::channel(4);

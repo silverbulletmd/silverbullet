@@ -541,6 +541,20 @@ assertEquals(5 % -2, -1, 'mod: 5 % -2 == -1')
 assertEquals(-5 % 2, 1, 'mod: -5 % 2 == 1')
 assertEquals(-5 % -2, -1, 'mod: -5 % -2 == -1')
 
+-- 16.4. Float modulo is fmod adjusted to the divisor's sign (Lua's
+-- luai_nummod), not a - floor(a/b)*b, which loses the remainder when a/b
+-- rounds up to an integer
+assertEquals(7 % 0.1 > 0.0999, true, 'mod: 7 % 0.1 is just under 0.1')
+assertEquals(7 % 0.1 < 0.1, true, 'mod: 7 % 0.1 is less than 0.1')
+assertEquals(-7 % 0.1 > 0, true, 'mod: -7 % 0.1 takes the divisor sign')
+assertEquals(7 % -0.1 < 0, true, 'mod: 7 % -0.1 takes the divisor sign')
+assertEquals(5.5 % -2, -0.5, 'mod: 5.5 % -2')
+assertEquals(-5.5 % 2, 0.5, 'mod: -5.5 % 2')
+assertEquals(5 % math.huge, 5.0, 'mod: 5 % inf')
+assertEquals(-5 % math.huge, math.huge, 'mod: -5 % inf')
+assertEquals(5 % -math.huge, -math.huge, 'mod: 5 % -inf')
+assertEquals(-5 % -math.huge, -5.0, 'mod: -5 % -inf')
+
 -- 17. Metamethod precedence: __add should dispatch
 local mt = {
   __add = function(_, _)
@@ -880,6 +894,33 @@ assertEquals(tostring(tonumber('5.0')), '5.0', 'tonumber float: "5.0"')
 assertEquals(tostring(tonumber('0x10')), '16', 'tonumber hex int: "0x10"')
 assertEquals(tostring(tonumber('0x10.0')), '16.0', 'tonumber hex float: "0x10.0"')
 assertEquals(tostring(tonumber('0x1p4')), '16.0', 'tonumber hex float: "0x1p4"')
+
+-- 20.6.1. Decimal strings convert with correct rounding, like literals
+assertEquals(tonumber(' 2.147e+09') == 2147000000, true, 'tonumber: 2.147e+09 exact')
+assertEquals(tonumber('0.1') == 0.1, true, 'tonumber: 0.1 same as literal')
+assertEquals(tonumber('123456789.123456789') == 123456789.123456789, true, 'tonumber: long fraction')
+assertEquals(tonumber('1.5e-300') == 1.5e-300, true, 'tonumber: tiny exponent')
+assertEquals(math.fmod(10 + ' 2.147e+09', 1), 0.0, 'string arithmetic: no rounding residue')
+
+-- 20.6.2. Decimal integers beyond 64 bits become floats
+assertEquals(math.type(tonumber('9223372036854775808')), 'float', 'tonumber: 2^63 is a float')
+assertEquals(math.type(tonumber('-21474836482147483647')), 'float', 'tonumber: big negative is a float')
+assertEquals(math.type(tonumber('9007199254740993')), 'integer', 'tonumber: below 2^63 stays an integer')
+assertEquals(math.type(9223372036854775808), 'float', 'literal: 2^63 is a float')
+assertEquals(math.type(-9223372036854775808), 'float', 'literal: -(2^63) is a float')
+assertEquals(math.type(9223372036854775807), 'integer', 'literal: 2^63 - 1 is an integer')
+assertEquals(math.type(tonumber('9223372036854775807')), 'integer', 'tonumber: 2^63 - 1 is an integer')
+assertEquals(math.type(tonumber('-9223372036854775808')), 'integer', 'tonumber: -2^63 is an integer')
+assertEquals(math.type(tonumber(' 0009223372036854775807 ')), 'integer', 'tonumber: leading zeros')
+assertEquals(math.type('9223372036854775807' + 0), 'integer', 'string arithmetic: 2^63 - 1')
+
+-- 20.6.3. Unary minus keeps a numeric string's kind
+assertEquals(math.type(-"3.0"), 'float', 'unm: "3.0" is a float')
+assertEquals(tostring(-"3.0"), '-3.0', 'unm: "3.0" prints as a float')
+assertEquals(math.type(-"3"), 'integer', 'unm: "3" is an integer')
+assertEquals(tostring(-"1e2"), '-100.0', 'unm: "1e2" is a float')
+assertEquals(tostring(-"-0.0"), '0.0', 'unm: "-0.0" negates to 0.0')
+assertEquals(tostring(-"0"), '0', 'unm: "0" stays an integer zero')
 
 -- 20.7. Arithmetic results formatting
 assertEquals(tostring(1+1), '2', 'int+int yields int')
@@ -1772,3 +1813,110 @@ assertEquals("x=" .. 42, "x=42", ".. string..int")
 assertEquals("x=" .. 1.5, "x=1.5", ".. string..float")
 assertEquals(99 .. "!", "99!", ".. int..string")
 assertEquals(0.0 .. "!", "0.0!", ".. float..string")
+
+-- 24.7. Operands that are not literals (the inline `..` fast path, not
+-- constant folding): integers on either side, negatives, the edges of the
+-- exactly printable range and beyond, and floats
+do
+  local function id(x) return x end
+  local s, e = id("x"), id("")
+  local n, m, neg, z = id(42), id(7), id(-13), id(0)
+  assertEquals(s .. n, "x42", "str..int")
+  assertEquals(n .. s, "42x", "int..str")
+  assertEquals(n .. m, "427", "int..int")
+  assertEquals(neg .. s, "-13x", "negative int..str")
+  assertEquals(s .. neg .. neg, "x-13-13", "str..neg..neg")
+  assertEquals(z .. e, "0", "zero")
+  assertEquals(id(-0) .. e, "0", "integer -0 prints as 0")
+  assertEquals(id(0 * -1) .. s, "0x", "integer 0 * -1")
+  assertEquals(e .. id(9007199254740991), "9007199254740991", "2^53-1")
+  assertEquals(e .. id(-9007199254740991), "-9007199254740991", "-(2^53-1)")
+  assertEquals(e .. id(9007199254740992), "9007199254740992", "2^53")
+  assertEquals(e .. id(-9007199254740992), "-9007199254740992", "-(2^53)")
+  assertEquals(e .. id(1152921504606846976), "1152921504606846976", "2^60")
+  assertEquals(id(-4611686018427387904) .. s, "-4611686018427387904x", "-(2^62)")
+  assertEquals(s .. id(1.5), "x1.5", "str..float")
+  assertEquals(id(0.1) .. s, "0.1x", "float..str")
+  assertEquals(id(2.0) .. id(3), "2.03", "integral float..int")
+  assertEquals(id(1e15) .. e, "1e+15", "float 1e15")
+  assertEquals(id(1e100) .. e, "1e+100", "float 1e100")
+  assertEquals(id(-0.0) .. e, "-0.0", "float -0.0")
+  assertEquals(id(1/3) .. e, "0.33333333333333", "float 1/3 (%.14g)")
+  local t = {}
+  for i = 1, 3 do t[#t + 1] = "k" .. i end
+  assertEquals(table.concat(t, ","), "k1,k2,k3", "loop building keys")
+end
+
+-- Float operands whose sum, difference or product is integral still give a
+-- float (the inline integer fast path must not decide the type from the
+-- result's value)
+do
+  local h, q, i = 0.5, 2.5, 3
+  assertEquals(math.type(h + h), 'float', 'float + float = integral float')
+  assertEquals(tostring(h + h), '1.0', 'tostring of integral float sum')
+  assertEquals(math.type(q * 2), 'float', 'float * int = integral float')
+  assertEquals(math.type(2 * q), 'float', 'int * float = integral float')
+  assertEquals(math.type(1.5 - h), 'float', 'float - float = integral float')
+  assertEquals(math.type(i + h + h), 'float', 'int + float + float')
+  assertEquals(math.type(i + i), 'integer', 'int + int stays integer')
+  assertEquals(math.type(i * i - i), 'integer', 'int * int - int stays integer')
+end
+
+-- ^ follows C pow: 1 to any power, and -1 to an infinite power, are 1.0
+-- (JS ** gives NaN for those)
+do
+  local nan, inf = 0/0, 1/0
+  assertEquals(1 ^ nan, 1.0, '1 ^ nan')
+  assertEquals(1 ^ -inf, 1.0, '1 ^ -inf')
+  assertEquals((-1) ^ inf, 1.0, '-1 ^ inf')
+  assertEquals((-1) ^ -inf, 1.0, '-1 ^ -inf')
+  assertEquals(nan ^ 0, 1.0, 'nan ^ 0')
+  assertEquals(2 ^ nan ~= 2 ^ nan, true, '2 ^ nan is nan')
+end
+
+-- / and ^ always give floats; an integral result is a float too (the inline
+-- fast path only takes non-integral results)
+do
+  local function v(x) return x end
+  local a, b, z = v(7), v(2), v(0)
+  assertEquals(a / b, 3.5, '7 / 2')
+  assertEquals(math.type(a / b), 'float', 'math.type(7 / 2)')
+  assertEquals(math.type(v(6) / b), 'float', 'math.type(6 / 2)')
+  assertEquals(tostring(v(6) / b), '3.0', 'tostring(6 / 2)')
+  assertEquals(tostring(v(-6) / b), '-3.0', 'tostring(-6 / 2)')
+  assertEquals(1 / (a / -b), -2 / 7, '1 / (7 / -2)')
+  assertEquals(a / z, 1/0, '7 / 0')
+  assertEquals(-a / z, -1/0, '-7 / 0')
+  assertEquals(z / z ~= z / z, true, '0 / 0 is nan')
+  assertEquals(tostring(z / a), '0.0', 'tostring(0 / 7)')
+  assertEquals(tostring(-z / a), '0.0', 'tostring(-0 / 7): integer -0 is 0')
+  assertEquals(tostring(v(-0.0) / a), '-0.0', 'tostring(-0.0 / 7)')
+  assertEquals(b ^ v(0.5), math.sqrt(2), '2 ^ 0.5')
+  assertEquals(math.type(b ^ v(0.5)), 'float', 'math.type(2 ^ 0.5)')
+  assertEquals(tostring(b ^ v(3)), '8.0', 'tostring(2 ^ 3)')
+  assertEquals(tostring(v(4) ^ v(0.5)), '2.0', 'tostring(4 ^ 0.5)')
+  assertEquals(b ^ v(-1), 0.5, '2 ^ -1')
+  assertEquals(z ^ v(-1), 1/0, '0 ^ -1')
+  assertEquals(v(-8) ^ v(1/3) ~= v(-8) ^ v(1/3), true, '-8 ^ (1/3) is nan')
+  assertEquals(v(1) ^ (z / z), 1.0, '1 ^ nan')
+end
+
+-- Unary minus on values (not literals): integers stay integers, floats
+-- floats, and an integer 0 negates to 0 while a float zero flips its sign
+do
+  local function v(x) return x end
+  assertEquals(-v(3), -3, '-3')
+  assertEquals(math.type(-v(3)), 'integer', 'math.type(-3)')
+  assertEquals(-v(-3), 3, '- -3')
+  assertEquals(-v(1.5), -1.5, '-1.5')
+  assertEquals(math.type(-v(1.5)), 'float', 'math.type(-1.5)')
+  assertEquals(tostring(-v(2.0)), '-2.0', 'tostring(-2.0)')
+  assertEquals(tostring(-v(0)), '0', 'tostring(-0) integer')
+  assertEquals(1 / -v(0), 1/0, '1 / -(int 0) is +inf')
+  assertEquals(tostring(-v(0.0)), '-0.0', 'tostring(-(0.0))')
+  assertEquals(tostring(-v(-0.0)), '0.0', 'tostring(-(-0.0))')
+  assertEquals(-v(1/0), -1/0, '-inf')
+  assertEquals(-v(0/0) ~= -v(0/0), true, '-nan is nan')
+  assertEquals(-v("2"), -2, '-"2"')
+  assertEquals(math.type(-v("2.0")), 'float', 'math.type(-"2.0")')
+end

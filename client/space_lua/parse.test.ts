@@ -107,7 +107,7 @@ f([[
 hello
 -- yo
 ]])`;
-  const block = parseBlock(code);
+  const block = parseBlock(code, {}, { comments: true });
   expect(block.comments?.map((comment) => comment.text)).toEqual([
     "-- Single line comment",
     "--[====[ Multi\nline\ncomment ]====]",
@@ -122,13 +122,17 @@ hello
 });
 
 test("comments can occur between expression tokens", () => {
-  const block = parseBlock("f(1, -- second argument\n2)");
+  const block = parseBlock(
+    "f(1, -- second argument\n2)",
+    {},
+    { comments: true },
+  );
   expect(block.comments?.[0].text).toBe("-- second argument");
   expect(block.statements).toHaveLength(1);
 });
 
 test("comment-only chunks parse and unfinished long comments fail", () => {
-  const block = parseBlock("-- nothing to execute");
+  const block = parseBlock("-- nothing to execute", {}, { comments: true });
   expect(block.statements).toEqual([]);
   expect(block.comments?.[0].text).toBe("-- nothing to execute");
   expect(() => parseBlock("--[==[ unfinished")).toThrow();

@@ -8,6 +8,7 @@ import {
   leadingRowsNeeded,
   planQuery,
 } from "../../space_lua/query_collection.ts";
+import { isPromise } from "../../space_lua/rp.ts";
 import type { LuaEnv, LuaStackFrame } from "../../space_lua/runtime.ts";
 import type { DataStore } from "../datastore.ts";
 import { TagScanCache } from "../tag_scan_cache.ts";
@@ -605,7 +606,9 @@ export class KvIndexTransport implements IndexTransport {
       if (query.where) {
         const probe = enricher ? enricher(key, value) : value;
         if (probe === undefined) continue;
-        if (!(await plan.matches(probe))) continue;
+        let ok = plan.matches(probe);
+        if (isPromise(ok)) ok = await ok;
+        if (!ok) continue;
       }
       const clone = structuredClone(value);
       const item = enricher ? enricher(key, clone) : clone;

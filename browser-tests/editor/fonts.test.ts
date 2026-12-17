@@ -111,6 +111,6 @@ test("the bundled fonts load from the client's own files", async ({ page }) => {
     "16px Lora": 1,
     "italic 16px Lora": 1,
   });
-  expect(requested).toContain("/.client/InterVariable.woff2");
+  expect(requested).toContain("/.client/InterVariable-latin.woff2");
   expect(requested).toContain("/.client/Lora-Variable.woff2");
 });

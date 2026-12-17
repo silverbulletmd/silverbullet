@@ -2,7 +2,7 @@ import { beforeAll, describe, expect, test } from "vitest";
 import { setClientConfig } from "../../client_core.ts";
 import { Config } from "../../config.ts";
 import { wikiLink } from "../../lib/wiki_link.ts";
-import { evalExpression } from "../../space_lua/eval.ts";
+import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import { parseExpressionString } from "../../space_lua/parse.ts";
 import {
   jsToLuaValue,
@@ -19,7 +19,13 @@ import {
 } from "./query_attributes.ts";
 import { addGroupKey, removeGroupKey } from "./query_edits.ts";
 import { sourceFor } from "./query_from.ts";
-import { attributeAccess, emptyModel, type QueryModel } from "./query_model.ts";
+import {
+  attributeAccess,
+  emptyModel,
+  LuaSource,
+  type QueryModel,
+  type WidgetSelect,
+} from "./query_model.ts";
 import type { AttributeFilter } from "./query_ops.ts";
 import { generateQuery } from "./query_text.ts";
 
@@ -535,14 +541,14 @@ describe("review fixes", () => {
   test("a key sort follows its key as keys are added and removed", () => {
     let m = grouped();
     m.sorts = [{ by: { kind: "groupKey", attribute: "rating" }, desc: false }];
-    m = addGroupKey(m, "rating");
+    m = addGroupKey(m, "rating", bookAttributes);
     expect(generateQuery(m, bookAttributes)).toContain("order by key[2]");
     m = removeGroupKey(m, "status");
     expect(generateQuery(m, bookAttributes)).toContain("order by key\n");
   });
 
   test("ordering by a second group key sorts by it", async () => {
-    let m = addGroupKey(grouped(), "rating");
+    let m = addGroupKey(grouped(), "rating", bookAttributes);
     m = {
       ...m,
       groupColumns: m.groupColumns.filter((a) => a.kind === "key"),
@@ -583,7 +589,7 @@ describe("generated queries run", () => {
     // The default table shows every note, with or without the record
     m = emptyModel(sourceFor("note"), attributes);
     expect((await run(generateQuery(m, attributes))).length).toBe(2);
-    m = addGroupKey(m, "meta.prefix");
+    m = addGroupKey(m, "meta.prefix", bookAttributes);
     expect(await run(generateQuery(m, attributes))).toHaveLength(2);
   });
 
@@ -605,5 +611,56 @@ describe("generated queries run", () => {
     expect(text).toContain("order by count(b.title) desc");
     const rows = await run(text);
     expect(rows[0].Status).toBe("finished");
+  });
+});
+
+describe("widget select", () => {
+  const attrs: AttributeInfo[] = [];
+  function widgetModel(
+    options: WidgetSelect["options"],
+    extra: Partial<WidgetSelect> = {},
+  ): QueryModel {
+    return {
+      ...emptyModel({ root: "page", tag: "issue", by: "root" }, attrs),
+      binding: "i",
+      select: {
+        mode: "widget",
+        widget: "board",
+        call: "widgets.board",
+        options,
+        ...extra,
+      },
+    };
+  }
+  test("a widget with no options wraps the bare query", () => {
+    expect(generateQuery(widgetModel({}), attrs)).toBe(
+      '${widgets.board(query[[\n  from i = index.pages("issue")\n]])}',
+    );
+  });
+  test("options are written in their order, Lua ones verbatim", () => {
+    const m = widgetModel({
+      groupBy: "status",
+      subtitle: new LuaSource("function(i) return i.key end"),
+      laneLimit: 20,
+    });
+    expect(generateQuery(m, attrs)).toContain(
+      '{\n  groupBy = "status",\n  subtitle = function(i) return i.key end,\n  laneLimit = 20,\n}',
+    );
+  });
+  test("a wrapped attribute option needs no definition", () => {
+    expect(
+      generateQuery(widgetModel({ reorder: { attribute: "rank" } }), attrs),
+    ).toContain('reorder = { attribute = "rank" }');
+  });
+  test("readOnly is added only for the preview", () => {
+    expect(generateQuery(widgetModel({}), attrs)).not.toContain("readOnly");
+    expect(generateQuery(widgetModel({}), attrs, { readOnly: true })).toContain(
+      "readOnly = true",
+    );
+  });
+  test("widget mode writes no select", () => {
+    expect(generateQuery(widgetModel({ a: 1 }), attrs, { wrap: false })).toBe(
+      'widgets.board(query[[\n  from i = index.pages("issue")\n]], {\n  a = 1,\n})',
+    );
   });
 });

@@ -1,6 +1,6 @@
 import type { ObjectValue } from "@silverbulletmd/silverbullet/type/index";
 import { Config } from "../../config.ts";
-import { evalExpression } from "../../space_lua/eval.ts";
+import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import {
   applyQuery,
   type LuaCollectionQuery,
@@ -15,6 +15,7 @@ import {
   luaKeys,
   singleResult,
 } from "../../space_lua/runtime.ts";
+import { setCrossJoinExecutor } from "../../space_lua/query_build.ts";
 import { SLIQ_NULL } from "../../space_lua/sliq_null.ts";
 import {
   cleanRefKey,
@@ -871,7 +872,8 @@ export async function executeJoinQuery(
 }
 
 /**
- * Intercept multi-source `from a = ..., b = ...` queries in `eval.ts` when every
+ * Intercept multi-source `from a = ..., b = ...` queries (`runCrossJoin` in
+ * `query_build.ts`) when every
  * evaluated source is an `IndexQueryCollection` sharing one `IndexTransport` and
  * the `where` clause contains at least one pushable join predicate.
  */
@@ -934,3 +936,5 @@ export async function tryExecuteEvaluatedJoin(
     resolvedConfig,
   );
 }
+
+setCrossJoinExecutor(tryExecuteEvaluatedJoin);

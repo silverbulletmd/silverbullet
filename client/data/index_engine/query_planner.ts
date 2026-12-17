@@ -11,7 +11,7 @@ import type {
   LuaTableAccessExpression,
   LuaUnaryExpression,
 } from "../../space_lua/ast.ts";
-import { evalExpression } from "../../space_lua/eval.ts";
+import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import { isTaggedFloat, untagNumber } from "../../space_lua/numeric.ts";
 import type {
   LuaCollectionQuery,

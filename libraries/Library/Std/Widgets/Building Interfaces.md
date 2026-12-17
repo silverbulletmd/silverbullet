@@ -7,6 +7,7 @@ Widgets, dashboards, custom block rendering and styling. This page covers choosi
 # Pick the mechanism
 * Plain Markdown and `${query[[...]]}` expressions first. A query result renders as a table and updates by itself when the pages it reads change, with links and hover previews intact. For a simple table of pages or tasks, this is the whole answer: `${query[[from p = index.pages("book") where p.status == "unread" select {Book = markdown.link(p), Author = p.author}]]}`.
 * A live widget, `widget.new { source = ..., presentation = { mode = "table" } }`, only when the table needs more: a filter box, selection, actions, or columns of `ref` type. What its source reads is tracked, so `refreshOn` is only for things SilverBullet does not track, such as your own events.
+* A query widget: a function that takes a query result and options, `call(query[[...]], opts)`. Std has the three below; installed libraries add more (charts, diagrams, timelines). List what this space has with `queryWidget.list()` in `lua` before picking: each entry gives the `call`, a `description`, its `options` (keys with JSON schemas) and a `docs` page. Before using a widget you haven't used in this space, `read` its `docs` page for the data it needs and an example; the option schema formats (`sb-attribute`, `sb-fields` and so on) are explained on Library/Std/Widgets/Query Widgets.
 * `widgets.table(query[[...]], { columns = {...} })` for a table of pages or tasks with inline editing, sorting, filtering or drag-to-reorder, with columns taken from the tag's schema.
 * `widgets.board(query[[...]], { groupBy = "...", ... })` for a Kanban-style board of cards grouped by a schema enum or single-value attribute, with drag-and-drop across columns, inline editing, collapsible lanes, and optional `rank` reordering.
 * `widgets.calendar(query[[...]], { ... })` for an interactive calendar (Month and Week views) that plots schema-dated pages or objects automatically (or by explicit `start` / `endDate` attributes), with board-style cards, drag-to-reschedule, Week duration resizing, context menus, and direct object navigation.
@@ -15,7 +16,7 @@ Widgets, dashboards, custom block rendering and styling. This page covers choosi
 * Code widgets: `codeWidget.define { language = "#contact", render = function(body, pageName) ... end }` draws every fenced block of that language. `render` returns Markdown or a widget.
 * Views: `view.define` for panels and docks outside the page body.
 
-Chips, stat cards and bar charts are not in core; they come from the optional Dashboard library. Do not assume `widgets.chip`, `widgets.stat`, `widgets.bars` or `widgets.grid` exist until `spacelua.describe` finds them.
+Chips, stat cards and bar charts are not in core; they come from optional libraries. Do not assume `widgets.chip`, `widgets.stat`, `widgets.bars` or `widgets.grid` exist until `spacelua.describe` finds them; query widgets such as charts show up in `queryWidget.list()`.
 
 # Lists and tables
 ```lua

@@ -33,7 +33,9 @@ async fn boots_and_serves_ping_config_and_bundle() {
     });
 
     let base = format!("http://127.0.0.1:{port}");
-    let client = reqwest::Client::new();
+    let client = silverbullet_server_common::http_client::client_builder()
+        .build()
+        .unwrap();
     let mut up = false;
     for _ in 0..50 {
         if client.get(format!("{base}/.ping")).send().await.is_ok() {
@@ -81,7 +83,7 @@ async fn boots_and_serves_ping_config_and_bundle() {
         "got: {index_body}"
     );
 
-    let client = reqwest::Client::builder()
+    let client = silverbullet_server_common::http_client::client_builder()
         .cookie_store(true)
         .build()
         .unwrap();

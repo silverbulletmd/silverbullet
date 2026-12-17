@@ -176,7 +176,9 @@ fn boot_multi(
     let base = format!("http://127.0.0.1:{port}");
 
     // Wait for the multi stack: the admin API answers 401 once it's mounted.
-    let probe = reqwest::blocking::Client::new();
+    let probe = silverbullet_server_common::http_client::blocking_client_builder()
+        .build()
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Ok(r) = probe
@@ -191,7 +193,7 @@ fn boot_multi(
         std::thread::sleep(Duration::from_millis(200));
     }
 
-    let admin = reqwest::blocking::Client::builder()
+    let admin = silverbullet_server_common::http_client::blocking_client_builder()
         .cookie_store(true)
         .build()
         .unwrap();

@@ -118,7 +118,7 @@ export class LuaPRNG {
       );
     }
     if (arg2 < arg1) {
-      throw new Error("bad argument #2 to 'random' (interval is empty)");
+      throw new Error("bad argument #1 to 'random' (interval is empty)");
     }
     return Number(this.project(rv, BigInt(arg2) - BigInt(arg1)) + BigInt(arg1));
   }

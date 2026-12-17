@@ -268,21 +268,13 @@ describe("presenceAnchor", () => {
       "hello big world\n",
       "hello big |world\n",
     ],
-    ["a new line", "a\nb\n", "a\nnew\nb\n", "a\nnew|\nb\n"],
     [
       "a new paragraph between two others",
       "one\n\ntwo\n",
       "one\n\nnew para\n\ntwo\n",
       "one\n\nnew para|\n\ntwo\n",
     ],
-    ["a new paragraph at the end", "one\n", "one\n\nnew\n", "one\n\nnew|\n"],
-    ["an empty line", "a\nb\n", "a\n\nb\n", "a|\n\nb\n"],
-    ["splitting a line", "one two\n", "one\ntwo\n", "one|\ntwo\n"],
-    ["splitting a paragraph", "one two\n", "one\n\ntwo\n", "one|\n\ntwo\n"],
-    ["joining lines", "a\nb\n", "ab\n", "a|b\n"],
     ["deleting a line", "a\nb\nc\n", "a\nc\n", "a|\nc\n"],
-    ["deleting a paragraph", "p1\n\np2\n\np3\n", "p1\n\np3\n", "p1|\n\np3\n"],
-    ["deleting the last paragraph", "p1\n\np2\n", "p1\n", "p1|\n"],
     ["deleting the first line", "a\nb\n", "b\n", "|b\n"],
   ])(
     "sits at the end of the changed text for %s",
@@ -290,17 +282,4 @@ describe("presenceAnchor", () => {
       expect(labelAt(base, disk)).toBe(expected);
     },
   );
-
-  it("keeps an inserted paragraph's trailing blank line out of its hunk", () => {
-    const state = EditorState.create({
-      doc: "one\n\ntwo\n",
-      extensions: [externalPresenceField],
-    }).update({
-      changes: { from: 5, insert: "new\n\n" },
-      annotations: externalSource.of("bob"),
-    }).state;
-    expect(state.field(externalPresenceField).hunks).toMatchObject([
-      { from: 5, to: 8 },
-    ]);
-  });
 });

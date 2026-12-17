@@ -11,17 +11,15 @@ import type { QueryBuilder } from "./query_builder.ts";
 import { isGrouped } from "./query_edits.ts";
 import { sourceLabel } from "./query_from.ts";
 import {
-  firstRows,
   fullCounts,
-  LEADING_ROWS,
-  leadingCounts,
   type PreviewCounts,
   previewDelay,
+  previewPlan,
   previewSlice,
+  readFirst,
   resultsHeading,
 } from "./query_preview.ts";
 import { evalQueryText } from "./query_source.ts";
-import { generateQuery } from "./query_text.ts";
 
 type Result =
   | { kind: "pending" }
@@ -41,61 +39,48 @@ export function QueryPreview({
   const m = builder.model;
   const limit = m?.limit ?? null;
   const grouped = !!m && isGrouped(m);
-  // Run without the limit, for "N of M": the limit only cuts the rows off
-  const text = m
-    ? generateQuery({ ...m, limit: null }, builder.attributes, { wrap: false })
-    : null;
-  // Unsorted and ungrouped, the first rows don't need every object read
-  // (`leadingRowsNeeded`): show them first, then count the rest
-  const leadingText =
-    m && !grouped && !m.sorts.length
-      ? generateQuery({ ...m, limit: LEADING_ROWS }, builder.attributes, {
-          wrap: false,
-        })
-      : null;
-  // The columns don't change how many there are
-  const countText =
-    m && leadingText
-      ? generateQuery(
-          { ...m, limit: null, select: { mode: "table", columns: [] } },
-          builder.attributes,
-          { wrap: false },
-        )
-      : null;
+  const plan = m ? previewPlan(m, builder.attributes) : null;
+  const first = plan?.first ?? null;
+  const read = plan?.read ?? "all";
+  const countText = plan?.count ?? null;
+  const sliced = plan?.sliced ?? true;
 
   const lastRun = useRef(0);
   const shownValue = result.kind === "value" ? result.value : undefined;
   // A fresh slice would render the table again on every re-render of the tab,
   // the count arriving included
   const slice = useMemo(
-    () => (shownValue === undefined ? null : previewSlice(shownValue)),
-    [shownValue],
+    () =>
+      shownValue === undefined
+        ? null
+        : sliced
+          ? previewSlice(shownValue)
+          : { value: shownValue, shown: undefined },
+    [shownValue, sliced],
   );
 
   useEffect(() => {
-    if (!text) return;
+    if (!first) return;
     let canceled = false;
     const timer = setTimeout(
       async () => {
         lastRun.current = Date.now();
         try {
-          if (leadingText && countText) {
-            const rows = await evalQueryText(client, leadingText);
-            if (canceled) return;
-            const value = limit === null ? rows : firstRows(rows, limit);
-            const counts = leadingCounts(rows, limit);
-            setResult({ kind: "value", value, ...counts });
-            if (counts.matched !== null) return;
-            const all = await evalQueryText(client, countText);
-            if (!canceled) {
-              setResult({ kind: "value", value, ...fullCounts(all, limit) });
-            }
-            return;
-          }
-          const all = await evalQueryText(client, text);
-          const value = limit === null ? all : firstRows(all, limit);
+          const shown = readFirst(
+            read,
+            await evalQueryText(client, first),
+            limit,
+          );
+          if (canceled) return;
+          setResult({ kind: "value", ...shown });
+          if (shown.matched !== null || !countText) return;
+          const all = await evalQueryText(client, countText);
           if (!canceled) {
-            setResult({ kind: "value", value, ...fullCounts(all, limit) });
+            setResult({
+              kind: "value",
+              value: shown.value,
+              ...fullCounts(all, limit),
+            });
           }
         } catch (error) {
           if (!canceled) setResult({ kind: "error", error });
@@ -108,7 +93,7 @@ export function QueryPreview({
       clearTimeout(timer);
     };
     // A new version of the space's data runs the same query again
-  }, [client, text, leadingText, countText, limit, builder.dataVersion]);
+  }, [client, first, read, countText, limit, builder.dataVersion]);
 
   if (!m) return <div className="sb-wbq-preview" />;
   let header = "";

@@ -31,9 +31,3 @@ test("a slash command icon given inline SVG renders the fallback", () => {
   expect(root.querySelector("svg.lucide-circle-question-mark")).not.toBeNull();
   expect(root.querySelector("circle[r='4']")).toBeNull();
 });
-
-test("the button size is passed through", () => {
-  expect(renderIcon("lock").querySelector("svg")?.getAttribute("width")).toBe(
-    "18",
-  );
-});

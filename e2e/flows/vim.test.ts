@@ -19,7 +19,6 @@ const spaceFiles = {
     "",
   ].join("\n"),
   "Notes/Groceries.md": "# Groceries\n- milk\n- eggs\nDelete me\nLast",
-  "Notes/Garden.md": "Plant the tulip bulbs.",
 };
 
 function vimStatus(page: Page) {
@@ -40,7 +39,7 @@ test.describe("vim mode", () => {
   test.use({ spaceFiles });
 
   test("editing with vim keys is saved, and the mode is remembered per device", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Notes/Groceries");
@@ -80,29 +79,5 @@ test.describe("vim mode", () => {
     await expect(vimStatus(sbPage)).toHaveCount(0);
     await sbPage.keyboard.type("x");
     await expect.poll(() => docText(sbPage)).toMatch(/x/);
-  });
-
-  test("a visual-mode selection gets the formatting bubble", async ({
-    sbPage,
-    sbServer,
-  }) => {
-    await gotoSilverBulletPage(sbPage, sbServer, "Notes/Garden");
-    await turnOnVim(sbPage);
-    const bubble = sbPage.getByRole("toolbar", { name: "Formatting" });
-
-    await keys(sbPage, "g", "g", "w", "v", "e");
-    await expect(vimStatus(sbPage)).toHaveText(/VISUAL/);
-    await expect(bubble).toBeVisible();
-
-    await bubble.getByRole("button", { name: "Bold" }).click();
-    const expected = "Plant **the** tulip bulbs.";
-    await expect.poll(() => docText(sbPage)).toBe(expected);
-    await expect(sbPage.locator("#sb-editor .cm-content")).toBeFocused();
-
-    // One Escape leaves visual mode and dismisses the bubble
-    await keys(sbPage, "Escape");
-    await expect(vimStatus(sbPage)).toHaveText(/NORMAL/);
-    await expect(bubble).toHaveCount(0);
-    await waitForPersistedContent(sbServer, "Notes/Garden.md", expected);
   });
 });

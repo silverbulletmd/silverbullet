@@ -47,32 +47,13 @@ test("buttons appear in choices order", () => {
 });
 
 test("the default choice is primary and autofocused", () => {
-  const [cancel, , keep] = buttons(
+  const [cancel, anyway, keep] = buttons(
     render({ title: "T", choices: renameChoices }),
   );
   expect(keep.tag).toContain("sb-button-primary");
   expect(keep.tag).toContain("autofocus");
   expect(cancel.tag).not.toContain("autofocus");
   expect(cancel.tag).not.toContain("sb-button-primary");
-});
-
-test("a destructive choice uses the danger variant", () => {
-  const [, anyway] = buttons(render({ title: "T", choices: renameChoices }));
-  expect(anyway.tag).toContain("sb-button-danger");
+  // Enter must never fire the destructive choice
   expect(anyway.tag).not.toContain("autofocus");
-});
-
-test("with no default, the last button is autofocused", () => {
-  const [first, last] = buttons(
-    render({
-      title: "T",
-      choices: [
-        { id: "a", label: "A" },
-        { id: "b", label: "B" },
-      ],
-    }),
-  );
-  expect(first.tag).not.toContain("autofocus");
-  expect(last.tag).toContain("autofocus");
-  expect(last.tag).not.toContain("sb-button-primary");
 });

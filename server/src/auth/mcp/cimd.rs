@@ -208,25 +208,31 @@ impl Default for CimdFetcher {
 
 impl CimdFetcher {
     pub fn new() -> Self {
-        Self::build(PublicOnlyResolver::new(), false)
+        Self::build(PublicOnlyResolver::new(), false, TIMEOUT)
     }
 
     #[cfg(test)]
     pub fn for_tests(allow_http_loopback: bool) -> Self {
+        Self::for_tests_with_timeout(allow_http_loopback, TIMEOUT)
+    }
+
+    /// [`CimdFetcher::for_tests`] giving up on a request after `timeout`.
+    #[cfg(test)]
+    pub fn for_tests_with_timeout(allow_http_loopback: bool, timeout: Duration) -> Self {
         let resolver = if allow_http_loopback {
             PublicOnlyResolver::allowing_loopback()
         } else {
             PublicOnlyResolver::new()
         };
-        Self::build(resolver, allow_http_loopback)
+        Self::build(resolver, allow_http_loopback, timeout)
     }
 
-    fn build(resolver: PublicOnlyResolver, allow_http_loopback: bool) -> Self {
+    fn build(resolver: PublicOnlyResolver, allow_http_loopback: bool, timeout: Duration) -> Self {
         let mut headers = HeaderMap::new();
         headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
         let client = silverbullet_server_common::http_client::client_builder()
             .redirect(redirect::Policy::none())
-            .timeout(TIMEOUT)
+            .timeout(timeout)
             .dns_resolver(Arc::new(resolver))
             // A proxy would resolve the host itself, past the resolver.
             .no_proxy()

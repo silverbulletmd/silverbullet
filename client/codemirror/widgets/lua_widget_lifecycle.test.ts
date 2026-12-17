@@ -98,6 +98,7 @@ function makeClient() {
       posAtDOM: () => 0,
     },
     isReadOnlyMode: () => false,
+    config: { get: (_k: unknown, d: unknown) => d },
     ui: { flashNotification: vi.fn() },
     clientSystem: {
       localSyscall: vi.fn(async () => {}),
@@ -521,24 +522,6 @@ test("a live update waits while one of the widget's fields has focus, then appli
   expect(text(w)).toBe("1");
 
   input.blur();
-  await debounce();
-  expect(text(w)).toBe("2");
-  w.destroy();
-});
-
-test("a focused button doesn't hold a live update back", async () => {
-  const client = makeClient();
-  let n = 0;
-  const w = widget(
-    client,
-    tracked(() => `**${++n}**`),
-  );
-  mount(w);
-  await flush();
-  const button = document.createElement("button");
-  w.contentDiv!.querySelector("strong")!.append(button);
-  button.focus();
-  client.eventHook.emit("file:changed");
   await debounce();
   expect(text(w)).toBe("2");
   w.destroy();

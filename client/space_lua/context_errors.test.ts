@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
+import { evalStatement } from "./compiler/compile.ts";
 import { parseBlock } from "./parse.ts";
-import { evalStatement } from "./eval.ts";
 import { LuaEnv, LuaRuntimeError, LuaStackFrame } from "./runtime.ts";
 import { luaBuildStandardEnv } from "./stdlib.ts";
 
@@ -10,7 +10,7 @@ async function runAndCatch(code: string, ref = "ctx_test.lua") {
   const env = new LuaEnv(global);
   const sf = LuaStackFrame.createWithGlobalEnv(global, ast.ctx);
   try {
-    const r = evalStatement(ast, env, sf, false);
+    const r = evalStatement(ast, env, sf);
     if (r instanceof Promise) await r;
     throw new Error("Expected LuaRuntimeError but evaluation succeeded");
   } catch (e: any) {

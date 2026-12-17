@@ -32,7 +32,7 @@ test.describe("the selection bubble", () => {
   test.use({ spaceFiles });
 
   test("selecting a word with the mouse shows the bubble; Bold wraps it in **", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Notes/Plain");
@@ -61,7 +61,7 @@ test.describe("the selection bubble", () => {
     await expect(bubble(sbPage)).toHaveCount(0);
   });
 
-  test("no bubble inside fenced code", async ({ sbPage, sbServer }) => {
+  test("no bubble inside fenced code", async ({ page: sbPage, sbServer }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Notes/Code");
     await selectFirstWord(sbPage, "some code here", "some");
     // A frame for the bubble to have shown, were it to

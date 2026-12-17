@@ -1,0 +1,35 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`goto (matches the recorded interpreter result): backward goto as a loop 1`] = `"[10]"`;
+
+exports[`goto (matches the recorded interpreter result): closures across a backward jump 1`] = `"[20,20,20,20]"`;
+
+exports[`goto (matches the recorded interpreter result): continue in a numeric for 1`] = `"["1,3,5"]"`;
+
+exports[`goto (matches the recorded interpreter result): continue in while and repeat 1`] = `"["w1,w2,w4,w5,r1,r3,r4"]"`;
+
+exports[`goto (matches the recorded interpreter result): error: duplicate label with a goto 1`] = `"error: label 'a' already defined @15"`;
+
+exports[`goto (matches the recorded interpreter result): error: duplicate label without a goto 1`] = `"error: label 'b' already defined @42"`;
+
+exports[`goto (matches the recorded interpreter result): error: jump into the scope of a local 1`] = `"error: goto 'inside' jumps into the scope of a local variable @5"`;
+
+exports[`goto (matches the recorded interpreter result): error: label in a nested function is not visible 1`] = `"error: no visible label 'inner' for goto @52"`;
+
+exports[`goto (matches the recorded interpreter result): error: no visible label 1`] = `"error: no visible label 'nowhere' for goto @21"`;
+
+exports[`goto (matches the recorded interpreter result): goto in a function, label in another function 1`] = `"["ok"]"`;
+
+exports[`goto (matches the recorded interpreter result): goto inside a function, async calls around it 1`] = `"[15,1]"`;
+
+exports[`goto (matches the recorded interpreter result): goto out of a nested block into an outer one 1`] = `"["a,b"]"`;
+
+exports[`goto (matches the recorded interpreter result): goto out of nested loops 1`] = `"["3x4"]"`;
+
+exports[`goto (matches the recorded interpreter result): goto to a label at the end past locals 1`] = `"["start"]"`;
+
+exports[`goto (matches the recorded interpreter result): goto with close 1`] = `"["body,close a,after"]"`;
+
+exports[`goto (matches the recorded interpreter result): labels without goto are ignored 1`] = `"[2]"`;
+
+exports[`goto (matches the recorded interpreter result): local function in a labelled block 1`] = `"[3]"`;

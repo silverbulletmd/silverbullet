@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { Config } from "../../config.ts";
 import type { LuaQueryExpression } from "../../space_lua/ast.ts";
-import { evalExpression } from "../../space_lua/eval.ts";
+import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import { parseExpressionString } from "../../space_lua/parse.ts";
 import type {
   LuaCollectionQuery,

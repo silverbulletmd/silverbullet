@@ -1,16 +1,16 @@
-import { LuaBudgetStopped } from "./budget.ts";
 import type { EventInterest } from "../event_interest.ts";
 import { expandRefreshTriggers } from "../navigator/refresh_triggers.ts";
+import type { NumericType } from "./ast.ts";
+import { LuaBudgetStopped } from "./budget.ts";
+import { evalExpression } from "./compiler/compile.ts";
 import type { Tracker } from "./dependencies.ts";
-import { evalExpression } from "./eval.ts";
-import { parseExpressionString } from "./parse.ts";
 import {
   type Definition,
   type ExtractedDefinitions,
   extractDefinitions,
 } from "./page_definitions.ts";
+import { parseExpressionString } from "./parse.ts";
 import { renderThread, toRenderValue } from "./render_thread.ts";
-import type { NumericType } from "./ast.ts";
 import {
   LuaEnv,
   LuaStackFrame,

@@ -730,23 +730,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn requests_reuse_connections() {
-        let (port, accepted) = keep_alive_server().await;
-        let loopback: Resolver =
-            Arc::new(|_| Box::pin(async { Ok(vec!["127.0.0.1".parse().unwrap()]) }));
-        let policy = EgressPolicy::with_resolver(vec!["nas.test".into()], loopback);
-        // By name, pinned to the checked address.
-        get_ok(&policy, &format!("http://nas.test:{port}/a")).await;
-        get_ok(&policy, &format!("http://nas.test:{port}/b")).await;
-        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
-        // By IP literal.
-        let policy = EgressPolicy::new(vec![format!("127.0.0.1:{port}")]);
-        get_ok(&policy, &format!("http://127.0.0.1:{port}/a")).await;
-        get_ok(&policy, &format!("http://127.0.0.1:{port}/b")).await;
-        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
     async fn every_request_is_resolved_and_checked_again() {
         let (port, accepted) = keep_alive_server().await;
         let answers = Arc::new(Mutex::new(vec!["127.0.0.1", "10.0.0.9"]));

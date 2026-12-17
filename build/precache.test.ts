@@ -16,3 +16,12 @@ test("index Wasm binary is precached", () => {
   const list = precacheList(["client.js", "silverbullet_index.wasm"]);
   expect(list).toContain("/.client/silverbullet_index.wasm");
 });
+
+test("lazy Std chunks are precached with the Std bundle", () => {
+  const list = precacheList([
+    "lua-std-ABCD1234.js",
+    "lua-chunk-0123456789abcdef.js",
+  ]);
+  expect(list).toContain("/.client/lua-std-ABCD1234.js");
+  expect(list).toContain("/.client/lua-chunk-0123456789abcdef.js");
+});

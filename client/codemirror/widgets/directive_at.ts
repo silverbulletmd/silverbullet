@@ -34,9 +34,17 @@ export type DirectiveTarget = {
   assignmentName?: string;
 };
 
-/** Whether `expr` is a `query[[…]]` the Workbench's query builder can open */
-export function isQueryExpression(expr: string): boolean {
-  return /^\s*query\s*\[/.test(expr);
+/**
+ * Whether `expr` is a `query[[…]]` the Workbench's query builder can open,
+ * bare or passed to one of `widgetCalls`
+ */
+export function isQueryExpression(
+  expr: string,
+  widgetCalls: string[] = [],
+): boolean {
+  if (/^\s*query\s*\[/.test(expr)) return true;
+  const call = /^\s*([A-Za-z_][\w.]*)\s*\(\s*query\s*\[/.exec(expr);
+  return !!call && widgetCalls.includes(call[1]);
 }
 
 /** The `${…}` that `LuaDirective` node `n` is */

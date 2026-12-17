@@ -10,6 +10,7 @@ pub mod fs_guard;
 pub mod handlers;
 pub mod link_resolve;
 pub mod listing_cache;
+pub mod lua_cache;
 pub mod metrics;
 pub mod multi;
 pub mod page_watch;
@@ -102,6 +103,7 @@ mod test_support {
             identity: crate::auth::username_only(),
             page_watch: std::sync::Arc::new(crate::page_watch::PageWatch::none()),
             mounts: None,
+            lua_cache: None,
         }
     }
 }

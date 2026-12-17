@@ -8,6 +8,7 @@ import { subscribeRefresh } from "../../navigator/page_widget_logic.ts";
 import { expandRefreshTriggers } from "../../navigator/refresh_triggers.ts";
 import { setNativeBadge } from "../../navigator/ui/native_views.ts";
 import { DATA_TAB, WORKBENCH_VIEW } from "../../navigator/views/workbench.ts";
+import { unlessLazyLoad } from "../../space_lua.ts";
 import type { QueryBuilder } from "../query/query_builder.ts";
 import { refreshSource } from "../query/query_source.ts";
 import { DataModel } from "./data_model.ts";
@@ -35,7 +36,9 @@ export function dataModel(client: Client, builder: QueryBuilder): DataModel {
         changed();
         void refreshSource(client, builder);
       };
-      const offLoad = client.clientSystem.spaceLuaEnv.onLoad(reload);
+      const offLoad = client.clientSystem.spaceLuaEnv.onLoad(
+        unlessLazyLoad(reload),
+      );
       const offIndex = subscribeRefresh(
         client.clientSystem.eventHook,
         expandRefreshTriggers(["index"]),
@@ -75,7 +78,7 @@ export function schemaDrafts(client: Client): SchemaDrafts {
     save: saveSchemaChanges,
     effective: (tag) => client.config.get(["tags", tag, "schema"], null),
     subscribeReload: (changed) =>
-      client.clientSystem.spaceLuaEnv.onLoad(changed),
+      client.clientSystem.spaceLuaEnv.onLoad(unlessLazyLoad(changed)),
     onDirty: (dirty) =>
       setNativeBadge(WORKBENCH_VIEW, DATA_TAB, dirty ? "•" : undefined),
   });

@@ -6,6 +6,7 @@ Shared menu pieces for `widgets.table` and `widgets.board`: checking `opts.actio
 
 ```space-lua
 -- priority: 30
+-- lazy: true
 dataKit = dataKit or {}
 
 -- Inside an open cell editor, a form control or a link: these keep their own keys

@@ -15,6 +15,7 @@ import {
 let root: HTMLElement;
 
 beforeEach(() => {
+  vi.useFakeTimers();
   root = document.createElement("div");
   document.body.append(root);
 });
@@ -22,6 +23,7 @@ beforeEach(() => {
 afterEach(() => {
   render(null, root);
   root.remove();
+  vi.useRealTimers();
 });
 
 /** A tree of folders, answered as the server's endpoints do. */
@@ -43,7 +45,9 @@ const lookup = vi.fn<FolderLookup>(async (path) => {
 let value = "";
 
 async function settle() {
-  await act(() => new Promise((r) => setTimeout(r, 250)));
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(250);
+  });
 }
 
 async function mount(initial = "") {

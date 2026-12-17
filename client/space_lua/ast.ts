@@ -16,18 +16,10 @@ export type LuaBlock = {
   statements: LuaStatement[];
   // Comments lexically owned by this block, in source order.
   comments?: LuaComment[];
-  hasLabel?: boolean;
-  hasGoto?: boolean;
-  // the first duplicated label is recorded here for later eval
+  // The first duplicated label, an error when the block runs
   dupLabelError?: { name: string; ctx: ASTCtx };
-  // this block declares top-level locals and therefore needs a new env
-  needsEnv?: boolean;
-  // true if this block itself (not nested ones) defines at least one label
-  hasLabelHere?: boolean;
-  // true if this block itself (not nested ones) may create to-be-closed values
-  hasCloseHere?: boolean;
-  // true if this block's subtree contains any function definition
-  hasFunctionDef?: boolean;
+  // true if this block or a nested one may create to-be-closed values
+  hasClose?: boolean;
 } & ASTContext;
 
 export type LuaComment = {
@@ -104,8 +96,6 @@ export type LuaForStatement = {
   end: LuaExpression;
   step?: LuaExpression;
   block: LuaBlock;
-  // function definition in the block captures the loop variable
-  capturesLoopVar?: boolean;
 } & ASTContext;
 
 export type LuaForInStatement = {
@@ -113,8 +103,6 @@ export type LuaForInStatement = {
   names: string[];
   expressions: LuaExpression[];
   block: LuaBlock;
-  // function definition in the block captures any loop variable
-  capturesLoopVar?: boolean;
 } & ASTContext;
 
 export type LuaFunctionStatement = {

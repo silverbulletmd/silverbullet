@@ -1,8 +1,16 @@
+import { Icon, iconSvg, useFitCollapse } from "@silverbulletmd/silverbullet/ui";
+import { useRef } from "preact/hooks";
+import {
+  type PopupEntry,
+  togglePopupMenu,
+} from "../../components/popup_menu.ts";
 import { openRef } from "../shared/action.ts";
+import { replaceAt } from "../shared/list_edit.ts";
 import { LuaLineInput } from "../shared/lua_line_input.tsx";
 import { AddButton, Clause, type RowProps } from "./query_clauses.tsx";
+import { tableAdapter } from "./query_columns.ts";
+import { ColumnEditor } from "./query_columns.tsx";
 import {
-  changeColumnKind,
   changeGroupColumn,
   changeSelectMode,
   GROUP_KEY_CHOICE,
@@ -12,165 +20,46 @@ import {
 import { AttributeSelect } from "./query_filter_editor.tsx";
 import { sourceType } from "./query_from.ts";
 import {
-  attributeColumn,
   type GroupColumn,
   newId,
   objectVar,
   type TableColumn,
-  tableColumns,
 } from "./query_model.ts";
 import { aggregateChoices } from "./query_source.ts";
 import { loadTemplates, templatesFor } from "./query_templates.ts";
-
-function replaceAt<T>(items: T[], i: number, item: T): T[] {
-  return items.map((x, j) => (j === i ? item : x));
-}
-
-function moveBy<T>(items: T[], i: number, d: number): T[] {
-  const next = [...items];
-  const [x] = next.splice(i, 1);
-  next.splice(i + d, 0, x);
-  return next;
-}
+import { WidgetOptionsForm } from "./query_widget_form.tsx";
+import { loadQueryWidgets, type QueryWidgetDef } from "./query_widgets.ts";
 
 function TableColumns({ client, builder, model }: RowProps) {
   if (model.select.mode !== "table") return null;
   const columns = model.select.columns;
   const setColumns = (next: TableColumn[]) =>
     builder.update((m) => ({ ...m, select: { mode: "table", columns: next } }));
-  const patch = (i: number, c: TableColumn) =>
-    setColumns(replaceAt(columns, i, c));
-  const v = objectVar(model);
-
   return (
-    <div className="sb-wbq-columns">
-      {columns.map((c, i) => (
-        <div
-          key={c.id}
-          className="sb-wbq-column sb-wbq-tablecol"
-          role="group"
-          aria-label={`Column ${c.kind === "expr" ? c.header : c.value}`}
-        >
-          <input
-            className="sb-wbq-input sb-wbq-header"
-            aria-label="Header"
-            value={c.header}
-            onInput={(e) => patch(i, { ...c, header: e.currentTarget.value })}
-          />
-          <select
-            className="sb-select"
-            aria-label={`Kind of column ${c.kind === "expr" ? c.header : c.value}`}
-            value={c.kind}
-            onChange={(e) =>
-              patch(
-                i,
-                changeColumnKind(
-                  c,
-                  e.currentTarget.value as TableColumn["kind"],
-                  v,
-                  builder.firstAttribute(),
-                ),
-              )
-            }
-          >
-            <option value="attribute">Attribute</option>
-            <option value="link">Page link</option>
-            <option value="expr">Expression</option>
-          </select>
-          {c.kind === "expr" ? (
-            <LuaLineInput
-              client={client}
-              label="Column expression"
-              initial={c.value}
-              onChange={(value) => patch(i, { ...c, value })}
-            />
-          ) : (
-            <AttributeSelect
-              builder={builder}
-              value={c.value}
-              withTypes={false}
-              onChange={(value) =>
-                patch(i, {
-                  ...c,
-                  value,
-                  header: !c.header || c.header === c.value ? value : c.header,
-                })
-              }
-            />
-          )}
-          <button
-            type="button"
-            className="sb-wbq-x"
-            aria-label="Move column up"
-            disabled={i === 0}
-            onClick={() => setColumns(moveBy(columns, i, -1))}
-          >
-            ↑
-          </button>
-          <button
-            type="button"
-            className="sb-wbq-x"
-            aria-label="Move column down"
-            disabled={i === columns.length - 1}
-            onClick={() => setColumns(moveBy(columns, i, 1))}
-          >
-            ↓
-          </button>
-          <button
-            type="button"
-            className="sb-wbq-x"
-            aria-label="Remove column"
-            onClick={() => setColumns(columns.filter((x) => x.id !== c.id))}
-          >
-            ✕
-          </button>
-        </div>
-      ))}
-      <div className="sb-wbq-row">
-        <AddButton
-          onClick={() =>
-            setColumns([...columns, attributeColumn(builder.firstAttribute())])
-          }
-        >
-          + Column
-        </AddButton>
-        <AddButton
-          onClick={() =>
-            setColumns([
-              ...columns,
-              ...tableColumns(builder.attributes).filter(
-                (n) =>
-                  !columns.some(
-                    (c) => c.kind !== "expr" && c.value === n.value,
-                  ),
-              ),
-            ])
-          }
-        >
-          + All schema attributes
-        </AddButton>
-        {columns.length ? (
-          <>
-            <span className="sb-wbq-spacer" />
-            <button
-              type="button"
-              className="sb-wbq-link"
-              onClick={() => {
-                builder.update(
-                  (m) => ({ ...m, select: { mode: "table", columns: [] } }),
-                  { undoable: true },
-                );
-                client.ui.flashNotification("Cleared the columns", "info", {
-                  actions: [{ name: "Undo", run: () => void builder.undo() }],
-                });
-              }}
-            >
-              Clear all
-            </button>
-          </>
-        ) : null}
-      </div>
-    </div>
+    <ColumnEditor
+      client={client}
+      builder={builder}
+      noun="column"
+      items={columns}
+      setItems={setColumns}
+      adapter={tableAdapter(
+        objectVar(model),
+        builder.firstAttribute(),
+        builder.attributes,
+      )}
+      kinds={["attribute", "link", "expr"]}
+      labelled={true}
+      flags={[]}
+      onClear={() => {
+        builder.update(
+          (m) => ({ ...m, select: { mode: "table", columns: [] } }),
+          { undoable: true },
+        );
+        client.ui.flashNotification("Cleared the columns", "info", {
+          actions: [{ name: "Undo", run: () => void builder.undo() }],
+        });
+      }}
+    />
   );
 }
 
@@ -402,43 +291,169 @@ function GroupColumns({ client, builder, model }: RowProps) {
   );
 }
 
-export function SelectRow(props: RowProps) {
-  const { builder, model } = props;
-  const grouped = isGrouped(model);
-  const mode = grouped ? "table" : model.select.mode;
+type DisplayChoice = {
+  label: string;
+  icon?: string;
+  on: boolean;
+  disabled?: boolean;
+  title?: string;
+  /** Opens a menu instead of picking itself */
+  menu?: boolean;
+  onPick: (button: HTMLElement) => void;
+};
+
+/**
+ * Table, List and Widget, each with an icon. When the row doesn't fit, only
+ * the picked choice keeps its label; the others show their icon, with the
+ * label as tooltip and accessible name.
+ */
+function DisplayAs({ choices }: { choices: DisplayChoice[] }) {
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const barRef = useRef<HTMLDivElement>(null);
+  const fit = useFitCollapse(
+    wrapRef,
+    barRef,
+    choices.map((c) => c.label).join(" "),
+  );
+  const narrow = fit !== "full";
   return (
-    <Clause label="Select">
-      <span className="sb-wbq-seg" role="radiogroup" aria-label="Show as">
-        {(["table", "list"] as const).map((m) => (
+    <div className="sb-segments-wrap sb-wbq-display" ref={wrapRef}>
+      <div
+        ref={barRef}
+        role="radiogroup"
+        aria-label="Display as"
+        className={`sb-segments${narrow ? " sb-segments-narrow" : ""}`}
+      >
+        {choices.map((c) => (
           <button
-            key={m}
+            key={c.menu ? "menu" : c.label}
             type="button"
             role="radio"
-            aria-checked={mode === m}
-            className={mode === m ? "sb-wbq-seg-on" : ""}
-            disabled={grouped && m === "list"}
-            title={
-              grouped && m === "list"
-                ? "Grouped results are always a table"
-                : undefined
-            }
-            onClick={() =>
-              builder.update((x) =>
-                changeSelectMode(
-                  x,
-                  m,
-                  builder.attributes,
-                  loadTemplates(client),
-                ),
-              )
-            }
+            aria-haspopup={c.menu ? "menu" : undefined}
+            aria-checked={c.on}
+            aria-label={c.label}
+            disabled={c.disabled}
+            title={c.title ?? (narrow && !c.on ? c.label : undefined)}
+            className={`sb-segment${c.icon ? " sb-segment-iconed" : ""}${c.on ? " sb-segment-active" : ""}`}
+            onClick={(e) => c.onPick(e.currentTarget)}
           >
-            {m === "table" ? "Table" : "List"}
+            {c.icon ? <Icon name={c.icon} class="sb-segment-icon" /> : null}
+            <span className="sb-segment-label">{c.label}</span>
+            {c.menu ? (
+              <Icon name="chevron-down" size={12} class="sb-segment-chevron" />
+            ) : null}
           </button>
         ))}
-      </span>
+      </div>
+    </div>
+  );
+}
+
+/** The widgets under their category headings, uncategorized ones last */
+function widgetMenu(
+  widgets: QueryWidgetDef[],
+  current: string | undefined,
+): PopupEntry[] {
+  const groups = new Map<string, QueryWidgetDef[]>();
+  for (const w of widgets) {
+    const category = w.category ?? "Other";
+    groups.set(category, [...(groups.get(category) ?? []), w]);
+  }
+  const names = [...groups.keys()].sort((a, b) =>
+    a === "Other" ? 1 : b === "Other" ? -1 : a.localeCompare(b),
+  );
+  return names.flatMap((name, i): PopupEntry[] => [
+    ...(i > 0 ? [{ kind: "separator" as const }] : []),
+    { kind: "info", text: name },
+    ...groups.get(name)!.map(
+      (w): PopupEntry => ({
+        kind: "item",
+        id: w.name,
+        label: w.label,
+        icon: iconSvg(w.icon ?? "layout-grid", { size: 16 }),
+        current: w.name === current,
+      }),
+    ),
+  ]);
+}
+
+export function SelectRow(props: RowProps) {
+  const { client, builder, model } = props;
+  const grouped = isGrouped(model);
+  const mode = grouped ? "table" : model.select.mode;
+  const widgets = loadQueryWidgets(client);
+  const current =
+    model.select.mode === "widget" && !grouped ? model.select : null;
+  const def = current
+    ? widgets.find((w) => w.name === current.widget)
+    : undefined;
+  const pick = (m: "table" | "list" | QueryWidgetDef) =>
+    builder.update((x) =>
+      changeSelectMode(
+        x,
+        typeof m === "string" ? m : { widget: m },
+        builder.attributes,
+        loadTemplates(client),
+        typeof m === "string" ? undefined : builder.rememberedWidget(m.name),
+      ),
+    );
+  const groupedTitle = "Grouped results are always a table";
+
+  return (
+    <Clause label="Display as">
+      <DisplayAs
+        choices={[
+          {
+            label: "Table",
+            icon: "table",
+            on: mode === "table",
+            onPick: () => pick("table"),
+          },
+          {
+            label: "List",
+            icon: "list",
+            on: mode === "list",
+            disabled: grouped,
+            title: grouped ? groupedTitle : undefined,
+            onPick: () => pick("list"),
+          },
+          {
+            label: current ? (def?.label ?? current.widget) : "Widget",
+            icon: current ? (def?.icon ?? "layout-grid") : "layout-grid",
+            on: current !== null,
+            disabled: grouped || widgets.length === 0,
+            title: grouped ? groupedTitle : undefined,
+            menu: true,
+            onPick: (button) =>
+              togglePopupMenu(button, widgetMenu(widgets, current?.widget), {
+                className: "sb-widget-menu",
+                align: "start",
+                onPick: (name) => {
+                  const w = widgets.find((x) => x.name === name);
+                  if (w) pick(w);
+                },
+              }),
+          },
+        ]}
+      />
       {grouped ? (
         <GroupColumns {...props} />
+      ) : current ? (
+        <div className="sb-wbq-columns">
+          {def ? (
+            <>
+              {def.description ? (
+                <span className="sb-wbq-note">{def.description}</span>
+              ) : null}
+              <WidgetOptionsForm {...props} def={def} />
+            </>
+          ) : (
+            <span className="sb-wbq-warn">
+              No widget named {current.widget} is defined; its options are kept
+              as written.
+            </span>
+          )}
+        </div>
       ) : mode === "table" ? (
         <TableColumns {...props} />
       ) : (

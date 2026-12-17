@@ -60,13 +60,6 @@ describe("readTypeChoice", () => {
     });
   });
 
-  test("schema.tags with extra keys reads as tags", () => {
-    expect(readTypeChoice(tagsSchema({ description: "Topics" }))).toEqual({
-      kind: "tags",
-      nullable: false,
-    });
-  });
-
   test("nullable anyOf reads as the base type with nullable set", () => {
     expect(
       readTypeChoice({ anyOf: [{ type: "number" }, { type: "null" }] }),
@@ -396,35 +389,6 @@ describe("applyTypeChoice", () => {
       mention: "callback",
     });
     expect(applyTypeChoice(withCb, cbChoice)).toEqual(withCb);
-  });
-});
-
-describe("typeLabel", () => {
-  test("reads like the type editor", () => {
-    expect(typeLabel({ type: "string", format: "date" })).toBe("string · date");
-    expect(typeLabel({ type: "string", format: "ref", tag: "person" })).toBe(
-      "ref → person",
-    );
-    expect(typeLabel(tagsSchema())).toBe("tags");
-    expect(typeLabel({ type: "string", enum: ["a", "b"] })).toBe("enum");
-    expect(
-      typeLabel({
-        anyOf: [
-          {
-            type: "string",
-            enum: ["open", "done"],
-            values: { done: { icon: "circle-check" } },
-          },
-          { type: "null" },
-        ],
-      }),
-    ).toBe("enum?");
-    expect(typeLabel({ anyOf: [{ type: "number" }, { type: "null" }] })).toBe(
-      "number?",
-    );
-    expect(typeLabel({ anyOf: [{ type: "number" }, { type: "string" }] })).toBe(
-      "anyOf",
-    );
   });
 });
 

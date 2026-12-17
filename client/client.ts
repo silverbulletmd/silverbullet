@@ -90,7 +90,7 @@ import {
   SYNC_CONFLICT,
   SYNC_ERROR,
   SYNC_PAUSED,
-} from "./navigator/views/revisions.ts";
+} from "./navigator/views/revisions_constants.ts";
 import { PathPageNavigator, parseRefFromURI } from "./navigator.ts";
 import type { EventResultWithSource } from "./plugos/hooks/event.ts";
 import { EventHook } from "./plugos/hooks/event.ts";
@@ -103,6 +103,7 @@ import {
 import { evalRuntimeLua, evalRuntimeLuaExpression } from "./runtime_eval.ts";
 import { broadcastReload } from "./sandbox/widget_sandbox_iframe.ts";
 import { registerSaveOnHide } from "./save_on_hide.ts";
+import { newServiceWorkerReady } from "./service_worker/util.ts";
 import { Space } from "./space.ts";
 import { LuaBudgetStopped, macrotaskYield } from "./space_lua/budget.ts";
 import { parseExpressionString } from "./space_lua/parse.ts";
@@ -222,6 +223,8 @@ export class Client implements ClientCore {
   eventedSpacePrimitives!: EventedSpacePrimitives;
   httpSpacePrimitives!: HttpSpacePrimitives;
   private checkedSpacePrimitives!: CheckedSpacePrimitives;
+  /** Settled by boot's refresh of the read-only folders (`writeAccessKnown`). */
+  private bootWriteAccess = Promise.withResolvers<boolean>();
   realtimeEvents?: RealtimeEvents;
   private realtimeHealthyUntil = 0;
   private lastFileListPoll = 0;
@@ -463,6 +466,14 @@ export class Client implements ClientCore {
 
     this.ui = new MainUI(this);
     this.ui.render(this.parent);
+    // With an index, the page list needs no plugs or scripts: query it while
+    // they load, since widgets wait for it. Without one it comes from a
+    // listing, which must wait for the auth ping.
+    const initialPageList = this.fullIndexCompleted
+      ? this.loadPageList()
+          .then((loaded) => loaded && this.applyPageList(loaded))
+          .catch(console.error)
+      : undefined;
     // Styles only need the payload, so they don't wait for plugs or scripts
     this.spaceTheme.onChange((theme) => {
       this.spaceStyles.themeChanged();
@@ -599,9 +610,14 @@ export class Client implements ClientCore {
       effects: client.undoHistoryCompartment?.reconfigure([history()]),
     });
 
-    this.updatePageListCache().catch(console.error);
+    if (initialPageList) {
+      // Only now: the file list fetch must not run before events are enabled
+      void initialPageList.then(() => this.refreshFileList());
+    } else {
+      this.updatePageListCache().catch(console.error);
+    }
     // Off the boot path: `writeAccess` answers from these folders
-    void this.refreshWriteAccess();
+    void this.refreshWriteAccess().then(this.bootWriteAccess.resolve);
   }
 
   private registerUnsavedChangesWarning() {
@@ -1093,6 +1109,15 @@ export class Client implements ClientCore {
   }
 
   async updatePageListCache() {
+    const loaded = await this.loadPageList();
+    if (!loaded) return;
+    this.applyPageList(loaded);
+    this.refreshFileList();
+  }
+
+  private async loadPageList(): Promise<
+    { allPages: PageMeta[]; indexAvailable: boolean } | undefined
+  > {
     console.log("Updating page list cache");
     // Use the looser `isIndexAvailable` check: stale-but-present index
     // entries are still queryable, so we can take the index branch.
@@ -1144,7 +1169,16 @@ export class Client implements ClientCore {
       // An index-backed list landed while this listing was in flight
       if (this.pageListSource === "index") return;
     }
+    return { allPages, indexAvailable };
+  }
 
+  private applyPageList({
+    allPages,
+    indexAvailable,
+  }: {
+    allPages: PageMeta[];
+    indexAvailable: boolean;
+  }) {
     // Widgets render from either source; `adoptIndexedPageList` replaces a
     // listing once the index completes. Set before the view dispatch below:
     // widgets shouldn't wait for the page-list reducer + UI re-render.
@@ -1157,7 +1191,9 @@ export class Client implements ClientCore {
       allPages: allPages,
     });
     this.refreshDecorations();
+  }
 
+  private refreshFileList() {
     void this.space.spacePrimitives.fetchFileList().catch((error) => {
       this.reportError(error, "refreshing the file list");
     });
@@ -1441,17 +1477,29 @@ export class Client implements ClientCore {
 
   /**
    * Brings `writeAccess` up to date with the server's read-only folders. A
-   * tool that gates on `writeAccess` calls this when it opens. Never rejects.
+   * tool that gates on `writeAccess` calls this when it opens. Never rejects:
+   * resolves to whether `writeAccess` now knows the folders (not after a
+   * failed listing, or from a service worker that hasn't synced yet).
    */
-  async refreshWriteAccess(): Promise<void> {
+  async refreshWriteAccess(): Promise<boolean> {
     if (this.bootConfig.readOnly) {
-      return;
+      return true;
     }
     try {
-      await this.checkedSpacePrimitives.refreshReadOnlyFolders();
+      return await this.checkedSpacePrimitives.refreshReadOnlyFolders();
     } catch (e: any) {
       console.warn("Could not refresh read-only folders", e.message);
+      return false;
     }
+  }
+
+  /**
+   * Resolves once boot has listed the read-only folders, to whether
+   * `writeAccess` knew them then. Until boot gets there, `writeAccess`
+   * answers writable for every path.
+   */
+  writeAccessKnown(): Promise<boolean> {
+    return this.bootWriteAccess.promise;
   }
 
   isReadOnlyMode(): boolean {
@@ -1639,6 +1687,19 @@ export class Client implements ClientCore {
       // A broken font entry must not stop styles or the editor from loading.
       console.error("Could not apply fonts", e);
     }
+    for (const fn of this.fontsAppliedListeners) fn();
+  }
+
+  private fontsAppliedListeners = new Set<() => void>();
+
+  /**
+   * Calls `fn` after the configured fonts were applied (again), e.g. after a
+   * reload of the config; returns an unsubscribe function. A font preview
+   * re-applies itself on top.
+   */
+  onFontsApplied(fn: () => void): () => void {
+    this.fontsAppliedListeners.add(fn);
+    return () => this.fontsAppliedListeners.delete(fn);
   }
 
   private applySpaceTheme(): Promise<void> {
@@ -1817,13 +1878,17 @@ export class Client implements ClientCore {
           }
         } else if (!this.versionMismatchNotified) {
           this.versionMismatchNotified = true;
-          this.ui.flashNotification(
-            "A new version of SilverBullet client is available. A reload or two is required to update.",
-            "warning",
-            {
-              timeout: 0,
-              actions: [{ name: "Reload", run: () => location.reload() }],
-            },
+          // Only offer the reload once the new worker serves the new bundle,
+          // so a single reload is enough
+          void newServiceWorkerReady().then(() =>
+            this.ui.flashNotification(
+              "A new version of SilverBullet client is available. Reload to update.",
+              "warning",
+              {
+                timeout: 0,
+                actions: [{ name: "Reload", run: () => location.reload() }],
+              },
+            ),
           );
         }
         break;

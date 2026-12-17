@@ -472,7 +472,7 @@ describe("line menu", () => {
       lineMenuEntries(withView as never, editing, line).map(label);
     expect(entries(3)).toEqual([
       "Show result",
-      "Edit in query builder",
+      "Edit in Workbench",
       "",
       "Bake into page",
       "",

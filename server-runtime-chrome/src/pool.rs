@@ -557,13 +557,17 @@ impl SharedChromeTransport {
             live.lock().await.take();
             let _guard = owner.launch_lock.lock().await;
             if let Some((_, browser)) = owner.browser.lock().await.take() {
-                if let Ok(mut browser) = Arc::try_unwrap(browser) {
-                    if let Err(error) = browser.shutdown(retain_profile).await {
-                        owner.status.store(3, Ordering::Release);
-                        tracing::error!("{error}");
-                        owner.profile.lock().await.take();
-                        return;
-                    }
+                let stopped = match Arc::try_unwrap(browser) {
+                    Ok(mut browser) => browser.shutdown(retain_profile).await,
+                    // Terminal: Chrome must not outlive the runtime just
+                    // because something still holds its handle.
+                    Err(shared) => shared.kill_shared().await,
+                };
+                if let Err(error) = stopped {
+                    owner.status.store(3, Ordering::Release);
+                    tracing::error!("{error}");
+                    owner.profile.lock().await.take();
+                    return;
                 }
             }
             if let Some(profile) = owner.profile.lock().await.take() {
@@ -1167,6 +1171,53 @@ mod tests {
         b.stop(false).unwrap();
         assert_eq!(b.snapshot().unwrap().status, "stopped");
         server.abort();
+    }
+
+    /// Runs whenever `SB_CHROME_PATH` is set (as `make test` does), unlike the
+    /// slow ignored test above.
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_kills_chrome_while_its_handle_is_shared() {
+        let Ok(chrome_path) = std::env::var("SB_CHROME_PATH") else {
+            eprintln!("skipping: SB_CHROME_PATH is not set");
+            return;
+        };
+        assert!(
+            !crate::config::is_system_browser(&chrome_path)
+                || std::env::var("SB_TEST_ALLOW_SYSTEM_CHROME").as_deref() == Ok("1"),
+            "refusing system browser {chrome_path}; set SB_TEST_ALLOW_SYSTEM_CHROME=1 to override",
+        );
+        let root = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.chrome_path = chrome_path;
+        config.user_data_dir = root.path().to_string_lossy().into_owned();
+        let pool = ChromePool::new(config).unwrap();
+        let transport = pool.transport_for(page("a", "http://127.0.0.1:9"), LogBuffer::new());
+        let (_, held) = pool
+            .rt()
+            .block_on(transport.owner.ensure_browser())
+            .unwrap();
+        let pid = held.identity.unwrap().0.to_string();
+
+        transport.shutdown();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while transport.owner.status.load(Ordering::Acquire) == 1 {
+            assert!(std::time::Instant::now() < deadline, "shutdown hung");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Still held, so nothing has reaped it: an exited Chrome is a zombie.
+        let state = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&state.stdout);
+        assert!(
+            state.trim().is_empty() || state.trim_start().starts_with('Z'),
+            "shutdown left Chrome {pid} running ({}) while its handle was shared",
+            state.trim()
+        );
+        assert_eq!(transport.snapshot().unwrap().status, "stopped");
+        drop(held);
     }
 
     #[test]

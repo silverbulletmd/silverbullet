@@ -19,6 +19,7 @@ import {
 import { sourceFor } from "./query_from.ts";
 import { emptyModel, type QueryModel } from "./query_model.ts";
 import type { AttributeFilter } from "./query_ops.ts";
+import { widgetDefs } from "./query_widgets.ts";
 
 const attributes = inferAttributes(
   [
@@ -58,7 +59,11 @@ function example1(): QueryModel {
 
 describe("group keys", () => {
   test("key columns are added in order, before groupColumns", () => {
-    let m = addGroupKey(emptyModel(sourceFor("book"), attributes), "status");
+    let m = addGroupKey(
+      emptyModel(sourceFor("book"), attributes),
+      "status",
+      attributes,
+    );
     m = {
       ...m,
       groupColumns: [
@@ -73,7 +78,7 @@ describe("group keys", () => {
         },
       ],
     };
-    m = addGroupKey(m, "genre");
+    m = addGroupKey(m, "genre", attributes);
     expect(m.group).toEqual(["status", "genre"]);
     expect(
       m.groupColumns.map((a) => [
@@ -90,8 +95,13 @@ describe("group keys", () => {
 
   test("adding a key twice does nothing", () => {
     const m = addGroupKey(
-      addGroupKey(emptyModel(sourceFor("book"), attributes), "status"),
+      addGroupKey(
+        emptyModel(sourceFor("book"), attributes),
+        "status",
+        attributes,
+      ),
       "status",
+      attributes,
     );
     expect(m.group).toEqual(["status"]);
     expect(m.groupColumns).toHaveLength(1);
@@ -99,7 +109,11 @@ describe("group keys", () => {
 
   test("removing the last key clears the group columns", () => {
     const m = removeGroupKey(
-      addGroupKey(emptyModel(sourceFor("book"), attributes), "status"),
+      addGroupKey(
+        emptyModel(sourceFor("book"), attributes),
+        "status",
+        attributes,
+      ),
       "status",
     );
     expect(m.group).toEqual([]);
@@ -109,8 +123,13 @@ describe("group keys", () => {
 
   test("removing one of two keys removes only its column", () => {
     let m = addGroupKey(
-      addGroupKey(emptyModel(sourceFor("book"), attributes), "status"),
+      addGroupKey(
+        emptyModel(sourceFor("book"), attributes),
+        "status",
+        attributes,
+      ),
       "genre",
+      attributes,
     );
     m = removeGroupKey(m, "status");
     expect(m.groupColumns.map((a) => a.attribute)).toEqual(["genre"]);
@@ -135,7 +154,11 @@ describe("dropAttributeUses", () => {
   });
 
   test("drops group keys and groupColumns of the attribute", () => {
-    let m = addGroupKey(emptyModel(sourceFor("book"), attributes), "status");
+    let m = addGroupKey(
+      emptyModel(sourceFor("book"), attributes),
+      "status",
+      attributes,
+    );
     m = {
       ...m,
       groupColumns: [
@@ -171,7 +194,11 @@ describe("dropAttributeUses", () => {
 
 describe("group columns", () => {
   const grouped = () => {
-    const m = addGroupKey(emptyModel(sourceFor("book"), attributes), "status");
+    const m = addGroupKey(
+      emptyModel(sourceFor("book"), attributes),
+      "status",
+      attributes,
+    );
     return {
       ...m,
       groupColumns: [
@@ -259,6 +286,53 @@ describe("select", () => {
     ).toEqual({ mode: "list", list: { custom: "* [[${name}]]" } });
     const back = changeSelectMode(m, "table", attributes, templates);
     expect(back.select.mode === "table" && back.select.columns.length).toBe(
+      attributes.length,
+    );
+  });
+
+  const [board] = widgetDefs({
+    board: {
+      name: "board",
+      label: "Board",
+      call: "widgets.board",
+      options: [],
+    },
+  });
+  const inBoard = (opts = {}) => ({
+    ...emptyModel(sourceFor("book"), attributes),
+    select: {
+      mode: "widget" as const,
+      widget: "board",
+      call: "widgets.board",
+      options: opts,
+    },
+  });
+
+  test("entering a widget starts with no options, or the remembered ones", () => {
+    const start = emptyModel(sourceFor("book"), attributes);
+    const m = changeSelectMode(start, { widget: board }, attributes, templates);
+    expect(m.select).toEqual({
+      mode: "widget",
+      widget: "board",
+      call: "widgets.board",
+      options: {},
+    });
+    const remembered = inBoard({ groupBy: "status" }).select;
+    if (remembered.mode !== "widget") throw new Error("unreachable");
+    expect(
+      changeSelectMode(
+        start,
+        { widget: board },
+        attributes,
+        templates,
+        remembered,
+      ).select,
+    ).toBe(remembered);
+  });
+
+  test("adding a group key in widget mode switches to a table", () => {
+    const m = addGroupKey(inBoard({ groupBy: "status" }), "genre", attributes);
+    expect(m.select.mode === "table" && m.select.columns.length).toBe(
       attributes.length,
     );
   });

@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { LuaBlock, LuaFunctionCallStatement } from "./ast.ts";
-import { evalExpression, evalStatement } from "./eval.ts";
+import { evalExpression, evalStatement } from "./compiler/compile.ts";
 import { parseBlock } from "./parse.ts";
 import {
   type ILuaFunction,

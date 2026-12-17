@@ -2,19 +2,69 @@ import {
   LuaBuiltinFunction,
   LuaMultiRes,
   LuaRuntimeError,
+  type LuaStackFrame,
   LuaTable,
 } from "../runtime.ts";
-import { isNegativeZero, isTaggedFloat, makeLuaFloat } from "../numeric.ts";
+import {
+  isNegativeZero,
+  isTaggedFloat,
+  luaPow,
+  makeLuaFloat,
+} from "../numeric.ts";
+import { luaOp } from "../operators.ts";
+import { isPromise } from "../rp.ts";
+import { luaToNumberDetailed } from "../tonumber.ts";
+import { checkInteger, checkNumber } from "./args.ts";
 import { LuaPRNG } from "./prng.ts";
 
 // One PRNG per module load, auto-seeded at startup
 const prng = new LuaPRNG();
 
-// Fast unwrap: avoids function call overhead for the common plain-number case
-function untagNumber(x: any): number {
-  if (typeof x === "number") return x;
-  if (isTaggedFloat(x)) return x.value;
-  return Number(x);
+/**
+ * math.min/max: the first argument that wins, returned as is. Compared with
+ * Lua's `<`, so `__lt` metamethods apply (and may return a Promise).
+ */
+function pickExtreme(
+  name: string,
+  sf: LuaStackFrame,
+  args: any[],
+  max: boolean,
+): any {
+  if (args.length === 0) {
+    throw new LuaRuntimeError(
+      `bad argument #1 to '${name}' (value expected)`,
+      sf,
+    );
+  }
+  const ctx = sf.astCtx ?? {};
+  const from = (best: any, i: number): any => {
+    for (; i < args.length; i++) {
+      const a = args[i];
+      const better = max
+        ? luaOp("<", best, a, undefined, undefined, ctx, sf)
+        : luaOp("<", a, best, undefined, undefined, ctx, sf);
+      if (isPromise(better)) {
+        const next = i + 1;
+        return better.then((b: any) => from(b ? a : best, next));
+      }
+      if (better) best = a;
+    }
+    return best;
+  };
+  return from(args[0], 1);
+}
+
+function isLuaInteger(x: any): x is number {
+  return typeof x === "number" && Number.isInteger(x) && !isNegativeZero(x);
+}
+
+/**
+ * An integral float as Lua's floor/ceil/modf return it: an integer when it
+ * fits in 64 bits (-0 becomes 0), else the float itself.
+ */
+function floatToInt(n: number): number {
+  if (Number.isFinite(n) && n >= -(2 ** 63) && n < 2 ** 63) return n + 0;
+  return makeLuaFloat(n);
 }
 
 export const mathApi = new LuaTable({
@@ -26,7 +76,7 @@ export const mathApi = new LuaTable({
     callback: (_sf, x?: any) => {
       if (x === undefined) {
         throw new LuaRuntimeError(
-          "bad argument #1 to 'math.type' (value expected)",
+          "bad argument #1 to 'type' (value expected)",
           _sf,
         );
       }
@@ -56,19 +106,23 @@ export const mathApi = new LuaTable({
    * Strings are NOT accepted — only Lua number values.
    */
   tointeger: new LuaBuiltinFunction({
-    callback: (_sf, x?: any) => {
-      if (typeof x === "number") {
-        return Number.isInteger(x) && Number.isFinite(x) ? x : null;
+    callback: (_sf, ...args: any[]) => {
+      if (args.length === 0) {
+        throw new LuaRuntimeError(
+          "bad argument #1 to 'tointeger' (value expected)",
+          _sf,
+        );
       }
-      if (isTaggedFloat(x)) {
-        const n = x.value;
-        return Number.isInteger(n) && Number.isFinite(n) ? n : null;
-      }
+      const x = args[0];
+      // Only values that fit in a 64-bit integer; -0.0 becomes 0
+      const fits = (n: number) =>
+        Number.isInteger(n) && n >= -(2 ** 63) && n < 2 ** 63 ? n + 0 : null;
+      if (typeof x === "number") return fits(x);
+      if (isTaggedFloat(x)) return fits(x.value);
       if (typeof x === "string") {
-        const n = untagNumber(x); // Number(x) coerces the string
-        if (Number.isNaN(n) || !Number.isFinite(n) || !Number.isInteger(n))
-          return null;
-        return n;
+        // Lua's string-to-number conversion, not JS Number ("" is not 0)
+        const det = luaToNumberDetailed(x);
+        return det ? fits(det.value) : null;
       }
       return null;
     },
@@ -90,9 +144,14 @@ export const mathApi = new LuaTable({
    * with all bits (pseudo)random.
    */
   random: new LuaBuiltinFunction({
-    callback: (_sf, m?: number, n?: number) => {
-      if (m !== undefined) m = untagNumber(m);
-      if (n !== undefined) n = untagNumber(n);
+    callback: (_sf, m?: number, n?: number, ...rest: unknown[]) => {
+      if (rest.length > 0) {
+        throw new LuaRuntimeError("wrong number of arguments", _sf);
+      }
+      if (m === null) m = undefined;
+      if (n === null) n = undefined;
+      if (m !== undefined) m = checkInteger(m, 1, "random");
+      if (n !== undefined) n = checkInteger(n, 2, "random");
       try {
         return prng.random(m, n);
       } catch (e: any) {
@@ -123,8 +182,10 @@ export const mathApi = new LuaTable({
    */
   randomseed: new LuaBuiltinFunction({
     callback: (_sf, x?: number, y?: number) => {
-      if (x !== undefined) x = untagNumber(x);
-      if (y !== undefined) y = untagNumber(y);
+      if (x === null) x = undefined;
+      if (y === null) y = undefined;
+      if (x !== undefined) x = checkInteger(x, 1, "randomseed");
+      if (y !== undefined) y = checkInteger(y, 2, "randomseed");
       const [s1, s2] = prng.randomseed(x, y);
       return new LuaMultiRes([s1, s2]);
     },
@@ -145,38 +206,54 @@ export const mathApi = new LuaTable({
   }),
 
   abs: new LuaBuiltinFunction({
-    callback: (_sf, x: number) => Math.abs(untagNumber(x)),
+    callback: (_sf, x: any) =>
+      isLuaInteger(x)
+        ? Math.abs(x)
+        : makeLuaFloat(Math.abs(checkNumber(x, 1, "abs"))),
     description: "Returns the absolute value of `x`.",
     parameters: [{ name: "x", type: "number" }],
     returns: [{ type: "number" }],
   }),
   ceil: new LuaBuiltinFunction({
-    callback: (_sf, x: number) => Math.ceil(untagNumber(x)),
+    callback: (_sf, x: number) =>
+      floatToInt(Math.ceil(checkNumber(x, 1, "ceil"))),
     description: "Returns the smallest integer greater than or equal to `x`.",
     parameters: [{ name: "x", type: "number" }],
     returns: [{ type: "integer" }],
   }),
   floor: new LuaBuiltinFunction({
-    callback: (_sf, x: number) => Math.floor(untagNumber(x)),
+    callback: (_sf, x: number) =>
+      floatToInt(Math.floor(checkNumber(x, 1, "floor"))),
     description: "Returns the largest integer less than or equal to `x`.",
     parameters: [{ name: "x", type: "number" }],
     returns: [{ type: "integer" }],
   }),
   max: new LuaBuiltinFunction({
-    callback: (_sf, ...args: number[]) => Math.max(...args.map(untagNumber)),
+    callback: (sf, ...args: any[]) => pickExtreme("max", sf, args, true),
     description: "Returns the greatest of its arguments.",
     signatures: ["math.max(x, ...): number"],
     returns: [{ type: "number" }],
   }),
   min: new LuaBuiltinFunction({
-    callback: (_sf, ...args: number[]) => Math.min(...args.map(untagNumber)),
+    callback: (sf, ...args: any[]) => pickExtreme("min", sf, args, false),
     description: "Returns the least of its arguments.",
     signatures: ["math.min(x, ...): number"],
     returns: [{ type: "number" }],
   }),
 
   fmod: new LuaBuiltinFunction({
-    callback: (_sf, x: number, y: number) => untagNumber(x) % untagNumber(y),
+    callback: (sf, x: any, y: any) => {
+      // Two integers: an integer (C `%` truncates, like JS); else C fmod
+      if (isLuaInteger(x) && isLuaInteger(y)) {
+        if (y === 0) {
+          throw new LuaRuntimeError("bad argument #2 to 'fmod' (zero)", sf);
+        }
+        return (x % y) + 0;
+      }
+      return makeLuaFloat(
+        checkNumber(x, 1, "fmod") % checkNumber(y, 2, "fmod"),
+      );
+    },
     description:
       "Returns the remainder of `x / y` with the quotient rounded toward zero.",
     parameters: [
@@ -187,11 +264,12 @@ export const mathApi = new LuaTable({
   }),
   modf: new LuaBuiltinFunction({
     callback: (_sf, x: number) => {
-      const xn = untagNumber(x);
-      const int = Math.trunc(xn);
-      // Guarantee that the `frac` part is always Lua float
-      const frac = makeLuaFloat(xn - int);
-      return new LuaMultiRes([int, frac]);
+      if (isLuaInteger(x)) return new LuaMultiRes([x, makeLuaFloat(0)]);
+      const xn = checkNumber(x, 1, "modf");
+      const ip = Math.trunc(xn);
+      // The fractional part is always a float; inf has none
+      const frac = makeLuaFloat(xn === ip ? 0 : xn - ip);
+      return new LuaMultiRes([floatToInt(ip), frac]);
     },
     description: "Splits `x` into its integral and fractional parts.",
     parameters: [{ name: "x", type: "number" }],
@@ -207,7 +285,7 @@ export const mathApi = new LuaTable({
   // Special cases: frexp(0) = (0, 0); frexp(+-inf/nan) = (x, 0).
   frexp: new LuaBuiltinFunction({
     callback: (_sf, x: number) => {
-      const xn = untagNumber(x);
+      const xn = checkNumber(x, 1, "frexp");
       if (xn === 0 || !Number.isFinite(xn) || Number.isNaN(xn)) {
         return new LuaMultiRes([xn, 0]);
       }
@@ -236,7 +314,7 @@ export const mathApi = new LuaTable({
   // Returns m * 2^e (the inverse of frexp).  Mirrors C99/Lua.
   ldexp: new LuaBuiltinFunction({
     callback: (_sf, m: number, e: number) =>
-      untagNumber(m) * 2 ** untagNumber(e),
+      checkNumber(m, 1, "ldexp") * 2 ** checkInteger(e, 2, "ldexp"),
     description: "Returns `m * 2^e`, the inverse of `math.frexp`.",
     parameters: [
       { name: "m", type: "number" },
@@ -246,17 +324,22 @@ export const mathApi = new LuaTable({
   }),
 
   exp: new LuaBuiltinFunction({
-    callback: (_sf, x: number) => Math.exp(untagNumber(x)),
+    callback: (_sf, x: number) =>
+      makeLuaFloat(Math.exp(checkNumber(x, 1, "exp"))),
     description: "Returns `e` raised to `x`.",
     parameters: [{ name: "x", type: "number" }],
     returns: [{ type: "number" }],
   }),
   log: new LuaBuiltinFunction({
     callback: (_sf, x: number, base?: number) => {
-      if (base === undefined) {
-        return Math.log(untagNumber(x));
-      }
-      return Math.log(untagNumber(x)) / Math.log(untagNumber(base));
+      const xn = checkNumber(x, 1, "log");
+      if (base === undefined || base === null)
+        return makeLuaFloat(Math.log(xn));
+      // Lua uses log2 and log10 for those bases (exact for powers)
+      const b = checkNumber(base, 2, "log");
+      if (b === 2) return makeLuaFloat(Math.log2(xn));
+      if (b === 10) return makeLuaFloat(Math.log10(xn));
+      return makeLuaFloat(Math.log(xn) / Math.log(b));
     },
     description:
       "Returns the logarithm of `x`, using the natural base unless another base is supplied.",
@@ -269,7 +352,8 @@ export const mathApi = new LuaTable({
   }),
   // Power function (deprecated in Lua 5.4 but retained for compatibility)
   pow: new LuaBuiltinFunction({
-    callback: (_sf, x: number, y: number) => untagNumber(x) ** untagNumber(y),
+    callback: (_sf, x: number, y: number) =>
+      makeLuaFloat(luaPow(checkNumber(x, 1, "pow"), checkNumber(y, 2, "pow"))),
     description: "Returns `x` raised to the power `y`.",
     parameters: [
       { name: "x", type: "number" },
@@ -279,48 +363,56 @@ export const mathApi = new LuaTable({
     deprecated: "Use the `^` operator instead.",
   }),
   sqrt: new LuaBuiltinFunction({
-    callback: (_sf, x: number) => Math.sqrt(untagNumber(x)),
+    callback: (_sf, x: number) =>
+      makeLuaFloat(Math.sqrt(checkNumber(x, 1, "sqrt"))),
     description: "Returns the square root of `x`.",
     parameters: [{ name: "x", type: "number" }],
     returns: [{ type: "number" }],
   }),
 
   cos: new LuaBuiltinFunction({
-    callback: (_sf, x: number) => Math.cos(untagNumber(x)),
+    callback: (_sf, x: number) =>
+      makeLuaFloat(Math.cos(checkNumber(x, 1, "cos"))),
     description: "Returns the cosine of `x` radians.",
     parameters: [{ name: "x", type: "number" }],
     returns: [{ type: "number" }],
   }),
   sin: new LuaBuiltinFunction({
-    callback: (_sf, x: number) => Math.sin(untagNumber(x)),
+    callback: (_sf, x: number) =>
+      makeLuaFloat(Math.sin(checkNumber(x, 1, "sin"))),
     description: "Returns the sine of `x` radians.",
     parameters: [{ name: "x", type: "number" }],
     returns: [{ type: "number" }],
   }),
   tan: new LuaBuiltinFunction({
-    callback: (_sf, x: number) => Math.tan(untagNumber(x)),
+    callback: (_sf, x: number) =>
+      makeLuaFloat(Math.tan(checkNumber(x, 1, "tan"))),
     description: "Returns the tangent of `x` radians.",
     parameters: [{ name: "x", type: "number" }],
     returns: [{ type: "number" }],
   }),
   acos: new LuaBuiltinFunction({
-    callback: (_sf, x: number) => Math.acos(untagNumber(x)),
+    callback: (_sf, x: number) =>
+      makeLuaFloat(Math.acos(checkNumber(x, 1, "acos"))),
     description: "Returns the arc cosine of `x` in radians.",
     parameters: [{ name: "x", type: "number" }],
     returns: [{ type: "number" }],
   }),
   asin: new LuaBuiltinFunction({
-    callback: (_sf, x: number) => Math.asin(untagNumber(x)),
+    callback: (_sf, x: number) =>
+      makeLuaFloat(Math.asin(checkNumber(x, 1, "asin"))),
     description: "Returns the arc sine of `x` in radians.",
     parameters: [{ name: "x", type: "number" }],
     returns: [{ type: "number" }],
   }),
   atan: new LuaBuiltinFunction({
     callback: (_sf, y: number, x?: number) => {
-      if (x === undefined) {
-        return Math.atan(untagNumber(y));
+      if (x === undefined || x === null) {
+        return makeLuaFloat(Math.atan(checkNumber(y, 1, "atan")));
       }
-      return Math.atan2(untagNumber(y), untagNumber(x));
+      return makeLuaFloat(
+        Math.atan2(checkNumber(y, 1, "atan"), checkNumber(x, 2, "atan")),
+      );
     },
     description:
       "Returns the arc tangent of `y/x` in radians, using `1` for omitted `x`.",
@@ -333,21 +425,24 @@ export const mathApi = new LuaTable({
 
   // Hyperbolic functions (deprecated in Lua 5.4 but retained for compatibility)
   cosh: new LuaBuiltinFunction({
-    callback: (_sf, x: number) => Math.cosh(untagNumber(x)),
+    callback: (_sf, x: number) =>
+      makeLuaFloat(Math.cosh(checkNumber(x, 1, "cosh"))),
     description: "Returns the hyperbolic cosine of `x`.",
     parameters: [{ name: "x", type: "number" }],
     returns: [{ type: "number" }],
     deprecated: "Retained for compatibility with older Lua versions.",
   }),
   sinh: new LuaBuiltinFunction({
-    callback: (_sf, x: number) => Math.sinh(untagNumber(x)),
+    callback: (_sf, x: number) =>
+      makeLuaFloat(Math.sinh(checkNumber(x, 1, "sinh"))),
     description: "Returns the hyperbolic sine of `x`.",
     parameters: [{ name: "x", type: "number" }],
     returns: [{ type: "number" }],
     deprecated: "Retained for compatibility with older Lua versions.",
   }),
   tanh: new LuaBuiltinFunction({
-    callback: (_sf, x: number) => Math.tanh(untagNumber(x)),
+    callback: (_sf, x: number) =>
+      makeLuaFloat(Math.tanh(checkNumber(x, 1, "tanh"))),
     description: "Returns the hyperbolic tangent of `x`.",
     parameters: [{ name: "x", type: "number" }],
     returns: [{ type: "number" }],
@@ -355,21 +450,25 @@ export const mathApi = new LuaTable({
   }),
 
   deg: new LuaBuiltinFunction({
-    callback: (_sf, x: number) => (untagNumber(x) * 180) / Math.PI,
+    callback: (_sf, x: number) =>
+      makeLuaFloat((checkNumber(x, 1, "deg") * 180) / Math.PI),
     description: "Converts an angle from radians to degrees.",
     parameters: [{ name: "x", type: "number" }],
     returns: [{ type: "number" }],
     examples: [{ code: "print(math.deg(math.pi)) -- 180" }],
   }),
   rad: new LuaBuiltinFunction({
-    callback: (_sf, x: number) => (untagNumber(x) * Math.PI) / 180,
+    callback: (_sf, x: number) =>
+      makeLuaFloat((checkNumber(x, 1, "rad") * Math.PI) / 180),
     description: "Converts an angle from degrees to radians.",
     parameters: [{ name: "x", type: "number" }],
     returns: [{ type: "number" }],
   }),
   ult: new LuaBuiltinFunction({
     callback: (_sf, m: number, n: number) => {
-      return untagNumber(m) >>> 0 < untagNumber(n) >>> 0;
+      // Unsigned 64-bit comparison: negative integers are above 2^63
+      const u = (v: number) => BigInt.asUintN(64, BigInt(v));
+      return u(checkInteger(m, 1, "ult")) < u(checkInteger(n, 2, "ult"));
     },
     description: "Compares two integers as unsigned 32-bit values.",
     parameters: [

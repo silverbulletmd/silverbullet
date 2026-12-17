@@ -163,4 +163,8 @@ pub struct ServerState {
     /// The spaces this space mounts, when it mounts any (multi-space servers
     /// only); `space` then already serves their files.
     pub mounts: Option<Arc<crate::multi::mounts::HostMounts>>,
+    /// Compiled Space Lua uploaded by clients, served as bundles on
+    /// `/.lua-bundle`. `None` without a data root or when the client bundle
+    /// names no codegen; the endpoints then answer 404.
+    pub lua_cache: Option<Arc<crate::lua_cache::LuaCache>>,
 }

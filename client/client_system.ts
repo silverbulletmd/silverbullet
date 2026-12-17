@@ -5,6 +5,7 @@ import type { SilverBulletHooks } from "@silverbulletmd/silverbullet/type/manife
 import { builtinPlugPaths } from "../plugs/builtin_plugs.ts";
 import type { CaptureInvocationContext } from "./capture/invocation.ts";
 import { type ClientCore, setBaseUrl, setClientConfig } from "./client_core.ts";
+import { clientCompiledBundles } from "./compiled_bundles.ts";
 import type { Config } from "./config.ts";
 import type { DataStore } from "./data/datastore.ts";
 import type { DataStoreMQ } from "./data/mq.datastore.ts";
@@ -154,9 +155,25 @@ export class ClientSystem {
 
     setBaseUrl(client.baseUrl);
     setClientConfig(client.config);
+    const compiled = clientCompiledBundles(
+      client.bootConfig,
+      // A client without a DOM (ClientCore) has no localStorage
+      typeof localStorage !== "undefined" &&
+        !!localStorage.getItem("enableEncryption"),
+      // The read-only folders are the last listing's (`Client.writeAccess`)
+      (path) => !this.readOnlyMode && this.client.writeAccess(path).writable,
+      () => this.client.writeAccessKnown(),
+    );
+    // Compiled scripts stored by earlier versions; a cheap prefix scan once
+    // there are none left
+    ds.batchDeletePrefix(["luaCompiledScripts"]).catch((e) =>
+      console.warn("[Lua] Could not delete old compiled scripts:", e),
+    );
     this.spaceLuaEnv = new SpaceLuaEnvironment(
       this.system,
       () => this.ui?.notifier,
+      compiled.bundles,
+      compiled.upload,
     );
     this.pageScopes = new PageScopes({
       readPageText: async (name) => {

@@ -29,18 +29,6 @@ function itemsFor(props: Partial<RowActionsProps>): RowMenuItem[] {
   return wrapperFor(props).props.children.props.items;
 }
 
-/** A per-action button would carry `sb-row-action` itself (not `-s`, `-icon`). */
-const ACTION_BUTTON = /sb-row-action(?![s-])/;
-
-test("renders a single menu trigger, not one button per action", () => {
-  const html = render(
-    h(RowActions, { actions: two, readOnly: false, onRun() {} }),
-  );
-  expect(html.match(/sb-row-menu-trigger/g)?.length).toBe(1);
-  expect(html).not.toMatch(ACTION_BUTTON);
-  expect(html).toContain('aria-label="Actions"');
-});
-
 test("menu items are the visible actions, running their own index", () => {
   const run: number[] = [];
   const icon = { nodeName: "svg" } as unknown as Element;

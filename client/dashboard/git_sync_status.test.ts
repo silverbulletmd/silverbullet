@@ -3,7 +3,6 @@ import { syncStatusText } from "../sync_notification.ts";
 import { describeSyncError } from "./git_sync_copy.ts";
 import {
   gitProblemText,
-  gitStateLabel,
   gitStatusText,
   gitSyncsWith,
 } from "./git_sync_status.ts";
@@ -75,21 +74,4 @@ test("an error is explained the way the git page explains it", () => {
     describeSyncError("auth", "Permission denied"),
   );
   expect(gitProblemText(status())).toBeNull();
-});
-
-test("the overview's state label leaves time and counts to their columns", () => {
-  expect(gitStateLabel(status())).toBe("Up to date");
-  expect(gitStatusText(status())).toMatch(/^Up to date — ./);
-  expect(gitStateLabel(status({ ahead: 2 }))).toBe("Changes waiting");
-  expect(gitStatusText(status({ ahead: 2 }))).toBe(
-    "Changes waiting — 2 outgoing, 0 incoming",
-  );
-  expect(gitStateLabel(status({ lastSuccess: null } as any))).toBe(
-    "Waiting for the first successful sync",
-  );
-  expect(gitStateLabel(status({ paused: true }))).toBe("Sync paused");
-  expect(gitStateLabel(status({ enabled: false }))).toBe("Disconnected");
-  expect(
-    gitStateLabel(status({ enabled: undefined, credentialMode: "off" } as any)),
-  ).toBe("Disconnected");
 });

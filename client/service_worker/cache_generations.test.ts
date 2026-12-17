@@ -9,11 +9,17 @@ test("an activating worker keeps its own and the newest previous generation", ()
         "cache-300",
         "cache-200",
         "silverbullet.http://localhost/.tooling",
+        "silverbullet.http://localhost/.lua-bundles",
+        "silverbullet.http://localhost/.lua-modules",
         "something-else",
       ],
       "cache-300",
     ).sort(),
-  ).toEqual(["cache-100", "something-else"]);
+  ).toEqual([
+    "cache-100",
+    "silverbullet.http://localhost/.lua-modules",
+    "something-else",
+  ]);
 });
 
 test("a first install has nothing to delete", () => {

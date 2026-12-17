@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { evalExpression } from "../eval.ts";
+import { evalExpression } from "../compiler/compile.ts";
 import { parseExpressionString } from "../parse.ts";
 import { LuaEnv, LuaStackFrame, luaValueToJS } from "../runtime.ts";
 import { luaBuildStandardEnv } from "../stdlib.ts";

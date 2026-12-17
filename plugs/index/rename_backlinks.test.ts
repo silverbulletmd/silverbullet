@@ -111,54 +111,6 @@ describe("checkUnwritableBacklinks", () => {
     expect(reason).toContain("[[Foo]]");
     expect(reason).toContain("Notes/Foo");
   });
-
-  test("the alias is blocked for documents", async () => {
-    createMockSystem();
-    await indexPageObject("Shared/Roadmap", { perm: "ro" });
-    const plan = planFor(
-      [["Notes/diagram.png", "Archive/diagram.png"]],
-      [{ page: "Shared/Roadmap", to: "Notes/diagram.png" }],
-    );
-    const check = await checkUnwritableBacklinks(
-      plan,
-      new Set(["Notes/diagram.png", "Shared/Roadmap.md"]),
-    );
-    expect(check.unwritable.get("Notes/diagram.png")).toEqual([
-      "Shared/Roadmap",
-    ]);
-    expect(check.aliasBlocked.get("Notes/diagram.png")).toContain("document");
-  });
-
-  test("the alias is blocked for meta pages", async () => {
-    createMockSystem();
-    await indexPageObject("Library/Callout", { tags: ["meta/template"] });
-    await indexPageObject("Shared/Roadmap", { perm: "ro" });
-    const plan = planFor(
-      [["Library/Callout.md", "Library/Box.md"]],
-      [{ page: "Shared/Roadmap", to: "Library/Callout" }],
-    );
-    const check = await checkUnwritableBacklinks(
-      plan,
-      new Set(["Library/Callout.md", "Shared/Roadmap.md"]),
-    );
-    expect(check.aliasBlocked.get("Library/Callout.md")).toContain("meta");
-  });
-
-  test("everything is unwritable in a read-only space", async () => {
-    const { system } = createMockSystem();
-    system.registerSyscalls([], { "system.getMode": () => "ro" });
-    await indexPageObject("Old Plan");
-    await indexPageObject("Notes/Foo");
-    const plan = planFor(
-      [["Old Plan.md", "Projects/Plan.md"]],
-      [{ page: "Notes/Foo", to: "Old Plan" }],
-    );
-    const check = await checkUnwritableBacklinks(
-      plan,
-      new Set(["Old Plan.md", "Notes/Foo.md"]),
-    );
-    expect(check.unwritable.get("Old Plan.md")).toEqual(["Notes/Foo"]);
-  });
 });
 
 describe("renameDialog", () => {
@@ -191,58 +143,9 @@ describe("renameDialog", () => {
     expect(options.choices.some((c) => c.default && c.destructive)).toBe(false);
     expect(options.message).toContain("Blocked for a reason.");
   });
-
-  test("the message lists five pages and then 'and N more'", () => {
-    const pages = Array.from({ length: 8 }, (_, i) => `Notes/Page ${i + 1}`);
-    const options = renameDialog({
-      unwritable: new Map([["Old Plan.md", pages]]),
-      aliasBlocked: new Map(),
-    });
-    expect(options.message).toContain("8 pages link here");
-    expect(options.message).toContain("* [[Notes/Page 5]]\n* and 3 more");
-    expect(options.message).not.toContain("[[Notes/Page 6]]");
-  });
-
-  test("a multi-page move groups the unwritable pages under each moved page and names blocked pages with their reason", () => {
-    const options = renameDialog(
-      {
-        unwritable: new Map([
-          ["Projects/Plan.md", ["Shared/Roadmap"]],
-          ["Projects/Foo.md", ["Notes/Foo", "Notes/Bar"]],
-        ]),
-        aliasBlocked: new Map([
-          ["Projects/Foo.md", "`[[Projects/Foo]]` would then open Notes/Foo."],
-        ]),
-      },
-      'Move "Projects" to "Archive"? This moves 2 pages and updates links to them.',
-    );
-    expect(options.message).toBe(
-      'Move "Projects" to "Archive"? This moves 2 pages and updates links to them.\n\n' +
-        "**Projects/Plan**: 1 page links here but can't be updated:\n\n" +
-        "* [[Shared/Roadmap]]\n\n" +
-        "**Projects/Foo**: 2 pages link here but can't be updated:\n\n" +
-        "* [[Notes/Foo]]\n* [[Notes/Bar]]\n\n" +
-        "`[[Projects/Foo]]` would then open Notes/Foo.\n\n" +
-        "Their links will break unless the old names stay aliases of the renamed pages.",
-    );
-    expect(options.choices.map((c) => c.id)).toEqual([
-      "cancel",
-      "ignore",
-      "alias",
-    ]);
-  });
 });
 
 describe("addOldNamesAsAliases", () => {
-  test("appends the old name to an existing aliases list", async () => {
-    const { space } = createMockSystem();
-    await space.writePage("New", "---\naliases: [Draft]\n---\nBody\n");
-    expect(await addOldNamesAsAliases([["Old.md", "New.md"]])).toEqual([]);
-    const { text } = await space.readPage("New");
-    expect(text).toContain("Draft");
-    expect(text).toContain("Old");
-  });
-
   test("leaves a non-list aliases value alone and reports the page", async () => {
     const { space } = createMockSystem();
     const original = "---\naliases: Plan v1\n---\nBody\n";

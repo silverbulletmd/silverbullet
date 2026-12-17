@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { SegmentedControl } from "../../../plug-api/ui/segmented_control.tsx";
 import type { Client } from "../../client.ts";
 import type { ConsoleSession } from "../console/console_session.ts";
@@ -45,6 +45,17 @@ export function QueryPane({
 }) {
   const m = builder.model;
   const [kinds, setKinds] = useState<string[]>([]);
+  const clausesRef = useRef<HTMLDivElement>(null);
+  // The column's height, for the room under its clauses (see the stylesheet)
+  useEffect(() => {
+    const el = clausesRef.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() =>
+      el.style.setProperty("--sb-wbq-clauses-height", `${el.clientHeight}px`),
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [builder.resets]);
   const relationPicked =
     m?.source.root === "relation" && m.source.by === "root";
   useEffect(() => {
@@ -59,7 +70,7 @@ export function QueryPane({
     <div className={`sb-wbq-main${builder.editing ? "" : " sb-wbq-browse"}`}>
       {builder.editing ? clausesHandle : null}
       {/* A replaced model (new tag, Undo) starts the inputs over */}
-      <div className="sb-wbq-clauses" key={builder.resets}>
+      <div className="sb-wbq-clauses" key={builder.resets} ref={clausesRef}>
         {m ? (
           <>
             <span className="sb-wbq-label">From</span>

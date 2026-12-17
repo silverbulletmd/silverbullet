@@ -9,6 +9,11 @@ use super::validate::FieldError;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerConfig {
+    #[serde(
+        default,
+        skip_serializing_if = "crate::auth::lockout::settings::Settings::is_empty"
+    )]
+    pub login_protection: crate::auth::lockout::settings::Settings,
     pub primary_url: Option<String>,
     #[serde(default = "default_server_name")]
     pub server_name: String,
@@ -125,6 +130,7 @@ pub fn default_server_name() -> String {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            login_protection: Default::default(),
             primary_url: None,
             server_name: default_server_name(),
             runtime_api: true,

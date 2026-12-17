@@ -7,10 +7,21 @@ import {
   LuaTable,
   type LuaValue,
   luaToString,
+  luaTruthy,
+  luaTypeName,
+  luaRejection,
 } from "../runtime.ts";
-import { isTaggedFloat, untagNumber } from "../numeric.ts";
+import { isTaggedFloat } from "../numeric.ts";
+import { isPromise } from "../rp.ts";
 import { isWidgetValue, WIDGET_AS_TEXT_MESSAGE } from "../fragment.ts";
-import { luaFormat } from "./format.ts";
+import {
+  argError,
+  checkInteger,
+  checkString,
+  optInteger,
+  optString,
+} from "./args.ts";
+import { formatArgSpecs, luaFormat } from "./format.ts";
 import {
   type CaptureResult,
   type GsubCallbacks,
@@ -20,6 +31,13 @@ import {
   patternMatch,
 } from "./pattern.ts";
 import { strPackFn, strPackSizeFn, strUnpackFn } from "./string_pack.ts";
+
+/** Lua's posrelat: a negative position counts from the end */
+function posRelat(pos: number, len: number): number {
+  if (pos >= 0) return pos;
+  if (-pos > len) return 0;
+  return len + pos + 1;
+}
 
 function capturesToLua(caps: CaptureResult[]): any {
   if (caps.length === 0) return null;
@@ -32,9 +50,10 @@ function capturesToLua(caps: CaptureResult[]): any {
 
 export const stringApi = new LuaTable({
   byte: new LuaBuiltinFunction({
-    callback: (_sf, s: string, i?: number, j?: number) => {
-      i = i ?? 1;
-      j = j ?? i;
+    callback: (_sf, sv: unknown, iv?: unknown, jv?: unknown) => {
+      const s = checkString(sv, 1, "byte");
+      let i = posRelat(optInteger(iv, 2, "byte", 1), s.length);
+      let j = posRelat(optInteger(jv, 3, "byte", i), s.length);
       if (j > s.length) j = s.length;
       if (i < 1) i = 1;
       const result = [];
@@ -53,14 +72,26 @@ export const stringApi = new LuaTable({
     returns: [{ type: "integer", description: "One result per character." }],
   }),
   char: new LuaBuiltinFunction({
-    callback: (_sf, ...args: number[]) => String.fromCharCode(...args),
+    callback: (_sf, ...args: unknown[]) => {
+      let out = "";
+      for (let k = 0; k < args.length; k++) {
+        const c = checkInteger(args[k], k + 1, "char");
+        if (c < 0 || c > 255)
+          throw argError(k + 1, "char", "value out of range");
+        out += String.fromCharCode(c);
+      }
+      return out;
+    },
     description: "Creates a string from numeric character codes.",
     signatures: ["string.char(...): string"],
     returns: [{ type: "string" }],
   }),
   find: new LuaBuiltinFunction({
-    callback: (_sf, s: string, pattern: string, init = 1, plain = false) => {
-      const r = patternFind(s, pattern, init, plain);
+    callback: (_sf, sv: unknown, pv: unknown, iv?: unknown, plain = false) => {
+      const s = checkString(sv, 1, "find");
+      const pattern = checkString(pv, 2, "find");
+      const init = optInteger(iv, 3, "find", 1);
+      const r = patternFind(s, pattern, init, luaTruthy(plain));
       if (!r) return null;
       const result: any[] = [r.start, r.end];
       for (const c of r.captures) {
@@ -82,11 +113,33 @@ export const stringApi = new LuaTable({
     ],
   }),
   format: new LuaBuiltinFunction({
-    callback: (_sf, format: string, ...args: any[]) => {
-      for (let i = 0; i < args.length; i++) {
-        args[i] = untagNumber(args[i]);
+    callback: (_sf, format: unknown, ...args: any[]) => {
+      let fmt: string;
+      if (typeof format === "string") {
+        fmt = format;
+      } else if (typeof format === "number" || isTaggedFloat(format)) {
+        fmt = luaToString(format) as string;
+      } else {
+        throw new Error(
+          `bad argument #1 to 'format' (string expected, got ${luaTypeName(format)})`,
+        );
       }
-      return luaFormat(format, ...args);
+      // `%s` takes tostring of its argument, which may run __tostring
+      const specs = formatArgSpecs(fmt);
+      let pending: Promise<unknown>[] | undefined;
+      for (let i = 0; i < specs.length && i < args.length; i++) {
+        if (specs[i] !== 115 || typeof args[i] === "string") continue;
+        const s = luaToString(args[i]);
+        if (isPromise(s)) {
+          (pending ??= []).push(s.then((v) => (args[i] = v)));
+        } else {
+          args[i] = s;
+        }
+      }
+      if (pending) {
+        return Promise.all(pending).then(() => luaFormat(fmt, ...args));
+      }
+      return luaFormat(fmt, ...args);
     },
     description: "Formats values according to a C-style format string.",
     signatures: ["string.format(format, ...): string"],
@@ -103,7 +156,10 @@ export const stringApi = new LuaTable({
     ],
   }),
   gmatch: new LuaBuiltinFunction({
-    callback: (_sf, s: string, pattern: string, init = 1) => {
+    callback: (_sf, sv: unknown, pv: unknown, iv?: unknown) => {
+      const s = checkString(sv, 1, "gmatch");
+      const pattern = checkString(pv, 2, "gmatch");
+      const init = optInteger(iv, 3, "gmatch", 1);
       const iter = patternGmatch(s, pattern, init);
       return () => {
         const caps = iter();
@@ -126,38 +182,58 @@ export const stringApi = new LuaTable({
     ],
   }),
   gsub: new LuaBuiltinFunction({
-    callback: async (sf, s: string, pattern: string, repl: any, n?: number) => {
-      const callbacks: GsubCallbacks = {};
-      if (typeof repl === "string") {
-        callbacks.replString = repl;
-      } else if (repl instanceof LuaTable) {
-        callbacks.replTable = (key: string) => {
-          const v = repl.get(key);
-          if (v === null || v === undefined || v === false) return null;
-          return typeof v === "number"
-            ? String(v)
-            : String(isTaggedFloat(v) ? v.value : v);
-        };
-      } else if (repl.call) {
-        callbacks.replFunction = async (...caps: CaptureResult[]) => {
-          const args = caps.map((c) => ("s" in c ? c.s : c.position));
-          let result = await repl.call(sf, ...args);
-          if (result instanceof LuaMultiRes) {
-            result = result.values[0];
-          }
-          if (result === null || result === undefined || result === false) {
-            return null;
-          }
-          return luaToString(result);
-        };
-      } else {
-        throw new LuaRuntimeError(
-          "string.gsub replacement argument should be a function, table or string",
-          sf,
-        );
+    callback: (sf, sv: unknown, pv: unknown, repl: any, nv?: unknown) => {
+      try {
+        const s = checkString(sv, 1, "gsub");
+        const pattern = checkString(pv, 2, "gsub");
+        const n =
+          nv === null || nv === undefined
+            ? undefined
+            : checkInteger(nv, 4, "gsub");
+        const callbacks: GsubCallbacks = {};
+        if (
+          typeof repl === "string" ||
+          typeof repl === "number" ||
+          isTaggedFloat(repl)
+        ) {
+          callbacks.replString = checkString(repl, 3, "gsub");
+        } else if (repl instanceof LuaTable) {
+          callbacks.replTable = (key: string) => {
+            const v = repl.get(key);
+            if (v === null || v === undefined || v === false) return null;
+            return typeof v === "number"
+              ? String(v)
+              : String(isTaggedFloat(v) ? v.value : v);
+          };
+        } else if (repl?.call) {
+          callbacks.replFunction = (...caps: CaptureResult[]) => {
+            const args = caps.map((c) => ("s" in c ? c.s : c.position));
+            const toRepl = (result: any) => {
+              if (result instanceof LuaMultiRes) {
+                result = result.values[0];
+              }
+              if (result === null || result === undefined || result === false) {
+                return null;
+              }
+              return luaToString(result);
+            };
+            const r = repl.call(sf, ...args);
+            return isPromise(r) ? r.then(toRepl) : toRepl(r);
+          };
+        } else {
+          throw argError(
+            3,
+            "gsub",
+            `string/function/table expected, got ${luaTypeName(repl)}`,
+          );
+        }
+        const done = ([result, count]: [string, number]) =>
+          new LuaMultiRes([result, count]);
+        const r = patternGsub(s, pattern, callbacks, n);
+        return isPromise(r) ? r.then(done) : done(r);
+      } catch (e) {
+        return luaRejection(e);
       }
-      const [result, count] = await patternGsub(s, pattern, callbacks, n);
-      return new LuaMultiRes([result, count]);
     },
     description:
       "Replaces Lua-pattern matches using a string, table, or function replacement.",
@@ -178,25 +254,28 @@ export const stringApi = new LuaTable({
     ],
   }),
   len: new LuaBuiltinFunction({
-    callback: (_sf, s: string) => s.length,
+    callback: (_sf, s: unknown) => checkString(s, 1, "len").length,
     description: "Returns the length of a string.",
     parameters: [{ name: "s", type: "string" }],
     returns: [{ type: "integer" }],
   }),
   lower: new LuaBuiltinFunction({
-    callback: (_sf, s: string) => luaToString(s.toLowerCase()),
+    callback: (_sf, s: unknown) => checkString(s, 1, "lower").toLowerCase(),
     description: "Returns a copy of a string converted to lowercase.",
     parameters: [{ name: "s", type: "string" }],
     returns: [{ type: "string" }],
   }),
   upper: new LuaBuiltinFunction({
-    callback: (_sf, s: string) => luaToString(s.toUpperCase()),
+    callback: (_sf, s: unknown) => checkString(s, 1, "upper").toUpperCase(),
     description: "Returns a copy of a string converted to uppercase.",
     parameters: [{ name: "s", type: "string" }],
     returns: [{ type: "string" }],
   }),
   match: new LuaBuiltinFunction({
-    callback: (_sf, s: string, pattern: string, init = 1) => {
+    callback: (_sf, sv: unknown, pv: unknown, iv?: unknown) => {
+      const s = checkString(sv, 1, "match");
+      const pattern = checkString(pv, 2, "match");
+      const init = optInteger(iv, 3, "match", 1);
       const caps = patternMatch(s, pattern, init);
       if (!caps) return null;
       return capturesToLua(caps);
@@ -214,9 +293,11 @@ export const stringApi = new LuaTable({
     ],
   }),
   rep: new LuaBuiltinFunction({
-    callback: (_sf, s: string, n: number, sep?: string) => {
+    callback: (_sf, sv: unknown, nv: unknown, sepv?: unknown) => {
+      const s = checkString(sv, 1, "rep");
+      const n = checkInteger(nv, 2, "rep");
+      const sep = optString(sepv, 3, "rep", "");
       if (n <= 0) return "";
-      sep = sep ?? "";
       const parts: string[] = [];
       for (let i = 0; i < n; i++) {
         parts.push(s);
@@ -233,13 +314,17 @@ export const stringApi = new LuaTable({
     returns: [{ type: "string" }],
   }),
   reverse: new LuaBuiltinFunction({
-    callback: (_sf, s: string) => s.split("").reverse().join(""),
+    callback: (_sf, s: unknown) =>
+      checkString(s, 1, "reverse").split("").reverse().join(""),
     description: "Returns a string with its characters in reverse order.",
     parameters: [{ name: "s", type: "string" }],
     returns: [{ type: "string" }],
   }),
   sub: new LuaBuiltinFunction({
-    callback: (_sf, s: string, i: number, j?: number) => {
+    callback: (_sf, sv: unknown, iv: unknown, jv?: unknown) => {
+      const s = checkString(sv, 1, "sub");
+      const i = checkInteger(iv, 2, "sub");
+      const j = optInteger(jv, 3, "sub", -1);
       const len = s.length;
       let start: number;
       if (i > 0) {
@@ -250,7 +335,7 @@ export const stringApi = new LuaTable({
         start = i === 0 ? 1 : len + i + 1;
       }
       let end: number;
-      if (j === undefined || j === null || j > len) {
+      if (j > len) {
         end = len;
       } else if (j >= 0) {
         end = j;

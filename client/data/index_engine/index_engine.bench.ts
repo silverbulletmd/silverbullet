@@ -7,7 +7,7 @@ import { bench, describe, expect } from "vitest";
 import { setClientConfig } from "../../client_core.ts";
 import { Config } from "../../config.ts";
 import { EventHook } from "../../plugos/hooks/event.ts";
-import { evalExpression } from "../../space_lua/eval.ts";
+import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import { parseExpressionString } from "../../space_lua/parse.ts";
 import {
   LuaEnv,

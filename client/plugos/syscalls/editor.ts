@@ -61,7 +61,6 @@ import {
   unfoldCode,
 } from "@codemirror/language";
 import { forceLinting } from "@codemirror/lint";
-import { openSearchPanel } from "@codemirror/search";
 import type { Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import {
@@ -94,6 +93,7 @@ import { updateBakedSections } from "../../baked_sections/bake.ts";
 import type { Client } from "../../client.ts";
 import { copyToClipboard } from "../../clipboard.ts";
 import { refreshLintEffect } from "../../codemirror/lint.ts";
+import { openSearchPanelLazy } from "../../codemirror/search_loader.ts";
 import {
   awaitRenderSettled,
   renderBusySelector,
@@ -1868,8 +1868,8 @@ export function editorSyscalls(client: Client): SysCallMapping {
       description: "Closes the active editor completion popup.",
     },
     "editor.openSearchPanel": {
-      callback: () => {
-        openSearchPanel(client.editorView);
+      callback: async () => {
+        await openSearchPanelLazy(client.editorView);
       },
       description: "Opens the editor's native search panel.",
     },

@@ -1,3 +1,5 @@
+import { evalStatement } from "../compiler/compile.ts";
+import { parseBlock } from "../parse.ts";
 import {
   LuaBuiltinFunction,
   type LuaEnv,
@@ -5,8 +7,6 @@ import {
   type LuaStackFrame,
   type LuaValue,
 } from "../runtime.ts";
-import { parseBlock } from "../parse.ts";
-import { evalStatement } from "../eval.ts";
 
 // Returns a function (callable chunk) or (nil, "error message") pair.
 export function luaLoad(code: LuaValue, sf: LuaStackFrame): LuaValue {
@@ -25,7 +25,7 @@ export function luaLoad(code: LuaValue, sf: LuaStackFrame): LuaValue {
 
     const runner = new LuaBuiltinFunction({
       callback: async (innerSf: LuaStackFrame) => {
-        const res = await evalStatement(block, globalEnv, innerSf, true);
+        const res = await evalStatement(block, globalEnv, innerSf);
         if (res === undefined) {
           return null;
         } else {

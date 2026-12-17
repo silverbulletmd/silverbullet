@@ -96,7 +96,7 @@ test.describe("the line handle", () => {
   test.use({ spaceFiles });
 
   test("hovering the top of the page shows the handle left of line 1, and never moves it", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Notes/Plain");
@@ -153,7 +153,7 @@ test.describe("the line handle", () => {
   });
 
   test("Add tag from line 1's menu inserts tags: frontmatter and focuses the tags field; undo removes it", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Notes/Plain");
@@ -189,7 +189,7 @@ test.describe("the line handle", () => {
   });
 
   test("hovering a list item shows its handle; Indent from the menu indents it", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Notes/List");
@@ -213,7 +213,7 @@ test.describe("the line handle", () => {
   });
 
   test("with three list items selected, Indent from the middle item's handle indents all three", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Notes/List");

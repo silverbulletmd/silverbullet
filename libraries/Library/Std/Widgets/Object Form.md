@@ -92,6 +92,7 @@ Returns the form's rows in display order: `tags`, the other present keys in YAML
 
 ```space-lua
 -- priority: 30
+-- lazy: true
 objectForm = objectForm or {}
 
 local isWikilink = widgets.inputCompletion.isWikilink
@@ -887,9 +888,6 @@ function objectForm.render(object, ctx)
   form = dom.div { class = "sb-fm-form", nodes, addLine }
   return widget.htmlBlock(form)
 end
-
-tag.define { name = "page", renderFrontmatter = objectForm.render }
-tag.define { name = "data", renderDataBlock = objectForm.render }
 ```
 
 ## Styling

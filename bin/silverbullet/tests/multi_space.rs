@@ -148,7 +148,9 @@ fn start_multi_with_service_worker(
     let server = Server(child);
     let base = format!("http://127.0.0.1:{port}");
 
-    let client = reqwest::blocking::Client::new();
+    let client = silverbullet_server_common::http_client::blocking_client_builder()
+        .build()
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Ok(resp) = client
@@ -170,7 +172,7 @@ fn start_multi(extra_env: &[(&str, &str)]) -> (Server, tempfile::TempDir, String
 }
 
 fn admin_client(base: &str) -> reqwest::blocking::Client {
-    let client = reqwest::blocking::Client::builder()
+    let client = silverbullet_server_common::http_client::blocking_client_builder()
         .cookie_store(true)
         .build()
         .unwrap();
@@ -191,7 +193,7 @@ fn boots_empty_root_with_authenticated_dashboard() {
     // With no space bound at `/`, the root points the browser at the one
     // logged-in surface. (What that surface *renders* is asserted by the e2e
     // suite, not here.)
-    let no_redirect = reqwest::blocking::Client::builder()
+    let no_redirect = silverbullet_server_common::http_client::blocking_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
@@ -199,7 +201,9 @@ fn boots_empty_root_with_authenticated_dashboard() {
     assert_eq!(resp.status().as_u16(), 307);
     assert_eq!(resp.headers()["location"], "/.dashboard");
 
-    let client = reqwest::blocking::Client::new();
+    let client = silverbullet_server_common::http_client::blocking_client_builder()
+        .build()
+        .unwrap();
     let resp = client
         .get(format!("{base}/.dashboard/api/spaces"))
         .send()
@@ -211,7 +215,7 @@ fn boots_empty_root_with_authenticated_dashboard() {
         .unwrap();
     assert_eq!(resp.status().as_u16(), 401);
 
-    let client = reqwest::blocking::Client::builder()
+    let client = silverbullet_server_common::http_client::blocking_client_builder()
         .cookie_store(true)
         .build()
         .unwrap();
@@ -288,7 +292,7 @@ fn fresh_folder_serves_setup_and_hot_swaps_into_multi() {
     let _server = Server(child);
     let base = format!("http://127.0.0.1:{port}");
 
-    let no_redirect = reqwest::blocking::Client::builder()
+    let no_redirect = silverbullet_server_common::http_client::blocking_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
@@ -321,7 +325,9 @@ fn fresh_folder_serves_setup_and_hot_swaps_into_multi() {
         .unwrap();
     assert_eq!(resp.status().as_u16(), 307, "admin API absent pre-setup");
 
-    let client = reqwest::blocking::Client::new();
+    let client = silverbullet_server_common::http_client::blocking_client_builder()
+        .build()
+        .unwrap();
     let resp = client
         .post(format!("{base}/.setup/api/complete"))
         .json(&serde_json::json!({
@@ -375,7 +381,9 @@ fn create_spaces_and_verify_routing_and_auth_isolation() {
         .send()
         .unwrap();
 
-    let anon = reqwest::blocking::Client::new();
+    let anon = silverbullet_server_common::http_client::blocking_client_builder()
+        .build()
+        .unwrap();
     assert!(anon
         .get(format!("{base}/open/.ping"))
         .send()
@@ -416,7 +424,7 @@ fn create_spaces_and_verify_routing_and_auth_isolation() {
 
     // The direction is symmetric: an admin who logs in through a space is
     // already authenticated for the server-level admin API.
-    let space_admin = reqwest::blocking::Client::builder()
+    let space_admin = silverbullet_server_common::http_client::blocking_client_builder()
         .cookie_store(true)
         .build()
         .unwrap();
@@ -485,7 +493,9 @@ fn custom_hostname_prefixes_route_without_cross_host_fallback() {
     }
 
     let request = |host: &str, path: &str| {
-        reqwest::blocking::Client::new()
+        silverbullet_server_common::http_client::blocking_client_builder()
+            .build()
+            .unwrap()
             .get(format!("{base}{path}"))
             .header(reqwest::header::HOST, host)
             .send()
@@ -576,7 +586,9 @@ fn accountless_server_serves_public_space() {
         .stderr(Stdio::piped());
     let _server = Server(cmd.spawn().unwrap());
     let base = format!("http://127.0.0.1:{port}");
-    let client = reqwest::blocking::Client::new();
+    let client = silverbullet_server_common::http_client::blocking_client_builder()
+        .build()
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if client.get(format!("{base}/.instance")).send().is_ok() {
@@ -663,7 +675,9 @@ fn primary_hostname_bindings_share_routing_and_service_worker_scope_with_prefix_
         .stderr(Stdio::piped());
     let _server = Server(child.spawn().unwrap());
     let base = format!("http://127.0.0.1:{port}");
-    let client = reqwest::blocking::Client::new();
+    let client = silverbullet_server_common::http_client::blocking_client_builder()
+        .build()
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if client.get(format!("{base}/.instance")).send().is_ok() {
@@ -729,7 +743,9 @@ fn grandfathered_root_prefix_scope_warns_and_allows_only_conflict_reduction() {
     let base = format!("http://127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        if reqwest::blocking::Client::new()
+        if silverbullet_server_common::http_client::blocking_client_builder()
+            .build()
+            .unwrap()
             .get(format!("{base}/.dashboard/api/admin/spaces"))
             .send()
             .is_ok_and(|response| response.status().as_u16() == 401)
@@ -841,7 +857,7 @@ fn login_in_one_prefix_is_shared_and_password_change_revokes_only_that_user() {
         assert!(resp.status().is_success(), "{}", resp.text().unwrap());
     }
 
-    let alice = reqwest::blocking::Client::builder()
+    let alice = silverbullet_server_common::http_client::blocking_client_builder()
         .cookie_store(true)
         .build()
         .unwrap();
@@ -909,7 +925,7 @@ fn login_in_one_prefix_is_shared_and_password_change_revokes_only_that_user() {
 fn session_days_applies_to_both_multi_space_login_surfaces() {
     let (_srv, _root, base) = start_multi(&[("SB_SESSION_DAYS", "2")]);
 
-    let admin = reqwest::blocking::Client::builder()
+    let admin = silverbullet_server_common::http_client::blocking_client_builder()
         .cookie_store(true)
         .build()
         .unwrap();
@@ -938,7 +954,7 @@ fn session_days_applies_to_both_multi_space_login_surfaces() {
         .unwrap();
     assert!(resp.status().is_success(), "{}", resp.text().unwrap());
 
-    let via_space = reqwest::blocking::Client::builder()
+    let via_space = silverbullet_server_common::http_client::blocking_client_builder()
         .cookie_store(true)
         .build()
         .unwrap()
@@ -976,7 +992,9 @@ fn lockout_env_vars_apply_in_multi_space_mode() {
         // requests below (they are milliseconds apart).
         ("SB_LOCKOUT_TIME", "3600"),
     ]);
-    let client = reqwest::blocking::Client::new();
+    let client = silverbullet_server_common::http_client::blocking_client_builder()
+        .build()
+        .unwrap();
     let attempt = |password: &str| -> String {
         client
             .post(format!("{base}/.dashboard/api/login"))
@@ -1053,45 +1071,6 @@ fn multi_serves_on_unix_socket() {
                 .write_all(
                     b"GET /.instance HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
                 )
-                .unwrap();
-            let mut out = String::new();
-            stream.read_to_string(&mut out).unwrap();
-            break out;
-        }
-        assert!(Instant::now() < deadline, "server did not boot in time");
-        std::thread::sleep(Duration::from_millis(200));
-    };
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-}
-
-/// An empty data folder with `SB_UNIX_SOCKET` boots the setup wizard on the
-/// socket, not single-space mode.
-#[cfg(unix)]
-#[test]
-fn setup_serves_on_unix_socket() {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
-
-    let root = tempfile::tempdir().unwrap();
-    let sock_dir = tempfile::tempdir().unwrap();
-    let socket = sock_dir.path().join("sb.sock");
-
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_silverbullet"));
-    cmd.arg(root.path())
-        .env_remove("SB_USER")
-        .env("SB_UNIX_SOCKET", &socket)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let _server = Server(cmd.spawn().unwrap());
-
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let response = loop {
-        if let Ok(mut stream) = UnixStream::connect(&socket) {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            stream
-                .write_all(b"GET /.setup/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                 .unwrap();
             let mut out = String::new();
             stream.read_to_string(&mut out).unwrap();

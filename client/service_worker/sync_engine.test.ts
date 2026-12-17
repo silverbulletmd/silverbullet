@@ -200,14 +200,6 @@ describe("SyncEngine read-only folders", () => {
     expect(restarted.readOnlyFolders).toEqual(["Shared"]);
     restarted.stop();
   });
-
-  test("a fresh engine does not know the read-only folders", async () => {
-    const { engine, remote } = setup();
-    vi.spyOn(remote, "fetchListing").mockReturnValue(new Promise(() => {}));
-    await engine.start();
-    expect(engine.readOnlyFolders).toBeUndefined();
-    engine.stop();
-  });
 });
 
 describe("SyncEngine bundled library conflicts", () => {

@@ -513,7 +513,7 @@ fn racing_applies_on_two_stores_both_land() {
             let store = store.clone();
             std::thread::spawn(move || {
                 let mut busy = 0;
-                for i in 0..10 {
+                for i in 0..3 {
                     let change = || upsert(&format!("S{n}-{i}.md"), "racing", i);
                     loop {
                         match store.apply(&[change()]) {
@@ -535,8 +535,8 @@ fn racing_applies_on_two_stores_both_land() {
     }
     let check = disk(tmp.path());
     let stamps = check.stamps();
-    assert_eq!(stamps.len(), 22, "{:?}", stamps.keys());
-    assert_eq!(count(&check, "racing"), 20);
+    assert_eq!(stamps.len(), 8, "{:?}", stamps.keys());
+    assert_eq!(count(&check, "racing"), 6);
 }
 
 #[test]

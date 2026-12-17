@@ -14,9 +14,16 @@ function kitPages(id: string): string[] {
 }
 
 // Known-benign: auth probes answered with 401 before the session is used.
-// Also benign: a file-list fetch aborted by our own navigation to the next page.
-const BENIGN_CONSOLE =
-  /status of 401|throwing offline \S+\/\.fs Failed to fetch|Error during refreshing the file list: Error: Offline/;
+// Also benign: a file-list or file fetch (such as the Space Tree reading its
+// outline page) aborted by our own navigation to the next page. Each browser
+// words the abort its own way: Chromium "Failed to fetch", Firefox
+// "NetworkError when attempting to fetch resource.", WebKit "Load failed".
+const ABORTED_FETCH =
+  "(?:Failed to fetch|NetworkError when attempting to fetch resource\\.|Load failed)";
+const BENIGN_CONSOLE = new RegExp(
+  `status of 401|throwing offline \\S+\\/\\.fs(?:\\/\\S+|\\?folders=1)? ${ABORTED_FETCH}|` +
+    `Error during refreshing the file list: (?:Error(?:: Offline)?|TypeError: ${ABORTED_FETCH})(?=\\n|$)`,
+);
 
 test("every starter kit boots cleanly", async ({
   adminPage: page,

@@ -3,6 +3,7 @@ import { useEffect, useState } from "preact/hooks";
 import { adminApi, formatApiError } from "../api.ts";
 import { SaveConfirmation, useNotification } from "../notifications.tsx";
 import { dashboardUrl } from "../routes.ts";
+import { LoginProtection } from "./LoginProtection.tsx";
 import { OidcWizard, type ProviderStatus } from "./OidcWizard.tsx";
 
 export function AuthenticationView({
@@ -10,6 +11,16 @@ export function AuthenticationView({
 }: {
   onUnauthorized: () => void;
 }) {
+  return (
+    <>
+      <h2>Single sign-on</h2>
+      <SingleSignOn onUnauthorized={onUnauthorized} />
+      <LoginProtection onUnauthorized={onUnauthorized} />
+    </>
+  );
+}
+
+function SingleSignOn({ onUnauthorized }: { onUnauthorized: () => void }) {
   const notify = useNotification("authentication");
   const [status, setStatus] = useState<ProviderStatus>();
   const [editing, setEditing] = useState(false);

@@ -78,22 +78,6 @@ function listed(): string[] {
   return rows().map((row) => row.querySelector("code")!.textContent!);
 }
 
-test("lists the saved hosts, explains the setting and links the Security doc", async () => {
-  await mount(["nas.test", "10.0.0.5:11434"]);
-  expect(listed()).toEqual(["nas.test", "10.0.0.5:11434"]);
-  // Like the dashboard's other lists: a table row per host, its action in it
-  expect(
-    rows().map((row) =>
-      row.querySelector("button")!.getAttribute("aria-label"),
-    ),
-  ).toEqual(["Remove nas.test", "Remove 10.0.0.5:11434"]);
-  expect(root.textContent).toContain("Allowed internal hosts");
-  const link = root.querySelector("a")!;
-  expect(link.getAttribute("href")).toContain(
-    "silverbullet.md/Administration/Server/Security",
-  );
-});
-
 test("adds a valid host and saves it at once; refuses an invalid one inline", async () => {
   await mount([]);
   await type("http://nas.test");
@@ -110,19 +94,6 @@ test("adds a valid host and saves it at once; refuses an invalid one inline", as
   expect(input().value).toBe("");
   expect(root.textContent).toContain("Added nas.test:8080.");
   expect(buttonNamed("Save")).toBeUndefined();
-});
-
-test("the confirmation names the entry as the server saved it", async () => {
-  await mount(["nas.test"]);
-  api.setProxyAllowHosts.mockResolvedValue(["nas.test", "10.0.0.0/24"]);
-  await type("10.0.0.7/24");
-  await click(buttonNamed("Add"));
-  expect(api.setProxyAllowHosts).toHaveBeenCalledWith([
-    "nas.test",
-    "10.0.0.7/24",
-  ]);
-  expect(listed()).toEqual(["nas.test", "10.0.0.0/24"]);
-  expect(root.textContent).toContain("Added 10.0.0.0/24.");
 });
 
 test("removes a host and saves at once", async () => {

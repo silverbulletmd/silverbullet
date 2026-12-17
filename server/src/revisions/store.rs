@@ -734,9 +734,11 @@ mod tests {
     fn commit_batch_auto_handles_more_paths_than_fit_on_a_command_line() {
         let dir = tempfile::tempdir().unwrap();
         let store = RevisionStore::open(dir.path(), RevisionsMode::Managed).unwrap();
-        let folder = "f".repeat(200);
-        std::fs::create_dir(dir.path().join(&folder)).unwrap();
-        let paths: Vec<String> = (0..16_000)
+        // Few long paths rather than many short ones: `git add` matches
+        // literal pathspecs in roughly quadratic time.
+        let folder = ["f", "g", "h", "i"].map(|c| c.repeat(200)).join("/");
+        std::fs::create_dir_all(dir.path().join(&folder)).unwrap();
+        let paths: Vec<String> = (0..3_800)
             .map(|i| format!("{folder}/page {i:05}.md"))
             .collect();
         assert!(paths.iter().map(String::len).sum::<usize>() > 3_000_000);
@@ -759,7 +761,7 @@ mod tests {
             git_out(dir.path(), &["ls-tree", "-r", "--name-only", "HEAD"])
                 .lines()
                 .count(),
-            8_000
+            1_900
         );
         assert_eq!(git_out(dir.path(), &["status", "--porcelain"]), "");
     }

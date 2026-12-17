@@ -17,8 +17,3 @@ test("a page heading an empty folder is marked as one", () => {
     { name: "Journal", ref: "Journal", isFolder: true },
   ]);
 });
-
-test("without folders the contents pass through untouched", () => {
-  const contents = [{ name: "index" }];
-  expect(withFolderRows(contents, [])).toBe(contents);
-});

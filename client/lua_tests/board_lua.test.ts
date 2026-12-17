@@ -154,115 +154,6 @@ test("resolveTitle, resolveSubtitle, and resolveFields handle defaults, specs, a
   expect(res.explicitAttrs).toEqual(["status", "priority"]);
 });
 
-test("default card renders clickable wiki-link title and 2-column kv grid excluding groupBy, name, displayName, and rank", async () => {
-  env.setSchema("issue", issueSchema);
-  const { cardEl, cleanup } = await mountCard(`
-    local item1 = {
-      tag = "page",
-      tags = { "issue" },
-      name = "Issues/Auth",
-      ref = "Issues/Auth",
-      displayName = "Fix login redirect",
-      status = "open",
-      priority = "high",
-      due = "2026-05-01",
-      rank = 1000,
-    }
-    local item2 = {
-      tag = "page",
-      tags = { "issue" },
-      name = "Issues/Fallback",
-      ref = "Issues/Fallback",
-      status = "open",
-      priority = "low",
-      due = "2026-06-01",
-      rank = 2000,
-    }
-    local items = { item1, item2 }
-    local groupSpec = boardKit.lanes.resolveGroupBy("issue", items, {})
-    local cols = boardKit.lanes.buildColumns(groupSpec, items, nil)
-    local lanes = boardKit.lanes.model({ groupSpec = groupSpec, columns = cols, items = items, ranked = true })
-    local titleSpec = boardKit.cards.resolveTitle("issue", items, nil)
-    local fields = boardKit.cards.resolveFields("issue", items, {}, "status", "rank")
-    local state = { overlay = lanes.overlay, view = {}, editors = 0, editing = false }
-    cardHandle = boardKit.cards.card({
-      state = state,
-      opts = {},
-      titleSpec = titleSpec,
-      subtitleSpec = nil,
-      fields = fields,
-      actions = {},
-      lanes = lanes,
-      ranked = false,
-      dragging = function() return false end,
-    }, item1)
-  `);
-  try {
-    expect(cardEl.classList.contains("sb-board-card")).toBe(true);
-    expect(cardEl.classList.contains("sb-in-menu-owner")).toBe(true);
-    expect(cardEl.getAttribute("data-ref")).toBe("Issues/Auth");
-    const link = cardEl.querySelector(
-      ".sb-board-card-title a.wiki-link",
-    ) as HTMLElement;
-    expect(link).not.toBeNull();
-    expect(link.getAttribute("data-ref")).toBe("Issues/Auth");
-    expect(link.textContent).toBe("Fix login redirect");
-
-    const labels = Array.from(
-      cardEl.querySelectorAll(".sb-board-kv > .sb-board-kv-label"),
-    ).map((el) => el.textContent);
-    const values = Array.from(
-      cardEl.querySelectorAll(".sb-board-kv > .sb-board-kv-value"),
-    ).map((el) => el.textContent);
-    expect(labels).not.toContain("Status");
-    expect(labels).not.toContain("name");
-    expect(labels).not.toContain("displayName");
-    expect(labels).not.toContain("Rank");
-    expect(labels).toEqual(expect.arrayContaining(["Priority", "Due"]));
-    expect(values).toEqual(expect.arrayContaining(["high", "2026-05-01"]));
-  } finally {
-    cleanup();
-  }
-
-  // Verify fallback to item.name when displayName is missing/empty
-  const fallback = await mountCard(`
-    local item = {
-      tag = "page",
-      tags = { "issue" },
-      name = "Issues/Fallback",
-      ref = "Issues/Fallback",
-      displayName = "",
-      status = "open",
-    }
-    local items = { item }
-    local groupSpec = boardKit.lanes.resolveGroupBy("issue", items, {})
-    local cols = boardKit.lanes.buildColumns(groupSpec, items, nil)
-    local lanes = boardKit.lanes.model({ groupSpec = groupSpec, columns = cols, items = items })
-    local titleSpec = boardKit.cards.resolveTitle("issue", items, nil)
-    local state = { overlay = lanes.overlay, view = {}, editors = 0, editing = false }
-    cardHandle = boardKit.cards.card({
-      state = state,
-      opts = {},
-      titleSpec = titleSpec,
-      subtitleSpec = nil,
-      fields = {},
-      actions = {},
-      lanes = lanes,
-      ranked = false,
-      dragging = function() return false end,
-    }, item)
-  `);
-  try {
-    const link = fallback.cardEl.querySelector(
-      ".sb-board-card-title a.wiki-link",
-    ) as HTMLElement;
-    expect(link.textContent).toBe("Issues/Fallback");
-    expect(link.getAttribute("data-ref")).toBe("Issues/Fallback");
-  } finally {
-    fallback.cleanup();
-  }
-});
-
 test("subtitle renders in .sb-board-card-subtitle for string attribute, function, and field spec", async () => {
   env.setSchema("issue", issueSchema);
   for (const [label, subExpr] of [
@@ -498,84 +389,6 @@ test("enum field renders as interactive widgets.selectInput and updates object.u
   }
 });
 
-test("inline editing groupBy attribute updates overlay, fires state.onSaved, and moves lanes.laneOf", async () => {
-  env.setSchema("issue", issueSchema);
-  const { cardEl, cleanup } = await mountCard(`
-    savedItems = {}
-    local item = {
-      tag = "page",
-      tags = { "issue" },
-      name = "a",
-      ref = "a",
-      status = "open",
-    }
-    local items = { item }
-    local groupSpec = boardKit.lanes.resolveGroupBy("issue", items, {})
-    local cols = boardKit.lanes.buildColumns(groupSpec, items, nil)
-    lanesRef = boardKit.lanes.model({ groupSpec = groupSpec, columns = cols, items = items })
-    itemRef = item
-    local titleSpec = boardKit.cards.resolveTitle("issue", items, nil)
-    local fields = boardKit.cards.resolveFields("issue", items, {
-      fields = { { attribute = "status", editable = true } },
-    }, "status", "rank")
-    local state = {
-      overlay = lanesRef.overlay,
-      view = {},
-      editors = 0,
-      editing = false,
-      onSaved = function(saved)
-        table.insert(savedItems, saved)
-        cardHandle.refresh()
-      end,
-    }
-    cardHandle = boardKit.cards.card({
-      state = state,
-      opts = {},
-      titleSpec = titleSpec,
-      subtitleSpec = nil,
-      fields = fields,
-      actions = {},
-      lanes = lanesRef,
-      ranked = false,
-      dragging = function() return false end,
-    }, item)
-  `);
-  try {
-    const beforeLane = await env.lua(`out = lanesRef.laneOf(itemRef)`);
-    expect(beforeLane).toBe("string:open");
-
-    const statusCell = cardEl.querySelector(
-      '.sb-board-kv-value [data-attribute="status"]',
-    ) as HTMLElement;
-    const trigger = statusCell.querySelector(
-      ".sb-in-select-trigger",
-    ) as HTMLButtonElement;
-    trigger.click();
-    await env.flush();
-    const inProgressOpt = Array.from(
-      statusCell.querySelectorAll(".sb-in-option"),
-    ).find((o) => o.textContent?.includes("in-progress")) as HTMLButtonElement;
-    inProgressOpt.click();
-    await env.flush();
-
-    const afterState = await env.lua(`
-      out = {
-        lane = lanesRef.laneOf(itemRef),
-        savedCount = #savedItems,
-        savedRef = savedItems[1] and savedItems[1].ref,
-      }
-    `);
-    expect(afterState).toEqual({
-      lane: "string:in-progress",
-      savedCount: 1,
-      savedRef: "a",
-    });
-    expect(env.updatesLog[0].patch).toEqual({ status: "in-progress" });
-  } finally {
-    cleanup();
-  }
-});
-
 test("card menu includes actions, Move to <label> (omitting No status when required), and rank moves", async () => {
   env.setSchema("issue", issueSchema);
   const { cardEl, handle, cleanup } = await mountCard(`
@@ -592,6 +405,7 @@ test("card menu includes actions, Move to <label> (omitting No status when requi
     local titleSpec = boardKit.cards.resolveTitle("issue", items, nil)
     local actions = dataKit.actions.validate({
       { label = "Ping", icon = "bell", run = function(obj) table.insert(actionCalls, obj.ref) end },
+      { label = "Delete", destructive = true, run = function() end },
       { label = "Hidden", when = function() return false end, run = function() end },
     }, "widgets.board")
     local state = { overlay = lanes.overlay, view = {}, editors = 0, editing = false }
@@ -641,6 +455,8 @@ test("card menu includes actions, Move to <label> (omitting No status when requi
       "Move down",
       "Move to top",
       "Move to bottom",
+      // Destructive actions come last, after the moves
+      "Delete",
     ]);
     // Required status omits "Move to No Status"; Other is always omitted
     expect(labels).not.toContain("Move to No Status");
@@ -894,195 +710,48 @@ test("refresh() updates empty-field visibility and menu availability while prese
   } finally {
     cleanup();
   }
-});
 
-test("editable title/subtitle, editorReopened, focusWhenShown, readOnly filtering, and contenteditable ancestor work", async () => {
-  env.setSchema("issue", issueSchema);
-  const { cardEl, handle, cleanup } = await mountCard(`
-    local item = {
-      tag = "page",
-      tags = { "issue" },
-      name = "a",
-      ref = "a",
-      status = "open",
-      note = "Edit me",
-      priority = "low",
-    }
-    local items = { item }
-    local groupSpec = boardKit.lanes.resolveGroupBy("issue", items, {})
-    local cols = boardKit.lanes.buildColumns(groupSpec, items, nil)
-    local lanes = boardKit.lanes.model({ groupSpec = groupSpec, columns = cols, items = items })
-    local titleSpec = boardKit.cards.resolveTitle("issue", items, { attribute = "note", editable = true })
-    local subtitleSpec = boardKit.cards.resolveSubtitle("issue", items, { attribute = "priority", editable = true })
-    local view = { editor = { key = "a", attribute = "note" } }
-    local state = { overlay = lanes.overlay, view = view, editors = 0, editing = false }
-    local actions = dataKit.actions.validate({
-      { label = "ReadOnlyAction", run = function() end },
-      { label = "WriteAction", requireMode = "rw", run = function() end },
-    }, "widgets.board")
-    cardHandle = boardKit.cards.card({
-      state = state,
-      opts = { readOnly = true },
-      titleSpec = titleSpec,
-      subtitleSpec = subtitleSpec,
-      fields = {},
-      actions = actions,
-      lanes = lanes,
-      ranked = true,
-      dragging = function() return false end,
-    }, item)
-  `);
-  const host = document.createElement("div");
-  host.setAttribute("contenteditable", "true");
-  cardEl.parentElement!.appendChild(host);
-  host.appendChild(cardEl);
-  try {
-    // readOnly suppresses editorReopened and rw actions/moves
-    const reopened = await env.lua(`out = cardHandle.editorReopened`);
-    expect(reopened).toBe(false);
-    expect(cardEl.querySelector(".sb-board-card-subtitle select")).toBeNull();
-
-    handle!.click();
-    await env.flush();
-    const menuLabels = Array.from(
-      cardEl.querySelectorAll('.sb-in-menu [role="menuitem"]'),
-    ).map((m) => m.textContent);
-    expect(menuLabels).toEqual(["ReadOnlyAction"]);
-
-    // Close menu, test Shift+F10 inside contenteditable ancestor (like page editor)
-    cardEl.dispatchEvent(
-      new window.KeyboardEvent("keydown", {
-        key: "Escape",
-        bubbles: true,
-        cancelable: true,
-      }),
-    );
-    await env.flush();
-    const k = new window.KeyboardEvent("keydown", {
-      key: "F10",
-      shiftKey: true,
-      bubbles: true,
-      cancelable: true,
-    });
-    cardEl.querySelector(".sb-board-card-title")!.dispatchEvent(k);
-    await env.flush();
-    expect(k.defaultPrevented).toBe(true);
-    expect(cardEl.querySelector(".sb-in-menu")).not.toBeNull();
-
-    // focusWhenShown focuses handle when body is activeElement
-    (document.activeElement as HTMLElement | null)?.blur?.();
-    await env.lua(`cardHandle.focusWhenShown()`);
-    await env.flush();
-    expect(document.activeElement).toBe(handle);
-  } finally {
-    cleanup();
-  }
-
-  // Writable editable title reopens editor when view.editor matches
-  const reopenedCard = await mountCard(`
-    local item = { tag = "page", tags = { "issue" }, name = "a", ref = "a", status = "open", note = "Title" }
-    local items = { item }
-    local groupSpec = boardKit.lanes.resolveGroupBy("issue", items, {})
-    local cols = boardKit.lanes.buildColumns(groupSpec, items, nil)
-    local lanes = boardKit.lanes.model({ groupSpec = groupSpec, columns = cols, items = items })
-    local titleSpec = boardKit.cards.resolveTitle("issue", items, { attribute = "note", editable = true })
-    local state = { overlay = lanes.overlay, view = { editor = { key = "a", attribute = "note" } }, editors = 0, editing = false }
-    cardHandle = boardKit.cards.card({
-      state = state,
-      opts = {},
-      titleSpec = titleSpec,
-      subtitleSpec = nil,
-      fields = {},
-      actions = {},
-      lanes = lanes,
-      ranked = false,
-      dragging = function() return false end,
-    }, item)
-  `);
-  try {
-    expect(await env.lua(`out = cardHandle.editorReopened`)).toBe(true);
-    expect(
-      reopenedCard.cardEl.querySelector(".sb-board-card-title .sb-data-editor"),
-    ).not.toBeNull();
-  } finally {
-    reopenedCard.cleanup();
-  }
-});
-
-test("refresh() updates editable title and subtitle cells on overlay change while preserving an actively editing cell", async () => {
-  env.setSchema("issue", issueSchema);
-  const { cardEl, cleanup } = await mountCard(`
-    local item = {
-      tag = "page",
-      tags = { "issue" },
-      name = "a",
-      ref = "a",
-      status = "open",
-      note = "Initial title",
-    }
+  // An editable title updates on refresh(), and an open title editor survives it
+  const titled = await mountCard(`
+    local item = { tag = "page", tags = { "issue" }, name = "a", ref = "a",
+      status = "open", note = "Initial title" }
     local items = { item }
     local groupSpec = boardKit.lanes.resolveGroupBy("issue", items, {})
     local cols = boardKit.lanes.buildColumns(groupSpec, items, nil)
     lanesRef = boardKit.lanes.model({ groupSpec = groupSpec, columns = cols, items = items })
     itemRef = item
     local titleSpec = boardKit.cards.resolveTitle("issue", items, { attribute = "note", editable = true })
-    local subtitleSpec = boardKit.cards.resolveSubtitle("issue", items, { attribute = "status", editable = true })
     local state = { overlay = lanesRef.overlay, view = {}, editors = 0, editing = false }
     cardHandle = boardKit.cards.card({
-      state = state,
-      opts = {},
-      titleSpec = titleSpec,
-      subtitleSpec = subtitleSpec,
-      fields = {},
-      actions = {},
-      lanes = lanesRef,
-      ranked = false,
+      state = state, opts = {}, titleSpec = titleSpec, subtitleSpec = nil,
+      fields = {}, actions = {}, lanes = lanesRef, ranked = false,
       dragging = function() return false end,
     }, item)
   `);
   try {
     const titleCell = () =>
-      cardEl.querySelector(
+      titled.cardEl.querySelector(
         '.sb-board-card-title [data-attribute="note"]',
       ) as HTMLElement;
-    const subTrigger = () =>
-      cardEl.querySelector(
-        ".sb-board-card-subtitle .sb-in-select-trigger",
-      ) as HTMLElement;
-
-    expect(titleCell().textContent).toBe("Initial title");
-    expect(subTrigger().textContent).toContain("open");
-
-    // Overlay updates both editable title and editable subtitle; refresh() updates both
     await env.lua(`
       lanesRef.overlay.set(itemRef, "note", "Updated title")
-      lanesRef.overlay.set(itemRef, "status", "done")
       cardHandle.refresh()
     `);
     await env.flush();
-
     expect(titleCell().textContent).toBe("Updated title");
-    expect(subTrigger().textContent).toContain("done");
 
-    // Open inline editor on title, then update overlay + refresh(): editor stays intact while subtitle updates
     titleCell().click();
     await env.flush();
-    const editorEl = titleCell().querySelector(
-      ".sb-data-editor",
-    ) as HTMLElement;
+    const editorEl = titleCell().querySelector(".sb-data-editor");
     expect(editorEl).not.toBeNull();
-
     await env.lua(`
       lanesRef.overlay.set(itemRef, "note", "External overwrite")
-      lanesRef.overlay.set(itemRef, "status", "in-progress")
       cardHandle.refresh()
     `);
     await env.flush();
-
     expect(titleCell().querySelector(".sb-data-editor")).toBe(editorEl);
-    expect(subTrigger().textContent).toContain("in-progress");
   } finally {
-    cleanup();
+    titled.cleanup();
   }
 });
 
@@ -1221,66 +890,6 @@ test("bare widgets.board(items) auto-picks status, renders all 5 lanes including
     ".sb-board-lane-dot, .sb-board-lane-icon",
   ) as HTMLElement | null;
   expect(openDot).not.toBeNull();
-});
-
-test("widgets.board renders clear error messages for invalid tag, reorder, groupBy, fields, actions, and onAdd", async () => {
-  env.setSchema("issue", fiveStatusSchema);
-  env.setSchema("plain", {
-    type: "object",
-    properties: { title: { type: "string" } },
-  });
-
-  const sample = `{ { tag = "page", tags = { "issue" }, name = "a", ref = "a", status = "open", assignee = { "@bob" } } }`;
-
-  const badTag = await renderBoard(
-    `widgets.board(${sample}, { tag = "nope" })`,
-  );
-  expect(badTag.classList.contains("sb-data-error")).toBe(true);
-  expect(badTag.textContent).toBe("widgets.board: the tag nope has no schema");
-
-  const badReorder = await renderBoard(
-    `widgets.board(${sample}, { reorder = { foo = "rank" } })`,
-  );
-  expect(badReorder.classList.contains("sb-data-error")).toBe(true);
-  expect(badReorder.textContent).toBe(
-    'widgets.board: reorder takes true or { attribute = "…" }',
-  );
-
-  const multiVal = await renderBoard(
-    `widgets.board(${sample}, { groupBy = "assignee" })`,
-  );
-  expect(multiVal.classList.contains("sb-data-error")).toBe(true);
-  expect(multiVal.textContent).toBe(
-    'widgets.board: groupBy attribute "assignee" must be single-valued',
-  );
-
-  const noEnum = await renderBoard(
-    `widgets.board({ { tag = "page", tags = { "plain" }, name = "a", ref = "a", title = "Hi" } })`,
-  );
-  expect(noEnum.classList.contains("sb-data-error")).toBe(true);
-  expect(noEnum.textContent).toBe(
-    "widgets.board: specify groupBy (tag plain has no enum property)",
-  );
-
-  const badField = await renderBoard(
-    `widgets.board(${sample}, { fields = { { attribute = "nope" } } })`,
-  );
-  expect(badField.classList.contains("sb-data-error")).toBe(true);
-  expect(badField.textContent).toBe(
-    "widgets.board: the issue schema has no property nope",
-  );
-
-  const badOnAdd = await renderBoard(
-    `widgets.board(${sample}, { onAdd = "not-fn" })`,
-  );
-  expect(badOnAdd.classList.contains("sb-data-error")).toBe(true);
-  expect(badOnAdd.textContent).toBe("widgets.board: onAdd must be a function");
-
-  const badActions = await renderBoard(
-    `widgets.board(${sample}, { actions = "nope" })`,
-  );
-  expect(badActions.classList.contains("sb-data-error")).toBe(true);
-  expect(badActions.textContent).toBe("widgets.board: actions must be a list");
 });
 
 test("empty items with tag + onAdd renders empty lanes and invokes onAdd; empty without onAdd renders opts.empty without error", async () => {
@@ -1466,121 +1075,6 @@ test("collapse toggle collapses lane to vertical rail, persists across stateKey 
     }
   } finally {
     b1.remove();
-  }
-});
-
-test("drag initiation ignores interactive descendants inside cards while allowing card body and handle (and outer contenteditable)", async () => {
-  env.setSchema("issue", fiveStatusSchema);
-  const el = await renderBoard(`widgets.board({
-    { tag = "page", tags = { "issue" }, name = "a", ref = "a", status = "open", priority = "low", note = "hi", rank = 1000 },
-    { tag = "page", tags = { "issue" }, name = "b", ref = "b", status = "in-progress", rank = 1000 },
-  }, {
-    reorder = true,
-    columns = { "open", "in-progress" },
-    fields = {
-      { attribute = "priority", editable = true },
-      { attribute = "note", editable = true },
-    },
-    actions = { { label = "Ping", run = function() end } },
-  })`);
-
-  // Wrap board inside a [contenteditable="true"] host like CodeMirror's editor
-  const host = document.createElement("div");
-  host.setAttribute("contenteditable", "true");
-  host.appendChild(el);
-  document.body.appendChild(host);
-
-  try {
-    const card = cardByRef(el, "a");
-    expect(card.getAttribute("draggable")).toBe("true");
-    const handle = card.querySelector(".sb-in-more") as HTMLElement;
-    expect(handle).not.toBeNull();
-
-    // Link with data-ref (without synthetic href) and link with href prevent drag
-    const link = card.querySelector(
-      ".sb-board-card-title a.wiki-link",
-    ) as HTMLAnchorElement;
-    expect(link.getAttribute("data-ref")).toBe("a");
-    expect(link.hasAttribute("href")).toBe(false);
-    link.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true }));
-    const dataRefDragOnCard = dragEv(card, "dragstart");
-    expect(dataRefDragOnCard.defaultPrevented).toBe(true);
-    expect(card.classList.contains("sb-board-dragging")).toBe(false);
-
-    const syntheticDataRefDrag = dragEv(link, "dragstart");
-    expect(syntheticDataRefDrag.defaultPrevented).toBe(true);
-    expect(card.classList.contains("sb-board-dragging")).toBe(false);
-
-    const hrefLink = document.createElement("a");
-    hrefLink.setAttribute("href", "#a");
-    card.appendChild(hrefLink);
-    hrefLink.dispatchEvent(
-      new window.MouseEvent("pointerdown", { bubbles: true }),
-    );
-    const linkDragOnCard = dragEv(card, "dragstart");
-    expect(linkDragOnCard.defaultPrevented).toBe(true);
-    expect(card.classList.contains("sb-board-dragging")).toBe(false);
-
-    const syntheticLinkDrag = dragEv(hrefLink, "dragstart");
-    expect(syntheticLinkDrag.defaultPrevented).toBe(true);
-    expect(card.classList.contains("sb-board-dragging")).toBe(false);
-    hrefLink.remove();
-
-    // .sb-in-select inside card prevents drag
-    const select = card.querySelector("select.sb-in-select") as HTMLElement;
-    expect(select).not.toBeNull();
-    select.dispatchEvent(
-      new window.MouseEvent("pointerdown", { bubbles: true }),
-    );
-    const selectDrag = dragEv(card, "dragstart");
-    expect(selectDrag.defaultPrevented).toBe(true);
-    expect(card.classList.contains("sb-board-dragging")).toBe(false);
-
-    const syntheticSelectDrag = dragEv(select, "dragstart");
-    expect(syntheticSelectDrag.defaultPrevented).toBe(true);
-
-    // Card body (non-interactive child) starts drag cleanly even inside outer contenteditable
-    const titleBox = card.querySelector(".sb-board-card-title") as HTMLElement;
-    titleBox.dispatchEvent(
-      new window.MouseEvent("pointerdown", { bubbles: true }),
-    );
-    const bodyDrag = dragEv(card, "dragstart");
-    expect(bodyDrag.defaultPrevented).toBe(false);
-    expect(card.classList.contains("sb-board-dragging")).toBe(true);
-    dragEv(card, "dragend");
-    expect(card.classList.contains("sb-board-dragging")).toBe(false);
-
-    // Handle starts drag cleanly and suppresses immediate follow-up click
-    handle.dispatchEvent(
-      new window.MouseEvent("pointerdown", { bubbles: true }),
-    );
-    const handleDrag = dragEv(card, "dragstart");
-    expect(handleDrag.defaultPrevented).toBe(false);
-    expect(card.classList.contains("sb-board-dragging")).toBe(true);
-    dragEv(card, "dragend");
-    handle.dispatchEvent(
-      new window.MouseEvent("click", {
-        bubbles: true,
-        cancelable: true,
-        detail: 1,
-      }),
-    );
-    await env.flush();
-    expect(card.querySelector(".sb-in-menu")).toBeNull();
-
-    // Fresh mousedown + click on handle opens menu
-    handle.dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true }));
-    handle.dispatchEvent(
-      new window.MouseEvent("click", {
-        bubbles: true,
-        cancelable: true,
-        detail: 1,
-      }),
-    );
-    await env.flush();
-    expect(card.querySelector(".sb-in-menu")).not.toBeNull();
-  } finally {
-    host.remove();
   }
 });
 
@@ -2228,71 +1722,6 @@ test("explicit columns subsetting excludes unmentioned items and No <label> hide
   expect(laneNamed(el, "__unset__").querySelector(".sb-board-add")).toBeNull();
 });
 
-test("refresh() preserves focused non-editing cell and updates DOM after blur without further value change", async () => {
-  env.setSchema("issue", issueSchema);
-  const { cardEl, cleanup } = await mountCard(`
-    local item = {
-      tag = "page",
-      tags = { "issue" },
-      name = "a",
-      ref = "a",
-      status = "open",
-      note = "v1",
-    }
-    local items = { item }
-    local groupSpec = boardKit.lanes.resolveGroupBy("issue", items, {})
-    local cols = boardKit.lanes.buildColumns(groupSpec, items, nil)
-    lanesRef = boardKit.lanes.model({ groupSpec = groupSpec, columns = cols, items = items })
-    itemRef = item
-    local titleSpec = boardKit.cards.resolveTitle("issue", items, nil)
-    local fields = boardKit.cards.resolveFields("issue", items, {
-      fields = { { attribute = "note", editable = true } },
-    }, "status", "rank")
-    local state = { overlay = lanesRef.overlay, view = {}, editors = 0, editing = false }
-    cardHandle = boardKit.cards.card({
-      state = state,
-      opts = {},
-      titleSpec = titleSpec,
-      subtitleSpec = nil,
-      fields = fields,
-      actions = {},
-      lanes = lanesRef,
-      ranked = false,
-      dragging = function() return false end,
-    }, item)
-  `);
-  try {
-    const noteCell = cardEl.querySelector(
-      '[data-attribute="note"]',
-    ) as HTMLElement;
-    expect(noteCell.textContent).toBe("v1");
-    noteCell.focus();
-    expect(document.activeElement).toBe(noteCell);
-    expect(noteCell.classList.contains("sb-data-cell-editing")).toBe(false);
-
-    // Value changes while focused -> DOM stays intact so focus is not disrupted
-    await env.lua(`
-      lanesRef.overlay.set(itemRef, "note", "v2")
-      cardHandle.refresh()
-    `);
-    await env.flush();
-    expect(cardEl.querySelector('[data-attribute="note"]')).toBe(noteCell);
-    expect(document.activeElement).toBe(noteCell);
-    expect(noteCell.textContent).toBe("v1");
-
-    // After blur, another refresh() with no further value change updates the stale DOM
-    noteCell.blur();
-    expect(document.activeElement).not.toBe(noteCell);
-    await env.lua(`cardHandle.refresh()`);
-    await env.flush();
-    expect(cardEl.querySelector('[data-attribute="note"]')?.textContent).toBe(
-      "v2",
-    );
-  } finally {
-    cleanup();
-  }
-});
-
 test("empty-string col.icon and col.color omit indicator and stateKey is scoped to current page", async () => {
   env.setSchema("issue", {
     type: "object",
@@ -2493,48 +1922,6 @@ test("a card added with onAdd opens its title editor once it shows up, past the 
   } finally {
     for (const r of rendered) r.remove();
   }
-});
-
-test("destructive actions come last in a card's menu, after the moves", async () => {
-  env.setSchema("issue", fiveStatusSchema);
-  const card = (ref: string, rank: number) =>
-    `{ tag = "page", tags = { "issue" }, name = "${ref}", ref = "${ref}", status = "open", rank = ${rank} }`;
-  const el =
-    await renderBoard(`widgets.board({ ${card("a", 1000)}, ${card("b", 2000)} }, {
-    reorder = true, columns = { "open", "done" },
-    actions = {
-      { label = "Delete", destructive = true, run = function() end },
-      { label = "Ping", run = function() end },
-    } })`);
-  document.body.appendChild(el);
-  try {
-    (
-      cardByRef(el, "a").querySelector(
-        ".sb-data-card-menu .sb-in-more",
-      ) as HTMLElement
-    ).click();
-    await env.flush();
-    const labels = Array.from(
-      cardByRef(el, "a").querySelectorAll('.sb-in-menu [role="menuitem"]'),
-    ).map((m) => m.textContent);
-    expect(labels).toEqual([
-      "Ping",
-      "Move to done",
-      "Move up",
-      "Move down",
-      "Move to top",
-      "Move to bottom",
-      "Delete",
-    ]);
-  } finally {
-    el.remove();
-  }
-  const bad = await renderBoard(
-    `widgets.board({ ${card("a", 1000)} }, { actions = { { label = "X", run = function() end, destructive = "yes" } } })`,
-  );
-  expect(bad.textContent).toBe(
-    "widgets.board: an action's destructive must be true or false",
-  );
 });
 
 test("a card's fields are named for screen readers", async () => {

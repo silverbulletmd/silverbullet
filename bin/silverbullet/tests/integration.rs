@@ -67,7 +67,7 @@ fn start_on(
     let mut server = Server(child);
 
     let base = format!("http://127.0.0.1:{port}");
-    let http = reqwest::blocking::Client::builder()
+    let http = silverbullet_server_common::http_client::blocking_client_builder()
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap();
@@ -108,7 +108,7 @@ fn dump_and_panic(server: &mut Server, msg: &str) -> ! {
 
 /// A reqwest blocking client with a sane timeout.
 fn client() -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
+    silverbullet_server_common::http_client::blocking_client_builder()
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap()
@@ -117,7 +117,7 @@ fn client() -> reqwest::blocking::Client {
 /// A reqwest blocking client that does NOT auto-follow redirects, so 302/401
 /// responses surface directly for the auth/redirect assertions.
 fn no_redirect_client() -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
+    silverbullet_server_common::http_client::blocking_client_builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -125,33 +125,30 @@ fn no_redirect_client() -> reqwest::blocking::Client {
 }
 
 #[test]
-fn ping_reports_server_version() {
-    let (_srv, _space, base) = start(&[]);
-    let http = client();
-    let resp = http.get(format!("{base}/.ping")).send().unwrap();
-    assert!(resp.status().is_success(), "ping status {}", resp.status());
-    assert!(
-        resp.headers().get("x-server-version").is_some(),
-        "missing x-server-version header: {:?}",
-        resp.headers()
-    );
-}
-
-#[test]
-fn config_returns_boot_config_json() {
-    let (_srv, _space, base) = start(&[]);
-    let http = client();
-    let resp = http.get(format!("{base}/.config")).send().unwrap();
-    assert!(resp.status().is_success());
-    let v: serde_json::Value = resp.json().unwrap();
-    assert!(v.get("indexPage").is_some(), "missing indexPage: {v}");
-    assert!(v.get("readOnly").is_some(), "missing readOnly: {v}");
-}
-
-#[test]
 fn fs_put_get_roundtrip_with_meta_headers() {
     let (_srv, _space, base) = start(&[]);
     let http = client();
+
+    let ping = http.get(format!("{base}/.ping")).send().unwrap();
+    assert!(
+        ping.headers().get("x-server-version").is_some(),
+        "missing x-server-version header: {:?}",
+        ping.headers()
+    );
+    let config: serde_json::Value = http
+        .get(format!("{base}/.config"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(
+        config.get("indexPage").is_some(),
+        "missing indexPage: {config}"
+    );
+    assert!(
+        config.get("readOnly").is_some(),
+        "missing readOnly: {config}"
+    );
 
     let put = http
         .put(format!("{base}/.fs/test.md"))
@@ -336,19 +333,43 @@ fn proxy_forwards_to_a_throwaway_upstream() {
     let _ = handle.join();
 }
 
-/// Spawn a server whose only space needs an account: `alice:s3cret`, who also
-/// has an API token. Returns the token as the last element.
-fn start_auth() -> (Server, Dirs, String, String) {
-    let space = tempfile::tempdir().unwrap();
-    let root = provision_data_root(space.path(), SpaceAccess::None, Some(("alice", "s3cret")));
-    let token = mint_token(root.path(), "alice", "test");
-    let (server, dirs, base) = start_on(space, root, &[]);
-    (server, dirs, base, token)
+/// One server, shared by the `auth_*` tests, whose only space needs an
+/// account: `alice:s3cret`, who also has an API token. The tests only read
+/// and sign in, so they don't disturb each other.
+static SHARED_AUTH: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+static SHARED_AUTH_HOLD: std::sync::Mutex<Option<(Server, Dirs)>> = std::sync::Mutex::new(None);
+
+extern "C" {
+    fn atexit(callback: extern "C" fn()) -> i32;
+}
+
+/// Stops the shared server when the test binary exits.
+extern "C" fn stop_shared_auth_server() {
+    if let Ok(mut held) = SHARED_AUTH_HOLD.lock() {
+        drop(held.take());
+    }
+}
+
+/// The shared auth server's base URL and alice's API token.
+fn start_auth() -> (String, String) {
+    SHARED_AUTH
+        .get_or_init(|| {
+            let space = tempfile::tempdir().unwrap();
+            let root =
+                provision_data_root(space.path(), SpaceAccess::None, Some(("alice", "s3cret")));
+            let token = mint_token(root.path(), "alice", "test");
+            let (server, dirs, base) = start_on(space, root, &[]);
+            *SHARED_AUTH_HOLD.lock().unwrap() = Some((server, dirs));
+            // SAFETY: registers a plain function that touches only statics.
+            unsafe { atexit(stop_shared_auth_server) };
+            (base, token)
+        })
+        .clone()
 }
 
 #[test]
 fn auth_unauthenticated_config_is_401_with_auth_location() {
-    let (_srv, _space, base, _token) = start_auth();
+    let (base, _token) = start_auth();
     let http = no_redirect_client();
     let resp = http.get(format!("{base}/.config")).send().unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
@@ -361,7 +382,7 @@ fn auth_unauthenticated_config_is_401_with_auth_location() {
 
 #[test]
 fn auth_bearer_token_grants_config() {
-    let (_srv, _space, base, token) = start_auth();
+    let (base, token) = start_auth();
     let http = no_redirect_client();
     let resp = http
         .get(format!("{base}/.config"))
@@ -377,7 +398,7 @@ fn auth_bearer_token_grants_config() {
 
 #[test]
 fn auth_get_renders_login_page_as_html() {
-    let (_srv, _space, base, _token) = start_auth();
+    let (base, _token) = start_auth();
     let http = no_redirect_client();
     let resp = http.get(format!("{base}/.auth")).send().unwrap();
     assert!(
@@ -395,7 +416,7 @@ fn auth_get_renders_login_page_as_html() {
 
 #[test]
 fn auth_post_good_credentials_sets_cookie_and_cookie_round_trips() {
-    let (_srv, _space, base, _token) = start_auth();
+    let (base, _token) = start_auth();
     let http = no_redirect_client();
 
     let resp = http
@@ -440,7 +461,7 @@ fn auth_post_good_credentials_sets_cookie_and_cookie_round_trips() {
 
 #[test]
 fn auth_post_wrong_password_errors_with_no_cookie() {
-    let (_srv, _space, base, _token) = start_auth();
+    let (base, _token) = start_auth();
     let http = no_redirect_client();
     let resp = http
         .post(format!("{base}/.auth"))
@@ -459,7 +480,7 @@ fn auth_post_wrong_password_errors_with_no_cookie() {
 
 #[test]
 fn auth_logout_redirects_to_auth() {
-    let (_srv, _space, base, _token) = start_auth();
+    let (base, _token) = start_auth();
     let http = no_redirect_client();
     let resp = http.get(format!("{base}/.logout")).send().unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::FOUND);

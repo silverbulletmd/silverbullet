@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
+import { evalStatement } from "./compiler/compile.ts";
 import { parseBlock } from "./parse.ts";
-import { evalStatement } from "./eval.ts";
 import { LuaEnv, LuaRuntimeError, LuaStackFrame } from "./runtime.ts";
 import { luaBuildStandardEnv } from "./stdlib.ts";
 
@@ -9,7 +9,7 @@ async function evalBlock(code: string, env?: LuaEnv): Promise<LuaEnv> {
   const G = luaBuildStandardEnv();
   const base = env ?? new LuaEnv(G);
   const sf = LuaStackFrame.createWithGlobalEnv(G, ast.ctx);
-  const r = evalStatement(ast, base, sf, false);
+  const r = evalStatement(ast, base, sf);
 
   if (r instanceof Promise) {
     await r;
@@ -24,7 +24,7 @@ async function runAndCatch(code: string, ref = "const_attribute.lua") {
   const sf = LuaStackFrame.createWithGlobalEnv(G, ast.ctx);
 
   try {
-    const r = evalStatement(ast, env, sf, false);
+    const r = evalStatement(ast, env, sf);
     if (r instanceof Promise) {
       await r;
     }

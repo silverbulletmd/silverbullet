@@ -16,20 +16,20 @@ import { parse } from "../markdown_parser/parse_tree.ts";
 import { buildExtendedMarkdownLanguage } from "../markdown_parser/parser.ts";
 import type { ViewValue } from "../navigator/view_value.ts";
 import type { Space } from "../space.ts";
+import { parseAssignmentDirective } from "../space_lua/assignment_directive.ts";
 import {
   LUA_TIMEOUT_MESSAGE,
   type LuaBudget,
   makeLuaBudget,
 } from "../space_lua/budget.ts";
-import { unescapeTableCellPipes } from "../space_lua/directive_scan.ts";
-import { parseAssignmentDirective } from "../space_lua/assignment_directive.ts";
+import { evalExpression } from "../space_lua/compiler/compile.ts";
 import { type Tracker, transclusionEvent } from "../space_lua/dependencies.ts";
-import { evalExpression } from "../space_lua/eval.ts";
+import { unescapeTableCellPipes } from "../space_lua/directive_scan.ts";
 import {
   assignmentRenderValue,
   type PageScope,
-  pageScopeChangedEvent,
   type PageScopes,
+  pageScopeChangedEvent,
 } from "../space_lua/page_scope.ts";
 import { parseExpressionString } from "../space_lua/parse.ts";
 import {

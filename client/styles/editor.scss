@@ -426,6 +426,19 @@ $comment-border: 1px;
     margin: 0 0.15em 0 0;
   }
 
+  // A 1em box is too small to hit with a finger. Widen the tappable area with
+  // an invisible pseudo-element (taps on it reach the input's handlers): far
+  // into the indent on the left, up to just before the task text on the
+  // right, and vertically to fill the line but not beyond it, so the lines
+  // above and below stay editable.
+  @media (pointer: coarse) {
+    :is(.sb-checkbox, .sb-task) input[type="checkbox"]::before {
+      content: "";
+      position: absolute;
+      inset: -0.4em -0.6em -0.45em -0.9em;
+    }
+  }
+
   .sb-hashtag,
   .hashtag {
     border-radius: var(--editor-hashtag-border-radius);

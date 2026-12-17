@@ -223,20 +223,14 @@ async fn lua_runtime_disabled_is_actionable_error() {
 
 #[tokio::test]
 async fn lua_maps_runtime_failures_to_actionable_text() {
-    for (error, expected) in [
-        (
-            RuntimeError::NotReady,
-            "runtime is starting or unavailable; retry shortly",
-        ),
-        (
-            RuntimeError::Timeout,
-            "timed out after 60s; narrow the query or add a limit",
-        ),
+    let env = env_answering(vec![
+        Err(RuntimeError::NotReady),
+        Err(RuntimeError::Timeout),
+    ]);
+    for expected in [
+        "runtime is starting or unavailable; retry shortly",
+        "timed out after 60s; narrow the query or add a limit",
     ] {
-        let error = std::sync::Mutex::new(Some(error));
-        let env = env(Script::new(move |_, _, _| {
-            Err(error.lock().unwrap().take().unwrap())
-        }));
         let r = env.lua("1").await;
         assert!(is_error(&r));
         assert!(
@@ -263,9 +257,11 @@ async fn lua_result_truncated() {
 
 #[tokio::test]
 async fn lua_list_result_starts_with_its_count() {
-    let env = env(Script::new(|_, _, _| {
-        ok(json!([{"name": "A"}, {"name": "B"}, {"name": "C"}]))
-    }));
+    let env = env_answering(vec![
+        ok(json!([{"name": "A"}, {"name": "B"}, {"name": "C"}])),
+        ok(json!([{"name": "A"}])),
+        ok(json!([])),
+    ]);
     let r = env.lua("query[[from p = index.pages()]]").await;
     assert!(!is_error(&r), "{r}");
     let t = text(&r);
@@ -282,14 +278,21 @@ async fn lua_list_result_starts_with_its_count() {
     assert_eq!(r["structuredContent"]["count"], 3);
     assert_eq!(r["structuredContent"]["result"][2]["name"], "C");
 
-    let env = env_with(json!([{"name": "A"}]));
     assert!(text(&env.lua("x()").await).starts_with("1 result\n\n["));
-    let env = env_with(json!([]));
     assert_eq!(text(&env.lua("x()").await), "0 results\n\n[]");
 }
 
 fn env_with(value: Value) -> Env {
     env(Script::new(move |_, _, _| ok(value.clone())))
+}
+
+/// One environment whose runtime answers each call with the next of
+/// `answers`: a space boot costs about a second.
+fn env_answering(answers: Vec<Result<Value, RuntimeError>>) -> Env {
+    let answers = std::sync::Mutex::new(std::collections::VecDeque::from(answers));
+    env(Script::new(move |_, _, _| {
+        answers.lock().unwrap().pop_front().expect("an answer left")
+    }))
 }
 
 #[tokio::test]
@@ -346,8 +349,9 @@ async fn lua_list_cut_by_the_runtime_counts_the_rows_it_left_out() {
 
 #[tokio::test]
 async fn lua_non_list_result_has_no_count() {
-    for value in [json!({"a": 1}), json!("text"), json!(2), json!(null)] {
-        let env = env_with(value.clone());
+    let values = [json!({"a": 1}), json!("text"), json!(2), json!(null)];
+    let env = env_answering(values.iter().cloned().map(ok).collect());
+    for value in values {
         let r = env.lua("x()").await;
         assert_eq!(text(&r), serde_json::to_string_pretty(&value).unwrap());
         assert!(r["structuredContent"].get("count").is_none(), "{r}");
@@ -721,36 +725,6 @@ async fn search_semantic_maps_to_natural() {
     assert!(!t.contains("natural"));
 }
 
-#[tokio::test]
-async fn search_returns_page_and_passage() {
-    let env = env(Script::new(|_, _, _| ok(Value::Null)));
-    env.call(
-        "write",
-        json!({"page": "Garden/Ferns", "content": "# Ferns\n\nWater the ferns weekly.\n"}),
-    )
-    .await;
-    // The index catches up on its own schedule.
-    let mut found = Value::Null;
-    for _ in 0..40 {
-        let r = env.call("search", json!({"text": "ferns weekly"})).await;
-        assert!(!is_error(&r), "{r}");
-        if r["structuredContent"]["items"]
-            .as_array()
-            .is_some_and(|items| !items.is_empty())
-        {
-            found = r;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    assert!(!found.is_null(), "page never became searchable");
-    assert!(text(&found).contains("Garden/Ferns — "));
-    assert_eq!(
-        found["structuredContent"]["items"][0]["page"],
-        "Garden/Ferns"
-    );
-}
-
 /// Search asks the space to let its index catch up first, so it sees a
 /// write made just before, with no retrying.
 #[tokio::test(flavor = "multi_thread")]
@@ -772,6 +746,7 @@ async fn search_right_after_a_write_sees_it() {
             r["structuredContent"]["items"][0]["page"], "Garden/Ferns",
             "{word}: {r}"
         );
+        assert!(text(&r).contains("Garden/Ferns — "), "{word}: {r}");
         assert_eq!(r["content"].as_array().unwrap().len(), 1, "a note: {r}");
     }
 }

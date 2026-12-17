@@ -203,11 +203,7 @@ pub async fn build_multi_stack(
         runtime_idle_timeout: Default::default(),
         runtime,
         metrics: metrics.clone(),
-        auth: InstanceAuth::Accounts {
-            users: store.clone(),
-            authenticator: authenticator.clone(),
-            session,
-        },
+        auth: InstanceAuth::accounts(store.clone(), authenticator.clone(), session),
         version: crate::VERSION.to_string(),
         main_port: config.port,
         disable_service_worker: config.disable_service_worker,
@@ -236,6 +232,8 @@ pub async fn build_multi_stack(
         elapsed_ms = started.elapsed().as_millis(),
         "multi-dashboard booted"
     );
+    // Compiled Lua caches of gone, idle or outdated spaces: now and daily.
+    manager.start_lua_cache_sweeps();
     if root.is_some() {
         tracing::info!(
             "SilverBullet multi-space mode: {} space(s) configured",
@@ -325,7 +323,7 @@ pub async fn build_multi_stack(
                 store: store.clone(),
             }),
             session.session_idle_secs,
-            session.lockout(),
+            manager.login_limits().clone(),
             String::new(),
         )
         .with_credential_version(Arc::new(move |username| {

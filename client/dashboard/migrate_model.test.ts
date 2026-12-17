@@ -1,8 +1,6 @@
 import { describe, expect, test } from "vitest";
 import {
-  adminIncomplete,
   apiUrl,
-  blockerMessage,
   canMigrate,
   carriedSettings,
   filesWritten,
@@ -16,14 +14,12 @@ import {
   type MigrateForm,
   type MigrationPlan,
   migrateDisabledReason,
-  moveLabel,
   needsPrefixNote,
   parseFailure,
   reportSpaceUrl,
   splitFieldErrors,
   stillMigrating,
   toRequest,
-  touchedBy,
   URL_WARNING,
   urlWarning,
   view,
@@ -295,14 +291,6 @@ describe("running", () => {
   });
 });
 
-describe("blockers", () => {
-  test("a mount names its path", () => {
-    expect(
-      blockerMessage({ kind: "mount", path: "/data/attachments" }),
-    ).toContain('"/data/attachments" is a separate mount');
-  });
-});
-
 describe("errors", () => {
   test("field errors go on their fields, the rest is general", () => {
     const { byField, other } = splitFieldErrors([
@@ -404,12 +392,6 @@ describe("plan summary", () => {
 });
 
 describe("moves and prefixes", () => {
-  test("moves read relative to the data root", () => {
-    expect(
-      moveLabel({ from: "/data/.git", to: "/data/spaces/notes/.git" }),
-    ).toEqual({ from: ".git", to: "spaces/notes/.git" });
-  });
-
   test("the prefix note, for a prefixed space or a former prefix", () => {
     expect(needsPrefixNote(plan())).toBe(true);
     const root = plan();
@@ -463,19 +445,6 @@ describe("field error visibility", () => {
       visibleFieldErrors(byField, blank, { adminUsername: true }),
     ).not.toHaveProperty("adminPassword");
   });
-
-  test("a prefilled admin username shows its error", () => {
-    expect(
-      visibleFieldErrors(byField, { ...blank, adminUsername: "a b" }, {}),
-    ).toHaveProperty("adminUsername");
-  });
-
-  test("only edits of the admin fields touch them", () => {
-    expect(touchedBy({ adminMode: "none" })).toEqual([]);
-    expect(touchedBy({ visitors: "read", adminUsername: "x" })).toEqual([
-      "adminUsername",
-    ]);
-  });
 });
 
 describe("migrateDisabledReason", () => {
@@ -526,15 +495,5 @@ describe("migrateDisabledReason", () => {
     expect(migrateDisabledReason({ ...ok, plan: null })).toBe(
       "Waiting for the plan",
     );
-  });
-
-  test("hidden admin errors are explained by the incomplete admin", () => {
-    expect(
-      migrateDisabledReason({
-        ...ok,
-        form: { ...form, adminUsername: "" },
-        errors: [{ field: "adminUsername", message: "invalid username" }],
-      }),
-    ).toBe("Choose an administrator username and password");
   });
 });

@@ -408,6 +408,12 @@ textarea.sb-input {
   display: block;
 }
 
+.sb-segment-chevron {
+  display: flex;
+  margin-left: -2px;
+  opacity: 0.7;
+}
+
 .sb-segment-badge {
   padding: 0 5px;
   border-radius: var(--ui-radius-md);

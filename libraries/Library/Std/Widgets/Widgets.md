@@ -19,6 +19,7 @@ To set where a view docks space-wide — and whether it starts open, folded, or 
 ## Buttons
 ```space-lua
 -- priority: 10
+-- lazy: true
 --- Renders a button that runs `callback` when clicked; `text` is shown literally.
 --- @param text string the button label
 --- @param callback function run on click
@@ -77,28 +78,8 @@ end
 ## Table of contents
 ```space-lua
 -- priority: 10
+-- lazy: true
 widgets = widgets or {}
-
-config.defineCategory {
-  name = "Widgets",
-  description = "Enable and configure built-in widgets (table of contents, linked mentions, etc.)",
-  priority = 45,
-}
-
--- The Table of Contents view has no `enabled` key -- it remembers its own dock
--- and open state -- but it does have a floor: a page with fewer headers than
--- this has no outline worth showing, so the view renders nothing at all there.
-config.define("std.widgets.toc", {
-  type = "object",
-  properties = {
-    minHeaders = {
-      type = "number",
-      default = 3,
-      description = "Minimum number of headers required before rendering a table of contents at all.",
-      ui = { category = "Widgets", label = "Minimum headers for TOC", priority = 3 },
-    },
-  }
-})
 
 -- Returns ATX headings as {name, pos, level}; defaults to the current page.
 function widgets.tocHeaders(text)
@@ -301,6 +282,7 @@ view.define {
 ## Linked tasks
 ```space-lua
 -- priority: 10
+-- lazy: true
 
 -- Linked tasks as Markdown without a heading, or "" when empty.
 -- taskItemFull includes page@pos refs so checkboxes write back to their

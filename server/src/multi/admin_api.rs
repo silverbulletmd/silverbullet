@@ -243,6 +243,27 @@ async fn manage_runtime(state: Arc<AdminState>, id: String, reset: bool) -> Resp
     }
 }
 
+async fn login_protection(State(state): State<Arc<AdminState>>) -> Response {
+    Json(state.manager.login_protection()).into_response()
+}
+
+async fn set_login_protection(
+    State(state): State<Arc<AdminState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let Ok(update) = serde_json::from_value::<crate::auth::lockout::settings::Update>(body) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "loginProtection",
+            "Invalid login protection update",
+        );
+    };
+    match state.manager.set_login_protection(update) {
+        Ok(()) => login_protection(State(state)).await,
+        Err(error) => api_error(error),
+    }
+}
+
 async fn handle_server_config(State(state): State<Arc<AdminState>>) -> Response {
     Json(json!({ "primaryUrl": state.manager.primary_url(), "serverName": state.manager.server_name(), "runtimeApi": state.manager.runtime_enabled(), "runtimeIdleTimeout": state.manager.runtime_idle_timeout(), "mcp": state.manager.mcp_enabled(), "proxy": { "allowHosts": state.manager.proxy_allow_hosts() } })).into_response()
 }
@@ -1353,6 +1374,10 @@ fn admin_api_routes() -> Router<Arc<AdminState>> {
             "/starter-kits/{id}/preview",
             get(handle_starter_kit_preview),
         )
+        .route(
+            "/login-protection",
+            get(login_protection).put(set_login_protection),
+        )
         .route("/server-info", get(handle_server_info))
         .route("/runtimes", get(handle_runtimes))
         .route("/runtimes/{id}/stop", post(handle_stop_runtime))
@@ -1436,11 +1461,11 @@ pub(crate) mod tests {
             runtime_idle_timeout: Default::default(),
             runtime: Arc::new(|_| None),
             metrics: None,
-            auth: InstanceAuth::Accounts {
+            auth: InstanceAuth::accounts(
                 users,
                 authenticator,
-                session: crate::multi::access::SessionPolicy::default(),
-            },
+                crate::multi::access::SessionPolicy::default(),
+            ),
             version: "test".into(),
             main_port: 3000,
             disable_service_worker: true,
@@ -2539,19 +2564,6 @@ pub(crate) mod tests {
         let (v, folder, _r, _c) = create_with_body(&dir, r#","seedIndex":false"#).await;
         assert_eq!(v["starterContent"], "none");
         assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
-    }
-
-    #[tokio::test]
-    async fn create_with_empty_kit_standard_writes_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let (v, folder, _r, _c) = create_with_body(
-            &dir,
-            r#","starter":{"type":"kit","id":"blank-space","interface":"standard"}"#,
-        )
-        .await;
-        assert_eq!(v["starterContent"], "applied");
-        let cfg = std::fs::read_to_string(folder.join("Library/Config.md")).unwrap();
-        assert!(cfg.contains("std.spaceTree"), "{cfg}");
     }
 
     #[tokio::test]

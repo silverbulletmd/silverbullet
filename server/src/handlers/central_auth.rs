@@ -733,6 +733,7 @@ fn check_attempt(
     Ok(())
 }
 async fn local_login(
+    crate::auth::lockout::ClientPeer(peer): crate::auth::lockout::ClientPeer,
     State(state): State<Arc<CentralAuth>>,
     headers: HeaderMap,
     Json(body): Json<LoginBody>,
@@ -740,15 +741,16 @@ async fn local_login(
     if let Err((status, message)) = check_attempt(&state, &headers, &body) {
         return error(status, message);
     }
-    if state.login.is_locked() {
-        return error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many failed attempts. Please wait.",
-        );
-    }
-    if !state.login.authorize(&body.username, &body.password) {
-        state.login.record_failure();
-        return error(StatusCode::UNAUTHORIZED, "Invalid username or password");
+    match state
+        .login
+        .check_password(peer, &headers, &body.username, body.password)
+        .await
+    {
+        Err(blocked) => return blocked.into_response(),
+        Ok(true) => {}
+        Ok(false) => {
+            return error(StatusCode::UNAUTHORIZED, "Invalid username or password");
+        }
     }
     {
         let mut entries = state.attempts.entries.lock().unwrap();

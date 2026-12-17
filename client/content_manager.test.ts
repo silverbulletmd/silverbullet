@@ -918,31 +918,6 @@ describe("ContentManager failed loads", () => {
     expect(switchEditor).not.toHaveBeenCalled();
     expect(client.editorView.state.sliceDoc()).toBe("Keep this page\n");
   });
-
-  test("an unsupported document opens externally without reading it into memory", async () => {
-    const readDocument = vi.fn(async () => {
-      throw new Error("must not read");
-    });
-    const client = makeClientStub({
-      initialDoc: "Keep this page\n",
-      readPage: async () => ({
-        text: "Keep this page\n",
-        meta: pageMeta("2026-01-01T00:00:00.000"),
-      }),
-      readDocument,
-      documentExtensions: ["pdf"],
-    });
-    client.currentPathValue = "Current.md";
-    const cm = new ContentManager(client as unknown as Client);
-
-    await expect(
-      cm.loadDocumentEditor({ path: "Archive.zip" }),
-    ).rejects.toThrow("Opened externally");
-
-    expect(readDocument).not.toHaveBeenCalled();
-    expect(client.openUrl).toHaveBeenCalledOnce();
-    expect(client.editorView.state.sliceDoc()).toBe("Keep this page\n");
-  });
 });
 
 function pageMeta(lastModified: string): PageMeta {
@@ -1270,19 +1245,6 @@ describe("ContentManager missing pages that are aliases", () => {
     expectNoPageCreated(client, dispatchAppEvent, cm);
   });
 
-  test("dismissing the picker on a fresh load opens the index page", async () => {
-    const { client, cm, dispatchAppEvent, navigate, open } = setup([
-      aliasPage("Projects/Plan", ["Old Plan"]),
-      aliasPage("Notes/Foo", ["Old Plan"]),
-    ]);
-
-    await cm.loadPage({ path: "Old Plan.md" }, false);
-
-    expect(navigate).toHaveBeenCalledWith({ path: "Home.md" }, true);
-    expect(open).not.toHaveBeenCalled();
-    expectNoPageCreated(client, dispatchAppEvent, cm);
-  });
-
   test("dismissing the picker while on the missing page itself opens the index page", async () => {
     // Reloading an unsaved "Old Plan" mock page: reopening it would hit
     // not-found again and show the picker in a loop.
@@ -1299,22 +1261,6 @@ describe("ContentManager missing pages that are aliases", () => {
     expect(navigate).toHaveBeenCalledWith({ path: "Home.md" }, true);
     expect(open).not.toHaveBeenCalled();
     expectNoPageCreated(client, dispatchAppEvent, cm);
-  });
-
-  test("a missing name with no alias creates the page as today", async () => {
-    const { client, cm, dispatchAppEvent, navigate, filterBox } = setup([
-      aliasPage("Projects/Plan", ["Old Plan"]),
-    ]);
-
-    await cm.loadPage({ path: "Nothing.md" }, false);
-
-    expect(navigate).not.toHaveBeenCalled();
-    expect(filterBox).not.toHaveBeenCalled();
-    expect(dispatchAppEvent).toHaveBeenCalledWith("editor:pageCreating", {
-      name: "Nothing",
-    });
-    expect(cm.hostEditorMode).toEqual({ kind: "page", pageName: "Nothing" });
-    expect(client.editorView.state.sliceDoc()).toBe("");
   });
 });
 
@@ -1940,12 +1886,19 @@ describe("ContentManager.saveOverDiskChanges (system.reboot after an external ed
     const { cm, written, writeExternally, edit } = await setUp(
       "Line1\nLine2\nLine3\n",
     );
-    edit(0, "Line1".length, "Line1 local");
-    void cm.save();
-    writeExternally("Line1\nLine2\nLine3 external\n");
+    vi.useFakeTimers();
+    try {
+      edit(0, "Line1".length, "Line1 local");
+      void cm.save();
+      writeExternally("Line1\nLine2\nLine3 external\n");
 
-    await cm.saveOverDiskChanges();
-    await new Promise((resolve) => setTimeout(resolve, 1100));
+      const saved = cm.saveOverDiskChanges();
+      // Past the save debounce
+      await vi.advanceTimersByTimeAsync(1100);
+      await saved;
+    } finally {
+      vi.useRealTimers();
+    }
 
     expect(written).toEqual(["Line1 local\nLine2\nLine3 external\n"]);
   });

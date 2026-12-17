@@ -205,26 +205,32 @@ struct LoginBody {
     code: String,
 }
 
-async fn handle_login(State(api): State<Arc<Api>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn handle_login(
+    crate::auth::lockout::ClientPeer(peer): crate::auth::lockout::ClientPeer,
+    State(api): State<Arc<Api>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let login: LoginBody = match json_body(&headers, &body) {
         Ok(login) => login,
         Err((status, message)) => return error(status, message),
     };
-    if api.lockout.is_locked() {
-        return error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Too many failed attempts — please wait and try again",
-        );
-    }
-    let authorized = match &api.state.gate {
-        Gate::Credentials(config) => config.authorize(&login.username, &login.password),
-        Gate::SetupCode(code) => constant_time_eq(
-            login.code.trim().to_ascii_uppercase().as_bytes(),
-            code.as_bytes(),
-        ),
+    // Migration has one credential, regardless of the submitted username.
+    let check = match api.lockout.begin(peer, &headers, "migration") {
+        Ok(check) => check,
+        Err(blocked) => return blocked.into_response(),
     };
+    let state = api.state.clone();
+    let authorized = check
+        .verify(move || match &state.gate {
+            Gate::Credentials(config) => config.authorize(&login.username, &login.password),
+            Gate::SetupCode(code) => constant_time_eq(
+                login.code.trim().to_ascii_uppercase().as_bytes(),
+                code.as_bytes(),
+            ),
+        })
+        .await;
     if !authorized {
-        api.lockout.add_count();
         let message = match api.state.gate {
             Gate::Credentials(_) => "Invalid username and/or password",
             Gate::SetupCode(_) => "Invalid setup code",
