@@ -11,6 +11,8 @@ Done on this branch:
 - Engine, `QueryPlan` IR, planner and hybrid executor that push filters, sorts, limits, aggregates, projections and joins into Wasm and run the rest as Space Lua.
 - `IndexedDBStore` with `pages`, `index_sections` (packs of 8), `wal` and `meta` (`head {gen, epoch}`, snapshot). Every write commits to IndexedDB before it reaches the engine, so tabs share one ordered history; `BroadcastChannel` deltas only save IDB reads.
 - Query explanation: `index.explainQuery` and the Data tab's Plan view (see "Explaining queries").
+- More of a query in the engine (`planner-pushdown`):
+  - When only a row-wise `select` (and `distinct`) with `limit`/`offset` is left for Lua, the executor reads sorted rows from the engine in batches and stops once the limit is filled. This is the same trade the KV engine makes: rows past that point never run `select`, and `normalizeSelectResults` sees only the rows read.
 - The `ObjectIndex` test suite runs against both engines.
 - Performance work:
   - Columns grow by 1/8 with headroom instead of doubling.

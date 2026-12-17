@@ -826,8 +826,8 @@ async function finishQuery(
         keyParts.length === 0
           ? IMPLICIT_GROUP_KEY
           : keyParts.length === 1
-            ? generateKey(keyParts[0])
-            : JSON.stringify(keyParts.map(generateKey));
+            ? distinctKey(keyParts[0])
+            : JSON.stringify(keyParts.map(distinctKey));
       let entry = groups.get(compositeKey);
       if (!entry) {
         let keyVal: any;
@@ -1030,7 +1030,7 @@ async function finishQuery(
     const seen = new Set();
     const distinctResult = [];
     for (const item of results) {
-      const key = generateKey(item);
+      const key = distinctKey(item);
       if (!seen.has(key)) {
         seen.add(key);
         distinctResult.push(item);
@@ -1076,7 +1076,8 @@ export async function queryLua<T = any>(
 const widgetKeys = new WeakMap<object, string>();
 let nextWidgetKey = 0;
 
-function generateKey(value: any) {
+/** The key `distinct` compares rows by. */
+export function distinctKey(value: any): any {
   if (isSqlNull(value)) {
     return "__SQL_NULL__";
   }

@@ -3,6 +3,7 @@ import { Config } from "../../config.ts";
 import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import {
   applyQuery,
+  distinctKey,
   type LuaCollectionQuery,
   planQuery,
 } from "../../space_lua/query_collection.ts";
@@ -409,6 +410,148 @@ async function executeChunkedHybridQuery(
 }
 
 /**
+ * Whether only a row-wise `select` and/or `distinct`, with `limit`/`offset`,
+ * are left for Lua, so rows can be read in the engine's order until the
+ * limit is filled. Rows past that point never run `select`, and
+ * `normalizeSelectResults` sees only the rows read: the same trade the KV
+ * engine makes for `select ... limit` (`KvIndexTransport.queryTag`).
+ */
+function canStreamSelect(
+  plan: Awaited<ReturnType<typeof planSingleQuery>>["plan"],
+  residual: ResidualPlan,
+  query: LuaCollectionQuery,
+): boolean {
+  return (
+    residual.where === undefined &&
+    !residual.orderBy &&
+    !residual.groupBy &&
+    !residual.having &&
+    (residual.select !== undefined || residual.distinct) &&
+    residual.limit !== undefined &&
+    residual.limit > 0 &&
+    !plan.group_by &&
+    !plan.aggregates &&
+    !plan.project &&
+    query.limit !== undefined
+  );
+}
+
+/** How many locators to hydrate and select at a time. */
+const SELECT_BATCH_MIN = 16;
+
+async function executeStreamingSelectQuery(
+  transport: IndexTransport,
+  source: IndexSourceSpec,
+  query: LuaCollectionQuery,
+  plan: Awaited<ReturnType<typeof planSingleQuery>>["plan"],
+  residual: ResidualPlan,
+  env: LuaEnv,
+  sf: LuaStackFrame,
+  config: Config,
+  enricher?: IndexEnricher,
+  resolvedDataRootTags?: string[],
+): Promise<any[] | undefined> {
+  const residualQuery = buildPostWhereQuery(query, residual);
+  const lua = planQuery(residualQuery, env, sf, config);
+  // A `select` that isn't row-wise (an aggregate) needs every row
+  if (residual.select !== undefined && !lua.select) return undefined;
+
+  const limit = residual.limit!;
+  const need = (residual.offset ?? 0) + limit;
+  const batchSize = Math.max(SELECT_BATCH_MIN, need);
+  const selected: any[] = [];
+  const seen = new Set<unknown>();
+  let finished: any[] | undefined;
+  const filled = () =>
+    (residual.distinct ? seen.size : selected.length) >= need;
+
+  const take = async (
+    locators: DocLocator[],
+    undecided = false,
+  ): Promise<boolean> => {
+    for (let i = 0; i < locators.length; i += batchSize) {
+      let docs = await hydrateAndEnrich(
+        transport,
+        locators.slice(i, i + batchSize),
+        source,
+        config,
+        enricher,
+      );
+      // The engine couldn't decide the pushed `where` for these: Lua does
+      if (undecided) docs = await filterDocsWithWhere(docs, query, env, sf);
+      for (const doc of docs) {
+        const value = lua.select ? await lua.select(doc) : doc;
+        selected.push(value);
+        if (residual.distinct) seen.add(distinctKey(value));
+        if (filled()) {
+          // `finish` may merge rows `seen` kept apart: then read on
+          const results = await lua.finish(selected.slice());
+          if (results.length >= limit) {
+            finished = results;
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  let chunkOffset = 0;
+  let checkedOverflow = false;
+  while (true) {
+    const resp = await transport.execute({
+      kind: "single",
+      ...plan,
+      offset: chunkOffset,
+      limit: LOCATOR_CHUNK_SIZE,
+    });
+
+    if (resp.kind === "error_bailout") {
+      return fallbackErrorBailout(
+        transport,
+        resp.offending,
+        source,
+        query,
+        env,
+        sf,
+        config,
+        enricher,
+        resolvedDataRootTags,
+      );
+    }
+    if (resp.kind === "overflow_bailout") {
+      const allDocs = await hydrateAndEnrich(
+        transport,
+        resp.docs,
+        source,
+        config,
+        enricher,
+      );
+      return applyQuery(allDocs, query, env, sf, config);
+    }
+    if (resp.kind !== "locators") {
+      throw new Error(
+        `Unexpected response kind '${resp.kind}' during select streaming`,
+      );
+    }
+
+    // Overflow candidates only come without an engine sort (it bails out
+    // instead). Like the chunked path, they go first, in no defined order.
+    if (!checkedOverflow) {
+      checkedOverflow = true;
+      if (await take(resp.overflow_candidates, true)) return finished;
+    }
+    if (await take(resp.docs)) return finished;
+
+    chunkOffset += LOCATOR_CHUNK_SIZE;
+    if (chunkOffset >= resp.total_matched || resp.docs.length === 0) {
+      break;
+    }
+  }
+  return lua.finish(selected);
+}
+
+/**
  * The source as the planner sees it: with its enricher, and for `index.data()`
  * the data root tags read from the index.
  */
@@ -463,6 +606,22 @@ export async function executeHybridQuery(
     !plan.project &&
     query.limit !== undefined &&
     query.limit > 0;
+
+  if (canStreamSelect(plan, residual, query)) {
+    const streamed = await executeStreamingSelectQuery(
+      transport,
+      source,
+      query,
+      plan,
+      residual,
+      env,
+      sf,
+      config,
+      enricher,
+      resolvedDataRootTags,
+    );
+    if (streamed) return streamed;
+  }
 
   if (canStreamChunks) {
     return executeChunkedHybridQuery(

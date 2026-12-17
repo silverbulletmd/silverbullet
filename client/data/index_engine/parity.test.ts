@@ -951,6 +951,16 @@ describe("Differential Parity Suite: KvIndexTransport vs LocalWasmTransport", ()
     await h.expectSameOrdered(
       `query[[from t = index.tasks() order by t.ref asc limit 2 select { ref = t.ref, text = t.name, due = t.due }]]`,
     );
+    // A Lua `select` with the limit: streamed, stops once the limit is filled
+    await h.expectSameOrdered(
+      `query[[from t = index.tasks() order by t.ref asc select { ref = t.ref, up = string.upper(t.ref) } limit 2]]`,
+    );
+    await h.expectSameOrdered(
+      `query[[from t = index.tasks() order by t.ref asc select string.upper(t.ref) limit 2 offset 1]]`,
+    );
+    await h.expectSameOrdered(
+      `query[[from p = index.pages() order by p.ref asc select string.upper(p.status or "none") limit 2]]`,
+    );
   });
 
   test("8. tag metatables (__index) in where, order by, select, and returned values", async () => {
