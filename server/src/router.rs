@@ -278,10 +278,16 @@ async fn refuse_hidden_fs_paths(
     next: Next,
 ) -> Response {
     // Use the handler's decoded path; encoded separators must not hide components.
-    if path.split(['/', '\\']).any(|part| part.starts_with('.')) {
+    if is_hidden_path(&path) {
         return axum::http::StatusCode::NOT_FOUND.into_response();
     }
     next.run(req).await
+}
+
+/// Whether a decoded space path names a dotfile or lies inside a dot-folder,
+/// which is never served. Splits on `\` too: it is a separator on Windows.
+pub(crate) fn is_hidden_path(path: &str) -> bool {
+    path.split(['/', '\\']).any(|part| part.starts_with('.'))
 }
 
 /// Refuses `/.fs` paths that aren't canonical: an empty segment (`a//b`,
