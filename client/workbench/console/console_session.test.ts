@@ -156,6 +156,17 @@ test("expression errors carry the console ref and in-bounds offsets", async () =
   expect([err.sf.astCtx?.from, err.sf.astCtx?.to]).toEqual([0, 11]);
 });
 
+test("error() in an expression points inside the input, not the return prefix", async () => {
+  const { session, log } = setup();
+  await session.run('error("Help")');
+  const err = value(log.entries.at(-1)!) as LuaRuntimeError;
+  expect(err).toBeInstanceOf(LuaRuntimeError);
+  for (let sf = err.sf; sf; sf = sf.parent!) {
+    if (sf.astCtx?.from === undefined) break;
+    expect(sf.astCtx.from).toBeGreaterThanOrEqual(0);
+  }
+});
+
 test("syntax errors carry the console ref", async () => {
   const { session, log } = setup();
   await session.run("x = = 1");

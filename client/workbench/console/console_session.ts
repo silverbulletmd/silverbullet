@@ -206,8 +206,10 @@ function shiftPositions(block: LuaBlock, delta: number): void {
     const ctx = n.ctx;
     if (ctx && typeof ctx === "object" && !seen.has(ctx)) {
       seen.add(ctx);
-      if (typeof ctx.from === "number") ctx.from += delta;
-      if (typeof ctx.to === "number") ctx.to += delta;
+      // The `return` statement starts inside the prefix: it starts at 0
+      if (typeof ctx.from === "number")
+        ctx.from = Math.max(0, ctx.from + delta);
+      if (typeof ctx.to === "number") ctx.to = Math.max(0, ctx.to + delta);
     }
     for (const v of Object.values(n)) walk(v);
   };
