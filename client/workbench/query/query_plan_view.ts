@@ -36,6 +36,12 @@ export function planSections(e: QueryExplanation): {
   engine: PlanRow[];
   lua: PlanRow[];
   allInEngine: boolean;
+  /** False when the explainer can't tell where the query runs */
+  known: boolean;
+  /** Shown in place of the engine rows when there are none */
+  engineNote: string;
+  /** Shown in place of the Space Lua rows when there are none */
+  luaNote: string;
   warnings: string[];
 } {
   const reasons = e.notes.filter((n) => !isWarning(n));
@@ -72,7 +78,22 @@ export function planSections(e: QueryExplanation): {
         .map((n) => n.message),
     ),
   ];
-  return { engine, lua, allInEngine: lua.length === 0, warnings };
+  const known = e.kind !== "unknown";
+  const allInEngine = known && e.kind !== "lua" && lua.length === 0;
+  return {
+    engine,
+    lua,
+    allInEngine,
+    known,
+    engineNote:
+      e.kind === "lua"
+        ? "None of the clauses run here."
+        : "Only the tag scan runs here.",
+    luaNote: allInEngine
+      ? "Everything runs in the index engine."
+      : "The whole query runs here.",
+    warnings,
+  };
 }
 
 type Delivered<T> =

@@ -44,7 +44,7 @@ export function QueryPlanView({
   if (explained.kind === "pending") return null;
   if (explained.kind === "error") return <QueryError error={explained.error} />;
   const e = explained.value;
-  const { engine, lua, allInEngine, warnings } = planSections(e);
+  const { engine, lua, known, engineNote, luaNote, warnings } = planSections(e);
   return (
     <div className="sb-wbq-plan">
       {warnings.map((w) => (
@@ -52,24 +52,26 @@ export function QueryPlanView({
           {w}
         </div>
       ))}
-      <section aria-label="Index engine">
-        <h3 className="sb-wbq-plan-heading">Index engine</h3>
-        {engine.length ? (
-          <PlanRows rows={engine} />
-        ) : (
-          <div className="sb-wbq-note">None of the clauses run here.</div>
-        )}
-      </section>
-      <section aria-label="Space Lua">
-        <h3 className="sb-wbq-plan-heading">Space Lua</h3>
-        {allInEngine ? (
-          <div className="sb-wbq-note">
-            Everything runs in the index engine.
-          </div>
-        ) : (
-          <PlanRows rows={lua} />
-        )}
-      </section>
+      {known ? (
+        <>
+          <section aria-label="Index engine">
+            <h3 className="sb-wbq-plan-heading">Index engine</h3>
+            {engine.length ? (
+              <PlanRows rows={engine} />
+            ) : (
+              <div className="sb-wbq-note">{engineNote}</div>
+            )}
+          </section>
+          <section aria-label="Space Lua">
+            <h3 className="sb-wbq-plan-heading">Space Lua</h3>
+            {lua.length ? (
+              <PlanRows rows={lua} />
+            ) : (
+              <div className="sb-wbq-note">{luaNote}</div>
+            )}
+          </section>
+        </>
+      ) : null}
       {e.plan ? (
         <details className="sb-wbq-more">
           <summary>Show raw plan</summary>

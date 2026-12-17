@@ -34,6 +34,41 @@ function note(
 }
 
 describe("planSections", () => {
+  test("a Lua query without clauses never says everything runs in the engine", () => {
+    const s = planSections(
+      explanation({
+        engine: "kv",
+        kind: "lua",
+        notes: [note("from", "kv_engine")],
+      }),
+    );
+    expect(s.allInEngine).toBe(false);
+    expect(s.lua).toEqual([]);
+    expect(s.luaNote).toBe("The whole query runs here.");
+    expect(s.engineNote).toBe("None of the clauses run here.");
+  });
+
+  test("an engine query without clauses runs only the tag scan", () => {
+    const s = planSections(explanation({}));
+    expect(s.allInEngine).toBe(true);
+    expect(s.engine).toEqual([]);
+    expect(s.engineNote).toBe("Only the tag scan runs here.");
+    expect(s.luaNote).toBe("Everything runs in the index engine.");
+  });
+
+  test("an unknown plan shows only why", () => {
+    const s = planSections(
+      explanation({
+        kind: "unknown",
+        sources: [{ name: "t", source: "tags.task", indexed: false }],
+        notes: [note("from", "source_not_explainable", "tags.task")],
+      }),
+    );
+    expect(s.known).toBe(false);
+    expect(s.allInEngine).toBe(false);
+    expect(s.warnings).toEqual([REASON_MESSAGES.source_not_explainable]);
+  });
+
   test("a query the engine runs whole has no Space Lua rows", () => {
     const s = planSections(
       explanation({
@@ -45,6 +80,7 @@ describe("planSections", () => {
       }),
     );
     expect(s.allInEngine).toBe(true);
+    expect(s.known).toBe(true);
     expect(s.lua).toEqual([]);
     expect(s.warnings).toEqual([]);
     expect(s.engine).toEqual([
