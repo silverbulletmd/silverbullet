@@ -60,7 +60,7 @@ function valueToLua(v: unknown): string {
 }
 
 /** A dotted field path as a Lua access chain on the row variable. */
-function fieldToLua(field: string, rowVar: string | undefined): string {
+export function fieldToLua(field: string, rowVar: string | undefined): string {
   let out = rowVar ?? "";
   field.split(".").forEach((seg, i) => {
     if (isIdentifier(seg)) {

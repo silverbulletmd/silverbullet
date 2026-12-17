@@ -1,0 +1,416 @@
+// `index.explainQuery`: how a `query[[...]]` would be planned, without
+// running it. The explanation comes from the planner itself (its notes), so
+// it can't disagree with what a run would do.
+import type { Config } from "../../config.ts";
+import type { LuaExpression, LuaQueryExpression } from "../../space_lua/ast.ts";
+import { evalExpression } from "../../space_lua/compiler/compile.ts";
+import { parseExpressionString } from "../../space_lua/parse.ts";
+import { prettyPrintExpression } from "../../space_lua/pretty_print.ts";
+import type {
+  LuaCollectionQuery,
+  LuaGroupByEntry,
+  LuaOrderBy,
+} from "../../space_lua/query_collection.ts";
+import {
+  buildQuery,
+  queryFrom,
+  queryLimitExpressions,
+} from "../../space_lua/query_build.ts";
+import {
+  LuaEnv,
+  type LuaStackFrame,
+  type LuaValue,
+} from "../../space_lua/runtime.ts";
+import { prepareSingleSource, resolveJoinSources } from "./hybrid_executor.ts";
+import { type PlanNote, PlanTrace, REASON_MESSAGES } from "./plan_notes.ts";
+import {
+  fieldToLua,
+  orderByToLua,
+  predicateToLua,
+  withoutSourcePredicate,
+} from "./plan_print.ts";
+import type {
+  IndexTransport,
+  JoinEdge,
+  JoinQuery,
+  QueryPlan,
+  SingleQuery,
+} from "./query_plan.ts";
+import {
+  buildSourcePredicate,
+  getCollectionTransport,
+  type IndexQueryCollection,
+  type IndexSourceSpec,
+  isIndexQueryCollection,
+  planJoinQuery,
+  planSingleQuery,
+  type ResidualPlan,
+} from "./query_planner.ts";
+
+export type QueryExplanation = {
+  engine: "wasm" | "kv";
+  kind: "single" | "join" | "lua";
+  sources: { name?: string; source: string; indexed: boolean }[];
+  engine_part: {
+    where?: string;
+    order_by?: string;
+    limit?: number;
+    offset?: number;
+    group_by?: string;
+    aggregates?: string;
+    /** A grouped query's `having`, when the engine filters the groups. */
+    having?: string;
+    select?: string;
+    join?: string;
+  };
+  lua_part: {
+    where?: string;
+    order_by?: string;
+    limit?: number;
+    offset?: number;
+    group_by?: string;
+    having?: string;
+    select?: string;
+  };
+  notes: PlanNote[];
+  plan?: QueryPlan;
+};
+
+/**
+ * The `index.<name>` calls that only build a collection, so evaluating them
+ * reads nothing. Keep in step with `syscalls/index.ts`.
+ */
+export const EXPLAINABLE_SOURCES: ReadonlySet<string> = new Set([
+  "tag",
+  "objects",
+  "pages",
+  "subPages",
+  "documents",
+  "links",
+  "relations",
+  "contentPages",
+  "libraryPages",
+  "metaPages",
+  "tasks",
+  "headers",
+  "items",
+  "paragraphs",
+  "tables",
+  "data",
+]);
+
+const NOT_A_QUERY = "Not a query: expected query[[...]]";
+
+/** Parses `query[[...]]` or `${query[[...]]}`. */
+export function parseQueryText(text: string): LuaQueryExpression {
+  let t = text.trim();
+  if (t.startsWith("${") && t.endsWith("}")) t = t.slice(2, -1).trim();
+  let expr: LuaExpression;
+  try {
+    expr = parseExpressionString(t);
+  } catch (e) {
+    // A broken query is worth its parse error; anything else isn't a query.
+    if (t.startsWith("query")) throw e;
+    throw new Error(NOT_A_QUERY);
+  }
+  if (expr.type !== "Query") throw new Error(NOT_A_QUERY);
+  return expr;
+}
+
+const LITERALS = new Set(["Nil", "Boolean", "Number", "String"]);
+
+/** `index.<name>(...)` with a known name and literal or variable arguments. */
+function isExplainableSource(e: LuaExpression): boolean {
+  if (e.type !== "FunctionCall" || e.name || e.orderBy) return false;
+  const p = e.prefix;
+  return (
+    p.type === "PropertyAccess" &&
+    p.object.type === "Variable" &&
+    p.object.name === "index" &&
+    EXPLAINABLE_SOURCES.has(p.property) &&
+    e.args.every((a) => LITERALS.has(a.type) || a.type === "Variable")
+  );
+}
+
+/** Arithmetic over literals and variables: safe to evaluate for `limit`. */
+function isPlainArithmetic(e: LuaExpression): boolean {
+  switch (e.type) {
+    case "Number":
+    case "Variable":
+      return true;
+    case "Parenthesized":
+      return isPlainArithmetic(e.expression);
+    case "Unary":
+      return e.operator === "-" && isPlainArithmetic(e.argument);
+    case "Binary":
+      return (
+        ["+", "-", "*", "/", "//", "%"].includes(e.operator) &&
+        isPlainArithmetic(e.left) &&
+        isPlainArithmetic(e.right)
+      );
+    default:
+      return false;
+  }
+}
+
+const print = (e: LuaExpression) => prettyPrintExpression(e);
+
+function orderText(orderBy: LuaOrderBy[]): string {
+  return orderBy
+    .map((o) => {
+      let s = print(o.expr);
+      if (o.desc) s += " desc";
+      if (o.nulls) s += ` nulls ${o.nulls}`;
+      if (typeof o.using === "string") s += ` using ${o.using}`;
+      else if (o.using) {
+        s += ` using ${print({ type: "FunctionDefinition", body: o.using, ctx: {} })}`;
+      }
+      return s;
+    })
+    .join(", ");
+}
+
+function groupText(groupBy: LuaGroupByEntry[]): string {
+  return groupBy
+    .map((g) => (g.alias ? `${g.alias} = ${print(g.expr)}` : print(g.expr)))
+    .join(", ");
+}
+
+/** Drops the keys left undefined, so the result reads cleanly from Lua. */
+function compact<T extends object>(o: T): T {
+  return Object.fromEntries(
+    Object.entries(o).filter(([, v]) => v !== undefined),
+  ) as T;
+}
+
+/** The query clauses that run in Lua: a residual, or the whole query. */
+function luaPart(
+  q: Pick<
+    ResidualPlan,
+    "where" | "orderBy" | "groupBy" | "having" | "select" | "limit" | "offset"
+  >,
+): QueryExplanation["lua_part"] {
+  return compact({
+    where: q.where && print(q.where),
+    order_by: q.orderBy?.length ? orderText(q.orderBy) : undefined,
+    limit: q.limit,
+    offset: q.offset,
+    group_by: q.groupBy?.length ? groupText(q.groupBy) : undefined,
+    having: q.having && print(q.having),
+    select: q.select && print(q.select),
+  });
+}
+
+function singleEnginePart(
+  plan: SingleQuery,
+  base: ReturnType<typeof buildSourcePredicate>,
+  query: LuaCollectionQuery,
+): QueryExplanation["engine_part"] {
+  const rowVar = query.objectVariable;
+  const where = withoutSourcePredicate(plan.pred, base);
+  const common = {
+    where: where && predicateToLua(where, rowVar),
+    limit: plan.limit ?? undefined,
+    offset: plan.offset || undefined,
+  };
+  if (plan.group_by || plan.aggregates) {
+    // The engine runs the whole grouped query, written as the query wrote it.
+    return compact({
+      ...common,
+      group_by: query.groupBy?.length ? groupText(query.groupBy) : undefined,
+      aggregates: plan.aggregates?.length
+        ? plan.aggregates
+            .map(
+              (a) => `${a.op}(${a.field ? fieldToLua(a.field, rowVar) : ""})`,
+            )
+            .join(", ")
+        : undefined,
+      having: query.having && print(query.having),
+      order_by: query.orderBy?.length ? orderText(query.orderBy) : undefined,
+      select: query.select && print(query.select),
+    });
+  }
+  return compact({
+    ...common,
+    order_by: plan.order_by?.length
+      ? orderByToLua(plan.order_by, rowVar)
+      : undefined,
+    select: plan.project && query.select ? print(query.select) : undefined,
+  });
+}
+
+function edgeText(edge: JoinEdge, plan: JoinQuery): string {
+  const l = fieldToLua(edge.left_field, plan.sources[edge.left_source].alias);
+  const r = fieldToLua(edge.right_field, plan.sources[edge.right_source].alias);
+  switch (edge.mode) {
+    case "eq":
+      return `${l} == ${r}`;
+    case "left_includes_right":
+      return `table.includes(${l}, ${r})`;
+    case "right_includes_left":
+      return `table.includes(${r}, ${l})`;
+    case "left_prefix_right":
+      return `string.startsWith(${l}, ${r})`;
+  }
+}
+
+function joinEnginePart(
+  plan: JoinQuery,
+  sources: { source: IndexSourceSpec; resolvedDataRootTags?: string[] }[],
+): QueryExplanation["engine_part"] {
+  const wheres = plan.sources.flatMap((s, i) => {
+    const own = withoutSourcePredicate(
+      s.pred,
+      buildSourcePredicate(sources[i].source, sources[i].resolvedDataRootTags),
+    );
+    return own ? [predicateToLua(own, s.alias)] : [];
+  });
+  return compact({
+    join: plan.edges.map((e) => edgeText(e, plan)).join(" and "),
+    where: wheres.length ? wheres.join(" and ") : undefined,
+    order_by: plan.order_by?.length
+      ? orderByToLua(plan.order_by, undefined)
+      : undefined,
+    limit: plan.limit ?? undefined,
+    offset: plan.offset || undefined,
+  });
+}
+
+/**
+ * How `text` (a `query[[...]]`) would be planned. Only `index.<name>(...)`
+ * sources from EXPLAINABLE_SOURCES are evaluated; any other source makes the
+ * whole query Lua. `bindings` go into a child of `env`.
+ */
+export async function explainQuery(
+  text: string,
+  opts: {
+    engine: "wasm" | "kv";
+    env: LuaEnv;
+    sf: LuaStackFrame;
+    config: Config;
+    bindings?: Record<string, LuaValue>;
+  },
+): Promise<QueryExplanation> {
+  const { engine, sf, config } = opts;
+  const q = parseQueryText(text);
+  const from = queryFrom(q);
+  if (from.kind === "error") throw new Error(from.message);
+
+  const env = new LuaEnv(opts.env);
+  for (const [k, v] of Object.entries(opts.bindings ?? {})) {
+    env.setLocal(k, v);
+  }
+
+  const limitValues: LuaValue[] = [];
+  for (const e of queryLimitExpressions(q)) {
+    limitValues.push(
+      isPlainArithmetic(e) ? await evalExpression(e, env, sf) : undefined,
+    );
+  }
+  const objectVariable =
+    from.kind === "single" ? from.objectVariable : undefined;
+  const query = buildQuery(q, objectVariable, limitValues);
+  // A limit that couldn't be evaluated here isn't known to the plan.
+  if (Number.isNaN(query.limit)) delete query.limit;
+  if (Number.isNaN(query.offset)) delete query.offset;
+
+  const fromSources =
+    from.kind === "single"
+      ? [{ name: from.objectVariable, expression: from.expression }]
+      : from.sources;
+  const trace = new PlanTrace();
+  const out: QueryExplanation = {
+    engine,
+    kind: "lua",
+    sources: fromSources.map((s) => ({
+      ...(s.name !== undefined ? { name: s.name } : {}),
+      source: print(s.expression),
+      indexed: false,
+    })),
+    engine_part: {},
+    lua_part: luaPart(query),
+    notes: trace.notes,
+  };
+
+  if (engine === "kv") {
+    trace.warn("from", "kv_engine");
+    if (from.kind === "cross") trace.warn("join", "kv_join");
+    return out;
+  }
+
+  const notIndexed = (i: number) => {
+    trace.notes.push({
+      clause: "from",
+      reason: "source_not_index",
+      message: REASON_MESSAGES.source_not_index,
+      expr: out.sources[i].source,
+    });
+    return out;
+  };
+
+  // Check every source before evaluating any: a source that isn't an index
+  // call may compute or read data, and explaining runs nothing.
+  const bad = fromSources.findIndex((s) => !isExplainableSource(s.expression));
+  if (bad >= 0) return notIndexed(bad);
+
+  let transport: IndexTransport | undefined;
+  const collections: IndexQueryCollection[] = [];
+  for (let i = 0; i < fromSources.length; i++) {
+    const value = await evalExpression(fromSources[i].expression, env, sf);
+    const t = isIndexQueryCollection(value)
+      ? getCollectionTransport(value)
+      : undefined;
+    if (!isIndexQueryCollection(value) || !t) return notIndexed(i);
+    out.sources[i].indexed = true;
+    if (transport && transport !== t) {
+      // Sources on different engines can't be joined there (`tryExecuteEvaluatedJoin`).
+      trace.warn("join", "join_source_unsupported");
+      return out;
+    }
+    transport = t;
+    collections.push(value);
+  }
+
+  if (from.kind === "single") {
+    // As the collection's `query` runs it (`ObjectIndex.createCollection`).
+    const prepared = await prepareSingleSource(
+      transport!,
+      collections[0].indexSource,
+    );
+    const { plan, residual } = await planSingleQuery(
+      prepared.source,
+      query,
+      env,
+      sf,
+      config,
+      prepared.resolvedDataRootTags,
+      trace,
+    );
+    out.kind = "single";
+    out.engine_part = singleEnginePart(
+      plan,
+      buildSourcePredicate(prepared.source, prepared.resolvedDataRootTags),
+      query,
+    );
+    out.lua_part = luaPart(residual);
+    out.plan = { kind: "single", ...plan };
+    return out;
+  }
+
+  // As `tryExecuteEvaluatedJoin` prepares them.
+  const specs = from.sources.map((s, i) => ({
+    name: s.name,
+    source: {
+      ...collections[i].indexSource,
+      enricher: collections[i].enricher ?? collections[i].indexSource.enricher,
+    } as IndexSourceSpec,
+  }));
+  const resolved = await resolveJoinSources(transport!, specs);
+  const planned = await planJoinQuery(resolved, query, env, sf, config, trace);
+  if (!planned) return out;
+  out.kind = "join";
+  out.engine_part = joinEnginePart(planned.plan, resolved);
+  out.lua_part = luaPart(planned.residual);
+  out.plan = { kind: "join", ...planned.plan };
+  return out;
+}

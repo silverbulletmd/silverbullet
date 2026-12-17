@@ -5,14 +5,17 @@ import {
   type ObjectIndex,
   ObjectValidationError,
 } from "../../data/object_index.ts";
+import { explainQuery } from "../../data/index_engine/query_explain.ts";
 import { tagChangedEvent } from "../../space_lua/dependencies.ts";
 import type {
   LuaCollectionQuery,
   LuaQueryCollection,
 } from "../../space_lua/query_collection.ts";
 import {
+  jsToLuaValue,
   LuaStackFrame,
   type LuaTable,
+  type LuaValue,
   luaValueToJS,
 } from "../../space_lua/runtime.ts";
 import type { SysCallMapping } from "../system.ts";
@@ -187,6 +190,31 @@ export function indexSyscalls(
       description:
         "Returns the raw JSON Schema for a tag, or nil when none is declared.",
       signatures: ["index.tagSchema(tagName)"],
+    },
+    "index.explainQuery": {
+      // Config, like index.tagSchema: no dependency
+      callback: async (
+        _ctx,
+        text: string,
+        bindings?: Record<string, unknown>,
+      ): Promise<LuaValue> => {
+        const env = client.clientSystem.spaceLuaEnv.env;
+        const explanation = await explainQuery(text, {
+          engine: objectIndex.engine(),
+          env,
+          sf: LuaStackFrame.createWithGlobalEnv(env),
+          config: client.config,
+          bindings:
+            bindings &&
+            Object.fromEntries(
+              Object.entries(bindings).map(([k, v]) => [k, jsToLuaValue(v)]),
+            ),
+        });
+        return jsToLuaValue(explanation);
+      },
+      description:
+        "Explains how a `query[[...]]` would be planned, without running it: which parts the index engine runs (`engine_part`) and which run in Space Lua (`lua_part`), with a reason in `notes` for each part kept in Lua. `bindings` gives values for names the query refers to. A query can still fall back to Lua at run time when the data holds values the engine can't compare.",
+      signatures: ["index.explainQuery(queryText, bindings?)"],
     },
     "index.isAvailable": {
       callback: (): Promise<boolean> => objectIndex.isIndexAvailable(),

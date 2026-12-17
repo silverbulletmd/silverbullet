@@ -236,6 +236,11 @@ export class ObjectIndex {
     return this.transport;
   }
 
+  /** Which engine answers queries: the KV scan (Node, tests) or Wasm. */
+  engine(): "wasm" | "kv" {
+    return this.kvTransport ? "kv" : "wasm";
+  }
+
   async close(): Promise<void> {
     if (this.flushTimer !== undefined) {
       clearTimeout(this.flushTimer);

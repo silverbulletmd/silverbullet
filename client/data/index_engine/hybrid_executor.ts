@@ -408,6 +408,27 @@ async function executeChunkedHybridQuery(
   return survivors;
 }
 
+/**
+ * The source as the planner sees it: with its enricher, and for `index.data()`
+ * the data root tags read from the index.
+ */
+export async function prepareSingleSource(
+  transport: IndexTransport,
+  source: IndexSourceSpec,
+  enricher?: IndexEnricher,
+): Promise<{ source: IndexSourceSpec; resolvedDataRootTags?: string[] }> {
+  const resolvedDataRootTags =
+    source.kind === "data" && !source.tag && !source.rootTags
+      ? await resolveDataRootTags(transport)
+      : source.kind === "data"
+        ? source.rootTags
+        : undefined;
+  return {
+    source: enricher ? { ...source, enricher } : source,
+    resolvedDataRootTags,
+  };
+}
+
 export async function executeHybridQuery(
   transport: IndexTransport,
   source: IndexSourceSpec,
@@ -417,16 +438,8 @@ export async function executeHybridQuery(
   config: Config = new Config(),
   enricher?: IndexEnricher,
 ): Promise<any[]> {
-  const resolvedDataRootTags =
-    source.kind === "data" && !source.tag && !source.rootTags
-      ? await resolveDataRootTags(transport)
-      : source.kind === "data"
-        ? source.rootTags
-        : undefined;
-
-  const effectiveSource: IndexSourceSpec = enricher
-    ? { ...source, enricher }
-    : source;
+  const { source: effectiveSource, resolvedDataRootTags } =
+    await prepareSingleSource(transport, source, enricher);
 
   const { plan, residual } = await planSingleQuery(
     effectiveSource,
@@ -613,7 +626,7 @@ function locatorKey(loc: DocLocator): string {
   return `${loc.page}\0${loc.tag}\0${loc.ref}`;
 }
 
-async function resolveJoinSources(
+export async function resolveJoinSources(
   transport: IndexTransport,
   sources: { name: string; source: IndexSourceSpec }[],
 ): Promise<
