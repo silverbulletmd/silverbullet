@@ -227,6 +227,53 @@ describe("explainQuery on the Wasm engine", () => {
     expect(ex.plan?.kind).toBe("join");
   });
 
+  test("a join on name of a tag collection gets an edge", async () => {
+    const h = await makeHarness("wasm");
+    await h.index.indexObjects("Plans", [
+      {
+        ref: "Plans",
+        tag: "page",
+        name: "Plans",
+        tags: ["project"],
+        itags: ["page", "project"],
+      },
+      {
+        ref: "Plans@1",
+        tag: "task",
+        page: "Plans",
+        name: "draft",
+        project: "Plans",
+        itags: ["task"],
+      },
+    ]);
+    const ex = await explain(
+      h,
+      'query[[from t = index.tag "task", p = index.tag "project" where t.project == p.name select {task = t.name, project = p.name}]]',
+    );
+    expect(ex.notes.map((n) => n.reason)).not.toContain("no_join_edge");
+    expect(ex.kind).toBe("join");
+    expect(ex.engine_part.join).toBe("t.project == p.name");
+  });
+
+  test("a join on name keeps Lua when a task carries the tag", async () => {
+    const h = await makeHarness("wasm");
+    await h.index.indexObjects("Plans", [
+      {
+        ref: "Plans@2",
+        tag: "task",
+        page: "Plans",
+        name: "a #project task",
+        tags: ["project"],
+        itags: ["task", "project"],
+      },
+    ]);
+    const ex = await explain(
+      h,
+      'query[[from t = index.tag "task", p = index.tag "project" where t.project == p.name]]',
+    );
+    expect(ex.notes.map((n) => n.reason)).toContain("no_join_edge");
+  });
+
   test("a join without an edge runs in Lua", async () => {
     const h = await makeHarness("wasm");
     const ex = await explain(

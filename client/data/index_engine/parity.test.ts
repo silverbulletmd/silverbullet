@@ -1074,6 +1074,49 @@ describe("Differential Parity Suite: KvIndexTransport vs LocalWasmTransport", ()
       `query[[from t = index.tasks(), p = index.pages("project") where t.page:startsWith(p.name) select { task = t.ref, parent = p.name }]]`,
     );
 
+    // Equi-join on `name` of a tag collection (pushed when no task, item
+    // or paragraph carries the tag), and the same with a #project task
+    await h.seedPage("Tracker", [
+      {
+        ref: "Tracker@1",
+        tag: "task",
+        page: "Tracker",
+        name: "Plan Alpha",
+        project: "Projects/Alpha",
+        itags: ["task"],
+      },
+      {
+        ref: "Tracker@2",
+        tag: "task",
+        page: "Tracker",
+        name: "Plan Beta",
+        project: "Projects/Beta",
+        itags: ["task"],
+      },
+      {
+        ref: "Tracker@3",
+        tag: "task",
+        page: "Tracker",
+        name: "Orphan",
+        project: "Nowhere",
+        itags: ["task"],
+      },
+    ]);
+    const tagJoin = `query[[from t = index.tag "task", p = index.tag "project" where t.project == p.name order by t.ref select { task = t.name, project = p.name }]]`;
+    await h.expectSameOrdered(tagJoin);
+    await h.seedPage("Tracker2", [
+      {
+        ref: "Tracker2@1",
+        tag: "task",
+        page: "Tracker2",
+        name: "Projects/Alpha",
+        project: "Projects/Alpha",
+        tags: ["project"],
+        itags: ["task", "project"],
+      },
+    ]);
+    await h.expectSameOrdered(tagJoin);
+
     // Join with residual error-throwing predicate on nil field throws on both
     await h.expectBothThrow(
       `query[[from t = index.tasks(), p = index.pages("project") where table.includes(t.ilinks, p.name) and t.due < "2026-12-31"]]`,
