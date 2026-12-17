@@ -28,8 +28,8 @@ import {
   unaryMinusFastPath,
   withFnName,
 } from "./codegen_util.ts";
-import { SITE_CALL, SITE_INDEX, SITE_METHOD } from "./error_sites.ts";
 import type { ConstantPool } from "./constant_pool.ts";
+import { SITE_CALL, SITE_INDEX, SITE_METHOD } from "./error_sites.ts";
 
 export abstract class ExpressionEmitter {
   readonly marks: ASTCtx[] = [];
@@ -429,18 +429,35 @@ export abstract class ExpressionEmitter {
     scope: Scope,
     fs: FnState,
   ): string {
-    if (e.fields.length === 0) return "new $T()";
+    // Leading single-value positional fields become the array part as one
+    // exact-size JS array (growing one by one would allocate 17 slots)
+    let lead = 0;
+    while (lead < e.fields.length) {
+      const f = e.fields[lead];
+      if (f.type !== "ExpressionField" || isMultiCapable(f.value)) break;
+      lead++;
+    }
+    const init =
+      lead === 0
+        ? "new $T()"
+        : `new $T([${e.fields
+            .slice(0, lead)
+            .map((f) => this.ex(f.value, scope, fs))
+            .join(",")}])`;
+    if (lead === e.fields.length) return init;
     const t = this.temp(fs);
-    const parts: string[] = [`${t}=new $T()`];
+    const parts: string[] = [`${t}=${init}`];
     // Array indices are static until a call/`...` field spreads (the
     // interpreter spreads multi-results from *any* position).
-    let staticIdx = 1;
+    let staticIdx = lead + 1;
     let dyn: string | undefined;
-    for (const f of e.fields) {
+    for (const f of e.fields.slice(lead)) {
       switch (f.type) {
         case "PropField":
+          // A new table has no metatable and the key is a string: the
+          // checks in `set` can't fail
           parts.push(
-            `$s(${t},${JSON.stringify(f.key)},${this.ex(f.value, scope, fs)},sf)`,
+            `${t}.rawSet(${JSON.stringify(f.key)},${this.ex(f.value, scope, fs)})`,
           );
           break;
         case "DynamicField":
