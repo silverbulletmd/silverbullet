@@ -396,7 +396,7 @@ describe("explainQuery on the Wasm engine", () => {
 
   test("limit and offset convert to numbers as a run converts them", async () => {
     const h = await makeHarness("wasm");
-    // A run does `Number(value)`: "3" is a limit of 3
+    // A run converts with `limitNumber`: "3" is a limit of 3
     const fromString = await explain(
       h,
       'query[[from t = index.tag "task" limit "3" offset s]]',
@@ -404,18 +404,22 @@ describe("explainQuery on the Wasm engine", () => {
     );
     expect(fromString.engine_part).toEqual({ limit: 3, offset: 1 });
     expect(fromString.notes).toEqual([]);
-    // ... and a value `Number` can't convert is left out with a note: a
-    // string, or an integral float, which Space Lua boxes (`4 / 2`)
-    for (const limit of ['"three"', "4 / 2"]) {
-      const notANumber = await explain(
-        h,
-        `query[[from t = index.tag "task" limit ${limit}]]`,
-      );
-      expect(notANumber.notes.map((n) => [n.reason, n.expr])).toEqual([
-        ["limit_not_evaluated", limit],
-      ]);
-      expect(notANumber.engine_part).toEqual({});
-    }
+    // ... an integral float, which Space Lua tags (`4 / 2`), is its number
+    const fromFloat = await explain(
+      h,
+      'query[[from t = index.tag "task" limit 4 / 2]]',
+    );
+    expect(fromFloat.engine_part).toEqual({ limit: 2 });
+    expect(fromFloat.notes).toEqual([]);
+    // ... and a value that isn't a number is left out with a note
+    const notANumber = await explain(
+      h,
+      'query[[from t = index.tag "task" limit "three"]]',
+    );
+    expect(notANumber.notes.map((n) => [n.reason, n.expr])).toEqual([
+      ["limit_not_evaluated", '"three"'],
+    ]);
+    expect(notANumber.engine_part).toEqual({});
   });
 
   test("a replaced index function is never called", async () => {

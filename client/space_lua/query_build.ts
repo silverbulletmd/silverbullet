@@ -17,6 +17,7 @@ import {
   type LuaQueryCollection,
   toCollection,
 } from "./query_collection.ts";
+import { untagNumber } from "./numeric.ts";
 import { memoizeRowInvariants } from "./query_memo.ts";
 import {
   jsToLuaValue,
@@ -340,6 +341,14 @@ export function crossJoinCollection(
 }
 
 /**
+ * A `limit` or `offset` value as a number. Whole-number floats (`2.0`,
+ * `4 / 2`) are tagged values in Space Lua, which `Number` alone reads as NaN.
+ */
+export function limitNumber(value: LuaValue): number {
+  return Number(untagNumber(value));
+}
+
+/**
  * The query the engine runs. `objectVariable` is the single source's row
  * name, if any; `limitValues` are the values of `queryLimitExpressions(q)`,
  * in order.
@@ -370,11 +379,11 @@ export function buildQuery(
         query.select = fieldsToExpression(clause.fields, clause.ctx);
         break;
       case "Limit":
-        query.limit = Number(limitValues[next++]);
-        if (clause.offset) query.offset = Number(limitValues[next++]);
+        query.limit = limitNumber(limitValues[next++]);
+        if (clause.offset) query.offset = limitNumber(limitValues[next++]);
         break;
       case "Offset":
-        query.offset = Number(limitValues[next++]);
+        query.offset = limitNumber(limitValues[next++]);
         break;
       case "GroupBy":
         query.groupBy = fieldsToGroupByEntries(clause.fields);

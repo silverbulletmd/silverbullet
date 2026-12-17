@@ -16,7 +16,11 @@ import type {
   LuaGroupByEntry,
   LuaOrderBy,
 } from "../../space_lua/query_collection.ts";
-import { buildQuery, queryFrom } from "../../space_lua/query_build.ts";
+import {
+  buildQuery,
+  limitNumber,
+  queryFrom,
+} from "../../space_lua/query_build.ts";
 import {
   LuaEnv,
   LuaNativeJSFunction,
@@ -354,7 +358,7 @@ export async function explainQuery(
   }
   const trace = new PlanTrace();
 
-  // Evaluated and converted (`Number(...)` in `buildQuery`) as a run does;
+  // Evaluated and converted (`limitNumber` in `buildQuery`) as a run does;
   // one that fails or isn't a number is noted and left out.
   const limitValues: LuaValue[] = [];
   for (const { clause, expr } of limitClauses(q)) {
@@ -364,7 +368,7 @@ export async function explainQuery(
     } catch {
       value = undefined;
     }
-    if (Number.isNaN(Number(value))) {
+    if (Number.isNaN(limitNumber(value))) {
       trace.notes.push({
         clause,
         reason: "limit_not_evaluated",
