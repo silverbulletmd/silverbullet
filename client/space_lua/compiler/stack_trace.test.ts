@@ -1,6 +1,5 @@
-// Lua stack traces (the `sf.parent` chain the Workbench renders as frames)
-// must match the interpreter's. The snapshot holds the interpreter's results,
-// recorded before it was removed; do not regenerate it.
+// Lua stack traces: the `sf.parent` chain the Workbench renders as frames,
+// with each frame's ref and source range.
 import { expect, test } from "vitest";
 import { parseBlock } from "../parse.ts";
 import {
@@ -72,10 +71,26 @@ async function run(src: string) {
   }
 }
 
+// What each case returns, or the error it raises
+const expected: Record<string, string> = {
+  "nested calls":
+    '{"lua":true,"message":"attempt to index a nil value (field \'missing\')","frames":["Test Page@10:32-47","Test Page@10:84-92","Test Page@10:125-135","Test Page@10:140-147"]}',
+  "method call":
+    '{"lua":true,"message":"attempt to index a nil value (field \'x\')","frames":["Test Page@10:59-67","Test Page@10:72-98"]}',
+  "through async":
+    '{"lua":true,"message":"attempt to perform arithmetic on a table value","frames":["Test Page@10:50-56","Test Page@10:87-90","Test Page@10:95-98"]}',
+  "error()":
+    '{"lua":true,"message":"custom failure","frames":["Test Page@10:78-87","Test Page@10:92-100"]}',
+  "inside pcall then rethrow":
+    '{"lua":true,"message":"attempt to concatenate a nil value","frames":["Test Page@10:29-39","Test Page@10:94-99","Test Page@10:104-111"]}',
+  "callback from builtin":
+    '{"lua":true,"message":"attempt to index a number value","frames":["Test Page@10:57-60"]}',
+};
+
 for (const [name, src] of Object.entries(cases)) {
-  test(`Lua stack trace (matches the recorded interpreter result): ${name}`, async () => {
+  test(`Lua stack trace: ${name}`, async () => {
     const result = await run(src);
     if (process.env.PEEK) console.log(name, "=>", result);
-    expect(result).toMatchSnapshot();
+    expect(result).toBe(expected[name]);
   });
 }

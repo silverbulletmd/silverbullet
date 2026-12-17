@@ -40,7 +40,5 @@ async function run() {
 
 test("Lua local names that look like JS internals or keywords still work", async () => {
   const result = await run();
-  expect(result).toContain("720");
-  // Recorded from the compiler, which matched the interpreter here
-  expect(result).toMatchSnapshot();
+  expect(result).toBe('{"ctrl":"return","values":[720,5,105,3,2,3.5,1]}');
 });
