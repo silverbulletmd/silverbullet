@@ -14,6 +14,7 @@ Done on this branch:
 - More of a query in the engine (`planner-pushdown`):
   - When only a row-wise `select` (and `distinct`) with `limit`/`offset` is left for Lua, the executor reads sorted rows from the engine in batches and stops once the limit is filled. This is the same trade the KV engine makes: rows past that point never run `select`, and `normalizeSelectResults` sees only the rows read.
   - `name`/`text` push on `index.tag("X")` and `index.pages()` when a plan-time engine count finds no task, item or paragraph carrying the tag. `proseStored` is set on the source in `prepareSingleSource`, so a plan depends on the data, as `index.data()` already does.
+  - `select t` drops the select stage, keeping only `distinct` in Lua. `table.select(t, "a", ...)` (the builtin) plans as `{a = t.a, ...}`.
   - A pushed `select { ... }` leaves out a nil field and lines rows up with `normalizeSelectResults`, as Lua does.
 - The `ObjectIndex` test suite runs against both engines.
 - Performance work:

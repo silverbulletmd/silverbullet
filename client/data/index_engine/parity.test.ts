@@ -972,6 +972,22 @@ describe("Differential Parity Suite: KvIndexTransport vs LocalWasmTransport", ()
     await h.expectSameOrdered(
       `query[[from t = index.tag "note" where t.text ~= nil order by t.ref select t.text]]`,
     );
+    // `select t` and `table.select` as projections
+    await h.expectSameOrdered(
+      `query[[from t = index.tasks() order by t.ref select t limit 3]]`,
+    );
+    await h.expectSameOrdered(
+      `query[[from p = index.pages() order by p.ref select p]]`,
+    );
+    await h.expectSameOrdered(
+      `query[[from t = index.tasks() order by t.ref select table.select(t, "ref", "due")]]`,
+    );
+    await h.expectSameOrdered(
+      `query[[from t = index.tasks() order by t.ref select table.select(t, {"ref", "priority"}) limit 2]]`,
+    );
+    await h.expectSameUnordered(
+      `query[[from p = index.pages() select table.select(p, "status")]]`,
+    );
     // A Lua `select` with the limit: streamed, stops once the limit is filled
     await h.expectSameOrdered(
       `query[[from t = index.tasks() order by t.ref asc select { ref = t.ref, up = string.upper(t.ref) } limit 2]]`,

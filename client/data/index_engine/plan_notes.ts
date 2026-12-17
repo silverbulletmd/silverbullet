@@ -41,6 +41,7 @@ export type PlanNoteReason =
   | "after_lua_where"
   | "after_lua_order_by"
   | "after_lua_select"
+  | "whole_object_distinct"
   | "no_join_edge"
   | "join_source_unsupported"
   | "unsupported_join_condition"
@@ -96,6 +97,8 @@ export const REASON_MESSAGES: Record<PlanNoteReason, string> = {
   after_lua_where: "Stays in Lua because part of `where` does.",
   after_lua_order_by: "Stays in Lua because `order by` does.",
   after_lua_select: "Stays in Lua because `select` does.",
+  whole_object_distinct:
+    "`select` returns whole objects, and only Lua compares whole objects for `distinct`.",
   no_join_edge:
     "No condition links the sources in a way the index engine can join on, so the join runs in Lua.",
   join_source_unsupported:

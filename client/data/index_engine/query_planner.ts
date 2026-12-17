@@ -8,7 +8,9 @@ import type {
   LuaExpression,
   LuaFunctionCallExpression,
   LuaMemoExpression,
+  LuaPropField,
   LuaTableAccessExpression,
+  LuaTableConstructor,
   LuaUnaryExpression,
 } from "../../space_lua/ast.ts";
 import { evalExpression } from "../../space_lua/compiler/compile.ts";
@@ -806,6 +808,75 @@ function isBuiltinTableIncludes(env: LuaEnv): boolean {
     fn.info?.description ===
       "Returns whether any table value is Lua-equal to a requested value."
   );
+}
+
+function isBuiltinTableSelect(env: LuaEnv): boolean {
+  const tbl = env.get("table");
+  if (tbl === undefined || tbl === null) return true;
+  if (!(tbl instanceof LuaTable) || tbl.metatable) return false;
+  const fn = tbl.rawGet("select");
+  return (
+    fn instanceof LuaBuiltinFunction &&
+    fn.info?.description ===
+      "Copies selected keys from a table into a new table."
+  );
+}
+
+const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * `table.select(t, "a", "b")` or `table.select(t, {"a", "b"})` on the row
+ * variable, as the `{a = t.a, b = t.b}` it builds: the builtin leaves out a
+ * key whose value is nil, as a table constructor does. Null for anything
+ * else, including duplicate or non-identifier keys.
+ */
+function tableSelectAsConstructor(
+  expr: LuaExpression,
+  objectVariable: string | undefined,
+  env: LuaEnv,
+): LuaTableConstructor | null {
+  if (expr.type !== "FunctionCall" || expr.name || !objectVariable) {
+    return null;
+  }
+  const prefix = unwrapParens(expr.prefix);
+  if (
+    prefix.type !== "PropertyAccess" ||
+    prefix.property !== "select" ||
+    unwrapParens(prefix.object).type !== "Variable" ||
+    (unwrapParens(prefix.object) as { name: string }).name !== "table" ||
+    !isBuiltinTableSelect(env)
+  ) {
+    return null;
+  }
+  const [row, ...rest] = expr.args.map(unwrapParens);
+  if (row?.type !== "Variable" || row.name !== objectVariable) return null;
+  let keyExprs: LuaExpression[] = rest;
+  if (rest.length === 1 && rest[0].type === "TableConstructor") {
+    const fields = rest[0].fields;
+    if (fields.some((f) => f.type !== "ExpressionField")) return null;
+    keyExprs = fields.map((f) => unwrapParens(f.value));
+  }
+  if (keyExprs.length === 0) return null;
+  const fields: LuaPropField[] = [];
+  const seen = new Set<string>();
+  for (const k of keyExprs) {
+    if (k.type !== "String" || !IDENTIFIER.test(k.value) || seen.has(k.value)) {
+      return null;
+    }
+    seen.add(k.value);
+    fields.push({
+      type: "PropField",
+      key: k.value,
+      value: {
+        type: "PropertyAccess",
+        object: row,
+        property: k.value,
+        ctx: k.ctx,
+      },
+      ctx: k.ctx,
+    });
+  }
+  return { type: "TableConstructor", fields, ctx: expr.ctx };
 }
 
 function isBuiltinStringStartsWith(env: LuaEnv): boolean {
@@ -1745,7 +1816,9 @@ function tryPlanSelectFields(
   policy: SourceFieldPolicy,
   env: LuaEnv,
 ): { project: ProjectField[]; scalarProjectAlias?: string } | null {
-  const sel = unwrapParens(selectExpr);
+  const unwrapped = unwrapParens(selectExpr);
+  const sel =
+    tableSelectAsConstructor(unwrapped, objectVariable, env) ?? unwrapped;
   if (sel.type === "TableConstructor") {
     const seenKeys = new Set<string>();
     const project: ProjectField[] = [];
@@ -1945,11 +2018,24 @@ export async function planSingleQuery(
   let scalarProjectAlias: string | undefined;
   let pushedDistinct = false;
   let residualDistinct = false;
+  let selectIsRow = false;
 
   if (query.select) {
     // Ungrouped `orderBy` runs before `select` on full rows; if `orderBy` or
     // `where` stays residual, keep `select` residual too.
-    if (!residualWhere && !residualOrderBy) {
+    const sel = unwrapParens(query.select);
+    if (
+      sel.type === "Variable" &&
+      sel.name === query.objectVariable &&
+      !hasPostFilterProjection &&
+      !policy.hasMetatable
+    ) {
+      // The row itself: nothing to compute, but only Lua compares whole
+      // objects for `distinct`
+      residualSelect = undefined;
+      residualDistinct = query.distinct ?? false;
+      selectIsRow = true;
+    } else if (!residualWhere && !residualOrderBy) {
       trace?.begin();
       const selPlan = tryPlanSelectFields(
         query.select,
@@ -1971,7 +2057,7 @@ export async function planSingleQuery(
         residualWhere ? "after_lua_where" : "after_lua_order_by",
       );
     }
-    if (residualSelect) {
+    if (residualSelect || selectIsRow) {
       residualDistinct = query.distinct ?? false;
     }
   }
@@ -2005,7 +2091,9 @@ export async function planSingleQuery(
         ? "after_lua_where"
         : residualOrderBy
           ? "after_lua_order_by"
-          : "after_lua_select";
+          : selectIsRow
+            ? "whole_object_distinct"
+            : "after_lua_select";
     if (residualDistinct) {
       trace.warn(
         "distinct",

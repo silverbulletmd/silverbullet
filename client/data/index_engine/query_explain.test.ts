@@ -494,6 +494,71 @@ describe("explainQuery on the Wasm engine", () => {
     }
   });
 
+  test("select of the row leaves only distinct to Lua", async () => {
+    const h = await makeHarness("wasm");
+    const ex = await explain(
+      h,
+      'query[[from t = index.tag "task" order by t.due select t limit 1]]',
+    );
+    expect(ex.engine_part).toEqual({ order_by: "t.due" });
+    expect(ex.lua_part).toEqual({ limit: 1 });
+    expect(ex.notes.map((n) => [n.clause, n.reason])).toEqual([
+      ["distinct", "whole_object_distinct"],
+      ["limit", "whole_object_distinct"],
+    ]);
+  });
+
+  test("select t keeps Lua on metatable and links sources", async () => {
+    const h = await makeHarness("wasm");
+    h.config.set(["tags", "task", "metatable"], new LuaTable());
+    const ex = await explain(h, 'query[[from t = index.tag "task" select t]]');
+    expect(ex.lua_part.select).toBe("t");
+  });
+
+  test("table.select plans as a table of fields", async () => {
+    const h = await makeHarness("wasm");
+    for (const text of [
+      'query[[from t = index.tag "task" select table.select(t, "due", "n") limit 1]]',
+      'query[[from t = index.tag "task" select table.select(t, {"due", "n"}) limit 1]]',
+    ]) {
+      const ex = await explain(h, text);
+      expect(ex.lua_part, text).toEqual({});
+      expect(ex.engine_part.select, text).toMatch(/^table\.select\(t, /);
+      expect(ex.plan?.kind === "single" && ex.plan.project, text).toEqual([
+        { alias: "due", field: "due" },
+        { alias: "n", field: "n" },
+      ]);
+      expect(ex.engine_part.limit, text).toBe(1);
+    }
+  });
+
+  test("table.select that isn't a plain projection stays in Lua", async () => {
+    const h = await makeHarness("wasm");
+    for (const text of [
+      'query[[from t = index.tag "task" select table.select(t, "due", "due")]]',
+      'query[[from t = index.tag "task" select table.select(t, "a.b")]]',
+      'query[[from t = index.tag "task" select table.select(t)]]',
+      'query[[from t = index.tag "task" select table.select(t, myFn())]]',
+      'query[[from t = index.tag "task" select table.select({}, "due")]]',
+    ]) {
+      const ex = await explain(h, text);
+      expect(ex.lua_part.select, text).toBeDefined();
+    }
+  });
+
+  test("a replaced table.select stays in Lua", async () => {
+    const h = await makeHarness("wasm");
+    const tbl = new LuaTable({
+      select: new LuaNativeJSFunction(() => new LuaTable()),
+    });
+    h.env.setLocal("table", tbl);
+    const ex = await explain(
+      h,
+      'query[[from t = index.tag "task" select table.select(t, "due")]]',
+    );
+    expect(ex.lua_part.select).toBe('table.select(t, "due")');
+  });
+
   test("a grouped query is pushed whole or not at all", async () => {
     const h = await makeHarness("wasm");
     // `tryPlanGroupedQuery` gives up on the whole query when `order by`
