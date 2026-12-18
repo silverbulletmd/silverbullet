@@ -220,6 +220,37 @@ export type IndexTransport = {
  */
 export const DESIRED_INDEX_VERSION = 16;
 
+const LONE_SURROGATE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+/** `String.prototype.toWellFormed`, with a fallback for older engines. */
+export function toWellFormed(s: string): string {
+  const native = (s as { toWellFormed?: () => string }).toWellFormed;
+  return native ? native.call(s) : s.replace(LONE_SURROGATE, "\uFFFD");
+}
+
+/**
+ * The object with a well-formed `ref`, `tag` and `page`, the fields that
+ * key it. The Wasm engine only sees well-formed strings, so a lone
+ * surrogate (say, from a `string.sub` that cuts an emoji in half) in a key
+ * would otherwise be stored under one string and found under another.
+ * Applied before any transport sees the object, so every engine and store
+ * keys it the same way; other fields keep the string as written.
+ */
+export function wellFormedKeys<T extends Record<string, any>>(obj: T): T {
+  let out: T | undefined;
+  for (const field of ["ref", "tag", "page"] as const) {
+    const value = obj[field];
+    if (typeof value !== "string") continue;
+    const fixed = toWellFormed(value);
+    if (fixed !== value) {
+      out ??= { ...obj };
+      (out as Record<string, unknown>)[field] = fixed;
+    }
+  }
+  return out ?? obj;
+}
+
 export function cleanRefKey(ref: string, page: string): string {
   if (ref.startsWith(`${page}@`)) {
     return ref.substring(page.length + 1);

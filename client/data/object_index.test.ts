@@ -1,24 +1,24 @@
 import type { ObjectValue } from "@silverbulletmd/silverbullet/type/index";
 import type { EventHookT } from "@silverbulletmd/silverbullet/type/manifest";
 import { describe, expect, test, vi } from "vitest";
-import { Config } from "../config.ts";
-import { EventHook } from "../plugos/hooks/event.ts";
-import { System } from "../plugos/system.ts";
-import { parseMarkdown } from "../markdown_parser/parser.ts";
 import { createMockSystem } from "../../plug-api/system_mock.ts";
 import { extractFrontMatter } from "../../plugs/index/frontmatter.ts";
 import { indexPage } from "../../plugs/index/page.ts";
+import { Config } from "../config.ts";
+import { parseMarkdown } from "../markdown_parser/parser.ts";
+import { EventHook } from "../plugos/hooks/event.ts";
+import { System } from "../plugos/system.ts";
 import { evalExpression } from "../space_lua/compiler/compile.ts";
 import { parseExpressionString } from "../space_lua/parse.ts";
 import { LuaEnv, LuaStackFrame, LuaTable } from "../space_lua/runtime.ts";
 import { luaBuildStandardEnv } from "../space_lua/stdlib.ts";
 import { DataStore } from "./datastore.ts";
 import { InMemoryPayloadStore } from "./index_engine/idb_store.ts";
+import { testIndexEngine, testTransport } from "./index_engine/test_engine.ts";
 import { LocalWasmTransport } from "./index_engine/wasm_transport.ts";
 import { MemoryKvPrimitives } from "./memory_kv_primitives.ts";
 import { DataStoreMQ } from "./mq.datastore.ts";
 import { ObjectIndex } from "./object_index.ts";
-import { testIndexEngine, testTransport } from "./index_engine/test_engine.ts";
 
 // Tests of the KV scan itself (memoized scans, rows read, its lock name):
 // skipped when object_index.wasm.test.ts runs this file against Wasm.
@@ -1269,6 +1269,50 @@ describe("ObjectIndex with lone UTF-16 surrogates", () => {
       "After",
       "Later",
     ]);
+  });
+
+  test("a lone surrogate in a page, tag or ref still finds, updates and deletes the object", async () => {
+    const objectIndex = makeObjectIndex();
+    const half = "\uD83D";
+    const page = `Half ${half}`;
+    const ref = `${page}@${half}1`;
+    const tag = `t${half}`;
+    const task = (name: string) =>
+      ({ ref, tag: "task", page, name }) as ObjectValue<any>;
+    const tagged = (name: string) =>
+      ({ ref: `${page}@2`, tag, page, name }) as ObjectValue<any>;
+    const names = async (t: string) =>
+      (await queryWhere(objectIndex, t, "_.name ~= nil")).map((o) => o.name);
+
+    await objectIndex.indexObjects(page, [
+      pageObject(page),
+      task("first"),
+      tagged("odd tag"),
+    ]);
+    expect(await names("task")).toEqual(["first"]);
+    expect(await names(tag)).toEqual(["odd tag"]);
+    expect((await queryPages(objectIndex)).length).toBe(1);
+    expect((await objectIndex.getObjectByRef(page, "task", ref))?.name).toBe(
+      "first",
+    );
+
+    // Both engines key it, and hand it back, by the well-formed strings.
+    const [stored] = await queryWhere(objectIndex, "task", "_.name ~= nil");
+    expect([stored.ref, stored.page]).toEqual([
+      `Half \uFFFD@\uFFFD1`,
+      `Half \uFFFD`,
+    ]);
+
+    await objectIndex.indexObjects(page, [task("second")]);
+    expect(await names("task")).toEqual(["second"]);
+
+    await objectIndex.deleteObject(page, "task", ref);
+    expect(await names("task")).toEqual([]);
+    expect(await objectIndex.getObjectByRef(page, "task", ref)).toBe(undefined);
+
+    await objectIndex.clearFileIndex(`${page}.md`);
+    expect(await names(tag)).toEqual([]);
+    expect(await queryPages(objectIndex)).toEqual([]);
   });
 
   test("a frontmatter value with a lone surrogate indexes and is queryable", async () => {

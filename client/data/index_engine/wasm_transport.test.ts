@@ -7,11 +7,10 @@ import {
   IndexedDBStore,
   InMemoryPayloadStore,
 } from "./idb_store.ts";
-import type { IndexEntry } from "./query_plan.ts";
+import { type IndexEntry, toWellFormed } from "./query_plan.ts";
 import {
   type BroadcastChannelLike,
   LocalWasmTransport,
-  toWellFormed,
   wellFormedJson,
 } from "./wasm_transport.ts";
 

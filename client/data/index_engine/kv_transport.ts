@@ -30,6 +30,7 @@ import {
   type QueryPlan,
   type QueryResponse,
   type SingleQuery,
+  toWellFormed,
 } from "./query_plan.ts";
 
 export const KV_INDEX_KEY = "idx";
@@ -545,7 +546,7 @@ export class KvIndexTransport implements IndexTransport {
   }
 
   scanTagRawRows(tag: string): AsyncIterable<KV> {
-    return this.scans.rows(tag);
+    return this.scans.rows(toWellFormed(tag));
   }
 
   private async leadingRows(
@@ -580,6 +581,9 @@ export class KvIndexTransport implements IndexTransport {
     enricher?: (key: KvKey, item: any) => any,
     config?: Config,
   ): Promise<T[]> {
+    // Keys are well-formed (see `wellFormedKeys`), as the Wasm engine makes
+    // every string it is sent
+    tag = toWellFormed(tag);
     const leading = leadingRowsNeeded(query, config);
     if (leading !== undefined && !this.scans.isMemoized(tag)) {
       // Distinct rows can collapse: read a longer start until enough are
@@ -824,7 +828,7 @@ export class KvIndexTransport implements IndexTransport {
   }
 
   countTag(tag: string): Promise<number> {
-    return this.ds.kv.countQuery({ prefix: [KV_INDEX_KEY, tag] });
+    return this.ds.kv.countQuery({ prefix: [KV_INDEX_KEY, toWellFormed(tag)] });
   }
 
   async tagNames(): Promise<string[]> {

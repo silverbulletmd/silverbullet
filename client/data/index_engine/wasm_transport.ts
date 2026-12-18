@@ -24,6 +24,7 @@ import {
   type MutationResult,
   type QueryPlan,
   type QueryResponse,
+  toWellFormed,
 } from "./query_plan.ts";
 
 export type BroadcastChannelLike = {
@@ -344,15 +345,6 @@ async function getDefaultCompiledModule(): Promise<WebAssembly.Module> {
  * `WebAssembly.RuntimeError`, the instance is unharmed and keeps its state.
  */
 export class WasmInputError extends Error {}
-
-const LONE_SURROGATE =
-  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
-
-/** `String.prototype.toWellFormed`, with a fallback for older engines. */
-export function toWellFormed(s: string): string {
-  const native = (s as { toWellFormed?: () => string }).toWellFormed;
-  return native ? native.call(s) : s.replace(LONE_SURROGATE, "\uFFFD");
-}
 
 function wellFormedReplacer(_key: string, value: unknown): unknown {
   if (typeof value === "string") return toWellFormed(value);

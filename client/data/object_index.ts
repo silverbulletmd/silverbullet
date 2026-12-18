@@ -42,6 +42,8 @@ import {
   type IndexEntry,
   type IndexTransport,
   type QueryResponse,
+  toWellFormed,
+  wellFormedKeys,
 } from "./index_engine/query_plan.ts";
 import type {
   IndexQueryCollection,
@@ -593,6 +595,7 @@ export class ObjectIndex {
   }
 
   async getObjectByRef(page: string, tag: string, ref: string) {
+    [page, tag, ref] = [page, tag, ref].map(toWellFormed);
     if (tag === "link") {
       // Look up the corresponding relation and project it. Relation
       // refs are bare `page@pos`, matching what virtual link records
@@ -958,6 +961,11 @@ export class ObjectIndex {
   }
 
   async batchSet(page: string, kvs: KV[]): Promise<void> {
+    page = toWellFormed(page);
+    kvs = kvs.map(({ key, value }) => ({
+      key: wellFormedKey(key),
+      value: value && typeof value === "object" ? wellFormedKeys(value) : value,
+    }));
     if (this.kvTransport) {
       const res = await this.kvTransport.batchSet(page, kvs);
       this.scheduleTagNotifications(res.changed_tags);
@@ -986,6 +994,8 @@ export class ObjectIndex {
   }
 
   async batchDelete(page: string, keys: KvKey[]): Promise<void> {
+    page = toWellFormed(page);
+    keys = keys.map(wellFormedKey);
     if (this.kvTransport) {
       const res = await this.kvTransport.batchDelete(page, keys);
       this.scheduleTagNotifications(res.changed_tags);
@@ -1011,7 +1021,7 @@ export class ObjectIndex {
     if (file.endsWith(".md")) {
       file = file.replace(/\.md$/, "");
     }
-    const res = await this.transport.clearPage(file);
+    const res = await this.transport.clearPage(toWellFormed(file));
     this.scheduleTagNotifications(res.changed_tags);
   }
 
@@ -1045,7 +1055,10 @@ export class ObjectIndex {
   ): Promise<void> {
     const entries = await this.processObjectsToEntries<T>(page, objects, false);
     if (entries.length > 0) {
-      const res = await this.transport.upsertPageObjects(page, entries);
+      const res = await this.transport.upsertPageObjects(
+        toWellFormed(page),
+        entries,
+      );
       this.scheduleTagNotifications(res.changed_tags);
     }
   }
@@ -1091,7 +1104,7 @@ export class ObjectIndex {
     );
     // Taking this iteration approach as new objects may be pushed into this array on the fly
     while (objects.length > 0) {
-      const obj = objects.shift()!;
+      const obj = wellFormedKeys(objects.shift()!);
       if (!obj.tag) {
         console.error("Object has no tag", obj, "this shouldn't happen");
         continue;
@@ -1103,7 +1116,9 @@ export class ObjectIndex {
       // as tags with one, instead of an earlier snapshot.
       let current: ObjectValue<T> = obj;
       const tagsToWrite: string[] = [];
-      const allTags = [obj.tag, ...(obj.tags || [])];
+      const allTags = [obj.tag, ...(obj.tags || [])].map((t) =>
+        typeof t === "string" ? toWellFormed(t) : t,
+      );
       for (const tag of allTags) {
         const tagDefinition = tagDefinitions[tag];
         if (
@@ -1174,10 +1189,10 @@ export class ObjectIndex {
               );
               continue;
             }
-            if (newObj.ref === current.ref) {
+            if (toWellFormed(newObj.ref) === current.ref) {
               // Same-ref result: adopt as the new current value so subsequent
               // transforms (and the final writes) see the transformed state.
-              current = newObj;
+              current = wellFormedKeys(newObj);
               foundAssignedRef = true;
             } else {
               objects.push(newObj);
@@ -1243,9 +1258,19 @@ export class ObjectIndex {
   }
 
   async deleteObject(page: string, tag: string, ref: string): Promise<void> {
-    const res = await this.transport.deleteObject(page, tag, ref);
+    const res = await this.transport.deleteObject(
+      toWellFormed(page),
+      toWellFormed(tag),
+      toWellFormed(ref),
+    );
     this.scheduleTagNotifications(res.changed_tags);
   }
+}
+
+function wellFormedKey(key: KvKey): KvKey {
+  return key.map((part) =>
+    typeof part === "string" ? toWellFormed(part) : part,
+  );
 }
 
 function collectResponsePages(resp: QueryResponse, out: Set<string>): void {
