@@ -1,5 +1,6 @@
 import type { ObjectValue } from "@silverbulletmd/silverbullet/type/index";
 import { Config } from "../../config.ts";
+import { macrotaskYield, YIELD_EVERY_MS } from "../../space_lua/budget.ts";
 import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import {
   applyQuery,
@@ -312,7 +313,14 @@ async function filterDocsWithWhere(
   }
   const { matches } = planQuery(query, env, sf);
   const out: any[] = [];
+  // Each match resolves as a microtask, so a long scan (every row of a
+  // source on KV) would otherwise hold the main thread until it is done
+  let lastYield = performance.now();
   for (const doc of docs) {
+    if (performance.now() - lastYield >= YIELD_EVERY_MS) {
+      await macrotaskYield();
+      lastYield = performance.now();
+    }
     if (await matches(doc)) {
       out.push(doc);
       if (maxPass !== undefined && out.length >= maxPass) {

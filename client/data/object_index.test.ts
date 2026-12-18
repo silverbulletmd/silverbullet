@@ -134,6 +134,30 @@ describe("ObjectIndex queries", () => {
     ]);
   });
 
+  test("a long where scan yields to other tasks", async () => {
+    const { objectIndex } = makeIndexWithConfig();
+    for (let i = 0; i < 20; i++) {
+      await objectIndex.indexObjects(`Page${i}`, [pageObject(`p${i}`)]);
+    }
+    let timerRan = false;
+    let timerRanBeforeDone = false;
+    let clock = performance.now();
+    const now = vi
+      .spyOn(performance, "now")
+      .mockImplementation(() => (clock += 20));
+    try {
+      setTimeout(() => {
+        timerRan = true;
+      }, 0);
+      // Concatenation keeps the where in Lua on every engine
+      await queryWhere(objectIndex, "page", `_.name .. "" == "none"`);
+      timerRanBeforeDone = timerRan;
+    } finally {
+      now.mockRestore();
+    }
+    expect(timerRanBeforeDone).toBe(true);
+  });
+
   test("where sees a tag's metatable, and results keep it", async () => {
     const { objectIndex, config } = makeIndexWithConfig();
     const index = new LuaTable();
