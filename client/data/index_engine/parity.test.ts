@@ -1420,6 +1420,12 @@ describe("Differential Parity Suite: KvIndexTransport vs LocalWasmTransport", ()
         `query[[from p = index.tag("truthy") where not p.x select p.ref]]`,
       ),
     ).toEqual(["false", "nil"]);
+    // The CHANGELOG's recipe for the old JavaScript-truthiness behavior
+    expect(
+      await refs(
+        `query[[from p = index.tag("truthy") where p.x and p.x ~= 0 and p.x ~= "" select p.ref]]`,
+      ),
+    ).toEqual(["text", "true"]);
     // string.match(f, "^") returns "", which is true in Lua
     expect(
       await refs(
