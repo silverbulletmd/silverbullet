@@ -110,6 +110,9 @@ export class ObjectIndex {
   // Tags written since the last flush: announced once the batch settles, so a
   // listener never sees a page between clearing and rewriting its objects
   private changedTags = new Set<string>();
+  // The engine's whole state was replaced, so any tag may have changed,
+  // including tags that no longer exist
+  private allTagsChanged = false;
   private flushTimer?: ReturnType<typeof setTimeout>;
   private unsubTransport?: () => void;
   private static readonly TAG_FLUSH_IDLE_MS = 500;
@@ -134,7 +137,10 @@ export class ObjectIndex {
     }
 
     this.unsubTransport = this.transport.onChanged((event) => {
-      if (event.remote && event.changedTags.length > 0) {
+      if (event.fullReload) {
+        this.allTagsChanged = true;
+        this.scheduleTagNotifications(event.changedTags);
+      } else if (event.remote && event.changedTags.length > 0) {
         this.scheduleTagNotifications(event.changedTags);
       }
     });
@@ -247,6 +253,7 @@ export class ObjectIndex {
       this.flushTimer = undefined;
     }
     this.changedTags.clear();
+    this.allTagsChanged = false;
     this.unsubTransport?.();
     this.unsubTransport = undefined;
     await this.transport.close();
@@ -853,7 +860,7 @@ export class ObjectIndex {
       this.changedTags.add(tag);
       touched = true;
     }
-    if (!touched && this.changedTags.size === 0) return;
+    if (!touched && !this.hasPendingTagNotifications()) return;
     clearTimeout(this.flushTimer);
     this.flushTimer = setTimeout(
       () => void this.flushChangedTags(),
@@ -868,7 +875,7 @@ export class ObjectIndex {
     if (!(await this.mq.isQueueEmpty("indexQueue"))) {
       // The final failed job can be dropped without another drain event.
       clearTimeout(this.flushTimer);
-      if (this.changedTags.size > 0) {
+      if (this.hasPendingTagNotifications()) {
         this.flushTimer = setTimeout(
           () => void this.flushChangedTags(),
           ObjectIndex.TAG_FLUSH_IDLE_MS,
@@ -876,11 +883,36 @@ export class ObjectIndex {
       }
       return;
     }
-    const tags = [...this.changedTags];
+    const tags = new Set(this.changedTags);
     this.changedTags.clear();
+    if (this.allTagsChanged) {
+      this.allTagsChanged = false;
+      for (const tag of await this.everyKnownTag()) tags.add(tag);
+    }
     for (const tag of tags) {
       await this.eventHook.dispatchEvent(tagChangedEvent(tag));
     }
+  }
+
+  private hasPendingTagNotifications(): boolean {
+    return this.allTagsChanged || this.changedTags.size > 0;
+  }
+
+  /**
+   * Every tag someone could be waiting on: those listened for by name, which
+   * covers tags the reload removed, and those now in the index, for
+   * wildcard listeners.
+   */
+  private async everyKnownTag(): Promise<Set<string>> {
+    const prefix = tagChangedEvent("");
+    const tags = new Set<string>();
+    for (const name of this.eventHook.listEvents()) {
+      if (name.startsWith(prefix) && !name.includes("*")) {
+        tags.add(name.slice(prefix.length));
+      }
+    }
+    for (const tag of await this.transport.tagNames()) tags.add(tag);
+    return tags;
   }
 
   queryLuaObjects<T>(

@@ -169,6 +169,10 @@ export type IndexChangeEvent = {
   generation: number;
   changedTags: string[];
   remote?: boolean;
+  /**
+   * The engine's whole state was replaced (reload, wipe, rebuild):
+   * `changedTags` is incomplete, so treat every tag as changed.
+   */
   fullReload?: boolean;
 };
 

@@ -76,7 +76,7 @@ In the iOS Simulator use `http://127.0.0.1:3311`, not `localhost`.
 
 - `reportError` throws "Cannot read properties of undefined (reading 'flashNotification')" when an error is reported before the UI exists. Not yet checked on `main`.
 - `workbench_configuration.test.ts` is flaky (see above).
-- Query widgets that render during a full reindex were once seen to show "No results" and stay that way when indexing finished, after moving the test space. Not reproduced since, on this branch or on `main` (e86924060), in Chromium with and without the service worker: on a fresh client with a generated 5,502-page space opened on its `Test Queries` page, with a manual reindex followed by opening a page of widgets, and with a reindex run from another tab. In each case the widgets fill in once indexing ends.
+- Query widgets that render during a full reindex were once seen to show "No results" and stay that way when indexing finished, after moving the test space. Not reproduced since, on this branch or on `main` (e86924060), in Chromium with and without the service worker: on a fresh client with a generated 5,502-page space opened on its `Test Queries` page, with a manual reindex followed by opening a page of widgets, and with a reindex run from another tab. In each case the widgets fill in once indexing ends. A related cross-tab cause is fixed: a tab that fell behind another tab's reindex (backgrounded past a compaction, or after a clear or epoch change) reloads its engine from IndexedDB, and used to announce only the WAL tail's tags, so most widgets were never refreshed. A reload is now a `fullReload` event, and `ObjectIndex` treats it as every tag changed.
 
 ## Next steps
 

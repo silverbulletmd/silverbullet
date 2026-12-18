@@ -1,8 +1,17 @@
 import "fake-indexeddb/auto";
+import type { EventHookT } from "@silverbulletmd/silverbullet/type/manifest";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { Config } from "../../config.ts";
+import { EventHook } from "../../plugos/hooks/event.ts";
+import { System } from "../../plugos/system.ts";
+import { DataStore } from "../datastore.ts";
+import { MemoryKvPrimitives } from "../memory_kv_primitives.ts";
+import { DataStoreMQ } from "../mq.datastore.ts";
+import { ObjectIndex } from "../object_index.ts";
 import {
   IndexedDBStore,
   IndexWriteConflictError,
+  SnapshotConflictError,
   type WalRecord,
 } from "./idb_store.ts";
 import type { IndexEntry } from "./query_plan.ts";
@@ -279,6 +288,86 @@ describe("LocalWasmTransport across tabs", () => {
     await t.replacePage("Kept", [pageEntry("Kept")]);
     expect(t.generation()).toBe(1);
     expect(await pageNames(t)).toEqual(["Kept"]);
+  });
+
+  /** An ObjectIndex over `t`, and the tags it announces to widgets. */
+  function watchTags(t: LocalWasmTransport, tags: string[]) {
+    const ds = new DataStore(new MemoryKvPrimitives());
+    const eventHook = new EventHook();
+    new System<EventHookT>(undefined).addHook(eventHook);
+    new ObjectIndex(
+      ds,
+      new Config(),
+      eventHook,
+      new DataStoreMQ(ds, eventHook),
+      t,
+    );
+    const fired: string[] = [];
+    for (const tag of tags) {
+      eventHook.addLocalListener(`index:tag:${tag}`, () => fired.push(tag));
+    }
+    return {
+      fired,
+      flush: () => eventHook.dispatchEvent("mq:emptyQueue:indexQueue"),
+    };
+  }
+
+  test("a tab that reloads past another tab's compaction announces every tag", async () => {
+    const dbName = uniqueDbName("reload_notifies");
+    const hub = createHub();
+    const a = await tab(dbName, hub);
+    const b = await tab(dbName, hub);
+    const widgets = watchTags(b.t, ["task", "page"]);
+
+    // B is frozen in the background while A reindexes and compacts.
+    b.ch!.hold();
+    await a.t.replacePage("T", [
+      pageEntry("T"),
+      taskEntry("T", 1, "only in snapshot"),
+    ]);
+    expect((await a.t.compact()).compacted).toBe(true);
+
+    await b.t.catchUp();
+    expect(await taskNames(b.t)).toEqual(["only in snapshot"]);
+    await widgets.flush();
+    expect(widgets.fired.sort()).toEqual(["page", "task"]);
+  });
+
+  test("a tab that reloads after another tab's clear announces the vanished tags", async () => {
+    const dbName = uniqueDbName("clear_notifies");
+    const hub = createHub();
+    const a = await tab(dbName, hub);
+    const b = await tab(dbName, hub);
+    await a.t.replacePage("T", [taskEntry("T", 1, "gone soon")]);
+    await settle();
+    expect(await taskNames(b.t)).toEqual(["gone soon"]);
+    const widgets = watchTags(b.t, ["task"]);
+
+    await a.t.clearAll();
+    await settle();
+    expect(await taskNames(b.t)).toEqual([]);
+    await widgets.flush();
+    expect(widgets.fired).toEqual(["task"]);
+  });
+
+  test("adopting another tab's snapshot layout announces what it brought in", async () => {
+    const dbName = uniqueDbName("adopt_notifies");
+    const hub = createHub();
+    const a = await tab(dbName, hub);
+    const b = await tab(dbName, hub);
+    b.ch!.hold();
+    await a.t.replacePage("T", [taskEntry("T", 1, "unheard")]);
+    const events: { fullReload?: boolean }[] = [];
+    b.t.onChanged((e) => events.push(e));
+    // The first attempt finds a foreign layout; B reloads it from the store.
+    vi.spyOn(
+      b.t as unknown as { compactOnce: () => Promise<unknown> },
+      "compactOnce",
+    ).mockRejectedValueOnce(new SnapshotConflictError("lineage"));
+
+    await b.t.compact();
+    expect(await taskNames(b.t)).toEqual(["unheard"]);
+    expect(events.some((e) => e.fullReload)).toBe(true);
   });
 
   test("a Wasm trap during a query rebuilds the engine from the store", async () => {

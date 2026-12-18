@@ -1274,9 +1274,12 @@ export class LocalWasmTransport implements IndexTransport {
               return this.notCompacted();
             }
             // The persisted sections are another engine's layout. Adopt it
-            // (same logical state, rebuilt from that snapshot + WAL tail) so
-            // the next attempt is a cheap incremental write, not a full one.
-            await this.reloadSnapshotFromStore(false);
+            // (rebuilt from that snapshot + WAL tail) so the next attempt
+            // is a cheap incremental write, not a full one. The store may be
+            // ahead of this tab, whose broadcasts for the skipped generations
+            // will then be ignored, so announce the reload unless it was a
+            // pure layout change.
+            await this.reloadSnapshotFromStore("ifMoved");
           }
         }
       }),
@@ -1582,7 +1585,15 @@ export class LocalWasmTransport implements IndexTransport {
     });
   }
 
-  private async reloadSnapshotFromStore(emit = true): Promise<void> {
+  /**
+   * Replaces the engine's whole state with the store's and announces it as a
+   * `fullReload`: changes the WAL tail doesn't list, such as those inside a
+   * compacted snapshot or a wipe, are otherwise lost to listeners.
+   */
+  private async reloadSnapshotFromStore(
+    emit: "always" | "ifMoved" = "always",
+  ): Promise<void> {
+    const before = { epoch: this.epoch, gen: this.currentGeneration };
     this.lru.clear();
     let cold;
     try {
@@ -1601,7 +1612,13 @@ export class LocalWasmTransport implements IndexTransport {
       throw err;
     }
     const changedTags = await this.loadFromColdBootData(cold);
-    if (!emit) return;
+    if (
+      emit === "ifMoved" &&
+      this.epoch === before.epoch &&
+      this.currentGeneration === before.gen
+    ) {
+      return;
+    }
     this.emitChanged({
       generation: this.currentGeneration,
       changedTags,
