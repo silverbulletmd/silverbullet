@@ -1,9 +1,8 @@
 import type { QueryCollationConfig } from "../../../plug-api/types/config.ts";
-import { Config } from "../../config.ts";
 import type { LuaExpression } from "../../space_lua/ast.ts";
 import type { LuaCollectionQuery } from "../../space_lua/query_collection.ts";
 import type { LuaEnv, LuaStackFrame } from "../../space_lua/runtime.ts";
-import type { PlanNoteReason, PlanTrace } from "./plan_notes.ts";
+import { NO_TRACE, type PlanNoteReason } from "./plan_notes.ts";
 import { extractPushableField } from "./planner_expr.ts";
 import {
   containsAggregateAst,
@@ -22,9 +21,11 @@ import {
 import {
   buildFieldPolicy,
   buildSourcePredicate,
-  type IndexSourceSpec,
+  type PlanContext,
+  type PreparedSource,
   type ResidualPlan,
-  readsSourceOnly,
+  reshapesRows,
+  type SinglePlan,
   unwrapParens,
 } from "./planner_source.ts";
 import type {
@@ -35,16 +36,16 @@ import type {
 } from "./query_plan.ts";
 
 export async function planSingleQuery(
-  source: IndexSourceSpec,
+  prepared: PreparedSource,
   query: LuaCollectionQuery,
   env: LuaEnv,
   sf: LuaStackFrame,
-  config: Config = new Config(),
-  resolvedDataRootTags?: string[],
-  trace?: PlanTrace,
-): Promise<{ plan: SingleQuery; residual: ResidualPlan }> {
-  if (readsSourceOnly(source)) {
-    trace?.warn("from", "kv_engine");
+  ctx: PlanContext,
+): Promise<SinglePlan> {
+  const { spec: source, rows, dataRootTags: resolvedDataRootTags } = prepared;
+  const { config, trace = NO_TRACE } = ctx;
+  if (!ctx.pushdown) {
+    trace.warn("from", "kv_engine");
     const { where, orderBy, groupBy, having, select, limit, offset } = query;
     const distinct = query.distinct ?? false;
     return {
@@ -70,7 +71,7 @@ export async function planSingleQuery(
       },
     };
   }
-  const policy = buildFieldPolicy(source, config, trace);
+  const policy = buildFieldPolicy(source, rows, config, trace);
   const collation = config.get<QueryCollationConfig>("queryCollation", {});
   const rowVars = new Set<string>(
     query.objectVariable ? [query.objectVariable] : [],
@@ -80,13 +81,12 @@ export async function planSingleQuery(
   const residualConjuncts: LuaExpression[] = [];
   let seenResidual = false;
 
-  const hasPostFilterProjection =
-    source.kind === "links" || Boolean(source.enricher);
+  const hasPostFilterProjection = reshapesRows(source);
 
   if (query.where) {
     const conjuncts = flattenAnd(query.where);
     for (const conjunct of conjuncts) {
-      trace?.begin();
+      trace.begin();
       const compiled = hasPostFilterProjection
         ? null
         : await compileSinglePredicate(
@@ -106,10 +106,10 @@ export async function planSingleQuery(
         residualConjuncts.push(conjunct);
         if (compiled) {
           // It compiled; drop reasons left by forms tried along the way.
-          trace?.begin();
-          trace?.keep("where", "short_circuit", conjunct);
+          trace.begin();
+          trace.keep("where", "short_circuit", conjunct);
         } else {
-          trace?.keep(
+          trace.keep(
             "where",
             hasPostFilterProjection
               ? "no_pushdown_for_source"
@@ -168,13 +168,11 @@ export async function planSingleQuery(
       };
     }
 
-    if (trace) {
-      noteGroupedResidual(
-        trace,
-        query,
-        residualWhere ? "after_lua_where" : "grouped_in_lua",
-      );
-    }
+    noteGroupedResidual(
+      trace,
+      query,
+      residualWhere ? "after_lua_where" : "grouped_in_lua",
+    );
     const residual: ResidualPlan = {
       where: residualWhere,
       groupBy: query.groupBy,
@@ -197,7 +195,7 @@ export async function planSingleQuery(
   let residualOrderBy = query.orderBy;
 
   if (!residualWhere && query.orderBy && query.orderBy.length > 0) {
-    trace?.begin();
+    trace.begin();
     const specs = toOrderBySpecs(
       query.orderBy,
       (expr) => {
@@ -220,12 +218,12 @@ export async function planSingleQuery(
       pushedOrderBy = specs;
       residualOrderBy = undefined;
     } else {
-      trace?.keep("order_by", "unsupported_expression");
+      trace.keep("order_by", "unsupported_expression");
     }
   } else if (!query.orderBy || query.orderBy.length === 0) {
     residualOrderBy = undefined;
   } else {
-    trace?.warn("order_by", "after_lua_where");
+    trace.warn("order_by", "after_lua_where");
   }
 
   // Non-grouped `select` & `distinct`
@@ -252,7 +250,7 @@ export async function planSingleQuery(
       residualDistinct = query.distinct ?? false;
       selectIsRow = true;
     } else if (!residualWhere && !residualOrderBy) {
-      trace?.begin();
+      trace.begin();
       const selPlan = tryPlanSelectFields(
         query.select,
         query.objectVariable,
@@ -265,10 +263,10 @@ export async function planSingleQuery(
         residualSelect = undefined;
         pushedDistinct = query.distinct ?? false;
       } else {
-        trace?.keep("select", "unsupported_expression", query.select);
+        trace.keep("select", "unsupported_expression", query.select);
       }
     } else {
-      trace?.warn(
+      trace.warn(
         "select",
         residualWhere ? "after_lua_where" : "after_lua_order_by",
       );
@@ -299,26 +297,24 @@ export async function planSingleQuery(
     }
   }
 
-  if (trace) {
-    // The stage that keeps `distinct`, `limit` and `offset` in Lua, first in pipeline order.
-    const after: PlanNoteReason = hasPostFilterProjection
-      ? "no_pushdown_for_source"
-      : residualWhere
-        ? "after_lua_where"
-        : residualOrderBy
-          ? "after_lua_order_by"
-          : selectIsRow
-            ? "whole_object_distinct"
-            : "after_lua_select";
-    if (residualDistinct) {
-      trace.warn(
-        "distinct",
-        after === "no_pushdown_for_source" ? "after_lua_select" : after,
-      );
-    }
-    if (residualLimit !== undefined) trace.warn("limit", after);
-    if (residualOffset !== undefined) trace.warn("offset", after);
+  // The stage that keeps `distinct`, `limit` and `offset` in Lua, first in pipeline order.
+  const after: PlanNoteReason = hasPostFilterProjection
+    ? "no_pushdown_for_source"
+    : residualWhere
+      ? "after_lua_where"
+      : residualOrderBy
+        ? "after_lua_order_by"
+        : selectIsRow
+          ? "whole_object_distinct"
+          : "after_lua_select";
+  if (residualDistinct) {
+    trace.warn(
+      "distinct",
+      after === "no_pushdown_for_source" ? "after_lua_select" : after,
+    );
   }
+  if (residualLimit !== undefined) trace.warn("limit", after);
+  if (residualOffset !== undefined) trace.warn("offset", after);
 
   const residual: ResidualPlan = {
     where: residualWhere,

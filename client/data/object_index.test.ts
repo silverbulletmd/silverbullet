@@ -182,6 +182,22 @@ describe("ObjectIndex queries", () => {
     expect(results[0].rawGet("name")).toBe("a");
   });
 
+  test("queryLuaObjects returns stored objects without the tag's metatable", async () => {
+    const { objectIndex, config } = makeIndexWithConfig();
+    const index = new LuaTable();
+    void index.set("kind", "special");
+    const mt = new LuaTable();
+    void mt.set("__index", index);
+    config.set(["tags", "page", "metatable"], mt);
+    await objectIndex.indexObjects("TestPage", [pageObject("a")]);
+    expect(
+      await queryWhere(objectIndex, "page", `_.kind == "special"`),
+    ).toEqual([]);
+    const [row] = await queryWhere(objectIndex, "page", `_.name == "a"`);
+    expect(row).not.toBeInstanceOf(LuaTable);
+    expect(row.name).toBe("a");
+  });
+
   test("filtered collections combine their filter with the query's where", async () => {
     const { objectIndex } = makeIndexWithConfig();
     await objectIndex.indexObjects("Folder/A", [pageObject("Folder/A")]);

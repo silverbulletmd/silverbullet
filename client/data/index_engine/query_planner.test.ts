@@ -3,18 +3,25 @@ import fieldPolicy from "../../../server-index/field_policy.json";
 import { Config } from "../../config.ts";
 import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import { parseExpressionString } from "../../space_lua/parse.ts";
+import type { LuaCollectionQuery } from "../../space_lua/query_collection.ts";
 import {
+  type LuaEnv,
   LuaNativeJSFunction,
   LuaRuntimeError,
+  type LuaStackFrame,
   LuaTable,
   luaValueToJS,
 } from "../../space_lua/runtime.ts";
 import { SLIQ_NULL } from "../../space_lua/sliq_null.ts";
-import { executeHybridQuery } from "./hybrid_executor.ts";
+import { makeIndexCollection } from "./hybrid_executor.ts";
 import { InMemoryPayloadStore } from "./memory_store.ts";
-import type { IndexQueryCollection } from "./planner_source.ts";
+import type {
+  IndexQueryCollection,
+  IndexRows,
+  IndexSourceSpec,
+} from "./planner_source.ts";
 import type { IndexEntry, IndexTransport, QueryPlan } from "./query_plan.ts";
-import { planSingleQuery } from "./query_planner.ts";
+import { planSingleQuery as planPrepared } from "./query_planner.ts";
 import { makeEnv, parseCollectionQuery } from "./test_queries.ts";
 import { seedPage } from "./test_seed.ts";
 import { LocalWasmTransport } from "./wasm_transport.ts";
@@ -80,6 +87,38 @@ afterEach(async () => {
     await t.close();
   }
 });
+
+/** Plans `spec` as a collection on an engine that pushes down plans it. */
+function planSingleQuery(
+  spec: IndexSourceSpec,
+  query: LuaCollectionQuery,
+  env: LuaEnv,
+  sf: LuaStackFrame,
+  config: Config,
+  rows: IndexRows = "lua",
+) {
+  return planPrepared({ spec, rows }, query, env, sf, {
+    pushdown: true,
+    config,
+  });
+}
+
+/** Runs `query` on the collection of `indexSource` over `transport`. */
+function executeHybridQuery(
+  transport: IndexTransport,
+  indexSource: IndexSourceSpec,
+  query: LuaCollectionQuery,
+  env: LuaEnv,
+  sf: LuaStackFrame,
+  config: Config,
+  rows: IndexRows = "lua",
+): Promise<any[]> {
+  return makeIndexCollection({ indexSource, transport, config, rows }).query(
+    query,
+    env,
+    sf,
+  );
+}
 
 async function createTransport(): Promise<LocalWasmTransport> {
   const store = new InMemoryPayloadStore("planner-test");
@@ -377,7 +416,7 @@ describe("QueryPlanner", () => {
     }
   });
 
-  test("a rawObjects source pushes every field past a tag metatable and returns plain rows", async () => {
+  test("a raw-rows collection pushes every field past a tag metatable and returns plain rows", async () => {
     const transport = await createTransport();
     await seedPage(transport, "Books/One", [
       pageEntry("Books/One", { tags: ["book"], rating: 5 }),
@@ -390,7 +429,7 @@ describe("QueryPlanner", () => {
     await mt.set("__index", new LuaTable());
     const config = new Config();
     config.set(["tags", "book", "metatable"], mt);
-    const source = { kind: "tag", tag: "book", rawObjects: true } as const;
+    const source = { kind: "tag", tag: "book" } as const;
     const { query } = parseCollectionQuery(
       `query[[from b = src where b.rating >= 4]]`,
     );
@@ -401,6 +440,7 @@ describe("QueryPlanner", () => {
       env,
       sf,
       config,
+      "raw",
     );
     expect(plan.pred).toEqual({
       kind: "and",
@@ -418,6 +458,7 @@ describe("QueryPlanner", () => {
       env,
       sf,
       config,
+      "raw",
     );
     expect(rows.map((r: any) => r.ref)).toEqual(["Books/One"]);
     expect(rows[0]).not.toBeInstanceOf(LuaTable);
@@ -691,11 +732,15 @@ describe("QueryPlanner", () => {
     const tasksCollection: IndexQueryCollection = {
       indexSource: { kind: "root_tag", rootTag: "task" },
       transport: spyTransport,
+      config: new Config(),
+      rows: "lua",
       query: taskQuerySpy,
     };
     const pagesCollection = (tag?: string): IndexQueryCollection => ({
       indexSource: { kind: "root_tag", rootTag: "page", tag },
       transport: spyTransport,
+      config: new Config(),
+      rows: "lua",
       query: pageQuerySpy,
     });
 
@@ -1176,6 +1221,8 @@ describe("QueryPlanner edge cases", () => {
     const taskCol: IndexQueryCollection = {
       indexSource: { kind: "root_tag", rootTag: "task" },
       transport,
+      config: new Config(),
+      rows: "lua",
       query: async () => [
         {
           ref: "Tasks@1",
@@ -1189,6 +1236,8 @@ describe("QueryPlanner edge cases", () => {
     const projCol: IndexQueryCollection = {
       indexSource: { kind: "root_tag", rootTag: "page", tag: "project" },
       transport,
+      config: new Config(),
+      rows: "lua",
       query: async () => [
         {
           ref: "ProjA",
@@ -1273,32 +1322,18 @@ describe("QueryPlanner review fixes", () => {
       }),
     ]);
 
-    const taskCol: IndexQueryCollection = {
+    const taskCol = makeIndexCollection({
       indexSource: { kind: "root_tag", rootTag: "task" },
       transport,
-      query: async (q, qEnv, qSf, qCfg) =>
-        executeHybridQuery(
-          transport,
-          { kind: "root_tag", rootTag: "task" },
-          q,
-          qEnv,
-          qSf,
-          qCfg,
-        ),
-    };
-    const projCol: IndexQueryCollection = {
+      config: new Config(),
+      rows: "lua",
+    });
+    const projCol = makeIndexCollection({
       indexSource: { kind: "root_tag", rootTag: "page", tag: "project" },
       transport,
-      query: async (q, qEnv, qSf, qCfg) =>
-        executeHybridQuery(
-          transport,
-          { kind: "root_tag", rootTag: "page", tag: "project" },
-          q,
-          qEnv,
-          qSf,
-          qCfg,
-        ),
-    };
+      config: new Config(),
+      rows: "lua",
+    });
 
     const executedPlans: QueryPlan[] = [];
     const spyTransport: IndexTransport = {
@@ -1564,7 +1599,7 @@ describe("QueryPlanner review fixes", () => {
     }
   });
 
-  test("4. `links` and custom `enricher` keep limit/offset residual so pre-limit filtering never drops valid rows", async () => {
+  test("4. `links` keeps limit/offset residual so pre-limit filtering never drops valid rows", async () => {
     const transport = await createTransport();
     await seedPage(transport, "Source", [
       // Malformed relation (no range) drops in `relationToLink`
@@ -1611,21 +1646,6 @@ describe("QueryPlanner review fixes", () => {
       );
       expect(rows).toHaveLength(1);
       expect(rows[0].toPage).toBe("ValidTarget");
-    }
-
-    // (b) Custom `enricher` filtering out first two rows with `limit 1` must return 3rd surviving row
-    {
-      const q = parseCollectionQuery(`query[[from p = src limit 1]]`).query;
-      const rows = await executeHybridQuery(
-        transport,
-        { kind: "tag", tag: "custom" },
-        q,
-        env,
-        sf,
-        config,
-        (obj) => (obj.keep ? obj : undefined),
-      );
-      expect(rows.map((r) => r.name)).toEqual(["P3"]);
     }
   });
 

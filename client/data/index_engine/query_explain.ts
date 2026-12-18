@@ -40,10 +40,9 @@ import {
 import { planJoinQuery } from "./planner_join.ts";
 import {
   buildSourcePredicate,
-  getCollectionTransport,
   type IndexQueryCollection,
-  type IndexSourceSpec,
   isIndexQueryCollection,
+  type PreparedSource,
   type ResidualPlan,
 } from "./planner_source.ts";
 import type {
@@ -312,12 +311,12 @@ function edgeText(edge: JoinEdge, plan: JoinQuery): string {
 
 function joinEnginePart(
   plan: JoinQuery,
-  sources: { source: IndexSourceSpec; resolvedDataRootTags?: string[] }[],
+  sources: PreparedSource[],
 ): QueryExplanation["engine_part"] {
   const wheres = plan.sources.flatMap((s, i) => {
     const own = withoutSourcePredicate(
       s.pred,
-      buildSourcePredicate(sources[i].source, sources[i].resolvedDataRootTags),
+      buildSourcePredicate(sources[i].spec, sources[i].dataRootTags),
     );
     return own ? [predicateToLua(own, s.alias)] : [];
   });
@@ -461,10 +460,8 @@ export async function explainQuery(
         `Couldn't evaluate the source ${out.sources[i].source}: ${e?.message ?? e}. Pass values for the names it uses in \`bindings\`.`,
       );
     }
-    const t = isIndexQueryCollection(value)
-      ? getCollectionTransport(value)
-      : undefined;
-    if (!isIndexQueryCollection(value) || !t) return notIndexed(i);
+    if (!isIndexQueryCollection(value)) return notIndexed(i);
+    const t = value.transport;
     out.sources[i].indexed = true;
     if (transport && transport !== t) {
       // Sources on different engines can't be joined there (`tryExecuteEvaluatedJoin`).
@@ -475,25 +472,25 @@ export async function explainQuery(
     collections.push(value);
   }
 
+  const ctx = { pushdown: transport!.pushdown, config, trace };
   if (from.kind === "single") {
-    // As the collection's `query` runs it (`ObjectIndex.engineCollection`).
+    // As the collection's `query` runs it (`executeHybridQuery`).
     const prepared = await prepareSingleSource(
       transport!,
       collections[0].indexSource,
+      collections[0].rows,
     );
     const { plan, residual } = await planSingleQuery(
-      prepared.source,
+      prepared,
       query,
       env,
       sf,
-      config,
-      prepared.resolvedDataRootTags,
-      trace,
+      ctx,
     );
     out.kind = "single";
     out.engine_part = singleEnginePart(
       plan,
-      buildSourcePredicate(prepared.source, prepared.resolvedDataRootTags),
+      buildSourcePredicate(prepared.spec, prepared.dataRootTags),
       query,
     );
     out.lua_part = luaPart(residual);
@@ -502,15 +499,11 @@ export async function explainQuery(
   }
 
   // As `tryExecuteEvaluatedJoin` prepares them.
-  const specs = from.sources.map((s, i) => ({
-    name: s.name,
-    source: {
-      ...collections[i].indexSource,
-      enricher: collections[i].enricher ?? collections[i].indexSource.enricher,
-    } as IndexSourceSpec,
-  }));
-  const resolved = await resolveJoinSources(transport!, specs);
-  const planned = await planJoinQuery(resolved, query, env, sf, config, trace);
+  const resolved = await resolveJoinSources(
+    transport!,
+    from.sources.map((s, i) => ({ name: s.name, collection: collections[i] })),
+  );
+  const planned = await planJoinQuery(resolved, query, env, sf, ctx);
   if (!planned) return out;
   out.kind = "join";
   out.engine_part = joinEnginePart(planned.plan, resolved);

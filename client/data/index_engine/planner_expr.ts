@@ -101,7 +101,7 @@ export function extractPushableField(
 ): string | null {
   const field = extractFieldPath(expr, sourceVar, env);
   if (field && isPushableField(policy, field)) return field;
-  policy.trace?.why(fieldReason(expr, field, policy));
+  policy.trace.why(fieldReason(expr, field, policy));
   return null;
 }
 
@@ -190,18 +190,18 @@ export async function evalPushableLiteral(
   rowVars: ReadonlySet<string>,
   env: LuaEnv,
   sf: LuaStackFrame,
-  trace?: PlanTrace,
+  trace: PlanTrace,
 ): Promise<{ ok: true; value: PushableLiteral } | { ok: false }> {
   const unwrapped = unwrapParens(expr);
   if (unwrapped.type === "Memo") {
     const memo = unwrapped as LuaMemoExpression;
     if (memo.cell.state === "value") {
       const lit = normalizeLiteralValue(memo.cell.value);
-      if (!lit.ok) trace?.why("non_literal_value");
+      if (!lit.ok) trace.why("non_literal_value");
       return lit;
     }
     if (memo.cell.state === "error") {
-      trace?.why("non_literal_value");
+      trace.why("non_literal_value");
       return { ok: false };
     }
     try {
@@ -210,26 +210,26 @@ export async function evalPushableLiteral(
       );
       memo.cell = { state: "value", value };
       const lit = normalizeLiteralValue(value);
-      if (!lit.ok) trace?.why("non_literal_value");
+      if (!lit.ok) trace.why("non_literal_value");
       return lit;
     } catch {
-      trace?.why("non_literal_value");
+      trace.why("non_literal_value");
       return { ok: false };
     }
   }
 
   if (!isRowInvariantExpr(unwrapped, rowVars)) {
-    trace?.why("non_literal_value");
+    trace.why("non_literal_value");
     return { ok: false };
   }
 
   try {
     const raw = await evalExpression(unwrapped, env, sf);
     const lit = normalizeLiteralValue(raw);
-    if (!lit.ok) trace?.why("non_literal_value");
+    if (!lit.ok) trace.why("non_literal_value");
     return lit;
   } catch {
-    trace?.why("non_literal_value");
+    trace.why("non_literal_value");
     return { ok: false };
   }
 }

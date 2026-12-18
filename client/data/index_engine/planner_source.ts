@@ -10,11 +10,15 @@ import type {
 } from "../../space_lua/query_collection.ts";
 import { jsToLuaValue, LuaTable } from "../../space_lua/runtime.ts";
 import type { PlanNoteReason, PlanTrace } from "./plan_notes.ts";
-import type { IndexTransport, JoinQuery, Predicate } from "./query_plan.ts";
+import type {
+  IndexTransport,
+  JoinQuery,
+  Predicate,
+  SingleQuery,
+} from "./query_plan.ts";
 
-export type IndexEnricher = (obj: ObjectValue) => any;
-
-export type IndexSourceSpec = (
+/** Pure data: which objects an index collection holds. */
+export type IndexSourceSpec =
   | {
       kind: "all";
     }
@@ -58,26 +62,43 @@ export type IndexSourceSpec = (
       kind: "data";
       tag?: string;
       rootTags?: string[];
-    }
-) &
-  IndexSourceOptions;
+    };
 
-/** Options every index source accepts. */
-type IndexSourceOptions = {
-  transport?: IndexTransport;
-  enricher?: IndexEnricher;
-  /**
-   * Return stored objects as plain values, without the tag's metatable.
-   * No `__index` can then shadow a stored field, so every field may push.
-   */
-  rawObjects?: boolean;
-};
+/**
+ * How a collection returns its rows: "lua" gives each the tag's metatable;
+ * "raw" returns the stored objects as plain values, so no `__index` can
+ * shadow a stored field and every field may push.
+ */
+export type IndexRows = "lua" | "raw";
 
 export type IndexQueryCollection = LuaQueryCollection & {
   readonly indexSource: IndexSourceSpec;
-  readonly transport?: IndexTransport;
-  readonly enricher?: IndexEnricher;
-  readonly config?: Config;
+  readonly transport: IndexTransport;
+  readonly config: Config;
+  readonly rows: IndexRows;
+};
+
+/**
+ * A source ready to plan: its spec (prepared against the engine), how its
+ * rows are shaped, and for `index.data()` the data root tags read from the
+ * index.
+ */
+export type PreparedSource = {
+  spec: IndexSourceSpec;
+  rows: IndexRows;
+  dataRootTags?: string[];
+};
+
+/** What the planner reads besides the query and its sources. */
+export type PlanContext = {
+  /**
+   * The transport's `pushdown` capability: without it the engine reads only
+   * the source and every clause runs in Lua.
+   */
+  pushdown: boolean;
+  config: Config;
+  /** Records why parts stay in Lua; no-op by default. */
+  trace?: PlanTrace;
 };
 
 export type MultiKeyProjectionInfo = {
@@ -100,7 +121,12 @@ export type ResidualPlan = {
   multiKeyProjection?: MultiKeyProjectionInfo;
 };
 
-export type PlannedJoin = {
+export type SinglePlan = {
+  plan: SingleQuery;
+  residual: ResidualPlan;
+};
+
+export type JoinPlan = {
   plan: JoinQuery;
   residual: ResidualPlan;
 };
@@ -111,8 +137,8 @@ export type SourceFieldPolicy = {
   allowProseFields: boolean;
   allowRelationPayloadFields: boolean;
   allowPageField: boolean;
-  /** Records why fields stay in Lua; absent outside `index.explainQuery`. */
-  trace?: PlanTrace;
+  /** Records why fields stay in Lua (a no-op outside `index.explainQuery`). */
+  trace: PlanTrace;
 };
 
 const MAX_NESTED_DEPTH = 3;
@@ -161,10 +187,12 @@ export function isIndexQueryCollection(
   );
 }
 
-export function getCollectionTransport(
-  col: IndexQueryCollection,
-): IndexTransport | undefined {
-  return col.transport ?? col.indexSource.transport;
+/**
+ * Whether the source reshapes its rows after reading them (`links` projects
+ * relations, dropping malformed ones), so nothing but the source pushes.
+ */
+export function reshapesRows(source: IndexSourceSpec): boolean {
+  return source.kind === "links";
 }
 
 /** Build the base Rust `Predicate` representing an `IndexSourceSpec`. */
@@ -326,18 +354,12 @@ export function getCollectionMetatableTag(
 export function enrichIndexObject(
   obj: ObjectValue,
   source: IndexSourceSpec,
+  rows: IndexRows,
   config: Config,
-  enricher?: IndexEnricher,
 ): any {
   const projected = source.kind === "links" ? relationToLink(obj) : obj;
   if (projected === undefined) return undefined;
-
-  const effectiveEnricher = enricher ?? source.enricher;
-  if (effectiveEnricher) {
-    return effectiveEnricher(projected);
-  }
-
-  if (source.rawObjects) return projected;
+  if (rows === "raw") return projected;
 
   const mtTag = getCollectionMetatableTag(source, obj);
   const mt = mtTag
@@ -354,7 +376,6 @@ export function enrichIndexObject(
 }
 
 function sourceHasMetatable(source: IndexSourceSpec, config: Config): boolean {
-  if (source.rawObjects) return false;
   const tagsConfig = config.get<Record<string, any>>("tags", {});
   if (!tagsConfig || typeof tagsConfig !== "object") return false;
 
@@ -479,12 +500,13 @@ export function isGuaranteedStringField(
 
 export function buildFieldPolicy(
   source: IndexSourceSpec,
+  rows: IndexRows,
   config: Config,
-  trace?: PlanTrace,
+  trace: PlanTrace,
 ): SourceFieldPolicy {
   return {
     source,
-    hasMetatable: sourceHasMetatable(source, config),
+    hasMetatable: rows === "lua" && sourceHasMetatable(source, config),
     allowProseFields: canPushProseFields(source),
     allowRelationPayloadFields: canPushRelationPayloadFields(source),
     allowPageField: canPushPageField(source),
@@ -497,7 +519,7 @@ export function fieldBlocker(
   policy: SourceFieldPolicy,
   field: string,
 ): PlanNoteReason | undefined {
-  if (policy.source.kind === "links" || policy.source.enricher) {
+  if (reshapesRows(policy.source)) {
     return "no_pushdown_for_source";
   }
   if (policy.hasMetatable && !METATABLE_SAFE_FIELDS.has(field)) {
@@ -546,9 +568,4 @@ export function unwrapParens(expr: LuaExpression): LuaExpression {
     cur = cur.expression;
   }
   return cur;
-}
-
-/** Whether the source's transport reads only the source (`pushdown: false`). */
-export function readsSourceOnly(source: IndexSourceSpec): boolean {
-  return source.transport?.pushdown === false;
 }

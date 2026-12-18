@@ -1,10 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { Config } from "../../config.ts";
 import { LuaTable } from "../../space_lua/runtime.ts";
-import { DataStore } from "../datastore.ts";
-import { MemoryKvPrimitives } from "../memory_kv_primitives.ts";
-import { KvIndexTransport } from "./kv_transport.ts";
-import { InMemoryPayloadStore } from "./memory_store.ts";
 import {
   type PlanClause,
   type PlanNoteReason,
@@ -23,16 +19,12 @@ import {
   parseCollectionQuery,
   plannerQueryEnv,
 } from "./test_queries.ts";
-import { LocalWasmTransport } from "./wasm_transport.ts";
 
-const transport = new LocalWasmTransport(
-  new InMemoryPayloadStore("plan-notes"),
-);
-const TASK: IndexSourceSpec = { kind: "tag", tag: "task", transport };
-const BOOK: IndexSourceSpec = { kind: "tag", tag: "book", transport };
-const LINKS: IndexSourceSpec = { kind: "links", transport };
-const RELATIONS: IndexSourceSpec = { kind: "relations", transport };
-const PROJECT: IndexSourceSpec = { kind: "tag", tag: "project", transport };
+const TASK: IndexSourceSpec = { kind: "tag", tag: "task" };
+const BOOK: IndexSourceSpec = { kind: "tag", tag: "book" };
+const LINKS: IndexSourceSpec = { kind: "links" };
+const RELATIONS: IndexSourceSpec = { kind: "relations" };
+const PROJECT: IndexSourceSpec = { kind: "tag", tag: "project" };
 
 type Expected = { clause: PlanClause; reason: PlanNoteReason }[];
 type ConfigName = "collation" | "book_metatable" | "count_alias";
@@ -365,24 +357,32 @@ async function plan(
   source: IndexSourceSpec,
   configName?: ConfigName,
   trace?: PlanTrace,
+  pushdown = true,
 ) {
   const { env, sf } = makeEnv({ lim: new LuaTable(), cmp: new LuaTable() });
   const { query } = parseCollectionQuery(text);
-  return planSingleQuery(
-    source,
+  return planSingleQuery({ spec: source, rows: "lua" }, query, env, sf, {
+    pushdown,
+    config: makeConfig(configName),
+    trace,
+  });
+}
+
+async function planJoin(
+  text: string,
+  sources: JoinSources,
+  trace?: PlanTrace,
+  pushdown = true,
+) {
+  const { env, sf } = makeEnv({ cmp: new LuaTable() });
+  const { query } = parseCollectionQuery(text);
+  return planJoinQuery(
+    sources.map(({ name, source }) => ({ name, spec: source, rows: "lua" })),
     query,
     env,
     sf,
-    makeConfig(configName),
-    undefined,
-    trace,
+    { pushdown, config: makeConfig(), trace },
   );
-}
-
-async function planJoin(text: string, sources: JoinSources, trace?: PlanTrace) {
-  const { env, sf } = makeEnv({ cmp: new LuaTable() });
-  const { query } = parseCollectionQuery(text);
-  return planJoinQuery(sources, query, env, sf, makeConfig(), trace);
 }
 
 describe("plan notes", () => {
@@ -430,13 +430,11 @@ describe("plan notes", () => {
       const planned = (trace?: PlanTrace) => {
         const { env, sf } = plannerQueryEnv();
         return planSingleQuery(
-          source as IndexSourceSpec,
+          { spec: source as IndexSourceSpec, rows: "lua" },
           query,
           env,
           sf,
-          makeConfig(config),
-          undefined,
-          trace,
+          { pushdown: true, config: makeConfig(config), trace },
         );
       };
       const without = await planned();
@@ -563,20 +561,15 @@ describe("plan notes", () => {
 });
 
 describe("a transport that pushes nothing down", () => {
-  const kv = new KvIndexTransport(new DataStore(new MemoryKvPrimitives()));
-
   test("reads only the source and keeps every clause in Lua", async () => {
-    const source: IndexSourceSpec = {
-      kind: "content_pages",
-      tag: "t",
-      transport: kv,
-    };
+    const source: IndexSourceSpec = { kind: "content_pages", tag: "t" };
     const trace = new PlanTrace();
     const planned = await plan(
       'query[[from t = index.tag "task" where t.done == false order by t.due select t.name limit 5 offset 1]]',
       source,
       undefined,
       trace,
+      false,
     );
     expect(planned.plan).toEqual({ pred: buildSourcePredicate(source) });
     const { query } = parseCollectionQuery(
@@ -597,10 +590,13 @@ describe("a transport that pushes nothing down", () => {
   });
 
   test("groups in Lua", async () => {
-    const source: IndexSourceSpec = { kind: "tag", tag: "task", transport: kv };
+    const source: IndexSourceSpec = { kind: "tag", tag: "task" };
     const { plan: p, residual } = await plan(
       'query[[from t = index.tag "task" group by t.page having count() > 1 select { page = key, n = count() }]]',
       source,
+      undefined,
+      undefined,
+      false,
     );
     expect(p).toEqual({ pred: { kind: "tag", tag: "task" } });
     expect(residual.groupBy).toBeDefined();
@@ -613,10 +609,11 @@ describe("a transport that pushes nothing down", () => {
     const planned = await planJoin(
       'query[[from a = index.tag "task", b = index.tag "project" where a.page == b.name]]',
       [
-        { name: "a", source: { kind: "tag", tag: "task", transport: kv } },
-        { name: "b", source: { kind: "tag", tag: "project", transport: kv } },
+        { name: "a", source: TASK },
+        { name: "b", source: PROJECT },
       ],
       trace,
+      false,
     );
     expect(planned).toBeNull();
     expect(trace.notes.map((n) => n.reason)).toEqual(["kv_engine", "kv_join"]);

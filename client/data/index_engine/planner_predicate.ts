@@ -7,7 +7,7 @@ import type {
 } from "../../space_lua/ast.ts";
 import type { LuaOrderBy } from "../../space_lua/query_collection.ts";
 import type { LuaEnv, LuaStackFrame } from "../../space_lua/runtime.ts";
-import type { PlanTrace } from "./plan_notes.ts";
+import { NO_TRACE, type PlanTrace } from "./plan_notes.ts";
 import {
   anchoredPatternPrefix,
   evalPushableLiteral,
@@ -53,13 +53,19 @@ async function compileAnchoredMatch(
     return null;
   }
   // The pattern first: a call that is no prefix test says so, not its field.
-  const lit = await evalPushableLiteral(call.args[1], rowVars, env, sf);
+  const lit = await evalPushableLiteral(
+    call.args[1],
+    rowVars,
+    env,
+    sf,
+    NO_TRACE,
+  );
   const prefix =
     lit.ok && typeof lit.value === "string"
       ? anchoredPatternPrefix(lit.value)
       : null;
   if (prefix === null) {
-    policy.trace?.why("function_call");
+    policy.trace.why("function_call");
     return null;
   }
   const field = extractPushableField(call.args[0], objectVariable, policy, env);
@@ -83,9 +89,21 @@ async function compileSubPrefix(
   if (call.name !== "sub" || call.args.length !== 3) return null;
   if (!isBuiltinStringFn(env, "sub")) return null;
   // The bounds and literal first: a mismatch says so, not the field.
-  const lit = await evalPushableLiteral(litExpr, rowVars, env, sf);
-  const from = await evalPushableLiteral(call.args[1], rowVars, env, sf);
-  const to = await evalPushableLiteral(call.args[2], rowVars, env, sf);
+  const lit = await evalPushableLiteral(litExpr, rowVars, env, sf, NO_TRACE);
+  const from = await evalPushableLiteral(
+    call.args[1],
+    rowVars,
+    env,
+    sf,
+    NO_TRACE,
+  );
+  const to = await evalPushableLiteral(
+    call.args[2],
+    rowVars,
+    env,
+    sf,
+    NO_TRACE,
+  );
   if (
     !lit.ok ||
     typeof lit.value !== "string" ||
@@ -94,7 +112,7 @@ async function compileSubPrefix(
     !to.ok ||
     to.value !== lit.value.length
   ) {
-    policy.trace?.why("function_call");
+    policy.trace.why("function_call");
     return null;
   }
   const field = extractPushableField(call.args[0], objectVariable, policy, env);
@@ -327,17 +345,15 @@ export async function compileSinglePredicate(
       }
 
       if (!field) {
-        if (policy.trace) {
-          // Explain the side that isn't a constant: `0 == f(t.x)` is about `f(t.x)`.
-          const side = isConstantExpr(bin.left) ? bin.right : bin.left;
-          policy.trace.why(
-            fieldReason(
-              side,
-              extractFieldPath(side, objectVariable, env),
-              policy,
-            ),
-          );
-        }
+        // Explain the side that isn't a constant: `0 == f(t.x)` is about `f(t.x)`.
+        const side = isConstantExpr(bin.left) ? bin.right : bin.left;
+        policy.trace.why(
+          fieldReason(
+            side,
+            extractFieldPath(side, objectVariable, env),
+            policy,
+          ),
+        );
         return null;
       }
 
@@ -363,20 +379,20 @@ export async function compileSinglePredicate(
         };
       }
       if (typeof lit.value !== "string" && typeof lit.value !== "number") {
-        policy.trace?.why("unsupported_range_value");
+        policy.trace.why("unsupported_range_value");
         return null;
       }
       return rangePredicate(field, effectiveOp, lit.value);
     }
 
-    policy.trace?.why("unsupported_operator");
+    policy.trace.why("unsupported_operator");
     return null;
   }
 
   if (e.type === "FunctionCall") {
     const fc = e as LuaFunctionCallExpression;
     // Recognized forms below replace this with a more specific reason.
-    policy.trace?.why("function_call");
+    policy.trace.why("function_call");
     if (fc.orderBy && fc.orderBy.length > 0) return null;
 
     // table.includes(field, stringLit)
@@ -523,19 +539,19 @@ export function toOrderBySpecs(
     expr: LuaExpression,
   ) => { field: string; isNumeric: boolean } | null,
   collation: QueryCollationConfig | undefined,
-  trace?: PlanTrace,
+  trace: PlanTrace,
 ): OrderBySpec[] | null {
   if (orderBy.length === 0) return [];
   const specs: OrderBySpec[] = [];
   for (const ob of orderBy) {
     if (ob.using !== undefined) {
-      trace?.why("order_using");
+      trace.why("order_using");
       return null;
     }
     const resolved = extractField(ob.expr);
     if (!resolved) return null;
     if (collation?.enabled && !resolved.isNumeric) {
-      trace?.why("collation");
+      trace.why("collation");
       return null;
     }
     const nullsFirst =

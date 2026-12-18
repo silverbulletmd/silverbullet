@@ -1,4 +1,4 @@
-import { Config } from "../../config.ts";
+import type { Config } from "../../config.ts";
 import { macrotaskYield, YIELD_EVERY_MS } from "../../space_lua/budget.ts";
 import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import {
@@ -21,10 +21,12 @@ import { SLIQ_NULL } from "../../space_lua/sliq_null.ts";
 import {
   buildSourcePredicate,
   enrichIndexObject,
-  type IndexEnricher,
+  type IndexQueryCollection,
+  type IndexRows,
   type IndexSourceSpec,
   type MultiKeyProjectionInfo,
   PROSE_ROOT_TAGS,
+  type PreparedSource,
   type ResidualPlan,
 } from "./planner_source.ts";
 import type {
@@ -107,13 +109,13 @@ async function hydrateAndEnrich(
   locators: DocLocator[],
   source: IndexSourceSpec,
   config: Config,
-  enricher?: IndexEnricher,
+  rows: IndexRows,
 ): Promise<any[]> {
   if (locators.length === 0) return [];
   const rawDocs = await transport.hydrateLocators(locators);
   const out: any[] = [];
   for (const obj of rawDocs) {
-    const enriched = enrichIndexObject(obj, source, config, enricher);
+    const enriched = enrichIndexObject(obj, source, rows, config);
     if (enriched !== undefined) {
       out.push(enriched);
     }
@@ -260,7 +262,7 @@ async function fallbackErrorBailout(
   env: LuaEnv,
   sf: LuaStackFrame,
   config: Config,
-  enricher?: IndexEnricher,
+  rows: IndexRows,
   resolvedDataRootTags?: string[],
 ): Promise<any[]> {
   const offendingDocs = await hydrateAndEnrich(
@@ -268,7 +270,7 @@ async function fallbackErrorBailout(
     [offending],
     source,
     config,
-    enricher,
+    rows,
   );
   if (offendingDocs.length > 0 && query.where) {
     // Re-running Space Lua's `where` on the single offending doc throws the exact LuaRuntimeError with AST context.
@@ -287,13 +289,7 @@ async function fallbackErrorBailout(
       : allResp.kind === "overflow_bailout"
         ? allResp.docs
         : [];
-  const allDocs = await hydrateAndEnrich(
-    transport,
-    locs,
-    source,
-    config,
-    enricher,
-  );
+  const allDocs = await hydrateAndEnrich(transport, locs, source, config, rows);
   return applyQuery(allDocs, query, env, sf, config);
 }
 
@@ -336,7 +332,7 @@ async function executeChunkedHybridQuery(
   env: LuaEnv,
   sf: LuaStackFrame,
   config: Config,
-  enricher?: IndexEnricher,
+  rows: IndexRows,
   resolvedDataRootTags?: string[],
 ): Promise<any[]> {
   const need = (query.offset ?? 0) + query.limit!;
@@ -361,7 +357,7 @@ async function executeChunkedHybridQuery(
         env,
         sf,
         config,
-        enricher,
+        rows,
         resolvedDataRootTags,
       );
     }
@@ -372,7 +368,7 @@ async function executeChunkedHybridQuery(
         resp.docs,
         source,
         config,
-        enricher,
+        rows,
       );
       return applyQuery(allDocs, query, env, sf, config);
     }
@@ -384,14 +380,14 @@ async function executeChunkedHybridQuery(
     }
 
     const [batchDocs, overflowDocs] = await Promise.all([
-      hydrateAndEnrich(transport, resp.docs, source, config, enricher),
+      hydrateAndEnrich(transport, resp.docs, source, config, rows),
       !checkedOverflow && resp.overflow_candidates.length > 0
         ? hydrateAndEnrich(
             transport,
             resp.overflow_candidates,
             source,
             config,
-            enricher,
+            rows,
           )
         : Promise.resolve([]),
     ]);
@@ -477,7 +473,7 @@ async function executeStreamingSelectQuery(
   env: LuaEnv,
   sf: LuaStackFrame,
   config: Config,
-  enricher?: IndexEnricher,
+  rows: IndexRows,
   resolvedDataRootTags?: string[],
 ): Promise<any[] | undefined> {
   const residualQuery = buildPostWhereQuery(query, residual);
@@ -504,7 +500,7 @@ async function executeStreamingSelectQuery(
         locators.slice(i, i + batchSize),
         source,
         config,
-        enricher,
+        rows,
       );
       // The engine couldn't decide the pushed `where` for these: Lua does
       if (undecided) docs = await filterDocsWithWhere(docs, query, env, sf);
@@ -539,7 +535,7 @@ async function executeStreamingSelectQuery(
         env,
         sf,
         config,
-        enricher,
+        rows,
         resolvedDataRootTags,
       );
     }
@@ -549,7 +545,7 @@ async function executeStreamingSelectQuery(
         resp.docs,
         source,
         config,
-        enricher,
+        rows,
       );
       return applyQuery(allDocs, query, env, sf, config);
     }
@@ -626,48 +622,41 @@ export async function withProseStored(
 }
 
 /**
- * The source as the planner sees it: with its transport (whose `pushdown` it
- * reads) and enricher, and for `index.data()` the data root tags read from
- * the index.
+ * The source as the planner sees it: for a `tag` source whether its rows
+ * store prose as columns, and for `index.data()` the data root tags read
+ * from the index.
  */
 export async function prepareSingleSource(
   transport: IndexTransport,
   source: IndexSourceSpec,
-  enricher?: IndexEnricher,
-): Promise<{ source: IndexSourceSpec; resolvedDataRootTags?: string[] }> {
-  source = await withProseStored(transport, { ...source, transport });
-  const resolvedDataRootTags =
-    source.kind === "data" && !source.tag && !source.rootTags
+  rows: IndexRows,
+): Promise<PreparedSource> {
+  const spec = await withProseStored(transport, source);
+  const dataRootTags =
+    spec.kind === "data" && !spec.tag && !spec.rootTags
       ? await resolveDataRootTags(transport)
-      : source.kind === "data"
-        ? source.rootTags
+      : spec.kind === "data"
+        ? spec.rootTags
         : undefined;
-  return {
-    source: enricher ? { ...source, enricher } : source,
-    resolvedDataRootTags,
-  };
+  return { spec, rows, dataRootTags };
 }
 
+/** Plans and runs `query` on an index collection. */
 export async function executeHybridQuery(
-  transport: IndexTransport,
-  source: IndexSourceSpec,
+  collection: IndexQueryCollection,
   query: LuaCollectionQuery,
   env: LuaEnv,
   sf: LuaStackFrame,
-  config: Config = new Config(),
-  enricher?: IndexEnricher,
+  config: Config,
 ): Promise<any[]> {
-  const { source: effectiveSource, resolvedDataRootTags } =
-    await prepareSingleSource(transport, source, enricher);
+  const { transport, indexSource: source, rows } = collection;
+  const prepared = await prepareSingleSource(transport, source, rows);
+  const resolvedDataRootTags = prepared.dataRootTags;
 
-  const { plan, residual } = await planSingleQuery(
-    effectiveSource,
-    query,
-    env,
-    sf,
+  const { plan, residual } = await planSingleQuery(prepared, query, env, sf, {
+    pushdown: transport.pushdown,
     config,
-    resolvedDataRootTags,
-  );
+  });
 
   // Use chunked locator streaming when residual `where` + `limit` coexist
   // without residual sorts, groupings, or distinct deduplication.
@@ -693,7 +682,7 @@ export async function executeHybridQuery(
       env,
       sf,
       config,
-      enricher,
+      rows,
       resolvedDataRootTags,
     );
     if (streamed) return streamed;
@@ -709,7 +698,7 @@ export async function executeHybridQuery(
       env,
       sf,
       config,
-      enricher,
+      rows,
       resolvedDataRootTags,
     );
   }
@@ -726,7 +715,7 @@ export async function executeHybridQuery(
         env,
         sf,
         config,
-        enricher,
+        rows,
         resolvedDataRootTags,
       );
 
@@ -736,7 +725,7 @@ export async function executeHybridQuery(
         resp.docs,
         source,
         config,
-        enricher,
+        rows,
       );
       return applyQuery(hydrated, query, env, sf, config);
     }
@@ -776,7 +765,7 @@ export async function executeHybridQuery(
           resp.overflow_candidates,
           source,
           config,
-          enricher,
+          rows,
         );
         const passingOverflow = await filterDocsWithWhere(
           overflowDocs,
@@ -802,14 +791,14 @@ export async function executeHybridQuery(
 
     case "locators": {
       const [docs, overflowDocs] = await Promise.all([
-        hydrateAndEnrich(transport, resp.docs, source, config, enricher),
+        hydrateAndEnrich(transport, resp.docs, source, config, rows),
         resp.overflow_candidates.length > 0
           ? hydrateAndEnrich(
               transport,
               resp.overflow_candidates,
               source,
               config,
-              enricher,
+              rows,
             )
           : Promise.resolve([]),
       ]);
@@ -855,4 +844,16 @@ export async function executeHybridQuery(
     default:
       throw new Error(`Unexpected response kind '${resp.kind}'`);
   }
+}
+
+/** An index collection whose `query` runs through the index engine. */
+export function makeIndexCollection(
+  fields: Omit<IndexQueryCollection, "query">,
+): IndexQueryCollection {
+  const collection: IndexQueryCollection = {
+    ...fields,
+    query: (query, env, sf, config) =>
+      executeHybridQuery(collection, query, env, sf, config ?? fields.config),
+  };
+  return collection;
 }

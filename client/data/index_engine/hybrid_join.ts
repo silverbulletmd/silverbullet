@@ -1,5 +1,5 @@
 import type { ObjectValue } from "@silverbulletmd/silverbullet/type/index";
-import { Config } from "../../config.ts";
+import type { Config } from "../../config.ts";
 import { setCrossJoinExecutor } from "../../space_lua/query_build.ts";
 import {
   applyQuery,
@@ -18,11 +18,10 @@ import {
   resolveDataRootTags,
   withProseStored,
 } from "./hybrid_executor.ts";
-import { planJoinQuery } from "./planner_join.ts";
+import { type NamedSource, planJoinQuery } from "./planner_join.ts";
 import {
   enrichIndexObject,
-  getCollectionTransport,
-  type IndexSourceSpec,
+  type IndexQueryCollection,
   isIndexQueryCollection,
 } from "./planner_source.ts";
 import {
@@ -36,36 +35,40 @@ function locatorKey(loc: DocLocator): string {
   return `${loc.page}\0${loc.tag}\0${loc.ref}`;
 }
 
+/** The join's sources, prepared as `prepareSingleSource` prepares one. */
 export async function resolveJoinSources(
   transport: IndexTransport,
-  sources: { name: string; source: IndexSourceSpec }[],
-): Promise<
-  { name: string; source: IndexSourceSpec; resolvedDataRootTags?: string[] }[]
-> {
+  sources: { name: string; collection: IndexQueryCollection }[],
+): Promise<NamedSource[]> {
   const needsDataRootTags = sources.some(
-    (s) => s.source.kind === "data" && !s.source.tag && !s.source.rootTags,
+    ({ collection: { indexSource: s } }) =>
+      s.kind === "data" && !s.tag && !s.rootTags,
   );
   const sharedRootTags = needsDataRootTags
     ? await resolveDataRootTags(transport)
     : undefined;
 
   return Promise.all(
-    sources.map(async (s) => ({
-      ...s,
-      source: await withProseStored(transport, { ...s.source, transport }),
-      resolvedDataRootTags:
-        s.source.kind === "data" && !s.source.tag && !s.source.rootTags
-          ? sharedRootTags
-          : s.source.kind === "data"
-            ? s.source.rootTags
-            : undefined,
-    })),
+    sources.map(async ({ name, collection }) => {
+      const s = collection.indexSource;
+      return {
+        name,
+        spec: await withProseStored(transport, s),
+        rows: collection.rows,
+        dataRootTags:
+          s.kind === "data" && !s.tag && !s.rootTags
+            ? sharedRootTags
+            : s.kind === "data"
+              ? s.rootTags
+              : undefined,
+      };
+    }),
   );
 }
 
 async function executePlannedJoin(
   transport: IndexTransport,
-  sources: { name: string; source: IndexSourceSpec }[],
+  sources: NamedSource[],
   planned: NonNullable<Awaited<ReturnType<typeof planJoinQuery>>>,
   query: LuaCollectionQuery,
   env: LuaEnv,
@@ -85,7 +88,12 @@ async function executePlannedJoin(
       for (let i = 0; i < sources.length; i++) {
         void dummy.rawSet(
           sources[i].name,
-          enrichIndexObject(rawDocs[0], sources[i].source, config),
+          enrichIndexObject(
+            rawDocs[0],
+            sources[i].spec,
+            sources[i].rows,
+            config,
+          ),
         );
       }
       await planQuery({ where: query.where }, env, sf).matches(dummy);
@@ -161,7 +169,8 @@ async function executePlannedJoin(
     if (enrichedCache.has(cacheKey)) return enrichedCache.get(cacheKey);
     const raw = rawByKey.get(k);
     if (!raw) return undefined;
-    const enriched = enrichIndexObject(raw, sources[srcIdx].source, config);
+    const { spec, rows } = sources[srcIdx];
+    const enriched = enrichIndexObject(raw, spec, rows, config);
     enrichedCache.set(cacheKey, enriched);
     return enriched;
   };
@@ -248,49 +257,25 @@ export async function tryExecuteEvaluatedJoin(
 ): Promise<any[] | null> {
   if (evaluated.length < 2) return null;
 
-  let sharedTransport: IndexTransport | undefined;
-  let collectionConfig: Config | undefined;
-  const sources: { name: string; source: IndexSourceSpec }[] = [];
-
+  const sources: { name: string; collection: IndexQueryCollection }[] = [];
   for (const item of evaluated) {
-    if (!isIndexQueryCollection(item.value)) {
-      return null;
-    }
-    const transport = getCollectionTransport(item.value);
-    if (!transport) return null;
-    if (!sharedTransport) {
-      sharedTransport = transport;
-    } else if (sharedTransport !== transport) {
-      return null;
-    }
-    if (!collectionConfig && item.value.config) {
-      collectionConfig = item.value.config;
-    }
-    sources.push({
-      name: item.name,
-      source: {
-        ...item.value.indexSource,
-        enricher: item.value.enricher ?? item.value.indexSource.enricher,
-      } as IndexSourceSpec,
-    });
+    if (!isIndexQueryCollection(item.value)) return null;
+    // Sources on different engines can't be joined there.
+    if (item.value.transport !== evaluated[0].value.transport) return null;
+    sources.push({ name: item.name, collection: item.value });
   }
-
-  if (!sharedTransport) return null;
-
-  const resolvedConfig = config ?? collectionConfig ?? new Config();
-  const resolvedSources = await resolveJoinSources(sharedTransport, sources);
-  const planned = await planJoinQuery(
-    resolvedSources,
-    query,
-    env,
-    sf,
-    resolvedConfig,
-  );
+  const { transport } = sources[0].collection;
+  const resolvedConfig = config ?? sources[0].collection.config;
+  const resolvedSources = await resolveJoinSources(transport, sources);
+  const planned = await planJoinQuery(resolvedSources, query, env, sf, {
+    pushdown: transport.pushdown,
+    config: resolvedConfig,
+  });
   if (!planned) return null;
 
   return executePlannedJoin(
-    sharedTransport,
-    sources,
+    transport,
+    resolvedSources,
     planned,
     query,
     env,

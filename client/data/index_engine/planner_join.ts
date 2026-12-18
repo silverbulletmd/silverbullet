@@ -1,12 +1,11 @@
 import type { QueryCollationConfig } from "../../../plug-api/types/config.ts";
-import { Config } from "../../config.ts";
 import type {
   LuaExpression,
   LuaTableAccessExpression,
 } from "../../space_lua/ast.ts";
 import type { LuaCollectionQuery } from "../../space_lua/query_collection.ts";
 import type { LuaEnv, LuaStackFrame } from "../../space_lua/runtime.ts";
-import type { PlanNoteReason, PlanTrace } from "./plan_notes.ts";
+import { NO_TRACE, type PlanNoteReason, type PlanTrace } from "./plan_notes.ts";
 import {
   isBuiltinStringStartsWith,
   isBuiltinTableIncludes,
@@ -25,12 +24,13 @@ import {
   buildSourcePredicate,
   fieldBlocker,
   fieldReason,
-  type IndexSourceSpec,
   isGuaranteedStringField,
+  type JoinPlan,
   NON_ARRAY_BUILTIN_FIELDS,
-  type PlannedJoin,
+  type PlanContext,
+  type PreparedSource,
   type ResidualPlan,
-  readsSourceOnly,
+  reshapesRows,
   type SourceFieldPolicy,
   unwrapParens,
 } from "./planner_source.ts";
@@ -47,7 +47,7 @@ function extractQualifiedSourceField(
   expr: LuaExpression,
   sourceIndexByName: Map<string, number>,
   policies: SourceFieldPolicy[],
-  trace?: PlanTrace,
+  trace: PlanTrace,
 ): { sourceIdx: number; field: string } | null {
   const segments: string[] = [];
   let cur = unwrapParens(expr);
@@ -61,7 +61,7 @@ function extractQualifiedSourceField(
     if (cur.type === "TableAccess") {
       const key = unwrapParens((cur as LuaTableAccessExpression).key);
       if (key.type !== "String" || key.value.includes(".")) {
-        trace?.why("not_a_field");
+        trace.why("not_a_field");
         return null;
       }
       segments.push(key.value);
@@ -71,18 +71,18 @@ function extractQualifiedSourceField(
     if (cur.type === "Variable") {
       const sourceIdx = sourceIndexByName.get(cur.name);
       if (sourceIdx === undefined || segments.length === 0) {
-        trace?.why("not_a_field");
+        trace.why("not_a_field");
         return null;
       }
       const field = segments.reverse().join(".");
       const blocker = fieldBlocker(policies[sourceIdx], field);
       if (blocker) {
-        trace?.why(blocker);
+        trace.why(blocker);
         return null;
       }
       return { sourceIdx, field };
     }
-    trace?.why(fieldReason(cur, null, policies[0]));
+    trace.why(fieldReason(cur, null, policies[0]));
     return null;
   }
 }
@@ -116,7 +116,7 @@ function tryExtractJoinEdge(
   sourceIndexByName: Map<string, number>,
   policies: SourceFieldPolicy[],
   env: LuaEnv,
-  trace?: PlanTrace,
+  trace: PlanTrace,
 ): { edge: JoinEdge; canThrow: boolean } | null {
   const e = unwrapParens(expr);
 
@@ -135,7 +135,7 @@ function tryExtractJoinEdge(
     );
     if (left && right && left.sourceIdx !== right.sourceIdx) {
       if (left.field.includes(".") || right.field.includes(".")) {
-        trace?.why("unsupported_join_condition");
+        trace.why("unsupported_join_condition");
         return null;
       }
       return {
@@ -153,7 +153,7 @@ function tryExtractJoinEdge(
 
   if (e.type === "FunctionCall" && (!e.orderBy || e.orderBy.length === 0)) {
     // Calls that turn out to have an edge's shape replace this reason below.
-    trace?.why("function_call");
+    trace.why("function_call");
     // table.includes(a.arr, b.f)
     if (!e.name && e.args.length === 2 && isBuiltinTableIncludes(env)) {
       const prefix = unwrapParens(e.prefix);
@@ -181,7 +181,7 @@ function tryExtractJoinEdge(
             arrRef.field.includes(".") ||
             valRef.field.includes(".")
           ) {
-            trace?.why("unsupported_join_condition");
+            trace.why("unsupported_join_condition");
             return null;
           }
           return {
@@ -243,7 +243,7 @@ function tryExtractJoinEdge(
               right.field,
             )
           ) {
-            trace?.why("unsupported_join_condition");
+            trace.why("unsupported_join_condition");
             return null;
           }
           return {
@@ -264,48 +264,45 @@ function tryExtractJoinEdge(
   return null;
 }
 
+/** A join source: the name the query binds it to, prepared to plan. */
+export type NamedSource = PreparedSource & { name: string };
+
 export async function planJoinQuery(
-  sources: {
-    name: string;
-    source: IndexSourceSpec;
-    resolvedDataRootTags?: string[];
-  }[],
+  sources: NamedSource[],
   query: LuaCollectionQuery,
   env: LuaEnv,
   sf: LuaStackFrame,
-  config: Config = new Config(),
-  trace?: PlanTrace,
-): Promise<PlannedJoin | null> {
-  if (sources.some((s) => readsSourceOnly(s.source))) {
-    trace?.warn("from", "kv_engine");
-    trace?.warn("join", "kv_join");
+  ctx: PlanContext,
+): Promise<JoinPlan | null> {
+  const { config, trace = NO_TRACE } = ctx;
+  if (!ctx.pushdown) {
+    trace.warn("from", "kv_engine");
+    trace.warn("join", "kv_join");
     return null;
   }
   if (sources.length < 2) {
-    trace?.warn("join", "no_join_edge");
+    trace.warn("join", "no_join_edge");
     return null;
   }
-  if (
-    sources.some((s) => s.source.kind === "links" || Boolean(s.source.enricher))
-  ) {
-    trace?.warn("join", "join_source_unsupported");
+  if (sources.some((s) => reshapesRows(s.spec))) {
+    trace.warn("join", "join_source_unsupported");
     return null;
   }
 
   const sourceIndexByName = new Map<string, number>();
   for (let i = 0; i < sources.length; i++) {
     if (sourceIndexByName.has(sources[i].name)) {
-      trace?.warn("join", "join_source_unsupported");
+      trace.warn("join", "join_source_unsupported");
       return null;
     }
     sourceIndexByName.set(sources[i].name, i);
   }
 
   // Notes from here on are dropped if no edge turns up and the join leaves.
-  const firstNote = trace?.notes.length ?? 0;
+  const firstNote = trace.notes.length;
   const rowVars = new Set(sources.map((s) => s.name));
   const policies = sources.map((s) =>
-    buildFieldPolicy(s.source, config, trace),
+    buildFieldPolicy(s.spec, s.rows, config, trace),
   );
   const perSourcePreds: Predicate[][] = sources.map(() => []);
   const edges: JoinEdge[] = [];
@@ -315,7 +312,7 @@ export async function planJoinQuery(
   if (query.where) {
     const conjuncts = flattenAnd(query.where);
     for (const conjunct of conjuncts) {
-      trace?.begin();
+      trace.begin();
       const edgeMatch = tryExtractJoinEdge(
         conjunct,
         sourceIndexByName,
@@ -326,8 +323,8 @@ export async function planJoinQuery(
       if (edgeMatch) {
         if (seenResidual && edgeMatch.canThrow) {
           residualConjuncts.push(conjunct);
-          trace?.begin();
-          trace?.keep("where", "short_circuit", conjunct);
+          trace.begin();
+          trace.keep("where", "short_circuit", conjunct);
         } else {
           edges.push(edgeMatch.edge);
         }
@@ -337,7 +334,7 @@ export async function planJoinQuery(
       const refs = collectReferencedJoinSources(conjunct, sourceIndexByName);
       if (refs.size === 1) {
         // Not an edge after all: only the single-source compile's reason counts.
-        trace?.begin();
+        trace.begin();
         const [srcIdx] = [...refs];
         const compiled = await compileSinglePredicate(
           conjunct,
@@ -354,13 +351,13 @@ export async function planJoinQuery(
           continue;
         }
         if (compiled) {
-          trace?.begin();
-          trace?.keep("where", "throws_in_join", conjunct);
+          trace.begin();
+          trace.keep("where", "throws_in_join", conjunct);
         } else {
-          trace?.keep("where", "unsupported_expression", conjunct);
+          trace.keep("where", "unsupported_expression", conjunct);
         }
       } else {
-        trace?.keep(
+        trace.keep(
           "where",
           refs.size > 1
             ? "unsupported_join_condition"
@@ -375,17 +372,15 @@ export async function planJoinQuery(
   }
 
   if (edges.length === 0) {
-    if (trace) {
-      trace.notes.length = firstNote;
-      trace.warn("join", "no_join_edge");
-    }
+    trace.notes.length = firstNote;
+    trace.warn("join", "no_join_edge");
     return null;
   }
 
   const joinSources: JoinSource[] = sources.map((s, idx) => ({
     alias: s.name,
     pred: combinePredicates(
-      buildSourcePredicate(s.source, s.resolvedDataRootTags),
+      buildSourcePredicate(s.spec, s.dataRootTags),
       perSourcePreds[idx],
     ),
   }));
@@ -407,7 +402,7 @@ export async function planJoinQuery(
     query.orderBy &&
     query.orderBy.length > 0
   ) {
-    trace?.begin();
+    trace.begin();
     const specs = toOrderBySpecs(
       query.orderBy,
       (expr) => {
@@ -430,10 +425,10 @@ export async function planJoinQuery(
       pushedOrderBy = specs;
       residualOrderBy = undefined;
     } else {
-      trace?.keep("order_by", "unsupported_expression");
+      trace.keep("order_by", "unsupported_expression");
     }
   } else if (query.orderBy && query.orderBy.length > 0) {
-    trace?.warn(
+    trace.warn(
       "order_by",
       residualWhere ? "after_lua_where" : "join_rows_in_lua",
     );
@@ -458,23 +453,21 @@ export async function planJoinQuery(
     residualOffset = undefined;
   }
 
-  if (trace) {
-    // The index engine never groups or projects join rows.
-    if (query.groupBy) trace.warn("group_by", "join_rows_in_lua");
-    if (query.having) trace.warn("having", "join_rows_in_lua");
-    if (query.select) trace.warn("select", "join_rows_in_lua");
-    if (residualDistinct) trace.warn("distinct", "after_lua_select");
-    // The stage that keeps `limit` and `offset` in Lua, first in pipeline order.
-    const after: PlanNoteReason = residualWhere
-      ? "after_lua_where"
-      : isGrouped
-        ? "join_rows_in_lua"
-        : residualOrderBy
-          ? "after_lua_order_by"
-          : "after_lua_select";
-    if (residualLimit !== undefined) trace.warn("limit", after);
-    if (residualOffset !== undefined) trace.warn("offset", after);
-  }
+  // The index engine never groups or projects join rows.
+  if (query.groupBy) trace.warn("group_by", "join_rows_in_lua");
+  if (query.having) trace.warn("having", "join_rows_in_lua");
+  if (query.select) trace.warn("select", "join_rows_in_lua");
+  if (residualDistinct) trace.warn("distinct", "after_lua_select");
+  // The stage that keeps `limit` and `offset` in Lua, first in pipeline order.
+  const after: PlanNoteReason = residualWhere
+    ? "after_lua_where"
+    : isGrouped
+      ? "join_rows_in_lua"
+      : residualOrderBy
+        ? "after_lua_order_by"
+        : "after_lua_select";
+  if (residualLimit !== undefined) trace.warn("limit", after);
+  if (residualOffset !== undefined) trace.warn("offset", after);
 
   const plan: JoinQuery = {
     sources: joinSources,

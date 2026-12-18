@@ -29,6 +29,7 @@ import {
   type IndexSourceSpec,
   type MultiKeyProjectionInfo,
   NUMERIC_BUILTIN_FIELDS,
+  reshapesRows,
   type SourceFieldPolicy,
   unwrapParens,
 } from "./planner_source.ts";
@@ -140,24 +141,24 @@ function parseBuiltinAggCall(
 
   const trace = policy.trace;
   if (e.type === "FilteredCall" || e.type === "AggregateCall") {
-    trace?.why("unsupported_aggregate");
+    trace.why("unsupported_aggregate");
     return null;
   }
   if (e.type !== "FunctionCall") return null;
 
   const fc = e as LuaFunctionCallExpression;
   if (fc.orderBy && fc.orderBy.length > 0) {
-    trace?.why("unsupported_aggregate");
+    trace.why("unsupported_aggregate");
     return null;
   }
   if (fc.name || fc.prefix.type !== "Variable") {
-    trace?.why("function_call");
+    trace.why("function_call");
     return null;
   }
 
   const name = fc.prefix.name;
   if (!SUPPORTED_AGGREGATES.has(name as AggregateOp)) {
-    trace?.why(
+    trace.why(
       getAggregateSpec(name, config)
         ? "unsupported_aggregate"
         : "function_call",
@@ -165,7 +166,7 @@ function parseBuiltinAggCall(
     return null;
   }
   if (hasBuiltinAggregateOverride(name, config)) {
-    trace?.why("aggregate_overridden");
+    trace.why("aggregate_overridden");
     return null;
   }
 
@@ -175,7 +176,7 @@ function parseBuiltinAggCall(
       return { op: "count", field: null };
     }
     if (fc.args.length !== 1) {
-      trace?.why("unsupported_aggregate");
+      trace.why("unsupported_aggregate");
       return null;
     }
     const arg = unwrapParens(fc.args[0]);
@@ -191,7 +192,7 @@ function parseBuiltinAggCall(
   }
 
   if (fc.args.length !== 1) {
-    trace?.why("unsupported_aggregate");
+    trace.why("unsupported_aggregate");
     return null;
   }
   const field = extractPushableField(fc.args[0], objectVariable, policy, env);
@@ -213,7 +214,7 @@ type GroupPlanContext = {
   env: LuaEnv;
   sf: LuaStackFrame;
   config: Config;
-  trace: PlanTrace | undefined;
+  trace: PlanTrace;
   groupPlan: GroupEntryPlan[];
   seenFields: Set<string>;
   reservedAliases: Set<string>;
@@ -238,17 +239,17 @@ export async function tryPlanGroupedQuery(
     : query.select
       ? "select"
       : "having";
-  if (source.kind === "links" || source.enricher) {
-    trace?.warn(groupClause, "no_pushdown_for_source");
+  if (reshapesRows(source)) {
+    trace.warn(groupClause, "no_pushdown_for_source");
     return null;
   }
   if (policy.hasMetatable) {
-    trace?.warn(groupClause, "metatable_field");
+    trace.warn(groupClause, "metatable_field");
     return null;
   }
   // Without `select`, Space Lua returns `{ key, group }` containing all item tables.
   if (!query.select) {
-    trace?.warn(groupClause, "group_without_select");
+    trace.warn(groupClause, "group_without_select");
     return null;
   }
 
@@ -322,7 +323,7 @@ function planGroupKeys(ctx: GroupPlanContext): boolean {
   const entries = query.groupBy ?? [];
 
   for (const entry of entries) {
-    trace?.begin();
+    trace.begin();
     const field = extractPushableField(
       entry.expr,
       query.objectVariable,
@@ -330,7 +331,7 @@ function planGroupKeys(ctx: GroupPlanContext): boolean {
       env,
     );
     if (!field || ctx.seenFields.has(field)) {
-      trace?.keep("group_by", "unsupported_expression", entry.expr);
+      trace.keep("group_by", "unsupported_expression", entry.expr);
       return false;
     }
     ctx.seenFields.add(field);
@@ -436,7 +437,7 @@ function resolveGroupRef(
         };
       }
     }
-    trace?.why("not_grouped_field");
+    trace.why("not_grouped_field");
     return null;
   }
 
@@ -452,7 +453,7 @@ function resolveGroupRef(
         isNumeric: NUMERIC_BUILTIN_FIELDS.has(matched.rustField),
       };
     }
-    trace?.why("not_grouped_field");
+    trace.why("not_grouped_field");
     return null;
   }
 
@@ -482,7 +483,7 @@ function resolveGroupRef(
     e.type !== "FilteredCall" &&
     e.type !== "AggregateCall"
   ) {
-    trace?.why("not_grouped_field");
+    trace.why("not_grouped_field");
   }
   return null;
 }
@@ -496,10 +497,10 @@ async function planGroupHaving(
   const conjuncts = flattenAnd(havingExpr);
   const having: HavingPredicate[] = [];
   for (const c of conjuncts) {
-    trace?.begin();
+    trace.begin();
     const uc = unwrapParens(c);
     if (uc.type !== "Binary") {
-      trace?.keep("having", "unsupported_expression", c);
+      trace.keep("having", "unsupported_expression", c);
       return null;
     }
     const bin = uc as LuaBinaryExpression;
@@ -513,7 +514,7 @@ async function planGroupHaving(
       ">=": "ge",
     };
     if (!(rawOp in opMap)) {
-      trace?.keep("having", "unsupported_operator", c);
+      trace.keep("having", "unsupported_operator", c);
       return null;
     }
 
@@ -527,7 +528,7 @@ async function planGroupHaving(
       effectiveOp = flipComparisonOp(rawOp);
     }
     if (!ref || ref.isMultiKeyWhole) {
-      trace?.keep("having", "not_grouped_field", c);
+      trace.keep("having", "not_grouped_field", c);
       return null;
     }
 
@@ -541,7 +542,7 @@ async function planGroupHaving(
     }
     const lit = await evalPushableLiteral(litExpr, rowVars, env, sf, trace);
     if (!lit.ok) {
-      trace?.keep("having", "non_literal_value", c);
+      trace.keep("having", "non_literal_value", c);
       return null;
     }
     if (
@@ -552,7 +553,7 @@ async function planGroupHaving(
       typeof lit.value !== "string" &&
       typeof lit.value !== "number"
     ) {
-      trace?.keep("having", "unsupported_range_value", c);
+      trace.keep("having", "unsupported_range_value", c);
       return null;
     }
 
@@ -587,16 +588,16 @@ function planGroupSelect(
   if (sel.type === "TableConstructor") {
     const seenAliases = new Set<string>();
     for (const field of sel.fields) {
-      trace?.begin();
+      trace.begin();
       if (field.type !== "PropField" || seenAliases.has(field.key)) {
-        trace?.keep("select", "select_shape", sel);
+        trace.keep("select", "select_shape", sel);
         return null;
       }
       seenAliases.add(field.key);
 
       const ref = resolveGroupRef(ctx, field.value);
       if (!ref) {
-        trace?.keep("select", "not_grouped_field", field.value);
+        trace.keep("select", "not_grouped_field", field.value);
         return null;
       }
       if (ref.isMultiKeyWhole) {
@@ -609,10 +610,10 @@ function planGroupSelect(
       });
     }
   } else {
-    trace?.begin();
+    trace.begin();
     const ref = resolveGroupRef(ctx, sel);
     if (!ref) {
-      trace?.keep("select", "not_grouped_field", sel);
+      trace.keep("select", "not_grouped_field", sel);
       return null;
     }
     if (ref.isMultiKeyWhole) {
@@ -637,7 +638,7 @@ function planGroupOrder(
   const projectedTargets = new Map<string, string>(
     project.map((p) => [p.alias, p.field]),
   );
-  trace?.begin();
+  trace.begin();
   const specs = toOrderBySpecs(
     orderByExprs,
     (expr) => {
@@ -647,7 +648,7 @@ function planGroupOrder(
       }
       const rootVar = rootVariableName(e);
       if (rootVar && projectedTargets.has(rootVar)) {
-        trace?.why("order_by_projected");
+        trace.why("order_by_projected");
         return null;
       }
       const ref = resolveGroupRef(ctx, e);
@@ -662,7 +663,7 @@ function planGroupOrder(
           (ref.field === "key" || ref.field === groupFields[0]) &&
           (projTarget === "key" || projTarget === groupFields[0]);
         if (!singleKeyEquiv) {
-          trace?.why("order_by_projected");
+          trace.why("order_by_projected");
           return null;
         }
       }
@@ -672,7 +673,7 @@ function planGroupOrder(
     trace,
   );
   if (!specs) {
-    trace?.keep("order_by", "unsupported_expression");
+    trace.keep("order_by", "unsupported_expression");
     return null;
   }
   return specs;
@@ -714,7 +715,7 @@ export function tryPlanSelectFields(
     const project: ProjectField[] = [];
     for (const f of sel.fields) {
       if (f.type !== "PropField" || seenKeys.has(f.key)) {
-        policy.trace?.why("select_shape");
+        policy.trace.why("select_shape");
         return null;
       }
       seenKeys.add(f.key);

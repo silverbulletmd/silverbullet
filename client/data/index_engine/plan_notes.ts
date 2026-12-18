@@ -170,3 +170,13 @@ export class PlanTrace {
     this.notes.push({ clause, reason, message: REASON_MESSAGES[reason] });
   }
 }
+
+/** A trace that records nothing: what a run plans with. */
+class NoTrace extends PlanTrace {
+  override why(): void {}
+  override begin(): void {}
+  override keep(): void {}
+  override warn(): void {}
+}
+
+export const NO_TRACE: PlanTrace = new NoTrace();

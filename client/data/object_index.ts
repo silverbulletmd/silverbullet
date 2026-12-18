@@ -30,10 +30,10 @@ import {
   LuaEnv as RuntimeLuaEnv,
 } from "../space_lua/runtime.ts";
 import type { DataStore } from "./datastore.ts";
-import { executeHybridQuery } from "./index_engine/hybrid_executor.ts";
+import { makeIndexCollection } from "./index_engine/hybrid_executor.ts";
 import { KvIndexTransport } from "./index_engine/kv_transport.ts";
 import type {
-  IndexQueryCollection,
+  IndexRows,
   IndexSourceSpec,
 } from "./index_engine/planner_source.ts";
 import {
@@ -231,22 +231,16 @@ export class ObjectIndex {
   }
 
   /** A collection the index engine answers through its transport. */
-  private engineCollection(source: IndexSourceSpec): LuaQueryCollection {
-    const collection: IndexQueryCollection = {
-      indexSource: source,
+  private engineCollection(
+    indexSource: IndexSourceSpec,
+    rows: IndexRows = "lua",
+  ): LuaQueryCollection {
+    return makeIndexCollection({
+      indexSource,
       transport: this.transport,
       config: this.config,
-      query: (query, env, sf, config?) =>
-        executeHybridQuery(
-          this.transport,
-          source,
-          query,
-          env,
-          sf,
-          config ?? this.config,
-        ),
-    };
-    return collection;
+      rows,
+    });
   }
 
   /**
@@ -727,9 +721,8 @@ export class ObjectIndex {
         ObjectValue<T>[]
       >;
     }
-    return executeHybridQuery(
-      this.transport,
-      { kind: "tag", tag, rawObjects: true },
+    // Plain rows: a plug gets the stored objects, not the tag's metatable
+    return this.engineCollection({ kind: "tag", tag }, "raw").query(
       query,
       env,
       sf,
