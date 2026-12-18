@@ -374,6 +374,52 @@ describe("QueryPlanner", () => {
     }
   });
 
+  test("a rawObjects source pushes every field past a tag metatable and returns plain rows", async () => {
+    const transport = await createTransport();
+    await transport.replacePage("Books/One", [
+      pageEntry("Books/One", { tags: ["book"], rating: 5 }),
+    ]);
+    await transport.replacePage("Books/Two", [
+      pageEntry("Books/Two", { tags: ["book"], rating: 3 }),
+    ]);
+    const { env, sf } = makeEnv();
+    const mt = new LuaTable();
+    await mt.set("__index", new LuaTable());
+    const config = new Config();
+    config.set(["tags", "book", "metatable"], mt);
+    const source = { kind: "tag", tag: "book", rawObjects: true } as const;
+    const { query } = parseCollectionQuery(
+      `query[[from b = src where b.rating >= 4]]`,
+    );
+
+    const { plan, residual } = await planSingleQuery(
+      source,
+      query,
+      env,
+      sf,
+      config,
+    );
+    expect(plan.pred).toEqual({
+      kind: "and",
+      preds: [
+        { kind: "tag", tag: "book" },
+        { kind: "range", field: "rating", min: { value: 4, inclusive: true } },
+      ],
+    });
+    expect(residual.where).toBeUndefined();
+
+    const rows = await executeHybridQuery(
+      transport,
+      source,
+      query,
+      env,
+      sf,
+      config,
+    );
+    expect(rows.map((r: any) => r.ref)).toEqual(["Books/One"]);
+    expect(rows[0]).not.toBeInstanceOf(LuaTable);
+  });
+
   test("test_metatable_and_collation_guards", async () => {
     const transport = await createTransport();
     await transport.replacePage("Books/One", [

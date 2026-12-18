@@ -947,16 +947,13 @@ export class ObjectIndex {
         this.config,
       );
     }
-    const hasMt =
-      this.config.get(["tags", tag, "metatable"], undefined) !== undefined;
     return executeHybridQuery(
       this.transport,
-      { kind: "tag", tag },
+      { kind: "tag", tag, rawObjects: true },
       query,
       env,
       sf,
       this.config,
-      hasMt ? (obj) => obj : undefined,
     ) as Promise<ObjectValue<T>[]>;
   }
 

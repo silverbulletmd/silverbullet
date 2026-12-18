@@ -50,11 +50,9 @@ import type {
 
 export type IndexEnricher = (obj: ObjectValue) => any;
 
-export type IndexSourceSpec =
+export type IndexSourceSpec = (
   | {
       kind: "all";
-      transport?: IndexTransport;
-      enricher?: IndexEnricher;
     }
   | {
       kind: "tag";
@@ -64,57 +62,52 @@ export type IndexSourceSpec =
        * carrying the tag: then every row stores `name`/`text` as columns.
        */
       proseStored?: boolean;
-      transport?: IndexTransport;
-      enricher?: IndexEnricher;
     }
   | {
       kind: "root_tag";
       rootTag: string;
       tag?: string;
-      transport?: IndexTransport;
-      enricher?: IndexEnricher;
     }
   | {
       kind: "content_pages";
       tag?: string;
-      transport?: IndexTransport;
-      enricher?: IndexEnricher;
     }
   | {
       kind: "library_pages";
       tag?: string;
-      transport?: IndexTransport;
-      enricher?: IndexEnricher;
     }
   | {
       kind: "sub_pages";
       page: string;
-      transport?: IndexTransport;
-      enricher?: IndexEnricher;
     }
   | {
       kind: "relations";
       relationKind?: string;
-      transport?: IndexTransport;
-      enricher?: IndexEnricher;
     }
   | {
       kind: "links";
-      transport?: IndexTransport;
-      enricher?: IndexEnricher;
     }
   | {
       kind: "tag_records";
-      transport?: IndexTransport;
-      enricher?: IndexEnricher;
     }
   | {
       kind: "data";
       tag?: string;
       rootTags?: string[];
-      transport?: IndexTransport;
-      enricher?: IndexEnricher;
-    };
+    }
+) &
+  IndexSourceOptions;
+
+/** Options every index source accepts. */
+type IndexSourceOptions = {
+  transport?: IndexTransport;
+  enricher?: IndexEnricher;
+  /**
+   * Return stored objects as plain values, without the tag's metatable.
+   * No `__index` can then shadow a stored field, so every field may push.
+   */
+  rawObjects?: boolean;
+};
 
 export type IndexQueryCollection = LuaQueryCollection & {
   readonly indexSource: IndexSourceSpec;
@@ -383,6 +376,8 @@ export function enrichIndexObject(
     return effectiveEnricher(projected);
   }
 
+  if (source.rawObjects) return projected;
+
   const mtTag = getCollectionMetatableTag(source, obj);
   const mt = mtTag
     ? config.get<LuaTable | undefined>(["tags", mtTag, "metatable"], undefined)
@@ -398,6 +393,7 @@ export function enrichIndexObject(
 }
 
 function sourceHasMetatable(source: IndexSourceSpec, config: Config): boolean {
+  if (source.rawObjects) return false;
   const tagsConfig = config.get<Record<string, any>>("tags", {});
   if (!tagsConfig || typeof tagsConfig !== "object") return false;
 
