@@ -84,15 +84,11 @@ function parseBuiltinAggCall(
   const e = unwrapParens(expr);
 
   // `#group` counts rows in the current group
-  if (
-    hasExplicitGroupVar &&
-    e.type === "Unary" &&
-    (e as LuaUnaryExpression).operator === "#" &&
-    unwrapParens((e as LuaUnaryExpression).argument).type === "Variable" &&
-    (unwrapParens((e as LuaUnaryExpression).argument) as { name: string })
-      .name === "group"
-  ) {
-    return { op: "count", field: null };
+  if (hasExplicitGroupVar && e.type === "Unary" && e.operator === "#") {
+    const arg = unwrapParens(e.argument);
+    if (arg.type === "Variable" && arg.name === "group") {
+      return { op: "count", field: null };
+    }
   }
 
   const trace = policy.trace;
@@ -102,7 +98,7 @@ function parseBuiltinAggCall(
   }
   if (e.type !== "FunctionCall") return null;
 
-  const fc = e as LuaFunctionCallExpression;
+  const fc = e;
   if (fc.orderBy && fc.orderBy.length > 0) {
     trace.why("unsupported_aggregate");
     return null;
@@ -459,7 +455,7 @@ async function planGroupHaving(
       trace.keep("having", "unsupported_expression", c);
       return null;
     }
-    const bin = uc as LuaBinaryExpression;
+    const bin = uc;
     const rawOp = bin.operator === "!=" ? "~=" : bin.operator;
     const opMap: Record<string, CompareOp> = {
       "==": "eq",

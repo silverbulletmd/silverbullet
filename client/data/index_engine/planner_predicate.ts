@@ -248,8 +248,8 @@ export async function compileSinglePredicate(
 ): Promise<CompiledPredicate | null> {
   const e = unwrapParens(expr);
 
-  if (e.type === "Unary" && (e as LuaUnaryExpression).operator === "not") {
-    const arg = (e as LuaUnaryExpression).argument;
+  if (e.type === "Unary" && e.operator === "not") {
+    const arg = e.argument;
     const bareField = extractPushableField(arg, objectVariable, policy, env);
     if (bareField) {
       return {
@@ -273,7 +273,7 @@ export async function compileSinglePredicate(
   }
 
   if (e.type === "Binary") {
-    const bin = e as LuaBinaryExpression;
+    const bin = e;
     if (bin.operator === "and" || bin.operator === "or") {
       const left = await compileSinglePredicate(
         bin.left,
@@ -390,7 +390,7 @@ export async function compileSinglePredicate(
   }
 
   if (e.type === "FunctionCall") {
-    const fc = e as LuaFunctionCallExpression;
+    const fc = e;
     // Recognized forms below replace this with a more specific reason.
     policy.trace.why("function_call");
     if (fc.orderBy && fc.orderBy.length > 0) return null;

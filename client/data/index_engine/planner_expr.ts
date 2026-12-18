@@ -175,7 +175,7 @@ export async function evalPushableLiteral(
 ): Promise<{ ok: true; value: PushableLiteral } | { ok: false }> {
   const unwrapped = unwrapParens(expr);
   if (unwrapped.type === "Memo") {
-    const memo = unwrapped as LuaMemoExpression;
+    const memo = unwrapped;
     if (memo.cell.state === "value") {
       const lit = normalizeLiteralValue(memo.cell.value);
       if (!lit.ok) trace.why("non_literal_value");
@@ -320,7 +320,7 @@ export function stringLibCall(
 ): { name: string; args: LuaExpression[] } | null {
   const e = unwrapParens(expr);
   if (e.type !== "FunctionCall") return null;
-  const fc = e as LuaFunctionCallExpression;
+  const fc = e;
   if (fc.orderBy && fc.orderBy.length > 0) return null;
   if (fc.name) return { name: fc.name, args: [fc.prefix, ...fc.args] };
   const prefix = unwrapParens(fc.prefix);

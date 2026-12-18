@@ -494,15 +494,28 @@ export class LocalWasmTransport implements IndexTransport {
     );
   }
 
-  async markFullIndexComplete(): Promise<void> {
-    await this.enqueueWrite(async () => {
+  /** Rewrites the stored meta with `patch` over what is there. */
+  private updateFlags(patch: {
+    indexVersion?: (cur: IndexStoreMeta | undefined) => number | undefined;
+    reindexInProgress: (cur: IndexStoreMeta | undefined) => boolean;
+  }): Promise<void> {
+    return this.enqueueWrite(async () => {
       await this.store.updateMeta((cur) => ({
         formatVersion: INDEX_STORE_FORMAT_VERSION,
-        indexVersion: this.desiredIndexVersion,
+        indexVersion: patch.indexVersion
+          ? patch.indexVersion(cur)
+          : cur?.indexVersion,
         snapshotGen: cur?.snapshotGen ?? this.lastSnapshotGen,
         sectionCount: cur?.sectionCount ?? this.persistedSectionCount,
-        reindexInProgress: false,
+        reindexInProgress: patch.reindexInProgress(cur),
       }));
+    });
+  }
+
+  async markFullIndexComplete(): Promise<void> {
+    await this.updateFlags({
+      indexVersion: () => this.desiredIndexVersion,
+      reindexInProgress: () => false,
     });
     if (
       this.autoCompact &&
@@ -514,27 +527,14 @@ export class LocalWasmTransport implements IndexTransport {
   }
 
   async markFullIndexIncomplete(): Promise<void> {
-    await this.enqueueWrite(async () => {
-      await this.store.updateMeta((cur) => ({
-        formatVersion: INDEX_STORE_FORMAT_VERSION,
-        indexVersion: undefined,
-        snapshotGen: cur?.snapshotGen ?? this.lastSnapshotGen,
-        sectionCount: cur?.sectionCount ?? this.persistedSectionCount,
-        reindexInProgress: cur?.reindexInProgress ?? false,
-      }));
+    await this.updateFlags({
+      indexVersion: () => undefined,
+      reindexInProgress: (cur) => cur?.reindexInProgress ?? false,
     });
   }
 
   async markReindexInProgress(): Promise<void> {
-    await this.enqueueWrite(async () => {
-      await this.store.updateMeta((cur) => ({
-        formatVersion: INDEX_STORE_FORMAT_VERSION,
-        indexVersion: cur?.indexVersion,
-        snapshotGen: cur?.snapshotGen ?? this.lastSnapshotGen,
-        sectionCount: cur?.sectionCount ?? this.persistedSectionCount,
-        reindexInProgress: true,
-      }));
-    });
+    await this.updateFlags({ reindexInProgress: () => true });
   }
 
   async isReindexInProgress(): Promise<boolean> {
