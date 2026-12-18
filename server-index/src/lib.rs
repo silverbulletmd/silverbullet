@@ -11,7 +11,7 @@ pub use plan::{
     SingleQuery,
 };
 pub use roaring::Roaring;
-pub use snapshot::SnapshotError;
+pub use snapshot::{SnapshotError, SnapshotLoader};
 pub use storage::{
     clean_key, DocLocator, FieldIndex, IndexEngine, IndexEntry, IndexStats, MutationResult,
     PostingRef,

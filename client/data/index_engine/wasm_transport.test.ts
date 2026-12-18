@@ -286,6 +286,29 @@ describe("LocalWasmTransport", () => {
     expect(betaObj?.betaOnly).toBe("b1");
   });
 
+  test("a failed snapshot write makes the next one full", async () => {
+    const store = new IndexedDBStore(uniqueDbName("wal_compact_fail"));
+    const transport = new LocalWasmTransport(store, { autoCompact: false });
+    openTransports.push(transport);
+    await transport.init();
+    await transport.replacePage("Alpha", [pageEntry("Alpha", { a: "1" })]);
+    await transport.replacePage("Beta", [pageEntry("Beta", { b: "1" })]);
+    expect((await transport.compact()).compacted).toBe(true);
+
+    await transport.replacePage("Alpha", [pageEntry("Alpha", { a: "2" })]);
+    const writeSpy = vi
+      .spyOn(store, "writeCompactedSnapshot")
+      .mockRejectedValueOnce(new Error("disk full"));
+    await expect(transport.compact()).rejects.toThrow("disk full");
+
+    const res = await transport.compact();
+    expect(res.compacted).toBe(true);
+    const [written, total] = writeSpy.mock.calls[1];
+    expect(written.map((s) => s.index)).toEqual(
+      Array.from({ length: total }, (_, i) => i),
+    );
+  });
+
   test("test_e2ee_encryption_roundtrip", async () => {
     const dbName = uniqueDbName("wasm_e2ee");
     const key = await deriveCTRKeyFromPassword(

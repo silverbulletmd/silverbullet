@@ -24,16 +24,10 @@ type WasmExports = {
   delete_object: (ptr: number, len: number) => number;
   get_by_ref: (ptr: number, len: number) => number;
   execute_query: (ptr: number, len: number) => number;
-  snapshot_section_count: () => number;
-  dirty_sections: () => number;
-  clear_dirty_sections: () => void;
-  save_snapshot_section: (sectionIdx: number) => number;
-  load_snapshot_section: (
-    sectionIdx: number,
-    ptr: number,
-    len: number,
-  ) => number;
-  compact_if_needed: () => number;
+  section_count: () => number;
+  save_snapshot: (full: number) => number;
+  load_snapshot_section: (ptr: number, len: number) => number;
+  finish_snapshot: () => number;
   get_stats: () => number;
 };
 
@@ -264,23 +258,34 @@ test("silverbullet_index.wasm exists, fits within 176 KiB gzipped, and round-tri
   });
 
   // Snapshot round-trip
-  const sectionCount = exports.snapshot_section_count() >>> 0;
+  const sectionCount = exports.section_count() >>> 0;
   expect(sectionCount).toBeGreaterThanOrEqual(2);
 
-  exports.dirty_sections();
-  const dirty = wasm.readLastJson<number[]>();
-  expect(dirty.length).toBe(sectionCount);
+  const readSaved = () => {
+    const buf = wasm.readLastBytes();
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    const saved: { index: number; bytes: Uint8Array }[] = [];
+    let pos = 4;
+    for (let i = view.getUint32(0, true); i > 0; i--) {
+      const len = view.getUint32(pos + 4, true);
+      saved.push({
+        index: view.getUint32(pos, true),
+        bytes: buf.slice(pos + 8, pos + 8 + len),
+      });
+      pos += 8 + len;
+    }
+    return saved;
+  };
 
-  const sections: Uint8Array[] = [];
-  for (let i = 0; i < sectionCount; i++) {
-    const len = exports.save_snapshot_section(i);
-    expect(len).toBeGreaterThan(0);
-    sections.push(wasm.readLastBytes());
-  }
-
-  exports.clear_dirty_sections();
-  exports.dirty_sections();
-  expect(wasm.readLastJson<number[]>()).toEqual([]);
+  // A fresh engine has every section dirty; saving clears them.
+  expect(exports.save_snapshot(0)).toBeGreaterThan(0);
+  const saved = readSaved();
+  expect(saved.map((s) => s.index)).toEqual(
+    Array.from({ length: sectionCount }, (_, i) => i),
+  );
+  exports.save_snapshot(0);
+  expect(readSaved()).toEqual([]);
+  const sections = saved.map((s) => s.bytes);
 
   exports.reset();
   exports.get_stats();
@@ -290,7 +295,7 @@ test("silverbullet_index.wasm exists, fits within 176 KiB gzipped, and round-tri
   const corrupt = new Uint8Array([0, 1, 2, 3, 4]);
   const badWrite = wasm.writeBytes(corrupt);
   try {
-    const errRc = exports.load_snapshot_section(0, badWrite.ptr, badWrite.len);
+    const errRc = exports.load_snapshot_section(badWrite.ptr, badWrite.len);
     expect(errRc).toBe(-1);
     expect(wasm.readLastText()).toContain("snapshot");
   } finally {
@@ -298,16 +303,15 @@ test("silverbullet_index.wasm exists, fits within 176 KiB gzipped, and round-tri
   }
 
   // Load valid sections back
-  for (let i = 0; i < sectionCount; i++) {
-    const buf = sections[i];
+  for (const buf of sections) {
     const { ptr, len } = wasm.writeBytes(buf);
     try {
-      const rc = exports.load_snapshot_section(i, ptr, len);
-      expect(rc).toBeGreaterThanOrEqual(0);
+      expect(exports.load_snapshot_section(ptr, len)).toBe(sectionCount);
     } finally {
       exports.dealloc(ptr, len);
     }
   }
+  expect(exports.finish_snapshot()).toBe(0);
 
   const restoredQuery = wasm.callJson<{
     kind: string;
@@ -330,7 +334,7 @@ test("silverbullet_index.wasm exists, fits within 176 KiB gzipped, and round-tri
     ref: "Projects/Alpha@10",
   });
 
-  // delete_object, clear_page, compact_if_needed
+  // delete_object, clear_page, save_snapshot
   const delRes = wasm.callJson<{
     generation: number;
     changed_tags: string[];
@@ -347,8 +351,8 @@ test("silverbullet_index.wasm exists, fits within 176 KiB gzipped, and round-tri
   }>(exports.clear_page, "Projects/Beta");
   expect(clearRes.changed_tags).toContain("page");
 
-  const compacted = exports.compact_if_needed();
-  expect(compacted === 0 || compacted === 1).toBe(true);
+  exports.save_snapshot(0);
+  expect(readSaved().length).toBeGreaterThan(0);
 
   exports.get_stats();
   const finalStats = wasm.readLastJson<{ live_docs: number; pages: number }>();

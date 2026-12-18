@@ -7,10 +7,17 @@
 //! ## Calling convention
 //! - Host allocates input buffers with `alloc(len)` and frees them with `dealloc(ptr, len)`.
 //! - Calls returning `i32` return `>= 0` on success (for JSON/binary producers, the byte length
-//!   written to `LAST_RESULT`; for `load_snapshot_section`, the engine section count) and `-1`
+//!   written to `LAST_RESULT`; for `load_snapshot_section`, the snapshot's section count) and `-1`
 //!   on error (with a UTF-8 error message written to `LAST_RESULT`).
-//! - Calls returning `usize` (`dirty_sections`, `get_stats`) write JSON to `LAST_RESULT` and
-//!   return its byte length.
+//! - `get_stats` writes JSON to `LAST_RESULT` and returns its byte length.
+//!
+//! ## Snapshots
+//! - Load: `load_snapshot_section(ptr, len)` for each stored section in index order, then
+//!   `finish_snapshot()`, which swaps the loaded engine in. Sections stream into a pending
+//!   loader, so only one section at a time crosses into linear memory. Any error drops the
+//!   loader; `reset` drops it too.
+//! - Save: `save_snapshot(full)` writes `[u32 count]` then `count` times
+//!   `[u32 section index][u32 byte length][bytes]` (little-endian) to `LAST_RESULT`.
 //! - Read `LAST_RESULT` via `(last_result_ptr(), last_result_len())` immediately before the
 //!   next Wasm call, since any subsequent call may overwrite or reallocate `LAST_RESULT`.
 //!
@@ -21,11 +28,10 @@
 //! - `delete_object`: `{ page: string, tag: string, ref: string }` -> `MutationResult`
 //! - `get_by_ref`: `{ page: string, tag: string, ref: string }` -> `DocLocator | null`
 //! - `execute_query`: `QueryPlan` -> `QueryResponse`
-//! - `dirty_sections`: (no input) -> `number[]`
 //! - `get_stats`: (no input) -> `IndexStats`
 
 use serde::{Deserialize, Serialize};
-use silverbullet_index::{IndexEngine, IndexEntry, MutationResult, QueryPlan};
+use silverbullet_index::{IndexEngine, IndexEntry, MutationResult, QueryPlan, SnapshotLoader};
 use std::alloc::{alloc as std_alloc, dealloc as std_dealloc, Layout};
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -34,6 +40,7 @@ use std::ptr::NonNull;
 thread_local! {
     static ENGINE: RefCell<IndexEngine> = RefCell::new(IndexEngine::new());
     static LAST_RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static LOADER: RefCell<Option<SnapshotLoader>> = const { RefCell::new(None) };
 }
 
 #[derive(Deserialize)]
@@ -135,6 +142,7 @@ pub extern "C" fn last_result_len() -> usize {
 #[no_mangle]
 pub extern "C" fn reset() {
     ENGINE.with(|e| *e.borrow_mut() = IndexEngine::new());
+    LOADER.with(|l| *l.borrow_mut() = None);
     LAST_RESULT.with(|buf| buf.borrow_mut().clear());
 }
 
@@ -238,69 +246,58 @@ pub unsafe extern "C" fn execute_query(ptr: *const u8, len: usize) -> i32 {
 }
 
 #[no_mangle]
-pub extern "C" fn snapshot_section_count() -> usize {
-    ENGINE.with(|e| e.borrow().snapshot_section_count())
+pub extern "C" fn section_count() -> usize {
+    ENGINE.with(|e| e.borrow().section_count())
 }
 
 #[no_mangle]
-pub extern "C" fn dirty_sections() -> usize {
-    let dirty = ENGINE.with(|e| e.borrow().dirty_sections());
-    let len = write_last_json(&dirty);
-    if len < 0 {
-        0
-    } else {
-        len as usize
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn clear_dirty_sections() {
-    ENGINE.with(|e| e.borrow_mut().clear_dirty_sections());
-}
-
-#[no_mangle]
-pub extern "C" fn save_snapshot_section(section_idx: usize) -> i32 {
-    ENGINE.with(|e| {
-        let engine = e.borrow();
-        let count = engine.snapshot_section_count();
-        if section_idx >= count {
-            return set_last_error(&format!(
-                "snapshot section index {section_idx} out of range (count: {count})"
-            ));
+pub extern "C" fn save_snapshot(full: u32) -> i32 {
+    let sections = ENGINE.with(|e| e.borrow_mut().save_snapshot(full != 0));
+    LAST_RESULT.with(|buf| {
+        let mut b = buf.borrow_mut();
+        b.clear();
+        b.reserve(4 + sections.iter().map(|(_, s)| 8 + s.len()).sum::<usize>());
+        b.extend_from_slice(&(sections.len() as u32).to_le_bytes());
+        for (idx, bytes) in sections {
+            b.extend_from_slice(&(idx as u32).to_le_bytes());
+            b.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            b.extend_from_slice(&bytes);
         }
-        LAST_RESULT.with(|buf| {
-            let mut b = buf.borrow_mut();
-            b.clear();
-            engine.save_snapshot_section(section_idx, &mut b);
-            b.len() as i32
-        })
+        b.len() as i32
     })
 }
 
 /// # Safety
 /// `[ptr, ptr + len)` must be valid readable Wasm linear memory.
 #[no_mangle]
-pub unsafe extern "C" fn load_snapshot_section(
-    section_idx: usize,
-    ptr: *const u8,
-    len: usize,
-) -> i32 {
+pub unsafe extern "C" fn load_snapshot_section(ptr: *const u8, len: usize) -> i32 {
     // SAFETY: Caller passes pointer/length allocated via `alloc` in linear memory.
     let bytes = match unsafe { read_bytes(ptr, len) } {
         Ok(b) => b,
         Err(e) => return set_last_error(e),
     };
-    ENGINE.with(
-        |e| match e.borrow_mut().load_snapshot_section(section_idx, bytes) {
-            Ok(sections) => sections as i32,
-            Err(err) => set_last_error(&err.to_string()),
-        },
-    )
+    LOADER.with(|l| {
+        let mut slot = l.borrow_mut();
+        match slot.get_or_insert_with(SnapshotLoader::new).push(bytes) {
+            Ok(count) => count as i32,
+            Err(err) => {
+                *slot = None;
+                set_last_error(&err.to_string())
+            }
+        }
+    })
 }
 
 #[no_mangle]
-pub extern "C" fn compact_if_needed() -> u32 {
-    u32::from(ENGINE.with(|e| e.borrow_mut().compact_if_needed()))
+pub extern "C" fn finish_snapshot() -> i32 {
+    let loader = LOADER.with(|l| l.borrow_mut().take()).unwrap_or_default();
+    match loader.finish() {
+        Ok(engine) => {
+            ENGINE.with(|e| *e.borrow_mut() = engine);
+            0
+        }
+        Err(err) => set_last_error(&err.to_string()),
+    }
 }
 
 #[no_mangle]

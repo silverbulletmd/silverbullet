@@ -575,9 +575,8 @@ fn test_numeric_ref_pos_not_interned_and_csr_inline_vs_large() {
     assert_eq!(engine.stats().pages, 1);
     assert_eq!(engine.page_doc_ids("Big").len(), 300);
 
-    // Compact into flat CSR buffers: <= 256 inline Slice, > 256 Bitmap.
-    assert!(engine.compact_if_needed());
-    assert!(!engine.compact_if_needed());
+    // Saving compacts into flat CSR buffers: <= 256 inline Slice, > 256 Bitmap.
+    engine.save_snapshot(false);
 
     let bucket_fi = engine.field_index("bucket").unwrap();
     let small_sym = engine.pool().lookup("small").unwrap();

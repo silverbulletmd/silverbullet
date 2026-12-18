@@ -1,6 +1,6 @@
 use crate::roaring::Roaring;
 use crate::storage::{
-    capacity_with_headroom, clean_key, push_column, unpack_scalar_field_tag, DocHeader, FieldIndex,
+    capacity_with_headroom, push_column, unpack_scalar_field_tag, DocHeader, FieldIndex,
     IndexEngine, OrderedF64, PostingRef, COLD_INLINE_MAX, REF_CUSTOM, REF_IS_PAGE, SCALAR_FID_MASK,
     TAG_IS_ROOT, VAL_EMPTY_ARR, VAL_F64, VAL_FALSE, VAL_I32, VAL_OVERFLOW, VAL_STR, VAL_TRUE,
 };
@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 const SNAPSHOT_MAGIC: [u8; 4] = *b"SBS1";
-const SNAPSHOT_VERSION: u16 = 2;
+const SNAPSHOT_VERSION: u16 = 3;
 const HEADER_BYTES: usize = 20;
 
 pub(crate) const DOC_CHUNK_SIZE: usize = 1024;
@@ -60,7 +60,7 @@ impl fmt::Display for SnapshotError {
                 )
             }
             SnapshotError::MissingHeaderSection => {
-                write!(f, "snapshot section 0 must be loaded first")
+                write!(f, "snapshot has no sections")
             }
             SnapshotError::CorruptData(msg) => write!(f, "corrupt snapshot data: {msg}"),
         }
@@ -193,73 +193,6 @@ fn dead_placeholder_hdr() -> DocHeader {
     }
 }
 
-#[derive(Hash, PartialEq, Eq)]
-enum CanonicalRefKey {
-    IsPage,
-    Num(u32),
-    Custom(Box<str>),
-}
-
-fn canonical_ref_key(page_str: &str, ref_pos: u32, custom_ref: Option<&str>) -> CanonicalRefKey {
-    match ref_pos {
-        REF_IS_PAGE => match IndexEngine::parse_canonical_u32(page_str) {
-            Some(p) => CanonicalRefKey::Num(p),
-            None => CanonicalRefKey::IsPage,
-        },
-        REF_CUSTOM => {
-            let full = custom_ref.unwrap_or(page_str);
-            let rk = clean_key(full, page_str);
-            if let Some(p) = IndexEngine::parse_canonical_u32(rk) {
-                CanonicalRefKey::Num(p)
-            } else if rk == page_str {
-                CanonicalRefKey::IsPage
-            } else {
-                CanonicalRefKey::Custom(rk.into())
-            }
-        }
-        p => CanonicalRefKey::Num(p),
-    }
-}
-
-fn doc_matches_canonical_ref(
-    engine: &IndexEngine,
-    existing_id: u32,
-    page_str: &str,
-    ref_pos: u32,
-    custom_ref: Option<&str>,
-) -> bool {
-    match ref_pos {
-        REF_IS_PAGE => {
-            let parsed_num = IndexEngine::parse_canonical_u32(page_str);
-            engine.doc_matches_ref_key(existing_id, page_str, page_str, parsed_num)
-        }
-        REF_CUSTOM => {
-            let full = custom_ref.unwrap_or(page_str);
-            let rk = clean_key(full, page_str);
-            let parsed_num = IndexEngine::parse_canonical_u32(rk);
-            engine.doc_matches_ref_key(existing_id, page_str, rk, parsed_num)
-        }
-        p => {
-            let existing_pos = engine.docs[existing_id as usize].ref_pos;
-            if existing_pos == p {
-                true
-            } else if existing_pos == REF_IS_PAGE {
-                IndexEngine::parse_canonical_u32(page_str) == Some(p)
-            } else if existing_pos == REF_CUSTOM {
-                let full = engine
-                    .custom_refs
-                    .get(&existing_id)
-                    .map(|s| s.as_ref())
-                    .unwrap_or(page_str);
-                let rk = clean_key(full, page_str);
-                IndexEngine::parse_canonical_u32(rk) == Some(p)
-            } else {
-                false
-            }
-        }
-    }
-}
-
 #[inline(always)]
 fn take_u8(rem: &mut &[u8]) -> Result<u8, SnapshotError> {
     let (&b, tail) = rem.split_first().ok_or(SnapshotError::UnexpectedEof)?;
@@ -308,129 +241,144 @@ fn take_str<'a>(rem: &mut &'a [u8], len: usize) -> Result<&'a str, SnapshotError
     std::str::from_utf8(b).map_err(|_| SnapshotError::CorruptData("invalid UTF-8 string".into()))
 }
 
-fn build_chunk_seen_set(
-    pool: &StringPool,
-    docs: &[DocHeader],
-    start_doc: u32,
-    end_doc_excl: u32,
-    live_bits: &[u64; 16],
-    chunk_custom_refs: &[(u32, Box<str>)],
-) -> FxHashSet<(u32, u16, CanonicalRefKey)> {
-    let mut set = FxHashSet::with_capacity_and_hasher(
-        (end_doc_excl - start_doc) as usize,
-        Default::default(),
-    );
-    for prev_id in start_doc..end_doc_excl {
-        let lp = (prev_id - start_doc) as usize;
-        if (live_bits[lp >> 6] & (1u64 << (lp & 63))) == 0 {
-            continue;
-        }
-        let hdr = docs[prev_id as usize];
-        let page_str = pool.get(hdr.page_sym);
-        let custom = if hdr.ref_pos == REF_CUSTOM {
-            chunk_custom_refs
-                .iter()
-                .rev()
-                .find(|(id, _)| *id == prev_id)
-                .map(|(_, s)| s.as_ref())
-        } else {
-            None
-        };
-        let rk = canonical_ref_key(page_str, hdr.ref_pos, custom);
-        set.insert((hdr.page_sym, hdr.root_tag_id, rk));
+/// Builds an engine from its snapshot sections, fed in order (section 0
+/// first). Hosts that stream sections use this directly; others call
+/// [`IndexEngine::from_snapshot`]. After an error the loader is unusable:
+/// drop it and rebuild the index.
+#[derive(Default)]
+pub struct SnapshotLoader {
+    engine: Option<IndexEngine>,
+    next: usize,
+    total_docs: u32,
+}
+
+impl SnapshotLoader {
+    pub fn new() -> Self {
+        Self::default()
     }
-    set
+
+    /// Loads the next section. Returns the snapshot's section count.
+    pub fn push(&mut self, data: &[u8]) -> Result<usize, SnapshotError> {
+        let idx = self.next;
+        let (kind, gen, mut pos) = parse_header(data, idx)?;
+        let engine =
+            match &mut self.engine {
+                None => {
+                    if kind != KIND_META_POOL {
+                        return Err(SnapshotError::CorruptData(
+                            "section 0 does not have meta/pool kind".into(),
+                        ));
+                    }
+                    let (engine, total_docs) =
+                        IndexEngine::parse_meta_pool_section(gen, data, &mut pos)?;
+                    self.total_docs = total_docs;
+                    self.engine.insert(engine)
+                }
+                Some(engine) => {
+                    let count = engine.section_directory.len();
+                    let desc = *engine.section_directory.get(idx).ok_or(
+                        SnapshotError::SectionOutOfRange {
+                            section_idx: idx,
+                            count,
+                        },
+                    )?;
+                    match (desc, kind) {
+                        (SectionDesc::TagsAndLiveDocs, KIND_TAGS_LIVEDOCS) => {
+                            engine.load_tags_livedocs_section(data, &mut pos)?;
+                        }
+                        (SectionDesc::DocChunk { start_doc, end_doc }, KIND_DOC_CHUNK) => {
+                            engine.load_doc_chunk_section(start_doc, end_doc, data, &mut pos)?;
+                        }
+                        (SectionDesc::Field { fid }, KIND_FIELD) => {
+                            engine.load_field_section(fid, data, &mut pos)?;
+                        }
+                        _ => {
+                            return Err(SnapshotError::CorruptData(
+                                "snapshot section kind does not match directory".into(),
+                            ));
+                        }
+                    }
+                    engine.generation = engine.generation.max(gen);
+                    engine
+                }
+            };
+        if pos != data.len() {
+            return Err(SnapshotError::CorruptData(format!(
+                "trailing bytes in snapshot section {idx}"
+            )));
+        }
+        self.next += 1;
+        Ok(engine.section_directory.len())
+    }
+
+    /// The loaded engine, once every section is in.
+    pub fn finish(self) -> Result<IndexEngine, SnapshotError> {
+        let mut engine = self.engine.ok_or(SnapshotError::MissingHeaderSection)?;
+        if self.next != engine.section_directory.len() {
+            return Err(SnapshotError::CorruptData(format!(
+                "snapshot has {} of {} sections",
+                self.next,
+                engine.section_directory.len()
+            )));
+        }
+        if engine.docs.len() != self.total_docs as usize {
+            return Err(SnapshotError::CorruptData(
+                "doc chunks do not cover total_docs".into(),
+            ));
+        }
+        check_bitmap_bound(&engine.live_docs, u64::from(self.total_docs), "live_docs")?;
+        engine.saved_generation = engine.generation;
+        Ok(engine)
+    }
 }
 
 impl IndexEngine {
-    pub fn snapshot_section_count(&self) -> usize {
+    /// Loads an engine from every section [`IndexEngine::save_snapshot`]
+    /// wrote, in index order.
+    pub fn from_snapshot<'a>(
+        sections: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<IndexEngine, SnapshotError> {
+        let mut loader = SnapshotLoader::new();
+        for data in sections {
+            loader.push(data)?;
+        }
+        loader.finish()
+    }
+
+    /// Number of sections the snapshot has; stored sections at or past it
+    /// are stale.
+    pub fn section_count(&self) -> usize {
         self.section_directory.len()
     }
 
-    pub fn dirty_sections(&self) -> Vec<usize> {
-        self.dirty_flags
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, &dirty)| dirty.then_some(idx))
-            .collect()
-    }
-
-    pub fn clear_dirty_sections(&mut self) {
+    /// Compacts the engine, then returns the sections a store must rewrite
+    /// (every section when `full`) and clears the dirty flags. When nothing
+    /// changed but the generation, section 0 alone carries the new one.
+    pub fn save_snapshot(&mut self, full: bool) -> Vec<(usize, Vec<u8>)> {
+        self.compact();
+        let mut out: Vec<(usize, Vec<u8>)> = (0..self.section_directory.len())
+            .filter(|&idx| full || self.dirty_flags[idx])
+            .map(|idx| (idx, self.write_section(idx)))
+            .collect();
+        if out.is_empty() && self.generation != self.saved_generation {
+            out.push((SEC_META_POOL, self.write_section(SEC_META_POOL)));
+        }
         self.dirty_flags.fill(false);
+        self.saved_generation = self.generation;
+        out
     }
 
-    pub fn save_snapshot_section(&self, section_idx: usize, out: &mut Vec<u8>) {
-        let desc = *self
-            .section_directory
-            .get(section_idx)
-            .unwrap_or_else(|| panic!("invalid snapshot section index {section_idx}"));
-
-        match desc {
-            SectionDesc::MetaAndPool => self.write_meta_pool_section(out),
-            SectionDesc::TagsAndLiveDocs => self.write_tags_livedocs_section(out),
+    fn write_section(&self, section_idx: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self.section_directory[section_idx] {
+            SectionDesc::MetaAndPool => self.write_meta_pool_section(&mut out),
+            SectionDesc::TagsAndLiveDocs => self.write_tags_livedocs_section(&mut out),
             SectionDesc::DocChunk { start_doc, end_doc } => {
-                self.write_doc_chunk_section(section_idx, start_doc, end_doc, out);
+                self.write_doc_chunk_section(section_idx, start_doc, end_doc, &mut out);
             }
-            SectionDesc::Field { fid } => {
-                self.write_field_section(section_idx, fid, out);
-            }
+            SectionDesc::Field { fid } => self.write_field_section(section_idx, fid, &mut out),
         }
-    }
-
-    pub fn load_snapshot_section(
-        &mut self,
-        section_idx: usize,
-        data: &[u8],
-    ) -> Result<u32, SnapshotError> {
-        let (kind, gen, mut pos) = parse_header(data, section_idx)?;
-        if section_idx == SEC_META_POOL {
-            if kind != KIND_META_POOL {
-                return Err(SnapshotError::CorruptData(
-                    "section 0 does not have meta/pool kind".into(),
-                ));
-            }
-            let engine = Self::parse_meta_pool_section(gen, data, &mut pos)?;
-            if pos != data.len() {
-                return Err(SnapshotError::CorruptData(
-                    "trailing bytes in meta/pool section".into(),
-                ));
-            }
-            *self = engine;
-            return Ok(self.section_directory.len() as u32);
-        }
-
-        if !self.header_loaded {
-            return Err(SnapshotError::MissingHeaderSection);
-        }
-
-        let desc =
-            *self
-                .section_directory
-                .get(section_idx)
-                .ok_or(SnapshotError::SectionOutOfRange {
-                    section_idx,
-                    count: self.section_directory.len(),
-                })?;
-
-        match (desc, kind) {
-            (SectionDesc::TagsAndLiveDocs, KIND_TAGS_LIVEDOCS) => {
-                self.load_tags_livedocs_section(gen, data, &mut pos)?;
-            }
-            (SectionDesc::DocChunk { start_doc, end_doc }, KIND_DOC_CHUNK) => {
-                self.load_doc_chunk_section(section_idx, start_doc, end_doc, gen, data, &mut pos)?;
-            }
-            (SectionDesc::Field { fid }, KIND_FIELD) => {
-                self.load_field_section(fid, gen, data, &mut pos)?;
-            }
-            _ => {
-                return Err(SnapshotError::CorruptData(
-                    "snapshot section kind does not match directory".into(),
-                ));
-            }
-        }
-
-        self.dirty_flags[section_idx] = false;
-        Ok(self.section_directory.len() as u32)
+        out
     }
 
     fn count_live_floats(&self) -> u32 {
@@ -511,7 +459,7 @@ impl IndexEngine {
         gen: u64,
         data: &[u8],
         pos: &mut usize,
-    ) -> Result<IndexEngine, SnapshotError> {
+    ) -> Result<(IndexEngine, u32), SnapshotError> {
         let pool = StringPool::try_read_bytes(data, pos).map_err(map_decode_err)?;
         let f_page = read_u16(data, pos)?;
         let f_tag = read_u16(data, pos)?;
@@ -731,11 +679,10 @@ impl IndexEngine {
         let mut fields = Vec::with_capacity(field_count);
         fields.resize_with(field_count, FieldIndex::default);
         let dirty_flags = vec![false; section_directory.len()];
-        let mut chunk_loaded = vec![false; section_directory.len()];
-        chunk_loaded[SEC_META_POOL] = true;
 
-        Ok(IndexEngine {
+        let engine = IndexEngine {
             generation: gen,
+            saved_generation: gen,
             pool,
             field_names,
             field_map,
@@ -764,10 +711,8 @@ impl IndexEngine {
             doc_chunk_sections,
             field_sections,
             dirty_flags,
-            header_loaded: true,
-            chunk_loaded,
-            loaded_chunk_live_docs: Roaring::new(),
-        })
+        };
+        Ok((engine, total_docs))
     }
 
     fn write_tags_livedocs_section(&self, out: &mut Vec<u8>) {
@@ -795,7 +740,6 @@ impl IndexEngine {
 
     fn load_tags_livedocs_section(
         &mut self,
-        gen: u64,
         data: &[u8],
         pos: &mut usize,
     ) -> Result<(), SnapshotError> {
@@ -851,46 +795,15 @@ impl IndexEngine {
             tag_index.insert(sym, bm);
         }
 
-        if *pos != data.len() {
-            return Err(SnapshotError::CorruptData(
-                "trailing bytes in tags section".into(),
-            ));
-        }
-
         if !self.page_field_absent.and_not(&live_docs).is_empty() {
             return Err(SnapshotError::CorruptData(
                 "page_field_absent references non-live doc".into(),
             ));
         }
 
-        for fi in &self.fields {
-            if !fi.exists.and_not(&live_docs).is_empty() {
-                return Err(SnapshotError::CorruptData(
-                    "loaded field exists bitmap references non-live doc".into(),
-                ));
-            }
-        }
-
-        for &sec_idx in &self.doc_chunk_sections {
-            if !self.chunk_loaded[sec_idx] {
-                continue;
-            }
-            if let SectionDesc::DocChunk { start_doc, end_doc } = self.section_directory[sec_idx] {
-                for doc_id in start_doc..end_doc {
-                    if live_docs.contains(doc_id) != self.loaded_chunk_live_docs.contains(doc_id) {
-                        return Err(SnapshotError::CorruptData(
-                            "live_docs does not match loaded doc chunk slots".into(),
-                        ));
-                    }
-                }
-            }
-        }
-
         self.live_docs = live_docs;
         self.root_tag_index = root_tag_index;
         self.tag_index = tag_index;
-        self.chunk_loaded[SEC_TAGS_LIVEDOCS] = true;
-        self.generation = self.generation.max(gen);
         Ok(())
     }
 
@@ -958,532 +871,143 @@ impl IndexEngine {
 
     fn load_doc_chunk_section(
         &mut self,
-        section_idx: usize,
         desc_start_doc: u32,
         desc_end_doc: u32,
-        gen: u64,
         data: &[u8],
         pos: &mut usize,
     ) -> Result<(), SnapshotError> {
         let mut rem = &data[*pos..];
         let start_doc = take_u32(&mut rem)?;
         let actual_end = take_u32(&mut rem)?;
-        if start_doc != desc_start_doc || actual_end <= start_doc || actual_end > desc_end_doc {
+        if start_doc != desc_start_doc
+            || start_doc as usize != self.docs.len()
+            || actual_end <= start_doc
+            || actual_end > desc_end_doc
+        {
             return Err(SnapshotError::CorruptData(
                 "doc chunk range mismatch".into(),
             ));
         }
-        let doc_count = (actual_end - start_doc) as usize;
-        if doc_count > rem.len() {
+        if (actual_end - start_doc) as usize > rem.len() {
             return Err(SnapshotError::UnexpectedEof);
         }
 
-        let reloading = self.chunk_loaded[section_idx];
-        let orig_docs_len = self.docs.len();
-        let orig_scalars_len = self.scalar_field_tag.len();
-        let orig_arrs_len = self.arr_field.len();
-        let orig_floats_len = self.floats.len();
-        let saved_old_docs: Option<Vec<DocHeader>> = if reloading {
-            let old_end = orig_docs_len.min(desc_end_doc as usize);
-            if (start_doc as usize) < old_end {
-                Some(self.docs[start_doc as usize..old_end].to_vec())
-            } else {
-                Some(Vec::new())
-            }
-        } else {
-            None
-        };
-
-        if self.docs.len() < actual_end as usize {
-            self.docs
-                .resize(actual_end as usize, dead_placeholder_hdr());
-        }
-
-        let res = self.load_doc_chunk_inner(
-            section_idx,
-            desc_start_doc,
-            desc_end_doc,
-            start_doc,
-            actual_end,
-            doc_count,
-            reloading,
-            saved_old_docs.as_deref(),
-            &mut rem,
-        );
-        match res {
-            Ok(()) => {
-                *pos = data.len() - rem.len();
-                self.chunk_loaded[section_idx] = true;
-                self.generation = self.generation.max(gen);
-                Ok(())
-            }
-            Err(e) => {
-                self.scalar_field_tag.truncate(orig_scalars_len);
-                self.scalar_val.truncate(orig_scalars_len);
-                self.arr_field.truncate(orig_arrs_len);
-                self.arr_sym.truncate(orig_arrs_len);
-                self.floats.truncate(orig_floats_len);
-                if let Some(old) = saved_old_docs {
-                    let restore_end = start_doc as usize + old.len();
-                    self.docs[start_doc as usize..restore_end].copy_from_slice(&old);
-                    if orig_docs_len < self.docs.len() {
-                        self.docs.truncate(orig_docs_len);
-                    }
-                } else {
-                    if orig_docs_len < self.docs.len() {
-                        self.docs.truncate(orig_docs_len);
-                    }
-                    let wipe_end = (actual_end as usize).min(orig_docs_len);
-                    for hdr in &mut self.docs[start_doc as usize..wipe_end] {
-                        *hdr = dead_placeholder_hdr();
-                    }
-                }
-                Err(e)
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn load_doc_chunk_inner(
-        &mut self,
-        _section_idx: usize,
-        desc_start_doc: u32,
-        desc_end_doc: u32,
-        start_doc: u32,
-        actual_end: u32,
-        doc_count: usize,
-        reloading: bool,
-        saved_old_docs: Option<&[DocHeader]>,
-        rem: &mut &[u8],
-    ) -> Result<(), SnapshotError> {
         let pool_len = self.pool.len();
         let field_count = self.field_names.len();
         let root_tag_count = self.root_tag_syms.len();
         let tag_set_count = self.tag_sets.len();
-        let reloading_section = reloading;
-        let check_cross_chunk = reloading_section || !self.loaded_chunk_live_docs.is_empty();
-        let f_page_loaded = self.chunk_loaded[self.field_sections[self.f_page as usize]];
-
-        let mut live_bits = [0u64; 16];
-        let mut live_count = 0usize;
-        let mut chunk_custom_refs: Vec<(u32, Box<str>)> = Vec::new();
-        let mut external_check_slots: Vec<u32> = Vec::new();
-
-        let mut cur_page_sym = u32::MAX;
-        let mut cur_page_run_start = start_doc;
-        let mut completed_pages: Option<FxHashSet<u32>> = None;
-        let mut fallback_seen: Option<FxHashSet<(u32, u16, CanonicalRefKey)>> = None;
-
-        let mut cur_ext_page_sym = u32::MAX;
-        let mut cur_page_has_external = false;
 
         for doc_id in start_doc..actual_end {
-            let is_live = take_u8(rem)?;
-            match is_live {
-                0 => {
-                    self.docs[doc_id as usize] = dead_placeholder_hdr();
-                }
-                1 => {
-                    let local = (doc_id - start_doc) as usize;
-                    live_bits[local >> 6] |= 1u64 << (local & 63);
-                    live_count += 1;
-
-                    let page_sym = take_u32(rem)?;
-                    let root_tag_id = take_u16(rem)?;
-                    let tag_set_id = take_u16(rem)?;
-                    if (page_sym as usize) >= pool_len
-                        || (root_tag_id as usize) >= root_tag_count
-                        || (tag_set_id != TAG_IS_ROOT && (tag_set_id as usize) >= tag_set_count)
-                    {
-                        return Err(SnapshotError::CorruptData(
-                            "doc page/root_tag_id/tag_set_id out of range".into(),
-                        ));
-                    }
-                    let ref_pos = take_u32(rem)?;
-                    let custom_ref: Option<Box<str>> = if ref_pos == REF_CUSTOM {
-                        let clen = take_u32(rem)? as usize;
-                        Some(take_str(rem, clen)?.into())
-                    } else {
-                        None
-                    };
-
-                    if check_cross_chunk && f_page_loaded && page_sym != cur_ext_page_sym {
-                        cur_ext_page_sym = page_sym;
-                        let f_page = &self.fields[self.f_page as usize];
-                        cur_page_has_external = match f_page.get_str_posting(page_sym) {
-                            None => false,
-                            Some(PostingRef::Slice(slice)) => {
-                                if slice.is_empty()
-                                    || (slice[0] >= desc_start_doc
-                                        && slice[slice.len() - 1] < desc_end_doc)
-                                {
-                                    false
-                                } else {
-                                    let mut ext = false;
-                                    for &existing_id in slice {
-                                        if existing_id >= desc_start_doc
-                                            && existing_id < desc_end_doc
-                                        {
-                                            continue;
-                                        }
-                                        let chunk_idx = (existing_id as usize) / DOC_CHUNK_SIZE;
-                                        if self
-                                            .doc_chunk_sections
-                                            .get(chunk_idx)
-                                            .is_some_and(|&sec| self.chunk_loaded[sec])
-                                            && self.loaded_chunk_live_docs.contains(existing_id)
-                                        {
-                                            ext = true;
-                                            break;
-                                        }
-                                    }
-                                    ext
-                                }
-                            }
-                            Some(posting) => {
-                                let mut ext = false;
-                                posting.for_each(|existing_id| {
-                                    if existing_id >= desc_start_doc && existing_id < desc_end_doc {
-                                        return true;
-                                    }
-                                    let chunk_idx = (existing_id as usize) / DOC_CHUNK_SIZE;
-                                    if self
-                                        .doc_chunk_sections
-                                        .get(chunk_idx)
-                                        .is_some_and(|&sec| self.chunk_loaded[sec])
-                                        && self.loaded_chunk_live_docs.contains(existing_id)
-                                    {
-                                        ext = true;
-                                        return false;
-                                    }
-                                    true
-                                });
-                                ext
-                            }
-                        };
-                    }
-
-                    if fallback_seen.is_none() && page_sym != cur_page_sym {
-                        if cur_page_sym != u32::MAX {
-                            completed_pages
-                                .get_or_insert_with(FxHashSet::default)
-                                .insert(cur_page_sym);
-                        }
-                        if completed_pages
-                            .as_ref()
-                            .is_some_and(|s| s.contains(&page_sym))
-                        {
-                            fallback_seen = Some(build_chunk_seen_set(
-                                &self.pool,
-                                &self.docs,
-                                start_doc,
-                                doc_id,
-                                &live_bits,
-                                &chunk_custom_refs,
-                            ));
-                        } else {
-                            cur_page_sym = page_sym;
-                            cur_page_run_start = doc_id;
-                        }
-                    }
-
-                    if fallback_seen.is_none() && (doc_id - cur_page_run_start) >= 32 {
-                        fallback_seen = Some(build_chunk_seen_set(
-                            &self.pool,
-                            &self.docs,
-                            start_doc,
-                            doc_id,
-                            &live_bits,
-                            &chunk_custom_refs,
-                        ));
-                    }
-
-                    if let Some(seen) = &mut fallback_seen {
-                        let page_str = self.pool.get(page_sym);
-                        let rk = canonical_ref_key(page_str, ref_pos, custom_ref.as_deref());
-                        if !seen.insert((page_sym, root_tag_id, rk)) {
-                            return Err(SnapshotError::CorruptData(
-                                "duplicate canonical primary key in doc chunk".into(),
-                            ));
-                        }
-                    } else {
-                        for prev_id in cur_page_run_start..doc_id {
-                            let lp = (prev_id - start_doc) as usize;
-                            if (live_bits[lp >> 6] & (1u64 << (lp & 63))) == 0 {
-                                continue;
-                            }
-                            let prev = self.docs[prev_id as usize];
-                            if prev.root_tag_id == root_tag_id {
-                                let is_dup = if ref_pos < REF_CUSTOM && prev.ref_pos < REF_CUSTOM {
-                                    ref_pos == prev.ref_pos
-                                } else {
-                                    let page_str = self.pool.get(page_sym);
-                                    let rk_cur =
-                                        canonical_ref_key(page_str, ref_pos, custom_ref.as_deref());
-                                    let prev_custom = if prev.ref_pos == REF_CUSTOM {
-                                        chunk_custom_refs
-                                            .iter()
-                                            .rev()
-                                            .find(|(id, _)| *id == prev_id)
-                                            .map(|(_, s)| s.as_ref())
-                                    } else {
-                                        None
-                                    };
-                                    let rk_prev =
-                                        canonical_ref_key(page_str, prev.ref_pos, prev_custom);
-                                    rk_cur == rk_prev
-                                };
-                                if is_dup {
-                                    return Err(SnapshotError::CorruptData(
-                                        "duplicate canonical primary key in doc chunk".into(),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-
-                    if cur_page_has_external {
-                        external_check_slots.push(doc_id);
-                    }
-                    if let Some(custom) = custom_ref {
-                        chunk_custom_refs.push((doc_id, custom));
-                    }
-
-                    let scalar_start = self.scalar_field_tag.len() as u32;
-                    let scalar_len = take_u16(rem)?;
-                    if (scalar_len as usize) > rem.len() / 2 {
-                        return Err(SnapshotError::UnexpectedEof);
-                    }
-                    for _ in 0..scalar_len {
-                        let packed = take_u16(rem)?;
-                        let (fid, tag) = unpack_scalar_field_tag(packed);
-                        if (fid as usize) >= field_count {
-                            return Err(SnapshotError::CorruptData(
-                                "scalar field id out of range".into(),
-                            ));
-                        }
-                        let val = match tag {
-                            VAL_FALSE | VAL_TRUE | VAL_OVERFLOW | VAL_EMPTY_ARR => 0,
-                            VAL_STR => {
-                                let sym = take_u32(rem)?;
-                                if (sym as usize) >= pool_len {
-                                    return Err(SnapshotError::CorruptData(
-                                        "scalar string sym out of range".into(),
-                                    ));
-                                }
-                                sym
-                            }
-                            VAL_I32 => take_u32(rem)?,
-                            VAL_F64 => {
-                                let bits = take_u64(rem)?;
-                                let f_idx = self.floats.len() as u32;
-                                push_column(&mut self.floats, f64::from_bits(bits));
-                                f_idx
-                            }
-                            _ => {
-                                return Err(SnapshotError::CorruptData(
-                                    "unknown scalar value tag".into(),
-                                ));
-                            }
-                        };
-                        push_column(&mut self.scalar_field_tag, packed);
-                        push_column(&mut self.scalar_val, val);
-                    }
-
-                    let arr_start = self.arr_field.len() as u32;
-                    let arr_len = take_u16(rem)?;
-                    if (arr_len as usize) > rem.len() / 6 {
-                        return Err(SnapshotError::UnexpectedEof);
-                    }
-                    for _ in 0..arr_len {
-                        let fid = take_u16(rem)?;
-                        let sym = take_u32(rem)?;
-                        if (fid as usize) >= field_count || (sym as usize) >= pool_len {
-                            return Err(SnapshotError::CorruptData(
-                                "array entry field/sym out of range".into(),
-                            ));
-                        }
-                        push_column(&mut self.arr_field, fid);
-                        push_column(&mut self.arr_sym, sym);
-                    }
-
-                    self.docs[doc_id as usize] = DocHeader {
-                        page_sym,
-                        ref_pos,
-                        scalar_start,
-                        arr_start,
-                        root_tag_id,
-                        scalar_len,
-                        arr_len,
-                        tag_set_id,
-                    };
-                }
+            let is_live = match take_u8(&mut rem)? {
+                0 => false,
+                1 => true,
                 _ => {
                     return Err(SnapshotError::CorruptData("invalid doc live marker".into()));
                 }
+            };
+            if is_live != self.live_docs.contains(doc_id) {
+                return Err(SnapshotError::CorruptData(
+                    "doc chunk live/dead slots mismatch live_docs bitmap".into(),
+                ));
             }
-        }
+            if !is_live {
+                push_column(&mut self.docs, dead_placeholder_hdr());
+                self.free_ids.push(doc_id);
+                continue;
+            }
 
-        if !rem.is_empty() {
-            return Err(SnapshotError::CorruptData(
-                "trailing bytes in doc chunk section".into(),
-            ));
-        }
+            let page_sym = take_u32(&mut rem)?;
+            let root_tag_id = take_u16(&mut rem)?;
+            let tag_set_id = take_u16(&mut rem)?;
+            if (page_sym as usize) >= pool_len
+                || (root_tag_id as usize) >= root_tag_count
+                || (tag_set_id != TAG_IS_ROOT && (tag_set_id as usize) >= tag_set_count)
+            {
+                return Err(SnapshotError::CorruptData(
+                    "doc page/root_tag_id/tag_set_id out of range".into(),
+                ));
+            }
+            let ref_pos = take_u32(&mut rem)?;
+            if ref_pos == REF_CUSTOM {
+                let clen = take_u32(&mut rem)? as usize;
+                self.custom_refs
+                    .insert(doc_id, take_str(&mut rem, clen)?.into());
+            }
 
-        if self.chunk_loaded[SEC_TAGS_LIVEDOCS]
-            && !self.live_docs.matches_chunk_bitmask(
-                start_doc,
-                (desc_end_doc - start_doc) as usize,
-                &live_bits,
-            )
-        {
-            return Err(SnapshotError::CorruptData(
-                "doc chunk live/dead slots mismatch live_docs bitmap".into(),
-            ));
-        }
-
-        if check_cross_chunk {
-            if f_page_loaded {
-                let f_page = &self.fields[self.f_page as usize];
-                for &doc_id in &external_check_slots {
-                    let hdr = self.docs[doc_id as usize];
-                    if let Some(posting) = f_page.get_str_posting(hdr.page_sym) {
-                        let page_str = self.pool.get(hdr.page_sym);
-                        let custom = if hdr.ref_pos == REF_CUSTOM {
-                            chunk_custom_refs
-                                .iter()
-                                .rev()
-                                .find(|(id, _)| *id == doc_id)
-                                .map(|(_, s)| s.as_ref())
-                        } else {
-                            None
-                        };
-                        let mut collision = false;
-                        posting.for_each(|existing_id| {
-                            if existing_id >= desc_start_doc && existing_id < desc_end_doc {
-                                return true;
-                            }
-                            let chunk_idx = (existing_id as usize) / DOC_CHUNK_SIZE;
-                            if !self
-                                .doc_chunk_sections
-                                .get(chunk_idx)
-                                .is_some_and(|&sec| self.chunk_loaded[sec])
-                                || !self.loaded_chunk_live_docs.contains(existing_id)
-                            {
-                                return true;
-                            }
-                            if self.docs[existing_id as usize].root_tag_id == hdr.root_tag_id
-                                && doc_matches_canonical_ref(
-                                    self,
-                                    existing_id,
-                                    page_str,
-                                    hdr.ref_pos,
-                                    custom,
-                                )
-                            {
-                                collision = true;
-                                return false;
-                            }
-                            true
-                        });
-                        if collision {
-                            return Err(SnapshotError::CorruptData(
-                                "duplicate canonical primary key across chunks".into(),
-                            ));
-                        }
-                    }
-                }
-            } else {
-                let mut by_page: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-                for doc_id in start_doc..actual_end {
-                    let local = (doc_id - start_doc) as usize;
-                    if (live_bits[local >> 6] & (1u64 << (local & 63))) != 0 {
-                        by_page
-                            .entry(self.docs[doc_id as usize].page_sym)
-                            .or_default()
-                            .push(doc_id);
-                    }
-                }
-                let mut collision = false;
-                self.loaded_chunk_live_docs.for_each(|existing_id| {
-                    if reloading_section
-                        && existing_id >= desc_start_doc
-                        && existing_id < desc_end_doc
-                    {
-                        return true;
-                    }
-                    let existing_hdr = self.docs[existing_id as usize];
-                    if let Some(slot_ids) = by_page.get(&existing_hdr.page_sym) {
-                        let page_str = self.pool.get(existing_hdr.page_sym);
-                        for &doc_id in slot_ids {
-                            let hdr = self.docs[doc_id as usize];
-                            if existing_hdr.root_tag_id == hdr.root_tag_id {
-                                let custom = if hdr.ref_pos == REF_CUSTOM {
-                                    chunk_custom_refs
-                                        .iter()
-                                        .rev()
-                                        .find(|(id, _)| *id == doc_id)
-                                        .map(|(_, s)| s.as_ref())
-                                } else {
-                                    None
-                                };
-                                if doc_matches_canonical_ref(
-                                    self,
-                                    existing_id,
-                                    page_str,
-                                    hdr.ref_pos,
-                                    custom,
-                                ) {
-                                    collision = true;
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                    true
-                });
-                if collision {
+            let scalar_start = self.scalar_field_tag.len() as u32;
+            let scalar_len = take_u16(&mut rem)?;
+            if (scalar_len as usize) > rem.len() / 2 {
+                return Err(SnapshotError::UnexpectedEof);
+            }
+            for _ in 0..scalar_len {
+                let packed = take_u16(&mut rem)?;
+                let (fid, tag) = unpack_scalar_field_tag(packed);
+                if (fid as usize) >= field_count {
                     return Err(SnapshotError::CorruptData(
-                        "duplicate canonical primary key across chunks".into(),
+                        "scalar field id out of range".into(),
                     ));
                 }
+                let val = match tag {
+                    VAL_FALSE | VAL_TRUE | VAL_OVERFLOW | VAL_EMPTY_ARR => 0,
+                    VAL_STR => {
+                        let sym = take_u32(&mut rem)?;
+                        if (sym as usize) >= pool_len {
+                            return Err(SnapshotError::CorruptData(
+                                "scalar string sym out of range".into(),
+                            ));
+                        }
+                        sym
+                    }
+                    VAL_I32 => take_u32(&mut rem)?,
+                    VAL_F64 => {
+                        let bits = take_u64(&mut rem)?;
+                        let f_idx = self.floats.len() as u32;
+                        push_column(&mut self.floats, f64::from_bits(bits));
+                        f_idx
+                    }
+                    _ => {
+                        return Err(SnapshotError::CorruptData(
+                            "unknown scalar value tag".into(),
+                        ));
+                    }
+                };
+                push_column(&mut self.scalar_field_tag, packed);
+                push_column(&mut self.scalar_val, val);
             }
-        }
 
-        if let Some(old_docs) = saved_old_docs {
-            let old_end = (start_doc as usize + old_docs.len()) as u32;
-            for doc_id in start_doc..old_end {
-                if !self.loaded_chunk_live_docs.contains(doc_id) {
-                    continue;
-                }
-                let old_hdr = old_docs[(doc_id - start_doc) as usize];
-                self.dead_scalar_slots += old_hdr.scalar_len as usize;
-                self.dead_arr_slots += old_hdr.arr_len as usize;
-                self.custom_refs.remove(&doc_id);
-                self.loaded_chunk_live_docs.remove(doc_id);
-                if doc_id >= actual_end {
-                    self.docs[doc_id as usize] = dead_placeholder_hdr();
-                }
+            let arr_start = self.arr_field.len() as u32;
+            let arr_len = take_u16(&mut rem)?;
+            if (arr_len as usize) > rem.len() / 6 {
+                return Err(SnapshotError::UnexpectedEof);
             }
-            self.free_ids
-                .retain(|&id| id < desc_start_doc || id >= desc_end_doc);
-        }
-
-        for (doc_id, custom) in chunk_custom_refs {
-            self.custom_refs.insert(doc_id, custom);
-        }
-
-        if live_count < doc_count {
-            for offset in 0..doc_count {
-                if (live_bits[offset >> 6] & (1u64 << (offset & 63))) == 0 {
-                    self.free_ids.push(start_doc + offset as u32);
+            for _ in 0..arr_len {
+                let fid = take_u16(&mut rem)?;
+                let sym = take_u32(&mut rem)?;
+                if (fid as usize) >= field_count || (sym as usize) >= pool_len {
+                    return Err(SnapshotError::CorruptData(
+                        "array entry field/sym out of range".into(),
+                    ));
                 }
+                push_column(&mut self.arr_field, fid);
+                push_column(&mut self.arr_sym, sym);
             }
+
+            push_column(
+                &mut self.docs,
+                DocHeader {
+                    page_sym,
+                    ref_pos,
+                    scalar_start,
+                    arr_start,
+                    root_tag_id,
+                    scalar_len,
+                    arr_len,
+                    tag_set_id,
+                },
+            );
         }
 
-        self.loaded_chunk_live_docs
-            .insert_chunk_bitmask(start_doc, &live_bits);
-
+        *pos = data.len() - rem.len();
         Ok(())
     }
 
@@ -1501,55 +1025,10 @@ impl IndexEngine {
         fi.bool_true.write_bytes(out);
         fi.bool_false.write_bytes(out);
 
-        let mut str_entries: Vec<(u32, PostingRef<'_>)> = Vec::with_capacity(fi.str_unique_count);
-        if fi.delta_str.is_empty() {
-            for idx in 0..fi.cold_syms.len() {
-                str_entries.push((fi.cold_syms[idx], fi.cold_posting_at(idx)));
-            }
-        } else {
-            let mut delta_sorted: Vec<(u32, Option<&Roaring>)> =
-                fi.delta_str.iter().map(|(&s, o)| (s, o.as_ref())).collect();
-            delta_sorted.sort_unstable_by_key(|&(s, _)| s);
-
-            let mut ci = 0usize;
-            let mut di = 0usize;
-            while ci < fi.cold_syms.len() && di < delta_sorted.len() {
-                let cs = fi.cold_syms[ci];
-                let ds = delta_sorted[di].0;
-                if cs < ds {
-                    str_entries.push((cs, fi.cold_posting_at(ci)));
-                    ci += 1;
-                } else if cs == ds {
-                    ci += 1;
-                    if let Some(bm) = delta_sorted[di].1 {
-                        if !bm.is_empty() {
-                            str_entries.push((ds, PostingRef::Bitmap(bm)));
-                        }
-                    }
-                    di += 1;
-                } else {
-                    if let Some(bm) = delta_sorted[di].1 {
-                        if !bm.is_empty() {
-                            str_entries.push((ds, PostingRef::Bitmap(bm)));
-                        }
-                    }
-                    di += 1;
-                }
-            }
-            while ci < fi.cold_syms.len() {
-                str_entries.push((fi.cold_syms[ci], fi.cold_posting_at(ci)));
-                ci += 1;
-            }
-            while di < delta_sorted.len() {
-                let ds = delta_sorted[di].0;
-                if let Some(bm) = delta_sorted[di].1 {
-                    if !bm.is_empty() {
-                        str_entries.push((ds, PostingRef::Bitmap(bm)));
-                    }
-                }
-                di += 1;
-            }
-        }
+        debug_assert!(fi.delta_str.is_empty(), "save_snapshot compacts first");
+        let str_entries: Vec<(u32, PostingRef<'_>)> = (0..fi.cold_syms.len())
+            .map(|idx| (fi.cold_syms[idx], fi.cold_posting_at(idx)))
+            .collect();
 
         let inline_doc_id_count: u32 = str_entries
             .iter()
@@ -1573,7 +1052,6 @@ impl IndexEngine {
     fn load_field_section(
         &mut self,
         expected_fid: u16,
-        gen: u64,
         data: &[u8],
         pos: &mut usize,
     ) -> Result<(), SnapshotError> {
@@ -1600,7 +1078,7 @@ impl IndexEngine {
         let max_doc_cap = (self.doc_chunk_sections.len() as u64) * (DOC_CHUNK_SIZE as u64);
         let exists = read_roaring(data, pos)?;
         check_bitmap_bound(&exists, max_doc_cap, "field exists")?;
-        if self.chunk_loaded[SEC_TAGS_LIVEDOCS] && !exists.and_not(&self.live_docs).is_empty() {
+        if !exists.and_not(&self.live_docs).is_empty() {
             return Err(SnapshotError::CorruptData(
                 "field exists bitmap references non-live doc".into(),
             ));
@@ -1753,12 +1231,6 @@ impl IndexEngine {
             nums.insert(key, bm);
         }
 
-        if *pos != data.len() {
-            return Err(SnapshotError::CorruptData(
-                "trailing bytes in field section".into(),
-            ));
-        }
-
         let str_unique_count = cold_syms.len();
         let sorted_dirty = !cold_syms.is_empty();
         self.fields[fid as usize] = FieldIndex {
@@ -1781,8 +1253,6 @@ impl IndexEngine {
             sorted_syms: Vec::new(),
             sorted_dirty,
         };
-        self.chunk_loaded[self.field_sections[fid as usize]] = true;
-        self.generation = self.generation.max(gen);
         Ok(())
     }
 }

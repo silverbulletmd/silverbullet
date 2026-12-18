@@ -64,16 +64,10 @@ type WasmExports = {
   delete_object: (ptr: number, len: number) => number;
   get_by_ref: (ptr: number, len: number) => number;
   execute_query: (ptr: number, len: number) => number;
-  snapshot_section_count: () => number;
-  dirty_sections: () => number;
-  clear_dirty_sections: () => void;
-  save_snapshot_section: (sectionIdx: number) => number;
-  load_snapshot_section: (
-    sectionIdx: number,
-    ptr: number,
-    len: number,
-  ) => number;
-  compact_if_needed: () => number;
+  section_count: () => number;
+  save_snapshot: (full: number) => number;
+  load_snapshot_section: (ptr: number, len: number) => number;
+  finish_snapshot: () => number;
   get_stats: () => number;
 };
 
@@ -87,8 +81,8 @@ type WasmInstanceWrapper = {
     payload: unknown,
   ) => T;
   callStr: <T>(fn: (ptr: number, len: number) => number, value: string) => T;
-  loadSnapshotSection: (sectionIdx: number, bytes: Uint8Array) => number;
-  saveSnapshotSection: (sectionIdx: number) => Uint8Array;
+  loadSnapshot: (sections: Uint8Array[]) => void;
+  saveSnapshot: (full: boolean) => { index: number; bytes: Uint8Array }[];
 };
 
 type IndexBroadcastMessage =
@@ -440,30 +434,36 @@ function wrapWasmInstance(instance: WebAssembly.Instance): WasmInstanceWrapper {
     value: string,
   ): T => callBytes<T>(fn, encoder.encode(value));
 
-  const loadSnapshotSection = (
-    sectionIdx: number,
-    bytes: Uint8Array,
-  ): number => {
-    const { ptr, len } = writeBytes(bytes);
-    try {
-      const rc = exports.load_snapshot_section(sectionIdx, ptr, len);
-      if (rc < 0) {
-        throw new SnapshotCorruptError(readLastText());
+  const loadSnapshot = (sections: Uint8Array[]): void => {
+    for (const section of sections) {
+      const { ptr, len } = writeBytes(section);
+      try {
+        if (exports.load_snapshot_section(ptr, len) < 0) {
+          throw new SnapshotCorruptError(readLastText());
+        }
+      } finally {
+        exports.dealloc(ptr, len);
       }
-      return rc;
-    } finally {
-      exports.dealloc(ptr, len);
+    }
+    if (exports.finish_snapshot() < 0) {
+      throw new SnapshotCorruptError(readLastText());
     }
   };
 
-  const saveSnapshotSection = (sectionIdx: number): Uint8Array => {
-    const rc = exports.save_snapshot_section(sectionIdx);
-    if (rc < 0) {
-      throw new Error(
-        `save_snapshot_section(${sectionIdx}) failed: ${readLastText()}`,
-      );
+  /** Decodes `save_snapshot`'s `[count]([index][length][bytes])*` frame. */
+  const saveSnapshot = (full: boolean) => {
+    exports.save_snapshot(full ? 1 : 0);
+    const buf = readLastBytes();
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    const sections: { index: number; bytes: Uint8Array }[] = [];
+    let pos = 4;
+    for (let i = view.getUint32(0, true); i > 0; i--) {
+      const index = view.getUint32(pos, true);
+      const len = view.getUint32(pos + 4, true);
+      sections.push({ index, bytes: buf.subarray(pos + 8, pos + 8 + len) });
+      pos += 8 + len;
     }
-    return readLastBytes();
+    return sections;
   };
 
   return {
@@ -473,8 +473,8 @@ function wrapWasmInstance(instance: WebAssembly.Instance): WasmInstanceWrapper {
     readLastJson,
     callJson,
     callStr,
-    loadSnapshotSection,
-    saveSnapshotSection,
+    loadSnapshot,
+    saveSnapshot,
   };
 }
 
@@ -509,6 +509,11 @@ export class LocalWasmTransport implements IndexTransport {
   private failure?: unknown;
   private persistedSectionCount = 0;
   private lastSnapshotGen = 0;
+  /**
+   * A save clears the engine's dirty flags before the store write, so after
+   * a failed write the store misses those sections: rewrite them all.
+   */
+  private fullSaveNeeded = false;
   private walPendingCount = 0;
   private walPendingBytes = 0;
   private compactionTimer?: ReturnType<typeof setTimeout>;
@@ -669,6 +674,7 @@ export class LocalWasmTransport implements IndexTransport {
     this.currentGeneration = 0;
     this.epoch = cold.head.epoch;
     this.lineage = undefined;
+    this.fullSaveNeeded = false;
 
     if (cold.meta && cold.meta.formatVersion !== INDEX_STORE_FORMAT_VERSION) {
       console.warn(
@@ -692,20 +698,7 @@ export class LocalWasmTransport implements IndexTransport {
 
     try {
       if (cold.sections.length > 0) {
-        const expectedCount = wasm.loadSnapshotSection(0, cold.sections[0]);
-        if (expectedCount !== cold.sections.length) {
-          throw new SnapshotCorruptError(
-            `Snapshot section count mismatch: expected ${expectedCount}, found ${cold.sections.length}`,
-          );
-        }
-        for (let i = 1; i < expectedCount; i++) {
-          const count = wasm.loadSnapshotSection(i, cold.sections[i]);
-          if (count !== expectedCount) {
-            throw new SnapshotCorruptError(
-              `Snapshot section ${i} count mismatch (${count} vs ${expectedCount})`,
-            );
-          }
-        }
+        wasm.loadSnapshot(cold.sections);
         this.currentGeneration = this.readWasmGeneration();
         const snapshotGen = cold.meta?.snapshotGen ?? 0;
         if (this.currentGeneration !== snapshotGen) {
@@ -1312,21 +1305,13 @@ export class LocalWasmTransport implements IndexTransport {
 
   private async compactOnce(): Promise<CompactionResult> {
     const wasm = this.requireWasm();
-    wasm.exports.compact_if_needed();
-
-    const totalSections = wasm.exports.snapshot_section_count() >>> 0;
-    wasm.exports.dirty_sections();
-    const dirty = wasm.readLastJson<number[]>();
-
     // Without a known lineage the persisted sections (if any) are not this
     // engine's layout, so only a full rewrite is safe.
-    const full = this.lineage === undefined;
-    const toWriteSet = new Set<number>(dirty);
-    const firstNew = full ? 0 : this.persistedSectionCount;
-    for (let idx = firstNew; idx < totalSections; idx++) {
-      toWriteSet.add(idx);
-    }
-    const sectionsWritten = [...toWriteSet].sort((a, b) => a - b);
+    const dirtySections = wasm.saveSnapshot(
+      this.lineage === undefined || this.fullSaveNeeded,
+    );
+    const totalSections = wasm.exports.section_count() >>> 0;
+    const sectionsWritten = dirtySections.map((s) => s.index);
 
     if (
       sectionsWritten.length === 0 &&
@@ -1336,35 +1321,26 @@ export class LocalWasmTransport implements IndexTransport {
       return this.notCompacted();
     }
 
-    // No-op mutations bump engine generation without dirtying any section.
-    // Persist section 0 (`SEC_META_POOL`) so its header matches `snapshotGen`
-    // on next cold boot; otherwise WAL entries up to `snapshotGen` would be lost.
-    if (
-      sectionsWritten.length === 0 &&
-      this.currentGeneration !== this.lastSnapshotGen
-    ) {
-      sectionsWritten.push(0);
-    }
-
-    const dirtySections = sectionsWritten.map((index) => ({
-      index,
-      bytes: wasm.saveSnapshotSection(index),
-    }));
-
     const snapshotGen = this.currentGeneration;
-    const lineage = await this.store.writeCompactedSnapshot(
-      dirtySections,
-      totalSections,
-      snapshotGen,
-      this.persistedSectionCount,
-      {
-        epoch: this.epoch,
-        expected: this.lineage
-          ? { lineage: this.lineage, gen: this.lastSnapshotGen }
-          : undefined,
-      },
-    );
-    wasm.exports.clear_dirty_sections();
+    let lineage: string;
+    try {
+      lineage = await this.store.writeCompactedSnapshot(
+        dirtySections,
+        totalSections,
+        snapshotGen,
+        this.persistedSectionCount,
+        {
+          epoch: this.epoch,
+          expected: this.lineage
+            ? { lineage: this.lineage, gen: this.lastSnapshotGen }
+            : undefined,
+        },
+      );
+    } catch (err) {
+      this.fullSaveNeeded = true;
+      throw err;
+    }
+    this.fullSaveNeeded = false;
 
     this.lineage = lineage;
     this.persistedSectionCount = totalSections;

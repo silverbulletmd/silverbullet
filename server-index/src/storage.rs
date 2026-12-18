@@ -374,22 +374,6 @@ impl FieldIndex {
         self.str_unique_count > 0
     }
 
-    pub fn iter_str_postings(&self) -> impl Iterator<Item = (u32, PostingRef<'_>)> {
-        let cold_iter = (0..self.cold_syms.len()).filter_map(move |idx| {
-            let sym = self.cold_syms[idx];
-            if self.delta_str.contains_key(&sym) {
-                None
-            } else {
-                Some((sym, self.cold_posting_at(idx)))
-            }
-        });
-        let delta_iter = self
-            .delta_str
-            .iter()
-            .filter_map(|(&sym, opt)| opt.as_ref().map(|bm| (sym, PostingRef::Bitmap(bm))));
-        cold_iter.chain(delta_iter)
-    }
-
     pub fn get_num_bitmap(&self, val: f64) -> Option<&Roaring> {
         self.nums.get(&OrderedF64::from_f64(val))
     }
@@ -483,9 +467,9 @@ impl FieldIndex {
         }
     }
 
-    pub(crate) fn merge_delta_to_cold(&mut self) -> bool {
+    pub(crate) fn merge_delta_to_cold(&mut self) {
         if self.delta_str.is_empty() {
-            return false;
+            return;
         }
         let delta_map = std::mem::take(&mut self.delta_str);
         let mut delta_sorted: Vec<(u32, Option<Roaring>)> = delta_map.into_iter().collect();
@@ -641,7 +625,6 @@ impl FieldIndex {
         self.cold_doc_ids = new_doc_ids;
         self.cold_large = new_large;
         self.str_unique_count = self.cold_syms.len();
-        true
     }
 
     pub(crate) fn insert_bool(&mut self, val: bool, doc_id: u32) {
@@ -786,6 +769,8 @@ const _: () = assert!(std::mem::size_of::<DocHeader>() == 24);
 
 pub struct IndexEngine {
     pub(crate) generation: u64,
+    /// The generation the last saved (or loaded) snapshot holds.
+    pub(crate) saved_generation: u64,
     pub(crate) pool: StringPool,
     pub(crate) field_names: Vec<Box<str>>,
     pub(crate) field_map: FxHashMap<Box<str>, u16>,
@@ -819,9 +804,6 @@ pub struct IndexEngine {
     pub(crate) doc_chunk_sections: Vec<usize>,
     pub(crate) field_sections: Vec<usize>,
     pub(crate) dirty_flags: Vec<bool>,
-    pub(crate) header_loaded: bool,
-    pub(crate) chunk_loaded: Vec<bool>,
-    pub(crate) loaded_chunk_live_docs: Roaring,
 }
 
 impl Default for IndexEngine {
@@ -834,6 +816,7 @@ impl IndexEngine {
     pub fn new() -> Self {
         let mut engine = Self {
             generation: 0,
+            saved_generation: 0,
             pool: StringPool::default(),
             field_names: Vec::new(),
             field_map: FxHashMap::default(),
@@ -862,9 +845,6 @@ impl IndexEngine {
             doc_chunk_sections: Vec::new(),
             field_sections: Vec::new(),
             dirty_flags: vec![false, false],
-            header_loaded: false,
-            chunk_loaded: vec![false, false],
-            loaded_chunk_live_docs: Roaring::new(),
         };
         engine.f_page = engine.intern_field("page");
         engine.f_tag = engine.intern_field("tag");
@@ -991,7 +971,6 @@ impl IndexEngine {
         self.section_directory.push(SectionDesc::Field { fid: id });
         self.field_sections.push(sec_idx);
         self.dirty_flags.push(true);
-        self.chunk_loaded.push(false);
         self.mark_section_dirty(SEC_META_POOL);
         id
     }
@@ -1027,7 +1006,6 @@ impl IndexEngine {
                     .push(SectionDesc::DocChunk { start_doc, end_doc });
                 self.doc_chunk_sections.push(sec_idx);
                 self.dirty_flags.push(true);
-                self.chunk_loaded.push(false);
                 self.mark_section_dirty(SEC_META_POOL);
             }
             id
@@ -1123,7 +1101,6 @@ impl IndexEngine {
         if !self.live_docs.remove(doc_id) {
             return;
         }
-        self.loaded_chunk_live_docs.remove(doc_id);
         let hdr = self.docs[doc_id as usize];
         let root_tag_sym = self.root_tag_syms[hdr.root_tag_id as usize];
 
@@ -1367,7 +1344,6 @@ impl IndexEngine {
         let ref_pos = self.encode_ref(doc_id, page, ref_str);
 
         self.live_docs.insert(doc_id);
-        self.loaded_chunk_live_docs.insert(doc_id);
         self.root_tag_index
             .entry(root_tag_sym)
             .or_default()
@@ -1583,7 +1559,10 @@ impl IndexEngine {
         self.finish_mutation(old_pool_len, changed_tags)
     }
 
-    pub fn compact_if_needed(&mut self) -> bool {
+    /// Reclaims dead forward-column slots once they pass a quarter of the
+    /// columns, and merges every string delta overlay into the cold postings.
+    /// Neither changes what a snapshot section holds, so nothing turns dirty.
+    pub(crate) fn compact(&mut self) {
         let compact_forward = (self.dead_scalar_slots > 0
             && self.dead_scalar_slots > self.scalar_field_tag.len() / 4)
             || (self.dead_arr_slots > 0 && self.dead_arr_slots > self.arr_field.len() / 4);
@@ -1646,17 +1625,11 @@ impl IndexEngine {
             self.arr_sym = new_arr_sym;
             self.dead_scalar_slots = 0;
             self.dead_arr_slots = 0;
-            self.mark_section_dirty(SEC_META_POOL);
         }
 
-        let mut merged_any = false;
         for fi in &mut self.fields {
-            if fi.merge_delta_to_cold() {
-                merged_any = true;
-            }
+            fi.merge_delta_to_cold();
         }
-
-        compact_forward || merged_any
     }
 
     pub fn get_by_ref(&self, page: &str, tag: &str, ref_str: &str) -> Option<DocLocator> {
