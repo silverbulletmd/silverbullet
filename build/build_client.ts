@@ -20,6 +20,8 @@ export async function buildClient(): Promise<void> {
   const codegen = await luaCodegenHash();
   const std = await buildLuaStdBundle("libraries", codegen);
   const stdPath = `.client/${std.fileName}`;
+  // The service worker precaches every client file under `?v=<cacheName>`
+  const cacheName = `cache-${Date.now()}`;
 
   console.log("Now ESBuilding the client and service workers...");
 
@@ -29,6 +31,7 @@ export async function buildClient(): Promise<void> {
     define: {
       __SB_LUA_CODEGEN_HASH__: JSON.stringify(codegen),
       __SB_LUA_STD_BUNDLE__: JSON.stringify(stdPath),
+      __SB_CACHE_NAME__: JSON.stringify(cacheName),
     },
     outdir: "client_bundle/client",
     absWorkingDir: process.cwd(),
@@ -161,7 +164,7 @@ export async function buildClient(): Promise<void> {
     "client_bundle/client/.client/index.html",
     clientMetafile!,
   );
-  await patchServiceWorker();
+  await patchServiceWorker(cacheName);
 
   console.log("Built!");
 }
@@ -279,7 +282,7 @@ export function precacheList(clientFiles: string[]): string[] {
   ];
 }
 
-async function patchServiceWorker() {
+async function patchServiceWorker(cacheName: string) {
   const clientDir = "client_bundle/client/.client";
   const allFiles = await readdir(clientDir);
   const precacheFiles = precacheList(allFiles);
@@ -289,7 +292,7 @@ async function patchServiceWorker() {
     "client_bundle/client/service_worker.js",
     "utf-8",
   );
-  swCode = swCode.replaceAll("{{CACHE_NAME}}", `cache-${Date.now()}`);
+  swCode = swCode.replaceAll("{{CACHE_NAME}}", cacheName);
   swCode = swCode.replaceAll("{{PRECACHE_FILES}}", precacheFilesStr);
   await writeFile("client_bundle/client/service_worker.js", swCode, "utf-8");
 }

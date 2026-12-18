@@ -569,8 +569,11 @@ self.addEventListener("install", (event: any) => {
       const cache = await caches.open(CACHE_NAME);
       console.debug("Now pre-caching client files");
       await cache.addAll(
+        // Revalidated, not refetched: the page fetched some of these at the
+        // same URL moments ago (see `__SB_CACHE_NAME__`), and a new build's
+        // `?v=` is a URL no HTTP cache holds yet
         Object.values<string>(precacheFiles).map(
-          (url) => new Request(url, { cache: "reload" }),
+          (url) => new Request(url, { cache: "no-cache" }),
         ),
       );
       console.debug(Object.keys(precacheFiles).length, "client files cached");

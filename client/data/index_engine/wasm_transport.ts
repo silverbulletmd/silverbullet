@@ -278,9 +278,25 @@ class PayloadLruCache {
   }
 }
 
+// The build's service worker cache name (build/build_client.ts)
+declare const __SB_CACHE_NAME__: string | undefined;
+
+/**
+ * The Wasm's URL. With the build's cache name it is the very URL the service
+ * worker precaches, so on a first visit, before the worker controls the page,
+ * the worker's install revalidates the browser's copy instead of downloading
+ * it again.
+ */
+function wasmPath(): string {
+  const path = ".client/silverbullet_index.wasm";
+  return typeof __SB_CACHE_NAME__ === "string"
+    ? `${path}?v=${__SB_CACHE_NAME__}`
+    : path;
+}
+
 async function loadDefaultWasmBytes(): Promise<Uint8Array> {
   if (typeof document !== "undefined" && typeof fetch === "function") {
-    const url = new URL(".client/silverbullet_index.wasm", document.baseURI);
+    const url = new URL(wasmPath(), document.baseURI);
     const resp = await fetch(url);
     if (!resp.ok) {
       throw new Error(`Failed to fetch Wasm (${resp.status}): ${url}`);
@@ -288,7 +304,7 @@ async function loadDefaultWasmBytes(): Promise<Uint8Array> {
     return new Uint8Array(await resp.arrayBuffer());
   }
   if (typeof fetch === "function" && typeof location !== "undefined") {
-    const url = new URL(".client/silverbullet_index.wasm", location.href);
+    const url = new URL(wasmPath(), location.href);
     const resp = await fetch(url);
     if (!resp.ok) {
       throw new Error(`Failed to fetch Wasm (${resp.status}): ${url}`);
