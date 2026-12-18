@@ -28,7 +28,8 @@ import {
   LuaTable,
   type LuaValue,
 } from "../../space_lua/runtime.ts";
-import { prepareSingleSource, resolveJoinSources } from "./hybrid_executor.ts";
+import { prepareSingleSource } from "./hybrid_executor.ts";
+import { resolveJoinSources } from "./hybrid_join.ts";
 import { type PlanNote, PlanTrace, REASON_MESSAGES } from "./plan_notes.ts";
 import {
   fieldToLua,
