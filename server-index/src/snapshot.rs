@@ -31,6 +31,83 @@ pub(crate) enum SectionDesc {
     Field { fid: u16 },
 }
 
+/// The snapshot's section layout: what each section holds, where each doc
+/// chunk and field lives, and which sections changed since the last save.
+pub(crate) struct Sections {
+    directory: Vec<SectionDesc>,
+    /// Section index per doc chunk.
+    doc_chunks: Vec<usize>,
+    /// Section index per field id.
+    fields: Vec<usize>,
+    dirty: Vec<bool>,
+}
+
+impl Sections {
+    pub(crate) fn new() -> Self {
+        Self {
+            directory: vec![SectionDesc::MetaAndPool, SectionDesc::TagsAndLiveDocs],
+            doc_chunks: Vec::new(),
+            fields: Vec::new(),
+            dirty: vec![false, false],
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.directory.len()
+    }
+
+    /// One past the highest doc id the doc chunks can hold.
+    fn doc_capacity(&self) -> u64 {
+        (self.doc_chunks.len() as u64) * (DOC_CHUNK_SIZE as u64)
+    }
+
+    pub(crate) fn mark(&mut self, section_idx: usize) {
+        if let Some(flag) = self.dirty.get_mut(section_idx) {
+            *flag = true;
+        }
+    }
+
+    pub(crate) fn mark_doc(&mut self, doc_id: u32) {
+        if let Some(&idx) = self.doc_chunks.get(doc_id as usize / DOC_CHUNK_SIZE) {
+            self.mark(idx);
+        }
+    }
+
+    pub(crate) fn mark_field(&mut self, fid: u16) {
+        if let Some(&idx) = self.fields.get(fid as usize) {
+            self.mark(idx);
+        }
+    }
+
+    pub(crate) fn clear_dirty(&mut self) {
+        self.dirty.fill(false);
+    }
+
+    fn push(&mut self, desc: SectionDesc) -> usize {
+        self.directory.push(desc);
+        self.dirty.push(true);
+        self.mark(SEC_META_POOL);
+        self.directory.len() - 1
+    }
+
+    /// Adds the section of a newly interned field.
+    pub(crate) fn add_field(&mut self, fid: u16) {
+        let idx = self.push(SectionDesc::Field { fid });
+        self.fields.push(idx);
+    }
+
+    /// Adds the doc chunk section holding `doc_id` if there is none yet.
+    pub(crate) fn cover_doc(&mut self, doc_id: u32) {
+        let chunk_idx = doc_id as usize / DOC_CHUNK_SIZE;
+        if chunk_idx >= self.doc_chunks.len() {
+            let start_doc = (chunk_idx * DOC_CHUNK_SIZE) as u32;
+            let end_doc = start_doc + DOC_CHUNK_SIZE as u32;
+            let idx = self.push(SectionDesc::DocChunk { start_doc, end_doc });
+            self.doc_chunks.push(idx);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotError {
     BadMagic,
@@ -262,64 +339,63 @@ impl SnapshotLoader {
     pub fn push(&mut self, data: &[u8]) -> Result<usize, SnapshotError> {
         let idx = self.next;
         let (kind, gen, mut pos) = parse_header(data, idx)?;
-        let engine =
-            match &mut self.engine {
-                None => {
-                    if kind != KIND_META_POOL {
+        let engine = match &mut self.engine {
+            None => {
+                if kind != KIND_META_POOL {
+                    return Err(SnapshotError::CorruptData(
+                        "section 0 does not have meta/pool kind".into(),
+                    ));
+                }
+                let (engine, total_docs) =
+                    IndexEngine::parse_meta_pool_section(gen, data, &mut pos)?;
+                self.total_docs = total_docs;
+                self.engine.insert(engine)
+            }
+            Some(engine) => {
+                let count = engine.sections.len();
+                let desc = *engine.sections.directory.get(idx).ok_or(
+                    SnapshotError::SectionOutOfRange {
+                        section_idx: idx,
+                        count,
+                    },
+                )?;
+                match (desc, kind) {
+                    (SectionDesc::TagsAndLiveDocs, KIND_TAGS_LIVEDOCS) => {
+                        engine.load_tags_livedocs_section(data, &mut pos)?;
+                    }
+                    (SectionDesc::DocChunk { start_doc, end_doc }, KIND_DOC_CHUNK) => {
+                        engine.load_doc_chunk_section(start_doc, end_doc, data, &mut pos)?;
+                    }
+                    (SectionDesc::Field { fid }, KIND_FIELD) => {
+                        engine.load_field_section(fid, data, &mut pos)?;
+                    }
+                    _ => {
                         return Err(SnapshotError::CorruptData(
-                            "section 0 does not have meta/pool kind".into(),
+                            "snapshot section kind does not match directory".into(),
                         ));
                     }
-                    let (engine, total_docs) =
-                        IndexEngine::parse_meta_pool_section(gen, data, &mut pos)?;
-                    self.total_docs = total_docs;
-                    self.engine.insert(engine)
                 }
-                Some(engine) => {
-                    let count = engine.section_directory.len();
-                    let desc = *engine.section_directory.get(idx).ok_or(
-                        SnapshotError::SectionOutOfRange {
-                            section_idx: idx,
-                            count,
-                        },
-                    )?;
-                    match (desc, kind) {
-                        (SectionDesc::TagsAndLiveDocs, KIND_TAGS_LIVEDOCS) => {
-                            engine.load_tags_livedocs_section(data, &mut pos)?;
-                        }
-                        (SectionDesc::DocChunk { start_doc, end_doc }, KIND_DOC_CHUNK) => {
-                            engine.load_doc_chunk_section(start_doc, end_doc, data, &mut pos)?;
-                        }
-                        (SectionDesc::Field { fid }, KIND_FIELD) => {
-                            engine.load_field_section(fid, data, &mut pos)?;
-                        }
-                        _ => {
-                            return Err(SnapshotError::CorruptData(
-                                "snapshot section kind does not match directory".into(),
-                            ));
-                        }
-                    }
-                    engine.generation = engine.generation.max(gen);
-                    engine
-                }
-            };
+                engine.generation = engine.generation.max(gen);
+                engine
+            }
+        };
         if pos != data.len() {
             return Err(SnapshotError::CorruptData(format!(
                 "trailing bytes in snapshot section {idx}"
             )));
         }
         self.next += 1;
-        Ok(engine.section_directory.len())
+        Ok(engine.sections.len())
     }
 
     /// The loaded engine, once every section is in.
     pub fn finish(self) -> Result<IndexEngine, SnapshotError> {
         let mut engine = self.engine.ok_or(SnapshotError::MissingHeaderSection)?;
-        if self.next != engine.section_directory.len() {
+        if self.next != engine.sections.len() {
             return Err(SnapshotError::CorruptData(format!(
                 "snapshot has {} of {} sections",
                 self.next,
-                engine.section_directory.len()
+                engine.sections.len()
             )));
         }
         if engine.docs.len() != self.total_docs as usize {
@@ -349,7 +425,7 @@ impl IndexEngine {
     /// Number of sections the snapshot has; stored sections at or past it
     /// are stale.
     pub fn section_count(&self) -> usize {
-        self.section_directory.len()
+        self.sections.len()
     }
 
     /// Compacts the engine, then returns the sections a store must rewrite
@@ -357,21 +433,21 @@ impl IndexEngine {
     /// changed but the generation, section 0 alone carries the new one.
     pub fn save_snapshot(&mut self, full: bool) -> Vec<(usize, Vec<u8>)> {
         self.compact();
-        let mut out: Vec<(usize, Vec<u8>)> = (0..self.section_directory.len())
-            .filter(|&idx| full || self.dirty_flags[idx])
+        let mut out: Vec<(usize, Vec<u8>)> = (0..self.sections.len())
+            .filter(|&idx| full || self.sections.dirty[idx])
             .map(|idx| (idx, self.write_section(idx)))
             .collect();
         if out.is_empty() && self.generation != self.saved_generation {
             out.push((SEC_META_POOL, self.write_section(SEC_META_POOL)));
         }
-        self.dirty_flags.fill(false);
+        self.sections.clear_dirty();
         self.saved_generation = self.generation;
         out
     }
 
     fn write_section(&self, section_idx: usize) -> Vec<u8> {
         let mut out = Vec::new();
-        match self.section_directory[section_idx] {
+        match self.sections.directory[section_idx] {
             SectionDesc::MetaAndPool => self.write_meta_pool_section(&mut out),
             SectionDesc::TagsAndLiveDocs => self.write_tags_livedocs_section(&mut out),
             SectionDesc::DocChunk { start_doc, end_doc } => {
@@ -438,8 +514,8 @@ impl IndexEngine {
 
         self.page_field_absent.write_bytes(out);
 
-        out.extend_from_slice(&(self.section_directory.len() as u32).to_le_bytes());
-        for &desc in &self.section_directory {
+        out.extend_from_slice(&(self.sections.len() as u32).to_le_bytes());
+        for &desc in &self.sections.directory {
             match desc {
                 SectionDesc::MetaAndPool => out.push(KIND_META_POOL),
                 SectionDesc::TagsAndLiveDocs => out.push(KIND_TAGS_LIVEDOCS),
@@ -679,7 +755,12 @@ impl IndexEngine {
 
         let mut fields = Vec::with_capacity(field_count);
         fields.resize_with(field_count, FieldIndex::default);
-        let dirty_flags = vec![false; section_directory.len()];
+        let sections = Sections {
+            dirty: vec![false; section_directory.len()],
+            directory: section_directory,
+            doc_chunks: doc_chunk_sections,
+            fields: field_sections,
+        };
 
         let engine = IndexEngine {
             generation: gen,
@@ -708,10 +789,7 @@ impl IndexEngine {
             dead_arr_slots: 0,
             f_page,
             f_tag,
-            section_directory,
-            doc_chunk_sections,
-            field_sections,
-            dirty_flags,
+            sections,
         };
         Ok((engine, total_docs))
     }
@@ -744,7 +822,7 @@ impl IndexEngine {
         data: &[u8],
         pos: &mut usize,
     ) -> Result<(), SnapshotError> {
-        let max_doc_cap = (self.doc_chunk_sections.len() as u64) * (DOC_CHUNK_SIZE as u64);
+        let max_doc_cap = self.sections.doc_capacity();
         let live_docs = read_roaring(data, pos)?;
         check_bitmap_bound(&live_docs, max_doc_cap, "live_docs")?;
 
@@ -1076,7 +1154,7 @@ impl IndexEngine {
             ));
         }
 
-        let max_doc_cap = (self.doc_chunk_sections.len() as u64) * (DOC_CHUNK_SIZE as u64);
+        let max_doc_cap = self.sections.doc_capacity();
         let exists = read_roaring(data, pos)?;
         check_bitmap_bound(&exists, max_doc_cap, "field exists")?;
         if !exists.and_not(&self.live_docs).is_empty() {

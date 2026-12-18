@@ -1,7 +1,7 @@
 use crate::field_index::FieldIndex;
 use crate::plan::{unexpected, Parsed};
 use crate::roaring::Roaring;
-use crate::snapshot::{SectionDesc, DOC_CHUNK_SIZE, SEC_META_POOL, SEC_TAGS_LIVEDOCS};
+use crate::snapshot::{Sections, SEC_META_POOL, SEC_TAGS_LIVEDOCS};
 use crate::strings::StringPool;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{de, Deserialize, Deserializer, Serialize};
@@ -252,10 +252,7 @@ pub struct IndexEngine {
     pub(crate) f_page: u16,
     pub(crate) f_tag: u16,
 
-    pub(crate) section_directory: Vec<SectionDesc>,
-    pub(crate) doc_chunk_sections: Vec<usize>,
-    pub(crate) field_sections: Vec<usize>,
-    pub(crate) dirty_flags: Vec<bool>,
+    pub(crate) sections: Sections,
 }
 
 impl Default for IndexEngine {
@@ -293,14 +290,11 @@ impl IndexEngine {
             dead_arr_slots: 0,
             f_page: 0,
             f_tag: 0,
-            section_directory: vec![SectionDesc::MetaAndPool, SectionDesc::TagsAndLiveDocs],
-            doc_chunk_sections: Vec::new(),
-            field_sections: Vec::new(),
-            dirty_flags: vec![false, false],
+            sections: Sections::new(),
         };
         engine.f_page = engine.intern_field("page");
         engine.f_tag = engine.intern_field("tag");
-        engine.dirty_flags.fill(false);
+        engine.sections.clear_dirty();
         engine
     }
 
@@ -340,7 +334,7 @@ impl IndexEngine {
         let id = u16::try_from(self.root_tag_syms.len()).expect("exceeded 65535 unique root tags");
         self.root_tag_syms.push(root_tag_sym);
         self.root_tag_id_map.insert(root_tag_sym, id);
-        self.mark_section_dirty(SEC_META_POOL);
+        self.sections.mark(SEC_META_POOL);
         id
     }
 
@@ -353,27 +347,8 @@ impl IndexEngine {
         let boxed: Box<[u32]> = sorted_tags.into();
         self.tag_sets.push(boxed.clone());
         self.tag_set_map.insert(boxed, id);
-        self.mark_section_dirty(SEC_META_POOL);
+        self.sections.mark(SEC_META_POOL);
         id
-    }
-
-    pub(crate) fn mark_section_dirty(&mut self, section_idx: usize) {
-        if let Some(flag) = self.dirty_flags.get_mut(section_idx) {
-            *flag = true;
-        }
-    }
-
-    pub(crate) fn mark_doc_dirty(&mut self, doc_id: u32) {
-        let chunk_idx = (doc_id as usize) / DOC_CHUNK_SIZE;
-        if let Some(&sec_idx) = self.doc_chunk_sections.get(chunk_idx) {
-            self.mark_section_dirty(sec_idx);
-        }
-    }
-
-    pub(crate) fn mark_field_dirty(&mut self, fid: u16) {
-        if let Some(&sec_idx) = self.field_sections.get(fid as usize) {
-            self.mark_section_dirty(sec_idx);
-        }
     }
 
     pub fn field_index(&self, name: &str) -> Option<&FieldIndex> {
@@ -419,11 +394,7 @@ impl IndexEngine {
             ..FieldIndex::default()
         };
         self.fields.push(fi);
-        let sec_idx = self.section_directory.len();
-        self.section_directory.push(SectionDesc::Field { fid: id });
-        self.field_sections.push(sec_idx);
-        self.dirty_flags.push(true);
-        self.mark_section_dirty(SEC_META_POOL);
+        self.sections.add_field(id);
         id
     }
 
@@ -449,17 +420,7 @@ impl IndexEngine {
                     tag_set_id: TAG_IS_ROOT,
                 },
             );
-            let chunk_idx = (id as usize) / DOC_CHUNK_SIZE;
-            if chunk_idx >= self.doc_chunk_sections.len() {
-                let start_doc = (chunk_idx * DOC_CHUNK_SIZE) as u32;
-                let end_doc = start_doc + DOC_CHUNK_SIZE as u32;
-                let sec_idx = self.section_directory.len();
-                self.section_directory
-                    .push(SectionDesc::DocChunk { start_doc, end_doc });
-                self.doc_chunk_sections.push(sec_idx);
-                self.dirty_flags.push(true);
-                self.mark_section_dirty(SEC_META_POOL);
-            }
+            self.sections.cover_doc(id);
             id
         }
     }
@@ -557,7 +518,7 @@ impl IndexEngine {
         let root_tag_sym = self.root_tag_syms[hdr.root_tag_id as usize];
 
         if self.page_field_absent.remove(doc_id) {
-            self.mark_section_dirty(SEC_META_POOL);
+            self.sections.mark(SEC_META_POOL);
         }
 
         Self::remove_from_tag_map(&mut self.root_tag_index, root_tag_sym, doc_id);
@@ -572,8 +533,8 @@ impl IndexEngine {
                 changed_tags.insert(tsym);
             }
         }
-        self.mark_section_dirty(SEC_TAGS_LIVEDOCS);
-        self.mark_doc_dirty(doc_id);
+        self.sections.mark(SEC_TAGS_LIVEDOCS);
+        self.sections.mark_doc(doc_id);
 
         self.fields[self.f_page as usize].remove_str(hdr.page_sym, doc_id);
         self.fields[self.f_page as usize].exists.remove(doc_id);
@@ -581,12 +542,12 @@ impl IndexEngine {
         self.fields[self.f_page as usize]
             .overflow_docs
             .remove(doc_id);
-        self.mark_field_dirty(self.f_page);
+        self.sections.mark_field(self.f_page);
 
         self.fields[self.f_tag as usize].remove_str(root_tag_sym, doc_id);
         self.fields[self.f_tag as usize].exists.remove(doc_id);
         self.fields[self.f_tag as usize].str_docs.remove(doc_id);
-        self.mark_field_dirty(self.f_tag);
+        self.sections.mark_field(self.f_tag);
 
         let s_start = hdr.scalar_start as usize;
         let s_end = s_start + hdr.scalar_len as usize;
@@ -623,7 +584,7 @@ impl IndexEngine {
                 }
                 _ => {}
             }
-            self.mark_field_dirty(fid_u16);
+            self.sections.mark_field(fid_u16);
         }
         self.dead_scalar_slots += hdr.scalar_len as usize;
 
@@ -635,7 +596,7 @@ impl IndexEngine {
             let fi = &mut self.fields[fid];
             fi.remove_str(sym, doc_id);
             fi.exists.remove(doc_id);
-            self.mark_field_dirty(fid as u16);
+            self.sections.mark_field(fid as u16);
         }
         self.dead_arr_slots += hdr.arr_len as usize;
 
@@ -652,7 +613,7 @@ impl IndexEngine {
 
     fn record_overflow(&mut self, fid: u16, doc_id: u32) {
         self.fields[fid as usize].insert_overflow(doc_id);
-        self.mark_field_dirty(fid);
+        self.sections.mark_field(fid);
         self.push_scalar(fid, VAL_OVERFLOW, 0);
     }
 
@@ -680,7 +641,7 @@ impl IndexEngine {
             Value::Null => {}
             Value::Bool(b) => {
                 self.fields[fid as usize].insert_bool(*b, doc_id);
-                self.mark_field_dirty(fid);
+                self.sections.mark_field(fid);
                 self.push_scalar(fid, if *b { VAL_TRUE } else { VAL_FALSE }, 0);
             }
             Value::Number(n) => {
@@ -689,7 +650,7 @@ impl IndexEngine {
                         let fi = &mut self.fields[fid as usize];
                         fi.insert_num(i as f64, doc_id);
                         fi.maybe_demote(exempt);
-                        self.mark_field_dirty(fid);
+                        self.sections.mark_field(fid);
                         self.push_scalar(fid, VAL_I32, i as i32 as u32);
                         return;
                     }
@@ -698,7 +659,7 @@ impl IndexEngine {
                     let fi = &mut self.fields[fid as usize];
                     fi.insert_num(f, doc_id);
                     fi.maybe_demote(exempt);
-                    self.mark_field_dirty(fid);
+                    self.sections.mark_field(fid);
                     let idx = self.floats.len() as u32;
                     push_column(&mut self.floats, f);
                     self.push_scalar(fid, VAL_F64, idx);
@@ -714,7 +675,7 @@ impl IndexEngine {
                 fi.str_docs.insert(doc_id);
                 fi.insert_str(sym, doc_id);
                 fi.maybe_demote(exempt);
-                self.mark_field_dirty(fid);
+                self.sections.mark_field(fid);
                 self.push_scalar(fid, VAL_STR, sym);
             }
             Value::Array(items) => {
@@ -732,7 +693,7 @@ impl IndexEngine {
                 }
                 if items.is_empty() {
                     self.fields[fid as usize].exists.insert(doc_id);
-                    self.mark_field_dirty(fid);
+                    self.sections.mark_field(fid);
                     self.push_scalar(fid, VAL_EMPTY_ARR, 0);
                     return;
                 }
@@ -746,7 +707,7 @@ impl IndexEngine {
                     }
                 }
                 self.fields[fid as usize].maybe_demote(exempt);
-                self.mark_field_dirty(fid);
+                self.sections.mark_field(fid);
             }
             Value::Object(map) => {
                 self.record_overflow(fid, doc_id);
@@ -827,7 +788,7 @@ impl IndexEngine {
         match map.get("page") {
             None | Some(Value::Null) => {
                 if self.page_field_absent.insert(doc_id) {
-                    self.mark_section_dirty(SEC_META_POOL);
+                    self.sections.mark(SEC_META_POOL);
                 }
             }
             Some(Value::String(s)) if s == page => {}
@@ -836,16 +797,16 @@ impl IndexEngine {
                     .overflow_docs
                     .insert(doc_id);
                 if self.page_field_absent.insert(doc_id) {
-                    self.mark_section_dirty(SEC_META_POOL);
+                    self.sections.mark(SEC_META_POOL);
                 }
             }
         }
-        self.mark_field_dirty(self.f_page);
+        self.sections.mark_field(self.f_page);
 
         let f_tag = &mut self.fields[self.f_tag as usize];
         f_tag.str_docs.insert(doc_id);
         f_tag.insert_str(root_tag_sym, doc_id);
-        self.mark_field_dirty(self.f_tag);
+        self.sections.mark_field(self.f_tag);
 
         let scalar_start = self.scalar_field_tag.len() as u32;
         let arr_start = self.arr_field.len() as u32;
@@ -869,8 +830,8 @@ impl IndexEngine {
             arr_len,
             tag_set_id,
         };
-        self.mark_section_dirty(SEC_TAGS_LIVEDOCS);
-        self.mark_doc_dirty(doc_id);
+        self.sections.mark(SEC_TAGS_LIVEDOCS);
+        self.sections.mark_doc(doc_id);
         Some(doc_id)
     }
 
@@ -880,7 +841,7 @@ impl IndexEngine {
         changed_tags: FxHashSet<u32>,
     ) -> MutationResult {
         if self.pool.len() != old_pool_len {
-            self.mark_section_dirty(SEC_META_POOL);
+            self.sections.mark(SEC_META_POOL);
         }
         self.generation += 1;
         let mut names: Vec<String> = changed_tags
@@ -1012,7 +973,7 @@ impl IndexEngine {
                 for doc_id in matching_docs {
                     if Self::remove_from_tag_map(&mut self.tag_index, tag_sym, doc_id) {
                         changed_tags.insert(tag_sym);
-                        self.mark_section_dirty(SEC_TAGS_LIVEDOCS);
+                        self.sections.mark(SEC_TAGS_LIVEDOCS);
                     }
                     let hdr = self.docs[doc_id as usize];
                     if hdr.tag_set_id != TAG_IS_ROOT {
@@ -1028,7 +989,7 @@ impl IndexEngine {
                                     self.intern_tag_set_id(&remaining)
                                 };
                             self.docs[doc_id as usize].tag_set_id = new_tag_set_id;
-                            self.mark_doc_dirty(doc_id);
+                            self.sections.mark_doc(doc_id);
                         }
                     }
                 }
