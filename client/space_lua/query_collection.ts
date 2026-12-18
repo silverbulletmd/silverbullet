@@ -178,7 +178,7 @@ export type LuaQueryCollection = {
     query: LuaCollectionQuery,
     env: LuaEnv,
     sf: LuaStackFrame,
-    config: Config,
+    config?: Config,
   ): Promise<any[] | null>;
 };
 

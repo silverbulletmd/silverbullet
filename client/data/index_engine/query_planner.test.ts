@@ -729,18 +729,23 @@ describe("QueryPlanner", () => {
       );
     });
 
+    // Real collections (so they take the join) whose own `query` must not run
     const tasksCollection: IndexQueryCollection = {
-      indexSource: { kind: "root_tag", rootTag: "task" },
-      transport: spyTransport,
-      config: new Config(),
-      rows: "lua",
+      ...makeIndexCollection({
+        indexSource: { kind: "root_tag", rootTag: "task" },
+        transport: spyTransport,
+        config: new Config(),
+        rows: "lua",
+      }),
       query: taskQuerySpy,
     };
     const pagesCollection = (tag?: string): IndexQueryCollection => ({
-      indexSource: { kind: "root_tag", rootTag: "page", tag },
-      transport: spyTransport,
-      config: new Config(),
-      rows: "lua",
+      ...makeIndexCollection({
+        indexSource: { kind: "root_tag", rootTag: "page", tag },
+        transport: spyTransport,
+        config: new Config(),
+        rows: "lua",
+      }),
       query: pageQuerySpy,
     });
 
@@ -1219,10 +1224,12 @@ describe("QueryPlanner edge cases", () => {
     ]);
 
     const taskCol: IndexQueryCollection = {
-      indexSource: { kind: "root_tag", rootTag: "task" },
-      transport,
-      config: new Config(),
-      rows: "lua",
+      ...makeIndexCollection({
+        indexSource: { kind: "root_tag", rootTag: "task" },
+        transport,
+        config: new Config(),
+        rows: "lua",
+      }),
       query: async () => [
         {
           ref: "Tasks@1",
@@ -1234,10 +1241,12 @@ describe("QueryPlanner edge cases", () => {
       ],
     };
     const projCol: IndexQueryCollection = {
-      indexSource: { kind: "root_tag", rootTag: "page", tag: "project" },
-      transport,
-      config: new Config(),
-      rows: "lua",
+      ...makeIndexCollection({
+        indexSource: { kind: "root_tag", rootTag: "page", tag: "project" },
+        transport,
+        config: new Config(),
+        rows: "lua",
+      }),
       query: async () => [
         {
           ref: "ProjA",

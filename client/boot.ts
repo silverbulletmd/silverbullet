@@ -6,7 +6,11 @@ import { safeRun } from "@silverbulletmd/silverbullet/lib/async";
 import { applyCachedFonts } from "@silverbulletmd/silverbullet/lib/fonts";
 import { loadConfig } from "./boot_config.ts";
 import { loadBootFiles } from "./boot_fetch.ts";
-import { Client, type PrestartedIndex, prestartIndex } from "./client.ts";
+import { Client } from "./client.ts";
+import {
+  type PrestartedIndex,
+  prestartIndex,
+} from "./data/index_engine/index_boot.ts";
 import type { Config } from "./config.ts";
 import { initLogger } from "./lib/logger.ts";
 import { logoutInProgress } from "./logout.ts";
