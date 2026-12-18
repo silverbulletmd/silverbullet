@@ -39,6 +39,7 @@ function indexTable(objectIndex: ObjectIndex): LuaTable {
     new LuaNativeJSFunction({
       kind: "syscall",
       name: `index.${name}`,
+      collectionFactory: true,
       callback,
     });
   return new LuaTable({
@@ -492,6 +493,24 @@ describe("explainQuery on the Wasm engine", () => {
     expect(h.spy).not.toHaveBeenCalled();
   });
 
+  test("a syscall that isn't marked as building a collection is never called", async () => {
+    const h = await makeHarness("wasm");
+    h.env.setLocal(
+      "index",
+      new LuaTable({
+        tag: new LuaNativeJSFunction({
+          kind: "syscall",
+          name: "index.tag",
+          callback: h.spy,
+        }),
+      }),
+    );
+    const ex = await explain(h, SIMPLE);
+    expect(ex.kind).toBe("unknown");
+    expect(ex.notes.map((n) => n.reason)).toEqual(["source_not_explainable"]);
+    expect(h.spy).not.toHaveBeenCalled();
+  });
+
   test("name on a tag collection with no prose objects runs in the engine", async () => {
     const h = await makeHarness("wasm");
     await h.index.indexObjects("Plans", [
@@ -681,6 +700,7 @@ describe("explainQuery on the Wasm engine", () => {
         tag: new LuaNativeJSFunction({
           kind: "syscall",
           name: "index.tag",
+          collectionFactory: true,
           callback: () => ({ query: async () => [] }),
         }),
       }),

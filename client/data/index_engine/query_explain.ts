@@ -1,13 +1,19 @@
 // `index.explainQuery`: how a `query[[...]]` would be planned, without
 // running it. The explanation comes from the planner itself (its notes), so
 // it can't disagree with what a run would do.
+import type { ClientCore } from "../../client_core.ts";
 import type { Config } from "../../config.ts";
 import type {
+  ASTCtx,
   LuaExpression,
   LuaFunctionCallExpression,
   LuaPropertyAccessExpression,
   LuaQueryExpression,
 } from "../../space_lua/ast.ts";
+import {
+  BUSY_LIMIT_DEFAULT_MS,
+  makeLuaBudget,
+} from "../../space_lua/budget.ts";
 import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import { parseExpressionString } from "../../space_lua/parse.ts";
 import { prettyPrintExpression } from "../../space_lua/pretty_print.ts";
@@ -24,7 +30,7 @@ import type {
 import {
   LuaEnv,
   LuaNativeJSFunction,
-  type LuaStackFrame,
+  LuaStackFrame,
   LuaTable,
   type LuaValue,
 } from "../../space_lua/runtime.ts";
@@ -83,32 +89,6 @@ export type QueryExplanation = {
   plan?: QueryPlan;
 };
 
-/**
- * The `index.<name>` calls that only build a collection, so evaluating them
- * reads nothing. Keep in step with `syscalls/index.ts`.
- */
-export const EXPLAINABLE_SOURCES: ReadonlySet<string> = new Set([
-  "tag",
-  "objects",
-  "pages",
-  "subPages",
-  "documents",
-  "links",
-  "relations",
-  "contentPages",
-  "libraryPages",
-  "metaPages",
-  "tasks",
-  "headers",
-  "items",
-  "paragraphs",
-  "tables",
-  "data",
-  "aspiringPages",
-  "ambiguousLinks",
-  "tags",
-]);
-
 const NOT_A_QUERY = "Not a query: expected query[[...]]";
 
 /** Parses `query[[...]]` or `${query[[...]]}`. */
@@ -129,7 +109,7 @@ export function parseQueryText(text: string): LuaQueryExpression {
 
 const LITERALS = new Set(["Nil", "Boolean", "Number", "String"]);
 
-/** `index.<name>(...)` with a known name and literal or variable arguments. */
+/** `index.<name>(...)` with literal or variable arguments. */
 function isExplainableSource(e: LuaExpression): e is LuaFunctionCallExpression {
   if (e.type !== "FunctionCall" || e.name || e.orderBy) return false;
   const p = e.prefix;
@@ -137,7 +117,6 @@ function isExplainableSource(e: LuaExpression): e is LuaFunctionCallExpression {
     p.type === "PropertyAccess" &&
     p.object.type === "Variable" &&
     p.object.name === "index" &&
-    EXPLAINABLE_SOURCES.has(p.property) &&
     e.args.every((a) => LITERALS.has(a.type) || a.type === "Variable")
   );
 }
@@ -170,8 +149,10 @@ function tagsSourceTag(e: LuaExpression): string | undefined {
 
 /**
  * The native `index.<name>` syscall a source calls, read from `env` without
- * metamethods, or undefined when Space Lua (or anything else) replaced it.
- * Space Lua can't construct native functions or change their `info`.
+ * metamethods, when it only builds a collection (`collectionFactory` in
+ * `syscalls/index.ts`); undefined for any other syscall, or when Space Lua
+ * (or anything else) replaced it. Space Lua can't construct native
+ * functions or change their `info`.
  */
 function indexSyscall(
   call: LuaFunctionCallExpression,
@@ -183,7 +164,8 @@ function indexSyscall(
   const fn = index.rawGet(name);
   return fn instanceof LuaNativeJSFunction &&
     fn.info.kind === "syscall" &&
-    fn.info.name === `index.${name}`
+    fn.info.name === `index.${name}` &&
+    fn.info.collectionFactory
     ? fn
     : undefined;
 }
@@ -329,7 +311,7 @@ function joinEnginePart(
 
 /**
  * How `text` (a `query[[...]]`) would be planned. Only `index.<name>(...)`
- * sources from EXPLAINABLE_SOURCES are evaluated. A source that can't be an
+ * sources whose syscall only builds a collection are evaluated. A source that can't be an
  * index collection (a nested query, a table) makes the whole query Lua; any
  * other source leaves the plan unknown. `bindings` go into a child of `env`.
  */
@@ -485,4 +467,45 @@ export async function explainQuery(
     out.plan = { kind: "join", ...planned.plan };
   }
   return out;
+}
+
+/**
+ * Runs `fn` in a frame of the space's global env, as a query outside a page
+ * runs: with no current page and the busy limit applied.
+ */
+export async function withQueryFrame<T>(
+  client: Pick<ClientCore, "clientSystem">,
+  fn: (env: LuaEnv, sf: LuaStackFrame) => Promise<T>,
+  ctx: ASTCtx | null = null,
+): Promise<T> {
+  const env = client.clientSystem.spaceLuaEnv.env;
+  const tl = new LuaEnv();
+  tl.setLocal("_GLOBAL", env);
+  const budget = makeLuaBudget({ busyLimitMs: BUSY_LIMIT_DEFAULT_MS });
+  const sf = new LuaStackFrame(tl, ctx, undefined, undefined, {
+    closeStack: undefined,
+    budget,
+  });
+  try {
+    return await fn(env, sf);
+  } finally {
+    budget.finished = true;
+  }
+}
+
+/** How `text` would be planned in the space, without running it. */
+export function explainQueryText(
+  client: Pick<ClientCore, "clientSystem" | "objectIndex" | "config">,
+  text: string,
+  bindings?: Record<string, LuaValue>,
+): Promise<QueryExplanation> {
+  return withQueryFrame(client, (env, sf) =>
+    explainQuery(text, {
+      engine: client.objectIndex.engine(),
+      env,
+      sf,
+      config: client.config,
+      bindings,
+    }),
+  );
 }

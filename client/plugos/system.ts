@@ -7,7 +7,10 @@ import {
   builtinPlugNames,
   builtinPlugPaths,
 } from "../../plugs/builtin_plugs.ts";
-import type { LuaFunctionDocumentation } from "../../plug-api/types/index.ts";
+import type {
+  LuaFunctionDocumentation,
+  LuaFunctionInfo,
+} from "../../plug-api/types/index.ts";
 import type { LuaStackFrame } from "../space_lua/runtime.ts";
 
 export type SysCallMapping = {
@@ -34,13 +37,15 @@ export type SyscallDefinition = {
   callback: SyscallSignature;
   // Events a Lua render's read depends on, from the call's arguments
   dependsOn?: (...args: any[]) => string[];
-} & LuaFunctionDocumentation;
+} & LuaFunctionDocumentation &
+  Pick<LuaFunctionInfo, "collectionFactory">;
 
 type RegisteredSyscall = {
   requiredPermissions: string[];
   callback: SyscallSignature;
   dependsOn?: (...args: any[]) => string[];
-} & LuaFunctionDocumentation;
+} & LuaFunctionDocumentation &
+  Pick<LuaFunctionInfo, "collectionFactory">;
 
 export type SystemOptions = {
   manifestCache?: ManifestCache<any>;

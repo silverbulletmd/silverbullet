@@ -1,10 +1,10 @@
 import { useEffect, useState } from "preact/hooks";
 import type { Client } from "../../client.ts";
 import type { QueryExplanation } from "../../data/index_engine/query_explain.ts";
+import { explainQueryText } from "../../data/index_engine/query_explain.ts";
 import { ValueTree } from "../shared/value_tree.tsx";
 import { QueryError } from "./query_error.tsx";
 import { latestRuns, type PlanRow, planSections } from "./query_plan_view.ts";
-import { explainQueryText } from "./query_source.ts";
 
 type Explained =
   | { kind: "pending" }

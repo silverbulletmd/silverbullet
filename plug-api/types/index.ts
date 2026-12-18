@@ -87,6 +87,11 @@ export type LuaFunctionInfo = LuaFunctionDocumentation & {
   name?: string;
   kind: "lua" | "builtin" | "syscall";
   source?: Record<string, unknown>;
+  /**
+   * Only builds a query collection, reading nothing, so
+   * `index.explainQuery` may call it to explain a query over it.
+   */
+  collectionFactory?: boolean;
 };
 
 export type LuaPropertyInspection = {

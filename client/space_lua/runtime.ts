@@ -33,7 +33,9 @@ export type LuaValue = any;
 export type JSValue = any;
 
 type LuaFunctionDefinitionMetadata = LuaFunctionDocumentation &
-  Partial<Pick<LuaFunctionInfo, "kind" | "name" | "source">>;
+  Partial<
+    Pick<LuaFunctionInfo, "kind" | "name" | "source" | "collectionFactory">
+  >;
 
 export type LuaFunctionDefinition<Callback> = {
   callback: Callback;

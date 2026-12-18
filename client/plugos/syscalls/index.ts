@@ -1,23 +1,17 @@
 import type { ObjectValue } from "@silverbulletmd/silverbullet/type/index";
 import type { ClientCore } from "../../client_core.ts";
-
+import { explainQueryText } from "../../data/index_engine/query_explain.ts";
 import {
   type ObjectIndex,
   ObjectValidationError,
 } from "../../data/object_index.ts";
-import { explainQuery } from "../../data/index_engine/query_explain.ts";
 import { tagChangedEvent } from "../../space_lua/dependencies.ts";
 import type {
   LuaCollectionQuery,
   LuaQueryCollection,
 } from "../../space_lua/query_collection.ts";
 import {
-  BUSY_LIMIT_DEFAULT_MS,
-  makeLuaBudget,
-} from "../../space_lua/budget.ts";
-import {
   jsToLuaValue,
-  LuaEnv,
   LuaStackFrame,
   type LuaTable,
   type LuaValue,
@@ -32,6 +26,7 @@ export function indexSyscalls(
 ): SysCallMapping {
   return {
     "index.tag": {
+      collectionFactory: true,
       dependsOn: (tag: string) => [tagChangedEvent(tag)],
       callback: (_ctx, tagName: string): LuaQueryCollection => {
         return objectIndex.objectsWithTag(tagName);
@@ -41,6 +36,7 @@ export function indexSyscalls(
     },
     // Alias for tag
     "index.objects": {
+      collectionFactory: true,
       dependsOn: (tag: string) => [tagChangedEvent(tag)],
       callback: (_ctx, tagName: string): LuaQueryCollection => {
         return objectIndex.objectsWithTag(tagName);
@@ -49,6 +45,7 @@ export function indexSyscalls(
       signatures: ["index.objects(tagName)"],
     },
     "index.pages": {
+      collectionFactory: true,
       dependsOn: () => [tagChangedEvent("page")],
       callback: (_ctx, tagName?: string): LuaQueryCollection => {
         return objectIndex.rootTaggedObjects("page", tagName);
@@ -58,6 +55,7 @@ export function indexSyscalls(
       signatures: ["index.pages(tagName?)"],
     },
     "index.subPages": {
+      collectionFactory: true,
       dependsOn: () => [tagChangedEvent("page")],
       callback: (_ctx, pageName: string): LuaQueryCollection => {
         return objectIndex.subPages(pageName);
@@ -67,6 +65,7 @@ export function indexSyscalls(
       signatures: ["index.subPages(pageName)"],
     },
     "index.documents": {
+      collectionFactory: true,
       dependsOn: () => [tagChangedEvent("document")],
       callback: (): LuaQueryCollection => {
         return objectIndex.objectsWithTag("document");
@@ -74,6 +73,7 @@ export function indexSyscalls(
       description: "Returns all indexed documents as a query collection.",
     },
     "index.links": {
+      collectionFactory: true,
       dependsOn: () => [tagChangedEvent("link")],
       callback: (): LuaQueryCollection => {
         return objectIndex.objectsWithTag("link");
@@ -82,6 +82,7 @@ export function indexSyscalls(
         "Deprecated: returns all indexed links, a view over relations, as a query collection. Use index.relations instead.",
     },
     "index.relations": {
+      collectionFactory: true,
       dependsOn: () => [tagChangedEvent("relation")],
       callback: (_ctx, kind?: string): LuaQueryCollection => {
         return objectIndex.relations(kind);
@@ -91,6 +92,7 @@ export function indexSyscalls(
       signatures: ["index.relations(kind?)"],
     },
     "index.contentPages": {
+      collectionFactory: true,
       dependsOn: () => [tagChangedEvent("page")],
       callback: (_ctx, tagName?: string): LuaQueryCollection => {
         return objectIndex.contentPages(tagName);
@@ -100,6 +102,7 @@ export function indexSyscalls(
       signatures: ["index.contentPages(tagName?)"],
     },
     "index.libraryPages": {
+      collectionFactory: true,
       dependsOn: () => [tagChangedEvent("page")],
       callback: (_ctx, tagName?: string): LuaQueryCollection => {
         return objectIndex.libraryPages(tagName);
@@ -109,6 +112,7 @@ export function indexSyscalls(
       signatures: ["index.libraryPages(tagName?)"],
     },
     "index.metaPages": {
+      collectionFactory: true,
       dependsOn: () => [tagChangedEvent("page")],
       callback: (_ctx, tagName?: string): LuaQueryCollection => {
         return objectIndex.libraryPages(tagName);
@@ -117,6 +121,7 @@ export function indexSyscalls(
       signatures: ["index.metaPages(tagName?)"],
     },
     "index.tasks": {
+      collectionFactory: true,
       dependsOn: () => [tagChangedEvent("task")],
       callback: (_ctx, tagName?: string): LuaQueryCollection => {
         return objectIndex.rootTaggedObjects("task", tagName);
@@ -126,6 +131,7 @@ export function indexSyscalls(
       signatures: ["index.tasks(tagName?)"],
     },
     "index.headers": {
+      collectionFactory: true,
       dependsOn: () => [tagChangedEvent("header")],
       callback: (_ctx, tagName?: string): LuaQueryCollection => {
         return objectIndex.rootTaggedObjects("header", tagName);
@@ -135,6 +141,7 @@ export function indexSyscalls(
       signatures: ["index.headers(tagName?)"],
     },
     "index.items": {
+      collectionFactory: true,
       dependsOn: () => [tagChangedEvent("item")],
       callback: (_ctx, tagName?: string): LuaQueryCollection => {
         return objectIndex.rootTaggedObjects("item", tagName);
@@ -144,6 +151,7 @@ export function indexSyscalls(
       signatures: ["index.items(tagName?)"],
     },
     "index.paragraphs": {
+      collectionFactory: true,
       dependsOn: () => [tagChangedEvent("paragraph")],
       callback: (_ctx, tagName?: string): LuaQueryCollection => {
         return objectIndex.rootTaggedObjects("paragraph", tagName);
@@ -153,6 +161,7 @@ export function indexSyscalls(
       signatures: ["index.paragraphs(tagName?)"],
     },
     "index.tables": {
+      collectionFactory: true,
       dependsOn: () => [tagChangedEvent("table")],
       callback: (_ctx, tagName?: string): LuaQueryCollection => {
         return objectIndex.rootTaggedObjects("table", tagName);
@@ -162,6 +171,7 @@ export function indexSyscalls(
       signatures: ["index.tables(tagName?)"],
     },
     "index.data": {
+      collectionFactory: true,
       dependsOn: (tagName?: string) =>
         tagName ? [tagChangedEvent(tagName)] : ["index"],
       callback: (_ctx, tagName?: string): LuaQueryCollection => {
@@ -172,6 +182,7 @@ export function indexSyscalls(
       signatures: ["index.data(tagName?)"],
     },
     "index.tags": {
+      collectionFactory: true,
       dependsOn: () => ["index"],
       callback: (): LuaQueryCollection => {
         return objectIndex.tagRecords();
@@ -203,31 +214,15 @@ export function indexSyscalls(
         text: string,
         bindings?: Record<string, unknown>,
       ): Promise<LuaValue> => {
-        // As `evalQueryText` (workbench/query/query_source.ts) evaluates queries
-        const env = client.clientSystem.spaceLuaEnv.env;
-        const tl = new LuaEnv();
-        tl.setLocal("_GLOBAL", env);
-        const budget = makeLuaBudget({ busyLimitMs: BUSY_LIMIT_DEFAULT_MS });
-        const sf = new LuaStackFrame(tl, null, undefined, undefined, {
-          closeStack: undefined,
-          budget,
-        });
-        try {
-          const explanation = await explainQuery(text, {
-            engine: objectIndex.engine(),
-            env,
-            sf,
-            config: client.config,
-            bindings:
-              bindings &&
-              Object.fromEntries(
-                Object.entries(bindings).map(([k, v]) => [k, jsToLuaValue(v)]),
-              ),
-          });
-          return jsToLuaValue(explanation);
-        } finally {
-          budget.finished = true;
-        }
+        const explanation = await explainQueryText(
+          client,
+          text,
+          bindings &&
+            Object.fromEntries(
+              Object.entries(bindings).map(([k, v]) => [k, jsToLuaValue(v)]),
+            ),
+        );
+        return jsToLuaValue(explanation);
       },
       description:
         "Explains how a `query[[...]]` would be planned, without running it: which parts the index engine runs (`engine_part`) and which run in Space Lua (`lua_part`), with a reason in `notes` for each part kept in Lua. `bindings` gives values for names the query refers to. Besides `index.<name>(...)` sources, it evaluates `limit`/`offset` and comparison values that don't depend on the object (as in `where t.due < today()`), as a run does, so those functions are called. For a source other than `index.<name>(...)` (such as `tags.task`), `kind` is `unknown`: write the source as an index call to see its plan. A query can still fall back to Lua at run time when the data holds values the engine can't compare.",
@@ -241,6 +236,7 @@ export function indexSyscalls(
       ],
     },
     "index.aspiringPages": {
+      collectionFactory: true,
       dependsOn: () => ["index"],
       callback: (): LuaQueryCollection => {
         return objectIndex.aspiringPages();
@@ -249,6 +245,7 @@ export function indexSyscalls(
         "Returns linked but not yet created pages as a query collection.",
     },
     "index.ambiguousLinks": {
+      collectionFactory: true,
       dependsOn: () => ["index"],
       callback: (): LuaQueryCollection => {
         return objectIndex.ambiguousLinks();
