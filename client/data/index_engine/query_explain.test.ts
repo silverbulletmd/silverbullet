@@ -228,6 +228,20 @@ describe("explainQuery on the Wasm engine", () => {
     expect(ex.plan?.kind).toBe("join");
   });
 
+  test("a join across two engines runs in Lua over each source's own index read", async () => {
+    const h = await makeHarness("wasm");
+    const other = await makeHarness("wasm");
+    // `index.pages` reads the other index, `index.tag` this one
+    h.env.get("index").rawSet("pages", indexTable(other.index).rawGet("pages"));
+    const ex = await explain(
+      h,
+      'query[[from t = index.tag "task", p = index.pages() where t.page == p.ref]]',
+    );
+    expect(ex.kind).toBe("lua");
+    expect(ex.notes.map((n) => n.reason)).toEqual(["join_source_unsupported"]);
+    expect(ex.sources.every((s) => s.indexed)).toBe(true);
+  });
+
   test("a join on name of a tag collection gets an edge", async () => {
     const h = await makeHarness("wasm");
     await h.index.indexObjects("Plans", [

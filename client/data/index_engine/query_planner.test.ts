@@ -23,6 +23,7 @@ import type {
   IndexRows,
   IndexSourceSpec,
 } from "./planner_source.ts";
+import { isIndexQueryCollection } from "./planner_source.ts";
 import type { IndexEntry, IndexTransport, QueryPlan } from "./query_plan.ts";
 import { planSingleQuery as planPrepared } from "./query_planner.ts";
 import { makeEnv, parseCollectionQuery } from "./test_queries.ts";
@@ -1851,6 +1852,21 @@ describe("QueryPlanner review fixes", () => {
       { to: "Other", snippet: "See [[Other]]" },
       { to: "Target", snippet: "See [[Target]]" },
     ]);
+  });
+});
+
+describe("isIndexQueryCollection", () => {
+  test("needs a transport, which planning reads", () => {
+    const fields = {
+      indexSource: { kind: "root_tag", rootTag: "task" },
+      config: new Config(),
+      rows: "lua",
+      query: async () => [],
+    };
+    expect(isIndexQueryCollection(fields)).toBe(false);
+    expect(
+      isIndexQueryCollection({ ...fields, transport: {} as IndexTransport }),
+    ).toBe(true);
   });
 });
 
