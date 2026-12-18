@@ -8,6 +8,8 @@ export async function indexDocument(name: string) {
     return;
   }
 
-  const fileMeta = await space.getDocumentMeta(name);
+  // The content hash is not part of DocumentMeta, so the cheap mode is enough
+  // and it keeps the server from reading every document just to index it.
+  const fileMeta = await space.getDocumentMeta(name, "cheap");
   await index.indexObjects<DocumentMeta>(fileMeta.name, [fileMeta]);
 }
