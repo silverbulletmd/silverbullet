@@ -506,10 +506,17 @@ impl IndexEngine {
                 true
             });
         } else {
+            // Matching is order-independent: the sorted cold syms and the
+            // delta-only ones are filtered apart, never merged.
             let fi = &self.fields[fi_idx];
-            let syms = fi.sorted_str_syms(&self.pool);
-            let syms = str_prefix_syms(&syms, &self.pool, prefix);
-            collect_syms_into(fi, syms, str_cands, &mut confirmed);
+            let pool = &self.pool;
+            let cold = str_prefix_syms(fi.sorted_cold_syms(), pool, prefix);
+            collect_syms_into(fi, cold, str_cands, &mut confirmed);
+            let fresh: Vec<u32> = fi
+                .fresh_syms()
+                .filter(|&sym| pool.get(sym).starts_with(prefix))
+                .collect();
+            collect_syms_into(fi, &fresh, str_cands, &mut confirmed);
         }
         confirmed
     }
@@ -671,9 +678,15 @@ impl IndexEngine {
                     true
                 });
             } else {
-                let syms = fi.sorted_str_syms(&self.pool);
-                let syms = str_range_syms(&syms, &self.pool, min_s, max_s);
-                collect_syms_into(fi, syms, &str_cands, &mut confirmed);
+                // Order-independent, as for prefixes.
+                let pool = &self.pool;
+                let cold = str_range_syms(fi.sorted_cold_syms(), pool, min_s, max_s);
+                collect_syms_into(fi, cold, &str_cands, &mut confirmed);
+                let fresh: Vec<u32> = fi
+                    .fresh_syms()
+                    .filter(|&sym| matches_str_range(pool.get(sym), min_s, max_s))
+                    .collect();
+                collect_syms_into(fi, &fresh, &str_cands, &mut confirmed);
             }
         }
 

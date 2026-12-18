@@ -2298,46 +2298,55 @@ fn test_string_order_range_and_prefix_see_unsaved_edits_through_a_shared_ref() {
         );
     }
     fn check(engine: &IndexEngine) {
-        let top = QueryPlan::Single(SingleQuery {
-            pred: Predicate::RootTag { tag: "page".into() },
-            order_by: vec![OrderBySpec {
-                field: "name".into(),
-                desc: false,
-                nulls_first: None,
-            }],
-            limit: Some(3),
-            ..Default::default()
-        });
-        assert_eq!(locator_refs(engine.execute_query(&top)), ["P0", "P1", "P2"]);
+        let top = |desc: bool, limit: usize| {
+            locator_refs(engine.execute_query(&QueryPlan::Single(SingleQuery {
+                pred: Predicate::RootTag { tag: "page".into() },
+                order_by: vec![OrderBySpec {
+                    field: "name".into(),
+                    desc,
+                    nulls_first: None,
+                }],
+                limit: Some(limit),
+                ..Default::default()
+            })))
+        };
+        assert_eq!(top(false, 4), ["P0", "P1", "P3", "P5000"]);
+        assert_eq!(top(true, 2), ["P2", "P4999"]);
 
         let sorted = |plan: QueryPlan| {
             let mut refs = locator_refs(engine.execute_query(&plan));
             refs.sort();
             refs
         };
-        let range = single_query(Predicate::Range {
-            field: "name".into(),
-            min: Some(RangeBound {
-                value: json!("n00000"),
-                inclusive: true,
-            }),
-            max: Some(RangeBound {
-                value: json!("n00002"),
-                inclusive: false,
-            }),
-        });
-        assert_eq!(sorted(range), ["P1"]);
+        let range = |lo: &str, hi: &str| {
+            sorted(single_query(Predicate::Range {
+                field: "name".into(),
+                min: Some(RangeBound {
+                    value: json!(lo),
+                    inclusive: true,
+                }),
+                max: Some(RangeBound {
+                    value: json!(hi),
+                    inclusive: false,
+                }),
+            }))
+        };
+        assert_eq!(range("n00000", "n00002"), ["P1"]);
+        assert_eq!(range("n00003", "n00004"), ["P3", "P5000"]);
+        assert_eq!(range("y", "zz"), ["P2"]);
         let prefix = |p: &str| {
-            single_query(Predicate::Prefix {
+            sorted(single_query(Predicate::Prefix {
                 field: "name".into(),
                 prefix: p.into(),
-            })
+            }))
         };
-        assert_eq!(sorted(prefix("a-")), ["P0"]);
-        assert_eq!(
-            sorted(prefix("n0000")),
-            ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9"]
-        );
+        assert_eq!(prefix("a-"), ["P0"]);
+        let mut expected: Vec<String> = [1, 3, 4, 5, 6, 7, 8, 9, 5000]
+            .iter()
+            .map(|i| format!("P{i}"))
+            .collect();
+        expected.sort();
+        assert_eq!(prefix("n0000"), expected);
     }
 
     let mut engine = IndexEngine::new();
@@ -2345,9 +2354,13 @@ fn test_string_order_range_and_prefix_see_unsaved_edits_through_a_shared_ref() {
         put(&mut engine, i, &format!("n{i:05}"));
     }
     engine.save_snapshot(false);
-    // Unsaved: two cold names go, two names only the delta overlay holds arrive.
+    // Unsaved: three cold names go and three names only the delta overlay
+    // holds arrive (sorting first, in the middle and last); a new page reuses
+    // the cold name n00003, so the overlay holds that sym's posting.
     put(&mut engine, 0, "a-first");
     put(&mut engine, 1, "n00000x");
+    put(&mut engine, 2, "z-last");
+    put(&mut engine, 5000, "n00003");
     check(&engine);
 
     let sections: Vec<Vec<u8>> = engine

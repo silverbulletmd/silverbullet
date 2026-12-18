@@ -6,13 +6,13 @@ use crate::storage::{
     REF_CUSTOM, REF_IS_PAGE, SCALAR_FID_MASK, TAG_IS_ROOT, VAL_EMPTY_ARR, VAL_F64, VAL_FALSE,
     VAL_I32, VAL_OVERFLOW, VAL_STR, VAL_TRUE,
 };
-use crate::strings::StringPool;
+use crate::strings::{cmp_utf16, StringPool};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 use std::fmt;
 
 const SNAPSHOT_MAGIC: [u8; 4] = *b"SBS1";
-const SNAPSHOT_VERSION: u16 = 3;
+const SNAPSHOT_VERSION: u16 = 4;
 const HEADER_BYTES: usize = 20;
 
 pub(crate) const DOC_CHUNK_SIZE: usize = 1024;
@@ -195,6 +195,43 @@ fn parse_header(
     }
     let generation = r.u64()?;
     Ok((kind, generation))
+}
+
+/// Reads a field's string sym order: indices into `cold_syms`, which must
+/// cover every sym once and list them in UTF-16 order.
+fn read_sorted_syms(
+    r: &mut Reader<'_>,
+    cold_syms: &[u32],
+    pool: &StringPool,
+) -> Result<Vec<u32>, SnapshotError> {
+    let count = r.u32()? as usize;
+    if count != cold_syms.len() {
+        return Err(corrupt("field string order length mismatch"));
+    }
+    if count > r.remaining() / 4 {
+        return Err(SnapshotError::UnexpectedEof);
+    }
+    let mut seen = vec![0u64; count.div_ceil(64)];
+    let mut sorted = alloc_exact(count)?;
+    let mut prev: Option<&str> = None;
+    for _ in 0..count {
+        let rank = r.u32()? as usize;
+        let sym = *cold_syms
+            .get(rank)
+            .ok_or_else(|| corrupt("field string order index out of range"))?;
+        let (word, bit) = (rank / 64, 1u64 << (rank % 64));
+        if seen[word] & bit != 0 {
+            return Err(corrupt("field string order repeats a sym"));
+        }
+        seen[word] |= bit;
+        let s = pool.get(sym);
+        if prev.is_some_and(|p| cmp_utf16(p, s).is_gt()) {
+            return Err(corrupt("field string order not sorted"));
+        }
+        prev = Some(s);
+        sorted.push(sym);
+    }
+    Ok(sorted)
 }
 
 fn alloc_exact<T>(cap: usize) -> Result<Vec<T>, SnapshotError> {
@@ -1006,6 +1043,17 @@ impl IndexEngine {
             posting.write_bytes(out);
         }
 
+        // The UTF-16 order of the string syms, as indices into the list above,
+        // so loading sorts nothing.
+        out.extend_from_slice(&(fi.sorted_syms.len() as u32).to_le_bytes());
+        for sym in &fi.sorted_syms {
+            let rank = fi
+                .cold_syms
+                .binary_search(sym)
+                .expect("sorted_syms mirrors cold_syms");
+            out.extend_from_slice(&(rank as u32).to_le_bytes());
+        }
+
         out.extend_from_slice(&(fi.nums.len() as u32).to_le_bytes());
         for (ord_f, bm) in &fi.nums {
             out.extend_from_slice(&ord_f.0.to_le_bytes());
@@ -1150,6 +1198,8 @@ impl IndexEngine {
             }
         }
 
+        let sorted_syms = read_sorted_syms(r, &cold_syms, &self.pool)?;
+
         let num_count = r.u32()? as usize;
         if demoted_forward_only && num_count > 0 {
             return Err(SnapshotError::CorruptData(
@@ -1188,7 +1238,7 @@ impl IndexEngine {
         }
 
         let str_unique_count = cold_syms.len();
-        let mut fi = FieldIndex {
+        let fi = FieldIndex {
             exists,
             str_docs,
             num_docs,
@@ -1205,9 +1255,8 @@ impl IndexEngine {
             str_unique_count,
             nums,
             demoted_forward_only,
-            sorted_syms: Vec::new(),
+            sorted_syms,
         };
-        fi.sort_cold_syms(&self.pool);
         self.fields[fid as usize] = fi;
         Ok(())
     }

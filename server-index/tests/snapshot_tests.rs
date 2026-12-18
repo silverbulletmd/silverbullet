@@ -1005,3 +1005,40 @@ fn test_snapshot_multiple_custom_refs_on_same_page_roundtrip() {
         engine.get_by_ref("Tags/Defs", "tag", "tag:alpha")
     );
 }
+
+#[test]
+fn test_load_rejects_a_corrupted_string_order() {
+    let mut engine = IndexEngine::new();
+    for page in ["A", "B"] {
+        engine.replace_page(
+            page,
+            &[entry(
+                json!({"tag": "page", "ref": page, "page": page}),
+                &["page"],
+            )],
+        );
+    }
+    let sections = save_all_sections(&mut engine);
+    // The `page` field (fid 0) holds syms "A" and "B" and no numbers, so its
+    // section ends with [order count = 2][rank][rank][num count = 0].
+    let idx = sections
+        .iter()
+        .position(|s| s[6] == 3 && s[20..22] == [0, 0])
+        .expect("page field section");
+    let corrupt = |ranks: [u32; 2]| {
+        let mut sections = sections.clone();
+        let s = &mut sections[idx];
+        let at = s.len() - 12;
+        assert_eq!(s[at - 4..at], 2u32.to_le_bytes(), "order count");
+        s[at..at + 4].copy_from_slice(&ranks[0].to_le_bytes());
+        s[at + 4..at + 8].copy_from_slice(&ranks[1].to_le_bytes());
+        IndexEngine::from_snapshot(sections.iter().map(Vec::as_slice)).err()
+    };
+    assert!(corrupt([0, 1]).is_none(), "the untouched order loads");
+    for bad in [[1, 0], [0, 0], [0, 2]] {
+        assert!(
+            matches!(corrupt(bad), Some(SnapshotError::CorruptData(_))),
+            "{bad:?}"
+        );
+    }
+}

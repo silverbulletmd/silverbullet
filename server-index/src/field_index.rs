@@ -567,23 +567,25 @@ impl FieldIndex {
         }
     }
 
-    /// Sorts the cold syms after loading them.
-    pub(crate) fn sort_cold_syms(&mut self, pool: &StringPool) {
-        self.sorted_syms = self.cold_syms.clone();
-        self.sorted_syms
-            .sort_unstable_by(|&a, &b| cmp_utf16(pool.get(a), pool.get(b)));
+    /// The cold syms in UTF-16 order. It may hold syms whose postings the
+    /// delta overlay emptied; `get_str_posting` returns `None` for those.
+    pub(crate) fn sorted_cold_syms(&self) -> &[u32] {
+        &self.sorted_syms
     }
 
-    /// Syms only the delta overlay holds, in UTF-16 order.
-    fn fresh_sorted_syms(&self, pool: &StringPool) -> Vec<u32> {
-        let mut fresh: Vec<u32> = self
-            .delta_str
+    /// Syms only the delta overlay holds, unordered.
+    pub(crate) fn fresh_syms(&self) -> impl Iterator<Item = u32> + '_ {
+        self.delta_str
             .iter()
             .filter(|&(sym, posting)| {
                 posting.is_some() && self.cold_syms.binary_search(sym).is_err()
             })
             .map(|(&sym, _)| sym)
-            .collect();
+    }
+
+    /// Syms only the delta overlay holds, in UTF-16 order.
+    fn fresh_sorted_syms(&self, pool: &StringPool) -> Vec<u32> {
+        let mut fresh: Vec<u32> = self.fresh_syms().collect();
         fresh.sort_unstable_by(|&a, &b| cmp_utf16(pool.get(a), pool.get(b)));
         fresh
     }
