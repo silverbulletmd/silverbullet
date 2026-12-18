@@ -3,9 +3,9 @@ import type {
   LuaFunctionCallExpression,
   LuaMemoExpression,
   LuaPropField,
-  LuaTableAccessExpression,
   LuaTableConstructor,
 } from "../../space_lua/ast.ts";
+import { walkLuaAst } from "../../space_lua/ast_walk.ts";
 import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import { isTaggedFloat, untagNumber } from "../../space_lua/numeric.ts";
 import {
@@ -39,6 +39,30 @@ export function isConstantExpr(expr: LuaExpression): boolean {
 }
 
 /**
+ * The property chain of `expr` and what it hangs off: `a.b["c"]` is root `a`,
+ * path `["b", "c"]`. The root is not necessarily a variable. Null for dynamic
+ * or dotted table keys.
+ */
+export function fieldSegments(
+  expr: LuaExpression,
+): { root: LuaExpression; path: string[] } | null {
+  const reversed: string[] = [];
+  let cur = unwrapParens(expr);
+  while (true) {
+    if (cur.type === "PropertyAccess") {
+      reversed.push(cur.property);
+    } else if (cur.type === "TableAccess") {
+      const key = unwrapParens(cur.key);
+      if (key.type !== "String" || key.value.includes(".")) return null;
+      reversed.push(key.value);
+    } else {
+      return { root: cur, path: reversed.reverse() };
+    }
+    cur = unwrapParens(cur.object);
+  }
+}
+
+/**
  * Extract a dotted field path for `sourceVar` (or bare/underscore fields when
  * `sourceVar` is undefined). Returns `null` for non-field expressions, dynamic
  * or numeric table indexing, or unbound identifiers present in `env`.
@@ -49,48 +73,24 @@ export function extractFieldPath(
   env: LuaEnv,
   enforceUnboundScope = true,
 ): string | null {
-  const segments: string[] = [];
-  let cur = unwrapParens(expr);
-
-  while (true) {
-    if (cur.type === "PropertyAccess") {
-      segments.push(cur.property);
-      cur = unwrapParens(cur.object);
-      continue;
-    }
-    if (cur.type === "TableAccess") {
-      const key = unwrapParens((cur as LuaTableAccessExpression).key);
-      if (key.type !== "String" || key.value.includes(".")) {
-        return null;
-      }
-      segments.push(key.value);
-      cur = unwrapParens(cur.object);
-      continue;
-    }
-    if (cur.type === "Variable") {
-      if (sourceVar !== undefined) {
-        if (cur.name !== sourceVar || segments.length === 0) {
-          return null;
-        }
-        return segments.reverse().join(".");
-      }
-      if (cur.name === "_") {
-        if (segments.length === 0) return null;
-        return segments.reverse().join(".");
-      }
-      // Without `objectVariable`, `buildItemEnvLocal` shadows globals only when
-      // a doc has that property; fall back to residual if `name` is bound in `env`.
-      if (enforceUnboundScope && env.has(cur.name)) {
-        const envVal = env.get(cur.name);
-        if (envVal !== null && envVal !== undefined) {
-          return null;
-        }
-      }
-      segments.push(cur.name);
-      return segments.reverse().join(".");
-    }
-    return null;
+  const segments = fieldSegments(expr);
+  if (segments?.root.type !== "Variable") return null;
+  const { root, path } = segments;
+  if (sourceVar !== undefined) {
+    return root.name === sourceVar && path.length > 0 ? path.join(".") : null;
   }
+  if (root.name === "_") {
+    return path.length > 0 ? path.join(".") : null;
+  }
+  // Without `objectVariable`, `buildItemEnvLocal` shadows globals only when
+  // a doc has that property; fall back to residual if `name` is bound in `env`.
+  if (enforceUnboundScope && env.has(root.name)) {
+    const envVal = env.get(root.name);
+    if (envVal !== null && envVal !== undefined) {
+      return null;
+    }
+  }
+  return [root.name, ...path].join(".");
 }
 
 export function extractPushableField(
@@ -110,48 +110,29 @@ function containsUnsafeNode(
   rowVars: ReadonlySet<string>,
   allowFunctionsAndVars: boolean,
 ): boolean {
-  if (node === null || typeof node !== "object") return false;
-  if (Array.isArray(node)) {
-    return node.some((item) =>
-      containsUnsafeNode(item, rowVars, allowFunctionsAndVars),
-    );
-  }
-  const n = node as Record<string, any>;
-  if (typeof n.type === "string") {
+  return walkLuaAst(node, (n) => {
     switch (n.type) {
       case "Variable":
-        if (!allowFunctionsAndVars) return true;
-        return rowVars.has(n.name);
+        return !allowFunctionsAndVars || rowVars.has(n.name);
       case "FunctionDefinition":
       case "FunctionBody":
       case "Query":
-        return true;
-      case "FunctionCall": {
-        if (!allowFunctionsAndVars) return true;
-        const fc = n as LuaFunctionCallExpression;
-        if (
-          !fc.name &&
-          fc.prefix.type === "PropertyAccess" &&
-          fc.prefix.property === "random" &&
-          fc.prefix.object.type === "Variable" &&
-          fc.prefix.object.name === "math"
-        ) {
-          return true;
-        }
-        break;
-      }
       case "FilteredCall":
       case "AggregateCall":
         return true;
+      case "FunctionCall":
+        return (
+          !allowFunctionsAndVars ||
+          (!n.name &&
+            n.prefix.type === "PropertyAccess" &&
+            n.prefix.property === "random" &&
+            n.prefix.object.type === "Variable" &&
+            n.prefix.object.name === "math")
+        );
+      default:
+        return false;
     }
-  }
-  for (const key of Object.keys(n)) {
-    if (key === "ctx" || key === "cell") continue;
-    if (containsUnsafeNode(n[key], rowVars, allowFunctionsAndVars)) {
-      return true;
-    }
-  }
-  return false;
+  });
 }
 
 function isRowInvariantExpr(

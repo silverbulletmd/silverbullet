@@ -1,8 +1,6 @@
 import type { QueryCollationConfig } from "../../../plug-api/types/config.ts";
-import type {
-  LuaExpression,
-  LuaTableAccessExpression,
-} from "../../space_lua/ast.ts";
+import type { LuaExpression } from "../../space_lua/ast.ts";
+import { walkLuaAst } from "../../space_lua/ast_walk.ts";
 import {
   containsAggregate,
   type LuaCollectionQuery,
@@ -10,6 +8,7 @@ import {
 import type { LuaEnv, LuaStackFrame } from "../../space_lua/runtime.ts";
 import { NO_TRACE, type PlanNoteReason, type PlanTrace } from "./plan_notes.ts";
 import {
+  fieldSegments,
   isBuiltinStringStartsWith,
   isBuiltinTableIncludes,
 } from "./planner_expr.ts";
@@ -51,65 +50,42 @@ function extractQualifiedSourceField(
   policies: SourceFieldPolicy[],
   trace: PlanTrace,
 ): { sourceIdx: number; field: string } | null {
-  const segments: string[] = [];
-  let cur = unwrapParens(expr);
-
-  while (true) {
-    if (cur.type === "PropertyAccess") {
-      segments.push(cur.property);
-      cur = unwrapParens(cur.object);
-      continue;
-    }
-    if (cur.type === "TableAccess") {
-      const key = unwrapParens((cur as LuaTableAccessExpression).key);
-      if (key.type !== "String" || key.value.includes(".")) {
-        trace.why("not_a_field");
-        return null;
-      }
-      segments.push(key.value);
-      cur = unwrapParens(cur.object);
-      continue;
-    }
-    if (cur.type === "Variable") {
-      const sourceIdx = sourceIndexByName.get(cur.name);
-      if (sourceIdx === undefined || segments.length === 0) {
-        trace.why("not_a_field");
-        return null;
-      }
-      const field = segments.reverse().join(".");
-      const blocker = fieldBlocker(policies[sourceIdx], field);
-      if (blocker) {
-        trace.why(blocker);
-        return null;
-      }
-      return { sourceIdx, field };
-    }
-    trace.why(fieldReason(cur, null, policies[0]));
+  const segments = fieldSegments(expr);
+  if (!segments) {
+    trace.why("not_a_field");
     return null;
   }
+  const { root, path } = segments;
+  if (root.type !== "Variable") {
+    trace.why(fieldReason(root, null, policies[0]));
+    return null;
+  }
+  const sourceIdx = sourceIndexByName.get(root.name);
+  if (sourceIdx === undefined || path.length === 0) {
+    trace.why("not_a_field");
+    return null;
+  }
+  const field = path.join(".");
+  const blocker = fieldBlocker(policies[sourceIdx], field);
+  if (blocker) {
+    trace.why(blocker);
+    return null;
+  }
+  return { sourceIdx, field };
 }
 
 function collectReferencedJoinSources(
   node: unknown,
   sourceIndexByName: Map<string, number>,
-  out = new Set<number>(),
 ): Set<number> {
-  if (node === null || typeof node !== "object") return out;
-  if (Array.isArray(node)) {
-    for (const item of node) {
-      collectReferencedJoinSources(item, sourceIndexByName, out);
+  const out = new Set<number>();
+  walkLuaAst(node, (n) => {
+    if (n.type === "Variable") {
+      const idx = sourceIndexByName.get(n.name);
+      if (idx !== undefined) out.add(idx);
     }
-    return out;
-  }
-  const n = node as Record<string, any>;
-  if (n.type === "Variable" && typeof n.name === "string") {
-    const idx = sourceIndexByName.get(n.name);
-    if (idx !== undefined) out.add(idx);
-  }
-  for (const key of Object.keys(n)) {
-    if (key === "ctx" || key === "cell") continue;
-    collectReferencedJoinSources(n[key], sourceIndexByName, out);
-  }
+    return false;
+  });
   return out;
 }
 
