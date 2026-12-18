@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
+import fieldPolicy from "../../../server-index/field_policy.json";
 import { Config } from "../../config.ts";
 import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import { parseExpressionString } from "../../space_lua/parse.ts";
@@ -1942,5 +1943,49 @@ describe("anchored Lua patterns as prefix predicates", () => {
     );
     expect(plan.pred).toEqual({ kind: "tag", tag: "page" });
     expect(residual.where).toBeDefined();
+  });
+});
+
+describe("shared field policy", () => {
+  test("every always-payload-only key stays residual", async () => {
+    const { env, sf } = makeEnv();
+    const config = new Config();
+    for (const key of fieldPolicy.payloadOnly.always) {
+      const { query } = parseCollectionQuery(
+        `query[[from p = src where p.${key} == "x"]]`,
+      );
+      const { plan, residual } = await planSingleQuery(
+        { kind: "root_tag", rootTag: "page" },
+        query,
+        env,
+        sf,
+        config,
+      );
+      expect(plan.pred, key).toEqual({ kind: "tag", tag: "page" });
+      expect(residual.where, key).toBeDefined();
+    }
+  });
+
+  test("prose and relation fields stay residual outside their sources", async () => {
+    const { env, sf } = makeEnv();
+    const config = new Config();
+    for (const [rootTag, keys] of [
+      ["task", fieldPolicy.payloadOnly.proseFields],
+      ["relation", fieldPolicy.payloadOnly.relationFields],
+    ] as const) {
+      for (const key of keys) {
+        const { query } = parseCollectionQuery(
+          `query[[from p = src where p.${key} == "x"]]`,
+        );
+        const { residual } = await planSingleQuery(
+          { kind: "root_tag", rootTag },
+          query,
+          env,
+          sf,
+          config,
+        );
+        expect(residual.where, `${rootTag}.${key}`).toBeDefined();
+      }
+    }
   });
 });

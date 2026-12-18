@@ -1,0 +1,45 @@
+{
+  "builtinExempt": {
+    "keys": [
+      "page",
+      "tag",
+      "kind",
+      "from",
+      "to",
+      "done",
+      "state",
+      "parent",
+      "level",
+      "tags",
+      "ilinks",
+      "itags",
+      "aliases",
+      "contentType",
+      "perm"
+    ],
+    "nameRootTags": [
+      "page",
+      "tag",
+      "anchor",
+      "document",
+      "data",
+      "aspiring-page",
+      "page-alias",
+      "header"
+    ]
+  },
+  "payloadOnly": {
+    "always": ["body", "content", "pageDecoration"],
+    "engineOnly": ["ref"],
+    "proseRootTags": ["task", "item", "paragraph"],
+    "proseFields": ["name", "text"],
+    "relationFields": ["snippet", "range"]
+  },
+  "monotonicForwardOnly": [
+    "lastModified",
+    "pageLastModified",
+    "created",
+    "size",
+    "pos"
+  ]
+}

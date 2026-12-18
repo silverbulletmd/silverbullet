@@ -194,39 +194,59 @@ pub fn clean_key<'a>(ref_str: &'a str, page: &str) -> &'a str {
         .unwrap_or(ref_str)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FieldPolicy {
+    builtin_exempt: BuiltinExempt,
+    payload_only: PayloadOnly,
+    monotonic_forward_only: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BuiltinExempt {
+    keys: Vec<String>,
+    name_root_tags: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PayloadOnly {
+    always: Vec<String>,
+    engine_only: Vec<String>,
+    prose_root_tags: Vec<String>,
+    prose_fields: Vec<String>,
+    relation_fields: Vec<String>,
+}
+
+/// The field policy shared with the TS query planner (`field_policy.json`).
+fn field_policy() -> &'static FieldPolicy {
+    static POLICY: std::sync::OnceLock<FieldPolicy> = std::sync::OnceLock::new();
+    POLICY.get_or_init(|| {
+        serde_json::from_str(include_str!("../field_policy.json"))
+            .expect("field_policy.json is valid")
+    })
+}
+
+fn contains(list: &[String], s: &str) -> bool {
+    list.iter().any(|x| x == s)
+}
+
 pub(crate) fn is_builtin_exempt(root_tag: &str, key: &str) -> bool {
-    match key {
-        "page" | "tag" | "kind" | "from" | "to" | "done" | "state" | "parent" | "level"
-        | "tags" | "ilinks" | "itags" | "aliases" | "contentType" | "perm" => true,
-        "name" => matches!(
-            root_tag,
-            "page"
-                | "tag"
-                | "anchor"
-                | "document"
-                | "data"
-                | "aspiring-page"
-                | "page-alias"
-                | "header"
-        ),
-        _ => false,
-    }
+    let p = &field_policy().builtin_exempt;
+    contains(&p.keys, key) || (key == "name" && contains(&p.name_root_tags, root_tag))
 }
 
 fn is_payload_only(root_tag: &str, key: &str) -> bool {
-    match key {
-        "ref" | "body" | "content" | "pageDecoration" => true,
-        "name" | "text" if matches!(root_tag, "task" | "item" | "paragraph") => true,
-        "snippet" | "range" if root_tag == "relation" => true,
-        _ => false,
-    }
+    let p = &field_policy().payload_only;
+    contains(&p.always, key)
+        || contains(&p.engine_only, key)
+        || (contains(&p.prose_fields, key) && contains(&p.prose_root_tags, root_tag))
+        || (contains(&p.relation_fields, key) && root_tag == "relation")
 }
 
 fn is_monotonic_forward_only(key: &str) -> bool {
-    matches!(
-        key,
-        "lastModified" | "pageLastModified" | "created" | "size" | "pos"
-    )
+    contains(&field_policy().monotonic_forward_only, key)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1857,5 +1877,63 @@ impl IndexEngine {
             dead_scalar_slots: self.dead_scalar_slots,
             dead_arr_slots: self.dead_arr_slots,
         }
+    }
+}
+
+#[cfg(test)]
+mod field_policy_tests {
+    use super::*;
+
+    fn file() -> serde_json::Value {
+        serde_json::from_str(include_str!("../field_policy.json")).unwrap()
+    }
+    fn strs(v: &serde_json::Value) -> Vec<&str> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn payload_only_follows_the_file() {
+        let f = file();
+        let p = &f["payloadOnly"];
+        for k in strs(&p["always"]).into_iter().chain(strs(&p["engineOnly"])) {
+            assert!(is_payload_only("anything", k), "{k}");
+        }
+        for rt in strs(&p["proseRootTags"]) {
+            for k in strs(&p["proseFields"]) {
+                assert!(is_payload_only(rt, k), "{rt}.{k}");
+                assert!(!is_payload_only("page", k), "page.{k}");
+            }
+        }
+        for k in strs(&p["relationFields"]) {
+            assert!(is_payload_only("relation", k), "{k}");
+            assert!(!is_payload_only("task", k), "{k}");
+        }
+        assert!(!is_payload_only("task", "due"));
+    }
+
+    #[test]
+    fn builtin_exempt_follows_the_file() {
+        let f = file();
+        let p = &f["builtinExempt"];
+        for k in strs(&p["keys"]) {
+            assert!(is_builtin_exempt("anything", k), "{k}");
+        }
+        for rt in strs(&p["nameRootTags"]) {
+            assert!(is_builtin_exempt(rt, "name"), "{rt}");
+        }
+        assert!(!is_builtin_exempt("task", "name"));
+        assert!(!is_builtin_exempt("task", "due"));
+    }
+
+    #[test]
+    fn monotonic_forward_only_follows_the_file() {
+        for k in strs(&file()["monotonicForwardOnly"]) {
+            assert!(is_monotonic_forward_only(k), "{k}");
+        }
+        assert!(!is_monotonic_forward_only("due"));
     }
 }

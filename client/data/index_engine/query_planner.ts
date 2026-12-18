@@ -1,5 +1,6 @@
 import type { ObjectValue } from "@silverbulletmd/silverbullet/type/index";
 import type { QueryCollationConfig } from "../../../plug-api/types/config.ts";
+import fieldPolicy from "../../../server-index/field_policy.json";
 import { relationToLink } from "../../../plugs/index/link.ts";
 import { Config } from "../../config.ts";
 import { getAggregateSpec } from "../../space_lua/aggregates.ts";
@@ -160,10 +161,16 @@ type SourceFieldPolicy = {
 
 const MAX_NESTED_DEPTH = 3;
 const INTERNAL_SCALAR_ALIAS = "__scalar";
-const ALWAYS_PAYLOAD_ONLY = new Set(["body", "content", "pageDecoration"]);
-export const PROSE_ROOT_TAGS = new Set(["task", "item", "paragraph"]);
-const PROSE_FIELDS = new Set(["name", "text"]);
-const RELATION_PAYLOAD_FIELDS = new Set(["snippet", "range"]);
+// Field policy shared with the Rust engine (`server-index/field_policy.json`).
+// `payloadOnly.engineOnly` (`ref`) is engine-side only: the planner pushes `ref` down.
+const ALWAYS_PAYLOAD_ONLY = new Set<string>(fieldPolicy.payloadOnly.always);
+export const PROSE_ROOT_TAGS = new Set<string>(
+  fieldPolicy.payloadOnly.proseRootTags,
+);
+const PROSE_FIELDS = new Set<string>(fieldPolicy.payloadOnly.proseFields);
+const RELATION_PAYLOAD_FIELDS = new Set<string>(
+  fieldPolicy.payloadOnly.relationFields,
+);
 // Only `ref` and `tag` are guaranteed own properties across every indexed object;
 // `page` objects omit `.page` and untagged objects omit `.tags`, so those must
 // stay residual when a tag metatable may implement `__index`.
