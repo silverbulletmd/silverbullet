@@ -335,8 +335,8 @@ async function loadDefaultWasmBytes(): Promise<Uint8Array> {
   }
 
   const candidates = [
-    resolve(cwd, "client_bundle/client/.client/silverbullet_index.wasm"),
     resolve(cwd, "dist/silverbullet_index.wasm"),
+    resolve(cwd, "client_bundle/client/.client/silverbullet_index.wasm"),
   ];
   let lastErr: unknown;
   for (const path of candidates) {

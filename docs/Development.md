@@ -77,6 +77,8 @@ cargo build --release -p silverbullet --no-default-features
 npm run build:client   # rebuild only the client; then reload the page
 ```
 
+`build:client` copies the Wasm index engine from `dist/` and does not build it, so run `npm run build:wasm` first on a fresh checkout and after changing Rust under `server-index*` (`npm run build` does both).
+
 (For plugs, use `npm run build:plugs`. `npm run build` builds both.)
 
 To build a self-contained **release** binary (with the client bundle embedded) and run it:

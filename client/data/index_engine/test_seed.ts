@@ -5,11 +5,15 @@ import type {
   MutationResult,
 } from "./query_plan.ts";
 
-type Writer = Pick<IndexTransport, "upsertPageObjects" | "clearPage">;
-
-/** Writes `entries` for a page that has no objects yet. */
+/**
+ * Indexes `entries` for `page` with one write, so one generation, which the
+ * generation-counting tests rely on. Objects with the same ref are replaced,
+ * but objects absent from `entries` stay (unlike the removed `replacePage`):
+ * a test that must drop objects calls `clearPage` first. Every re-seeding
+ * call site today reuses its refs, so none does.
+ */
 export function seedPage(
-  t: Writer,
+  t: Pick<IndexTransport, "upsertPageObjects">,
   page: string,
   entries: IndexEntry[],
 ): Promise<MutationResult> {

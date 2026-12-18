@@ -3,10 +3,7 @@ import { resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { expect, test } from "vitest";
 
-const WASM_PATH = resolve(
-  process.cwd(),
-  "client_bundle/client/.client/silverbullet_index.wasm",
-);
+const WASM_PATH = resolve(process.cwd(), "dist/silverbullet_index.wasm");
 
 // Headroom above the measured size (163.6 KiB, wasm-opt -O3).
 const MAX_GZIPPED_BYTES = 176 * 1024;

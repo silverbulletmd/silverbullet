@@ -35,10 +35,6 @@ const MAX_COLD_QUERY_MS = 10;
 
 const WORKTREE_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const WASM_DIST_PATH = resolve(WORKTREE_ROOT, "dist/silverbullet_index.wasm");
-const WASM_CLIENT_PATH = resolve(
-  WORKTREE_ROOT,
-  "client_bundle/client/.client/silverbullet_index.wasm",
-);
 
 const HUB_MENTIONS_PAGE = "Projects/Hub_Mentions";
 const HUB_TASKS_PAGE = "Projects/Hub_Tasks";
@@ -347,13 +343,8 @@ const AST_PREFIX_STARTS_WITH = parseExpressionString(`query[[
 
 const distWasmBytes = readFileSync(WASM_DIST_PATH);
 const distWasmGzipBytes = gzipSync(distWasmBytes);
-const clientWasmBytes = readFileSync(WASM_CLIENT_PATH);
-const clientWasmGzipBytes = gzipSync(clientWasmBytes);
 
 expect(distWasmGzipBytes.byteLength).toBeLessThanOrEqual(
-  MAX_GZIPPED_WASM_BYTES,
-);
-expect(clientWasmGzipBytes.byteLength).toBeLessThanOrEqual(
   MAX_GZIPPED_WASM_BYTES,
 );
 
@@ -454,7 +445,6 @@ console.log(
     "",
     "=== 25k-Page / 375k-Object Wasm Index Benchmark Summary ===",
     `Wasm dist size      : ${(distWasmBytes.byteLength / 1024).toFixed(1)} KB raw, ${(distWasmGzipBytes.byteLength / 1024).toFixed(1)} KB gzipped (limit <= 200.0 KB)`,
-    `Wasm client size    : ${(clientWasmBytes.byteLength / 1024).toFixed(1)} KB raw, ${(clientWasmGzipBytes.byteLength / 1024).toFixed(1)} KB gzipped`,
     `Corpus build        : ${coldStats?.pages ?? 0} pages, ${coldStats?.live_docs ?? 0} docs, ${coldStats?.unique_strings ?? 0} unique strings, ${coldStats?.fields ?? 0} fields`,
     `Seed + Compact      : ${seedElapsedMs.toFixed(1)} ms seed, ${compactElapsedMs.toFixed(1)} ms compact (${compactRes.sectionsWritten.length} sections)`,
     `Cold boot (median)  : ${medianColdBootMs.toFixed(2)} ms (samples: ${coldBootSamplesMs.map((n) => n.toFixed(2)).join(", ")} ms; target < ${MAX_COLD_BOOT_MS} ms)`,
