@@ -4,6 +4,7 @@
 use crate::roaring::Roaring;
 use crate::strings::{cmp_utf16, StringPool};
 use rustc_hash::FxHashMap;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 pub(crate) const COLD_INLINE_MAX: usize = 256;
@@ -165,8 +166,9 @@ pub struct FieldIndex {
     pub(crate) str_unique_count: usize,
     pub(crate) nums: BTreeMap<OrderedF64, Roaring>,
     pub(crate) demoted_forward_only: bool,
+    /// `cold_syms` in UTF-16 string order, kept current by every change to
+    /// the cold store (loading and `merge_delta_to_cold`).
     pub(crate) sorted_syms: Vec<u32>,
-    pub(crate) sorted_dirty: bool,
 }
 
 impl FieldIndex {
@@ -267,7 +269,6 @@ impl FieldIndex {
                     bm.insert(doc_id);
                     *slot = Some(bm);
                     self.str_unique_count += 1;
-                    self.sorted_dirty = true;
                 }
             },
             std::collections::hash_map::Entry::Vacant(vac) => {
@@ -289,7 +290,6 @@ impl FieldIndex {
                     bm.insert(doc_id);
                     vac.insert(Some(bm));
                     self.str_unique_count += 1;
-                    self.sorted_dirty = true;
                 }
             }
         }
@@ -308,7 +308,6 @@ impl FieldIndex {
                             occ.remove();
                         }
                         self.str_unique_count -= 1;
-                        self.sorted_dirty = true;
                     }
                 }
             }
@@ -325,7 +324,6 @@ impl FieldIndex {
                         if posting.len() == 1 {
                             vac.insert(None);
                             self.str_unique_count -= 1;
-                            self.sorted_dirty = true;
                         } else {
                             let mut bm = posting.to_roaring();
                             bm.remove(doc_id);
@@ -337,10 +335,11 @@ impl FieldIndex {
         }
     }
 
-    pub(crate) fn merge_delta_to_cold(&mut self) {
+    pub(crate) fn merge_delta_to_cold(&mut self, pool: &StringPool) {
         if self.delta_str.is_empty() {
             return;
         }
+        let fresh = self.fresh_sorted_syms(pool);
         let delta_map = std::mem::take(&mut self.delta_str);
         let mut delta_sorted: Vec<(u32, Option<Roaring>)> = delta_map.into_iter().collect();
         delta_sorted.sort_unstable_by_key(|&(sym, _)| sym);
@@ -495,6 +494,10 @@ impl FieldIndex {
         self.cold_doc_ids = new_doc_ids;
         self.cold_large = new_large;
         self.str_unique_count = self.cold_syms.len();
+
+        let mut kept = std::mem::take(&mut self.sorted_syms);
+        kept.retain(|sym| self.cold_syms.binary_search(sym).is_ok());
+        self.sorted_syms = merge_sorted(&kept, &fresh, pool);
     }
 
     pub(crate) fn insert_bool(&mut self, val: bool, doc_id: u32) {
@@ -560,37 +563,40 @@ impl FieldIndex {
                 self.str_unique_count = 0;
                 self.nums.clear();
                 self.sorted_syms = Vec::new();
-                self.sorted_dirty = false;
             }
         }
     }
 
-    pub fn ensure_sorted_str_syms(&mut self, pool: &StringPool) {
-        if self.sorted_dirty {
-            self.sorted_syms.clear();
-            for &sym in &self.cold_syms {
-                if !self.delta_str.contains_key(&sym) {
-                    self.sorted_syms.push(sym);
-                }
-            }
-            for (&sym, opt) in &self.delta_str {
-                if opt.is_some() {
-                    self.sorted_syms.push(sym);
-                }
-            }
-            self.sorted_syms
-                .sort_unstable_by(|&a, &b| cmp_utf16(pool.get(a), pool.get(b)));
-            self.sorted_dirty = false;
+    /// Sorts the cold syms after loading them.
+    pub(crate) fn sort_cold_syms(&mut self, pool: &StringPool) {
+        self.sorted_syms = self.cold_syms.clone();
+        self.sorted_syms
+            .sort_unstable_by(|&a, &b| cmp_utf16(pool.get(a), pool.get(b)));
+    }
+
+    /// Syms only the delta overlay holds, in UTF-16 order.
+    fn fresh_sorted_syms(&self, pool: &StringPool) -> Vec<u32> {
+        let mut fresh: Vec<u32> = self
+            .delta_str
+            .iter()
+            .filter(|&(sym, posting)| {
+                posting.is_some() && self.cold_syms.binary_search(sym).is_err()
+            })
+            .map(|(&sym, _)| sym)
+            .collect();
+        fresh.sort_unstable_by(|&a, &b| cmp_utf16(pool.get(a), pool.get(b)));
+        fresh
+    }
+
+    /// Every string sym in UTF-16 order. It may hold syms whose postings
+    /// the delta overlay emptied; `get_str_posting` returns `None` for those.
+    pub fn sorted_str_syms(&self, pool: &StringPool) -> Cow<'_, [u32]> {
+        let fresh = self.fresh_sorted_syms(pool);
+        if fresh.is_empty() {
+            Cow::Borrowed(&self.sorted_syms)
+        } else {
+            Cow::Owned(merge_sorted(&self.sorted_syms, &fresh, pool))
         }
-    }
-
-    pub fn cached_sorted_str_syms(&self) -> &[u32] {
-        &self.sorted_syms
-    }
-
-    pub fn sorted_str_syms(&mut self, pool: &StringPool) -> &[u32] {
-        self.ensure_sorted_str_syms(pool);
-        &self.sorted_syms
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
@@ -621,4 +627,22 @@ impl FieldIndex {
             + self.nums.values().map(|b| b.heap_bytes()).sum::<usize>()
             + self.sorted_syms.capacity() * std::mem::size_of::<u32>()
     }
+}
+
+/// Merges two sym lists sorted in UTF-16 order.
+fn merge_sorted(a: &[u32], b: &[u32], pool: &StringPool) -> Vec<u32> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if cmp_utf16(pool.get(b[j]), pool.get(a[i])).is_lt() {
+            out.push(b[j]);
+            j += 1;
+        } else {
+            out.push(a[i]);
+            i += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
 }

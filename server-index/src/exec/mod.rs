@@ -29,7 +29,7 @@ enum Bail {
 type Exec<T> = Result<T, Bail>;
 
 impl IndexEngine {
-    pub fn execute_query(&mut self, plan: &QueryPlan) -> QueryResponse {
+    pub fn execute_query(&self, plan: &QueryPlan) -> QueryResponse {
         let res = match plan {
             QueryPlan::Single(sq) => self.execute_single(sq),
             QueryPlan::Join(jq) => self.execute_join(jq),
@@ -55,7 +55,7 @@ impl IndexEngine {
         ids.iter().map(|&id| self.doc_locator(id)).collect()
     }
 
-    fn execute_single(&mut self, query: &SingleQuery) -> Exec<QueryResponse> {
+    fn execute_single(&self, query: &SingleQuery) -> Exec<QueryResponse> {
         let universe = self.live_docs.clone();
         let eval = self.eval_pred(&query.pred, &universe, query.strict_errors)?;
         let overflow = eval.all_overflow();
@@ -120,7 +120,7 @@ impl IndexEngine {
     }
 
     fn execute_projected(
-        &mut self,
+        &self,
         query: &SingleQuery,
         eval: &EvalResult,
         project_fields: &[ProjectField],

@@ -74,7 +74,7 @@ impl IndexEngine {
     }
 
     pub(super) fn order_and_limit(
-        &mut self,
+        &self,
         matched: &Roaring,
         order_by: &[OrderBySpec],
         limit: Option<usize>,
@@ -145,7 +145,7 @@ impl IndexEngine {
     }
 
     fn try_index_top_k(
-        &mut self,
+        &self,
         matched: &Roaring,
         order_by: &[OrderBySpec],
         primary_mode: SortMode,
@@ -207,9 +207,8 @@ impl IndexEngine {
 
         match primary_mode {
             SortMode::String => {
-                self.fields[fi_idx].ensure_sorted_str_syms(&self.pool);
                 let fi = &self.fields[fi_idx];
-                let syms = fi.cached_sorted_str_syms();
+                let syms = fi.sorted_str_syms(&self.pool);
                 let str_cands = page_str_cands.unwrap_or_else(|| matched.and(&fi.str_docs));
                 if primary.desc {
                     for &sym in syms.iter().rev() {
@@ -221,7 +220,7 @@ impl IndexEngine {
                         }
                     }
                 } else {
-                    for &sym in syms {
+                    for &sym in syms.iter() {
                         if let Some(posting) = fi.get_str_posting(sym) {
                             let bucket = posting.and_roaring(&str_cands);
                             if push_bucket(self, &bucket, &mut collected) {

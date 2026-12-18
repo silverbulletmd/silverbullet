@@ -129,7 +129,7 @@ fn test_sectioned_snapshot_roundtrip_and_query_equivalence() {
     let sections = save_all_sections(&mut engine);
     assert!(sections.len() >= 6);
 
-    let mut loaded = load_all_sections(&sections);
+    let loaded = load_all_sections(&sections);
 
     let s1 = engine.stats();
     let s2 = loaded.stats();
@@ -526,7 +526,7 @@ fn test_cold_flat_slice_plus_live_mutations() {
     for (idx, bytes) in dirty {
         updated_sections[idx] = bytes;
     }
-    let mut reloaded = load_all_sections(&updated_sections);
+    let reloaded = load_all_sections(&updated_sections);
     assert_eq!(reloaded.stats().generation, loaded.stats().generation);
     assert_eq!(reloaded.stats().live_docs, loaded.stats().live_docs);
     assert_eq!(
@@ -804,7 +804,7 @@ fn test_from_snapshot_round_trip_after_edits() {
         stored[idx] = bytes;
     }
 
-    let mut reloaded = load_all_sections(&stored);
+    let reloaded = load_all_sections(&stored);
     let closed = single_query(Predicate::Eq {
         field: "status".into(),
         value: json!("closed"),
@@ -951,7 +951,7 @@ fn test_snapshot_preserves_page_field_absent() {
     }
 
     let sections = save_all_sections(&mut engine);
-    let mut loaded = load_all_sections(&sections);
+    let loaded = load_all_sections(&sections);
 
     let nil_page_q = single_query(Predicate::And {
         preds: vec![

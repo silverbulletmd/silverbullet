@@ -353,13 +353,13 @@ pub(super) fn matches_num_range(
     true
 }
 
+/// The part of `syms` (sorted in UTF-16 order) within the bounds.
 pub(super) fn str_range_syms<'a>(
-    fi: &'a FieldIndex,
+    syms: &'a [u32],
     pool: &StringPool,
     min: Option<(&str, bool)>,
     max: Option<(&str, bool)>,
 ) -> &'a [u32] {
-    let syms = fi.cached_sorted_str_syms();
     let start = match min {
         Some((lo, inc)) => syms.partition_point(|&sym| match cmp_utf16(pool.get(sym), lo) {
             Ordering::Less => true,
@@ -391,12 +391,8 @@ pub(super) fn collect_syms_into(fi: &FieldIndex, syms: &[u32], cands: &Roaring, 
     }
 }
 
-pub(super) fn str_prefix_syms<'a>(
-    fi: &'a FieldIndex,
-    pool: &StringPool,
-    prefix: &str,
-) -> &'a [u32] {
-    let syms = fi.cached_sorted_str_syms();
+/// The part of `syms` (sorted in UTF-16 order) starting with `prefix`.
+pub(super) fn str_prefix_syms<'a>(syms: &'a [u32], pool: &StringPool, prefix: &str) -> &'a [u32] {
     let start = syms.partition_point(|&sym| cmp_utf16(pool.get(sym), prefix) == Ordering::Less);
     let mut end = start;
     while end < syms.len() && pool.get(syms[end]).starts_with(prefix) {

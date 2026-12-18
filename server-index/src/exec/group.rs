@@ -274,7 +274,7 @@ fn coerce_lua_decimal(s: &str) -> Result<Option<f64>, &'static str> {
 
 impl IndexEngine {
     pub(super) fn execute_grouped(
-        &mut self,
+        &self,
         query: &SingleQuery,
         eval: &EvalResult,
         group_fields: &[String],

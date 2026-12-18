@@ -1188,8 +1188,7 @@ impl IndexEngine {
         }
 
         let str_unique_count = cold_syms.len();
-        let sorted_dirty = !cold_syms.is_empty();
-        self.fields[fid as usize] = FieldIndex {
+        let mut fi = FieldIndex {
             exists,
             str_docs,
             num_docs,
@@ -1207,8 +1206,9 @@ impl IndexEngine {
             nums,
             demoted_forward_only,
             sorted_syms: Vec::new(),
-            sorted_dirty,
         };
+        fi.sort_cold_syms(&self.pool);
+        self.fields[fid as usize] = fi;
         Ok(())
     }
 }

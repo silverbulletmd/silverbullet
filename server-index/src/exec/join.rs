@@ -48,7 +48,7 @@ struct JoinRow {
 }
 
 impl IndexEngine {
-    pub(super) fn execute_join(&mut self, query: &JoinQuery) -> Exec<QueryResponse> {
+    pub(super) fn execute_join(&self, query: &JoinQuery) -> Exec<QueryResponse> {
         let no_pairs = || {
             Ok(QueryResponse::JoinPairs {
                 total_matched: 0,
@@ -356,7 +356,7 @@ impl IndexEngine {
     /// Joins the `next_s` source onto `rows` along `edge`, which connects it
     /// to a source already placed.
     fn join_step(
-        &mut self,
+        &self,
         rows: &[JoinRow],
         edge: &JoinEdge,
         next_s: usize,
@@ -912,7 +912,7 @@ impl JoinStep<'_> {
 
     /// `startsWith(left, right)` with the prefix (`right`) placed: a prefix
     /// lookup in the full-string (`left`) docs for each row.
-    fn full_onto_prefix(&self, engine: &mut IndexEngine) -> Vec<JoinRow> {
+    fn full_onto_prefix(&self, engine: &IndexEngine) -> Vec<JoinRow> {
         let (l_fref, r_fref) = (self.next.fref, self.placed.fref);
         let l_ov_bm = engine
             .field_index_for_ref(l_fref)

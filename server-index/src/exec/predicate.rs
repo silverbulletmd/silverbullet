@@ -68,7 +68,7 @@ fn first_doc_id(bm: &Roaring) -> Option<u32> {
 
 impl IndexEngine {
     pub(super) fn eval_pred(
-        &mut self,
+        &self,
         pred: &Predicate,
         universe: &Roaring,
         strict_errors: bool,
@@ -154,11 +154,11 @@ impl IndexEngine {
     }
 
     fn eval_field_pred(
-        &mut self,
+        &self,
         field: &str,
         universe: &Roaring,
         mode: StrictMode,
-        eval_fn: impl FnOnce(&mut Self, &Roaring) -> Exec<EvalResult>,
+        eval_fn: impl FnOnce(&Self, &Roaring) -> Exec<EvalResult>,
     ) -> Exec<EvalResult> {
         let (clean_universe, page_ov) = if field.starts_with("page.") {
             let ov = universe.and(&self.fields[self.f_page as usize].overflow_docs);
@@ -208,7 +208,7 @@ impl IndexEngine {
     }
 
     fn eval_pred_with_mode(
-        &mut self,
+        &self,
         pred: &Predicate,
         universe: &Roaring,
         mode: StrictMode,
@@ -469,7 +469,7 @@ impl IndexEngine {
     }
 
     pub(super) fn match_str_prefix(
-        &mut self,
+        &self,
         fref: FieldRef,
         str_cands: &Roaring,
         prefix: &str,
@@ -506,10 +506,9 @@ impl IndexEngine {
                 true
             });
         } else {
-            let pool = &self.pool;
-            self.fields[fi_idx].ensure_sorted_str_syms(pool);
             let fi = &self.fields[fi_idx];
-            let syms = str_prefix_syms(fi, pool, prefix);
+            let syms = fi.sorted_str_syms(&self.pool);
+            let syms = str_prefix_syms(&syms, &self.pool, prefix);
             collect_syms_into(fi, syms, str_cands, &mut confirmed);
         }
         confirmed
@@ -548,7 +547,7 @@ impl IndexEngine {
     }
 
     fn eval_prefix(
-        &mut self,
+        &self,
         field: &str,
         prefix: &str,
         universe: &Roaring,
@@ -593,7 +592,7 @@ impl IndexEngine {
     }
 
     fn eval_range(
-        &mut self,
+        &self,
         field: &str,
         min: &Option<RangeBound>,
         max: &Option<RangeBound>,
@@ -672,10 +671,8 @@ impl IndexEngine {
                     true
                 });
             } else {
-                let pool = &self.pool;
-                self.fields[fi_idx].ensure_sorted_str_syms(pool);
-                let fi = &self.fields[fi_idx];
-                let syms = str_range_syms(fi, pool, min_s, max_s);
+                let syms = fi.sorted_str_syms(&self.pool);
+                let syms = str_range_syms(&syms, &self.pool, min_s, max_s);
                 collect_syms_into(fi, syms, &str_cands, &mut confirmed);
             }
         }
@@ -812,7 +809,7 @@ impl IndexEngine {
     }
 
     fn eval_and(
-        &mut self,
+        &self,
         preds: &[Predicate],
         universe: &Roaring,
         mode: StrictMode,
@@ -884,7 +881,7 @@ impl IndexEngine {
     }
 
     fn eval_or(
-        &mut self,
+        &self,
         preds: &[Predicate],
         universe: &Roaring,
         mode: StrictMode,

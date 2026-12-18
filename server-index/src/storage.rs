@@ -1048,7 +1048,7 @@ impl IndexEngine {
         }
 
         for fi in &mut self.fields {
-            fi.merge_delta_to_cold();
+            fi.merge_delta_to_cold(&self.pool);
         }
     }
 

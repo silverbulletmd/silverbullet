@@ -165,7 +165,7 @@ pub unsafe extern "C" fn execute_query(ptr: *const u8, len: usize) -> i32 {
         Ok(v) => v,
         Err(e) => return set_last_error(&e),
     };
-    let result = ENGINE.with(|e| e.borrow_mut().execute_query(&plan));
+    let result = ENGINE.with(|e| e.borrow().execute_query(&plan));
     write_last_json(&result)
 }
 
