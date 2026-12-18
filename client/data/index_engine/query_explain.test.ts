@@ -693,12 +693,13 @@ describe("explainQuery on the Wasm engine", () => {
 });
 
 describe("explainQuery on the KV engine", () => {
-  test("everything runs in Lua", async () => {
+  test("the engine reads the source, everything else runs in Lua", async () => {
     const h = await makeHarness("kv");
     expect(h.index.engine()).toBe("kv");
     const ex = await explain(h, SIMPLE);
     expect(ex.engine).toBe("kv");
-    expect(ex.kind).toBe("lua");
+    expect(ex.kind).toBe("single");
+    expect(ex.sources[0].indexed).toBe(true);
     expect(ex.engine_part).toEqual({});
     expect(ex.lua_part).toEqual({
       where: "t.done == false",
@@ -706,7 +707,23 @@ describe("explainQuery on the KV engine", () => {
       limit: 5,
     });
     expect(ex.notes.map((n) => n.reason)).toEqual(["kv_engine"]);
-    expect(ex.plan).toBeUndefined();
+    expect(ex.plan).toEqual({
+      kind: "single",
+      pred: { kind: "tag", tag: "task" },
+    });
+  });
+
+  test("grouping runs in Lua", async () => {
+    const h = await makeHarness("kv");
+    const ex = await explain(
+      h,
+      'query[[from p = index.pages("work") group by p.status select { s = key, n = count() }]]',
+    );
+    expect(ex.kind).toBe("single");
+    expect(ex.engine_part).toEqual({});
+    expect(ex.lua_part.group_by).toBe("p.status");
+    expect(ex.lua_part.select).toBeDefined();
+    expect(ex.notes.map((n) => n.reason)).toEqual(["kv_engine"]);
   });
 
   test("a join warns about the cross product", async () => {
@@ -718,6 +735,6 @@ describe("explainQuery on the KV engine", () => {
     expect(ex.kind).toBe("lua");
     expect(ex.notes.map((n) => n.reason)).toEqual(["kv_engine", "kv_join"]);
     expect(ex.lua_part.where).toBe("t.page == p.ref");
-    expect(ex.sources.every((s) => !s.indexed)).toBe(true);
+    expect(ex.sources.every((s) => s.indexed)).toBe(true);
   });
 });

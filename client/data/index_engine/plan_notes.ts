@@ -114,7 +114,7 @@ export const REASON_MESSAGES: Record<PlanNoteReason, string> = {
   source_not_explainable:
     "The explainer only looks into `index.<name>(...)` sources with literal or variable arguments, so how this query runs is unknown. Write the source that way to see its plan.",
   kv_engine:
-    "This space's index runs on the KV engine, which runs every query by scanning in Lua.",
+    "This space's index runs on the KV engine, which only reads the source's objects; every clause runs in Lua.",
   kv_join:
     "Joins run as a full cross product in Lua on the KV engine; expect this to be slow on large tags.",
   limit_not_evaluated:

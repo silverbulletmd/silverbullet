@@ -403,12 +403,6 @@ export async function explainQuery(
     notes: trace.notes,
   };
 
-  if (engine === "kv") {
-    trace.warn("from", "kv_engine");
-    if (from.kind === "cross") trace.warn("join", "kv_join");
-    return out;
-  }
-
   const notIndexed = (i: number) => {
     trace.notes.push({
       clause: "from",
@@ -481,7 +475,7 @@ export async function explainQuery(
   }
 
   if (from.kind === "single") {
-    // As the collection's `query` runs it (`ObjectIndex.createCollection`).
+    // As the collection's `query` runs it (`ObjectIndex.engineCollection`).
     const prepared = await prepareSingleSource(
       transport!,
       collections[0].indexSource,
