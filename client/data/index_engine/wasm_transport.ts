@@ -35,6 +35,7 @@ import {
   type StoreSyncHost,
   syncFromStore,
 } from "./store_sync.ts";
+import { countTagByQuery, tagNamesByQuery } from "./tag_queries.ts";
 import {
   createInstanceId,
   getDefaultCompiledModule,
@@ -853,16 +854,8 @@ export class LocalWasmTransport implements IndexTransport {
     });
   }
 
-  async countTag(tag: string): Promise<number> {
-    const resp = await this.execute({
-      kind: "single",
-      pred: { kind: "tag", tag },
-      count_only: true,
-    });
-    if (resp.kind !== "count") {
-      return 0;
-    }
-    return resp.count + resp.overflow_candidates.length;
+  countTag(tag: string): Promise<number> {
+    return countTagByQuery(this, tag);
   }
 
   catchUp(): Promise<void> {
@@ -875,45 +868,8 @@ export class LocalWasmTransport implements IndexTransport {
     });
   }
 
-  async tagNames(): Promise<string[]> {
-    const resp = await this.execute({
-      kind: "single",
-      pred: {
-        kind: "and",
-        preds: [
-          { kind: "tag", tag: "tag" },
-          { kind: "root_tag", tag: "tag" },
-        ],
-      },
-      project: [{ alias: "name", field: "name" }],
-      distinct: true,
-    });
-
-    const names = new Set<string>();
-    if (resp.kind === "projected") {
-      for (const row of resp.rows) {
-        if (typeof row.name === "string") {
-          names.add(row.name);
-        }
-      }
-      if (resp.overflow_candidates.length > 0) {
-        const extra = await this.hydrateLocators(resp.overflow_candidates);
-        for (const obj of extra) {
-          if (typeof obj.name === "string") {
-            names.add(obj.name);
-          }
-        }
-      }
-    } else if (resp.kind === "overflow_bailout") {
-      const hydrated = await this.hydrateLocators(resp.docs);
-      for (const obj of hydrated) {
-        if (typeof obj.name === "string") {
-          names.add(obj.name);
-        }
-      }
-    }
-
-    return [...names].sort((a, b) => a.localeCompare(b));
+  tagNames(): Promise<string[]> {
+    return tagNamesByQuery(this);
   }
 
   onChanged(listener: (event: IndexChangeEvent) => void): () => void {
