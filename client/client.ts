@@ -27,10 +27,7 @@ import type {
   EnrichedClickEvent,
   SlashCompletions,
 } from "@silverbulletmd/silverbullet/type/client";
-import type {
-  IndexQueueBody,
-  KvKey,
-} from "@silverbulletmd/silverbullet/type/datastore";
+import type { IndexQueueBody } from "@silverbulletmd/silverbullet/type/datastore";
 import type {
   FileMeta,
   PageMeta,
@@ -56,13 +53,13 @@ import { openClientKv } from "./data/client_kv.ts";
 import { Augmenter } from "./data/data_augmenter.ts";
 import { DataStore } from "./data/datastore.ts";
 import { EncryptedKvPrimitives } from "./data/encrypted_kv_primitives.ts";
-import type { KvPrimitives } from "./data/kv_primitives.ts";
 import {
   indexFallbackNotice,
   openIndex,
   type PrestartedIndex,
   scheduleLegacyKvIndexCleanup,
 } from "./data/index_engine/index_boot.ts";
+import type { KvPrimitives } from "./data/kv_primitives.ts";
 import { DataStoreMQ } from "./data/mq.datastore.ts";
 import { ObjectIndex } from "./data/object_index.ts";
 import { MainUI } from "./editor_ui.tsx";
@@ -104,7 +101,7 @@ import { broadcastReload } from "./sandbox/widget_sandbox_iframe.ts";
 import { registerSaveOnHide } from "./save_on_hide.ts";
 import { newServiceWorkerReady } from "./service_worker/util.ts";
 import { Space } from "./space.ts";
-import { LuaBudgetStopped, macrotaskYield } from "./space_lua/budget.ts";
+import { LuaBudgetStopped } from "./space_lua/budget.ts";
 import { parseExpressionString } from "./space_lua/parse.ts";
 import type { LuaCollectionQuery } from "./space_lua/query_collection.ts";
 import { LuaRuntimeError } from "./space_lua/runtime.ts";

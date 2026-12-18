@@ -4,6 +4,12 @@
  * `fn` doesn't run and the result is undefined when another holder has the
  * lock.
  */
+export function withWebLock<T>(name: string, fn: () => Promise<T>): Promise<T>;
+export function withWebLock<T>(
+  name: string,
+  fn: () => Promise<T>,
+  opts: { ifAvailable?: boolean },
+): Promise<T | undefined>;
 export async function withWebLock<T>(
   name: string,
   fn: () => Promise<T>,

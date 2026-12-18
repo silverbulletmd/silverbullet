@@ -208,8 +208,8 @@ export function makeIndexCollection(
 
 /**
  * Intercept multi-source `from a = ..., b = ...` queries (`runCrossJoin` in
- * `query_build.ts` asks the first source's collection) when every evaluated source is an `IndexQueryCollection`
- * sharing one `IndexTransport` and the `where` clause contains at least one
+ * `query_build.ts` asks the first source's collection) when every evaluated
+ * source is an `IndexQueryCollection` sharing one `IndexTransport` and the `where` clause contains at least one
  * pushable join predicate.
  */
 export async function tryExecuteEvaluatedJoin(

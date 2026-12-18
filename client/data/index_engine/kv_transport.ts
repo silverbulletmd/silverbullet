@@ -1,5 +1,6 @@
 import type { KV, KvKey } from "@silverbulletmd/silverbullet/type/datastore";
 import type { ObjectValue } from "@silverbulletmd/silverbullet/type/index";
+import { macrotaskYield } from "../../space_lua/budget.ts";
 import type { DataStore } from "../datastore.ts";
 import {
   cleanRefKey,
@@ -300,8 +301,11 @@ export class KvIndexTransport implements IndexTransport {
     const deleteChunkSize = 500;
     for (let i = 0; i < allKeys.length; i += deleteChunkSize) {
       await this.ds.batchDelete(allKeys.slice(i, i + deleteChunkSize));
+      await macrotaskYield();
     }
-    console.log("Deleted", allKeys.length, "keys from the index");
+    if (allKeys.length > 0) {
+      console.log("Deleted", allKeys.length, "keys from the index");
+    }
     this.currentGeneration += 1;
     this.emitChanged({
       generation: this.currentGeneration,

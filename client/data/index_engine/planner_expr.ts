@@ -1,7 +1,5 @@
 import type {
   LuaExpression,
-  LuaFunctionCallExpression,
-  LuaMemoExpression,
   LuaPropField,
   LuaTableConstructor,
 } from "../../space_lua/ast.ts";

@@ -542,7 +542,7 @@ export class ObjectIndex {
    * Cross-window mutual exclusion for global reindex work.
    */
   private async withLock<T>(fn: () => Promise<T>): Promise<T> {
-    return (await withWebLock(this.transport.getReindexLockName(), fn)) as T;
+    return withWebLock(this.transport.getReindexLockName(), fn);
   }
 
   public hasFullIndexCompleted(): Promise<boolean> {

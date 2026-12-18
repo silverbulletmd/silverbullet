@@ -496,26 +496,26 @@ export class LocalWasmTransport implements IndexTransport {
 
   /** Rewrites the stored meta with `patch` over what is there. */
   private updateFlags(patch: {
-    indexVersion?: (cur: IndexStoreMeta | undefined) => number | undefined;
-    reindexInProgress: (cur: IndexStoreMeta | undefined) => boolean;
+    indexVersion?: number;
+    reindexInProgress?: boolean;
   }): Promise<void> {
     return this.enqueueWrite(async () => {
       await this.store.updateMeta((cur) => ({
         formatVersion: INDEX_STORE_FORMAT_VERSION,
-        indexVersion: patch.indexVersion
-          ? patch.indexVersion(cur)
-          : cur?.indexVersion,
+        indexVersion:
+          "indexVersion" in patch ? patch.indexVersion : cur?.indexVersion,
         snapshotGen: cur?.snapshotGen ?? this.lastSnapshotGen,
         sectionCount: cur?.sectionCount ?? this.persistedSectionCount,
-        reindexInProgress: patch.reindexInProgress(cur),
+        reindexInProgress:
+          patch.reindexInProgress ?? cur?.reindexInProgress ?? false,
       }));
     });
   }
 
   async markFullIndexComplete(): Promise<void> {
     await this.updateFlags({
-      indexVersion: () => this.desiredIndexVersion,
-      reindexInProgress: () => false,
+      indexVersion: this.desiredIndexVersion,
+      reindexInProgress: false,
     });
     if (
       this.autoCompact &&
@@ -527,14 +527,11 @@ export class LocalWasmTransport implements IndexTransport {
   }
 
   async markFullIndexIncomplete(): Promise<void> {
-    await this.updateFlags({
-      indexVersion: () => undefined,
-      reindexInProgress: (cur) => cur?.reindexInProgress ?? false,
-    });
+    await this.updateFlags({ indexVersion: undefined });
   }
 
   async markReindexInProgress(): Promise<void> {
-    await this.updateFlags({ reindexInProgress: () => true });
+    await this.updateFlags({ reindexInProgress: true });
   }
 
   async isReindexInProgress(): Promise<boolean> {

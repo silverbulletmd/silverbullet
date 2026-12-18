@@ -1,10 +1,5 @@
 import type { QueryCollationConfig } from "../../../plug-api/types/config.ts";
-import type {
-  LuaBinaryExpression,
-  LuaExpression,
-  LuaFunctionCallExpression,
-  LuaUnaryExpression,
-} from "../../space_lua/ast.ts";
+import type { LuaExpression } from "../../space_lua/ast.ts";
 import type { LuaOrderBy } from "../../space_lua/query_collection.ts";
 import type { LuaEnv, LuaStackFrame } from "../../space_lua/runtime.ts";
 import { NO_TRACE, type PlanTrace } from "./plan_notes.ts";

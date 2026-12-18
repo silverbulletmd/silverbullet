@@ -1,12 +1,7 @@
 import type { QueryCollationConfig } from "../../../plug-api/types/config.ts";
 import type { Config } from "../../config.ts";
 import { getAggregateSpec } from "../../space_lua/aggregates.ts";
-import type {
-  LuaBinaryExpression,
-  LuaExpression,
-  LuaFunctionCallExpression,
-  LuaUnaryExpression,
-} from "../../space_lua/ast.ts";
+import type { LuaExpression } from "../../space_lua/ast.ts";
 import type {
   LuaCollectionQuery,
   LuaOrderBy,
