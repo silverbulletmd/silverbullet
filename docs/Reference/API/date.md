@@ -54,6 +54,9 @@ Splits a date or date-time (or a JavaScript `Date`) into its local parts, or ret
 
 The table has `kind` (`"date"` or `"datetime"`), `year`, `month`, `day`, `date` (`YYYY-MM-DD`), `weekday` (0 is Sunday) and `epoch` (seconds since 1970; local midnight for a date). A date-time also has `hour`, `min`, `sec` and `hasZone`.
 
+The table returned by [[API/os|os.date]] with `"*t"` calls this field `wday` and numbers Sunday through Saturday from 1 to 7. For the same local timestamp, if `parsed = date.parse(value)`, then `os.date("*t", parsed.epoch).wday == parsed.weekday + 1`.
+
+
 ```lua
 local p = date.parse("2026-12-02T14:30")
 print(p.date, p.hour, p.min) -- 2026-12-02 14 30
