@@ -269,14 +269,24 @@ impl EngineInner {
         self.notify_file_saved();
     }
 
+    /// Asks the loop for a sync now. The flag is set under the state lock:
+    /// the loop reads it under that lock and then parks on the condvar, so a
+    /// notify between the two would be lost, leaving a conflict to wait out
+    /// the minute retry.
+    fn wake_for_sync(&self) {
+        let (lock, cv) = &self.state;
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.sync_requested.store(true, Ordering::Release);
+        cv.notify_all();
+    }
+
     fn notify_file_saved(&self) {
         if self
             .store
             .repo_root()
             .is_some_and(|repo| super::store::merge_in_progress(&repo))
         {
-            self.sync_requested.store(true, Ordering::Release);
-            self.state.1.notify_all();
+            self.wake_for_sync();
         }
         let mut telemetry = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
         telemetry.version += 1;
@@ -1144,8 +1154,7 @@ impl RevisionEngine {
             && !self.inner.sync_paused.load(Ordering::Acquire)
             && !self.inner.sync_running.load(Ordering::Acquire)
         {
-            self.inner.sync_requested.store(true, Ordering::Release);
-            self.inner.state.1.notify_all();
+            self.inner.wake_for_sync();
         }
     }
 

@@ -700,10 +700,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn endpoints_are_404_without_a_cache() {
+    async fn manifest_returns_204_without_a_cache() {
         let state = Arc::new(test_state());
         let resp = send(&state, Method::GET, "/.lua-bundle", "alice", None).await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     }
 
     #[test]
