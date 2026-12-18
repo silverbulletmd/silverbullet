@@ -607,4 +607,182 @@ mod tests {
             "invalid type: sequence, expected internally tagged enum Predicate"
         );
     }
+
+    // The derives the hand-written reader replaced, kept here to check it
+    // against: each reads the same JSON into the mirror, then converts.
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum SerdePredicate {
+        All,
+        Tag {
+            tag: String,
+        },
+        RootTag {
+            tag: String,
+        },
+        Eq {
+            field: String,
+            value: Value,
+        },
+        Ne {
+            field: String,
+            value: Value,
+        },
+        Includes {
+            field: String,
+            value: Value,
+        },
+        Truthy {
+            field: String,
+        },
+        Falsy {
+            field: String,
+        },
+        Prefix {
+            field: String,
+            prefix: String,
+        },
+        Range {
+            field: String,
+            #[serde(default)]
+            min: Option<RangeBound>,
+            #[serde(default)]
+            max: Option<RangeBound>,
+        },
+        And {
+            preds: Vec<SerdePredicate>,
+        },
+        Or {
+            preds: Vec<SerdePredicate>,
+        },
+        Not {
+            pred: Box<SerdePredicate>,
+        },
+    }
+
+    impl From<SerdePredicate> for Predicate {
+        fn from(p: SerdePredicate) -> Self {
+            let all = |ps: Vec<SerdePredicate>| ps.into_iter().map(Into::into).collect();
+            match p {
+                SerdePredicate::All => Predicate::All,
+                SerdePredicate::Tag { tag } => Predicate::Tag { tag },
+                SerdePredicate::RootTag { tag } => Predicate::RootTag { tag },
+                SerdePredicate::Eq { field, value } => Predicate::Eq { field, value },
+                SerdePredicate::Ne { field, value } => Predicate::Ne { field, value },
+                SerdePredicate::Includes { field, value } => Predicate::Includes { field, value },
+                SerdePredicate::Truthy { field } => Predicate::Truthy { field },
+                SerdePredicate::Falsy { field } => Predicate::Falsy { field },
+                SerdePredicate::Prefix { field, prefix } => Predicate::Prefix { field, prefix },
+                SerdePredicate::Range { field, min, max } => Predicate::Range { field, min, max },
+                SerdePredicate::And { preds } => Predicate::And { preds: all(preds) },
+                SerdePredicate::Or { preds } => Predicate::Or { preds: all(preds) },
+                SerdePredicate::Not { pred } => Predicate::Not {
+                    pred: Box::new((*pred).into()),
+                },
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct SerdeSingle {
+        pred: SerdePredicate,
+        #[serde(default)]
+        order_by: Vec<OrderBySpec>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default)]
+        distinct: bool,
+        #[serde(default)]
+        group_by: Option<Vec<String>>,
+        #[serde(default)]
+        aggregates: Option<Vec<AggregateSelect>>,
+        #[serde(default)]
+        having: Option<Vec<HavingPredicate>>,
+        #[serde(default)]
+        project: Option<Vec<ProjectField>>,
+        #[serde(default)]
+        count_only: bool,
+        #[serde(default)]
+        strict_errors: bool,
+    }
+
+    #[derive(Deserialize)]
+    struct SerdeJoinSource {
+        alias: String,
+        pred: SerdePredicate,
+    }
+
+    #[derive(Deserialize)]
+    struct SerdeJoin {
+        sources: Vec<SerdeJoinSource>,
+        edges: Vec<JoinEdge>,
+        #[serde(default)]
+        order_by: Vec<OrderBySpec>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        offset: usize,
+    }
+
+    #[allow(clippy::large_enum_variant)]
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum SerdePlan {
+        Single(SerdeSingle),
+        Join(SerdeJoin),
+    }
+
+    impl From<SerdePlan> for QueryPlan {
+        fn from(p: SerdePlan) -> Self {
+            match p {
+                SerdePlan::Single(q) => QueryPlan::Single(SingleQuery {
+                    pred: q.pred.into(),
+                    order_by: q.order_by,
+                    limit: q.limit,
+                    offset: q.offset,
+                    distinct: q.distinct,
+                    group_by: q.group_by,
+                    aggregates: q.aggregates,
+                    having: q.having,
+                    project: q.project,
+                    count_only: q.count_only,
+                    strict_errors: q.strict_errors,
+                }),
+                SerdePlan::Join(q) => QueryPlan::Join(JoinQuery {
+                    sources: q
+                        .sources
+                        .into_iter()
+                        .map(|s| JoinSource {
+                            alias: s.alias,
+                            pred: s.pred.into(),
+                        })
+                        .collect(),
+                    edges: q.edges,
+                    order_by: q.order_by,
+                    limit: q.limit,
+                    offset: q.offset,
+                }),
+            }
+        }
+    }
+
+    /// Every distinct plan the TypeScript planner sent to an engine during
+    /// the whole vitest suite, one per line. To refresh it, record the
+    /// argument of `LocalWasmTransport.execute` and `KvIndexTransport.execute`
+    /// while running `npx vitest run`, and keep the unique lines.
+    const PLANNER_PLANS: &str = include_str!("../tests/fixtures/planner_plans.ndjson");
+
+    #[test]
+    fn planner_plans_read_as_the_serde_derives_read_them() {
+        let mut count = 0;
+        for line in PLANNER_PLANS.lines().filter(|l| !l.is_empty()) {
+            let by_hand: QueryPlan = serde_json::from_str(line).unwrap();
+            let by_serde: QueryPlan = serde_json::from_str::<SerdePlan>(line).unwrap().into();
+            assert_eq!(by_hand, by_serde, "{line}");
+            count += 1;
+        }
+        assert!(count > 100, "only {count} plans in the fixture");
+    }
 }
