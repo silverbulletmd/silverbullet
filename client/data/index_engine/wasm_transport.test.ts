@@ -9,10 +9,10 @@ import {
 } from "./idb_store.ts";
 import { type IndexEntry, toWellFormed } from "./query_plan.ts";
 import { seedPage } from "./test_seed.ts";
+import { wellFormedJson } from "./wasm_module.ts";
 import {
   type BroadcastChannelLike,
   LocalWasmTransport,
-  wellFormedJson,
 } from "./wasm_transport.ts";
 
 let seq = 0;
