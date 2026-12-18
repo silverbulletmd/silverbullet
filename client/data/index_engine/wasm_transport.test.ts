@@ -11,6 +11,8 @@ import type { IndexEntry } from "./query_plan.ts";
 import {
   type BroadcastChannelLike,
   LocalWasmTransport,
+  toWellFormed,
+  wellFormedJson,
 } from "./wasm_transport.ts";
 
 let seq = 0;
@@ -1002,5 +1004,150 @@ describe("LocalWasmTransport hydration from IndexedDB", () => {
         ),
       );
     }
+  });
+});
+
+describe("LocalWasmTransport with strings and records the engine can't take", () => {
+  const openTransports: LocalWasmTransport[] = [];
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    for (const t of openTransports.splice(0)) {
+      await t.close();
+    }
+  });
+
+  async function open(dbName: string): Promise<LocalWasmTransport> {
+    const t = new LocalWasmTransport(new IndexedDBStore(dbName), {
+      autoCompact: false,
+    });
+    openTransports.push(t);
+    await t.init();
+    return t;
+  }
+
+  async function pageNames(t: LocalWasmTransport): Promise<string[]> {
+    const res = await t.execute({
+      kind: "single",
+      pred: { kind: "root_tag", tag: "page" },
+    });
+    if (res.kind !== "locators") throw new Error(`unexpected ${res.kind}`);
+    return res.docs.map((d) => d.page).sort();
+  }
+
+  // `string.sub` in Space Lua counts UTF-16 units, so cutting an emoji in
+  // half leaves a lone surrogate, in values and in attribute names.
+  const half = "😀".slice(0, 1);
+
+  test("engine JSON swaps lone surrogates for U+FFFD, with or without toWellFormed", () => {
+    const value = { [`k${half}`]: [`${half}x`, "😀", "\\ud83d"], n: 1 };
+    const expected = JSON.stringify({
+      "k\uFFFD": ["\uFFFDx", "😀", "\\ud83d"],
+      n: 1,
+    });
+    expect(wellFormedJson(value)).toBe(expected);
+    expect(wellFormedJson({ a: "😀" })).toBe('{"a":"😀"}');
+    const native = Object.getOwnPropertyDescriptor(
+      String.prototype,
+      "toWellFormed",
+    );
+    try {
+      delete (String.prototype as { toWellFormed?: unknown }).toWellFormed;
+      expect(toWellFormed(`a${half}b\uDE00😀`)).toBe("a\uFFFDb\uFFFD😀");
+      expect(wellFormedJson(value)).toBe(expected);
+    } finally {
+      if (native)
+        Object.defineProperty(String.prototype, "toWellFormed", native);
+    }
+  });
+
+  test("a lone surrogate in an object neither fails the write nor wedges later ones", async () => {
+    const dbName = uniqueDbName("lone_surrogate");
+    const t = await open(dbName);
+    await t.replacePage("A", [pageEntry("A")]);
+    await t.upsertPageObjects("B", [
+      pageEntry("B", { x: half, [`k${half}`]: "v", list: [`a${half}b`] }),
+    ]);
+    await t.upsertPageObjects("C", [pageEntry("C")]);
+    await t.clearPage("A");
+    await t.replacePagesBatch([
+      { page: "D", entries: [pageEntry("D", { x: `${half}${half}` })] },
+    ]);
+    expect(t.generation()).toBe(5);
+    expect(await pageNames(t)).toEqual(["B", "C", "D"]);
+
+    // A query literal with a lone surrogate matches what was indexed.
+    const res = await t.execute({
+      kind: "single",
+      pred: { kind: "eq", field: "x", value: half },
+    });
+    expect(res.kind === "locators" && res.docs.map((d) => d.page)).toEqual([
+      "B",
+    ]);
+    // Hydration hands back the object as it was written.
+    if (res.kind === "locators") {
+      const [obj] = await t.hydrateLocators(res.docs);
+      expect(obj.x).toBe(half);
+    }
+    await t.close();
+
+    // The write log replays on reload; nothing is wiped.
+    const t2 = await open(dbName);
+    expect(t2.generation()).toBe(5);
+    expect(await t2.isReindexInProgress()).toBe(false);
+    expect(await pageNames(t2)).toEqual(["B", "C", "D"]);
+    await t2.replacePage("E", [pageEntry("E")]);
+    expect(await pageNames(t2)).toEqual(["B", "C", "D", "E"]);
+  });
+
+  test("a stored record the engine rejects drops its page and later writes still land", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const dbName = uniqueDbName("rejected_record");
+    const t = await open(dbName);
+    await t.replacePage("Good", [pageEntry("Good")]);
+    await t.replacePage("Bad", [pageEntry("Bad")]);
+    // An entry whose shape the engine refuses (a tag that isn't a string).
+    const bad = {
+      object: { ref: "Bad", tag: "page", name: "Bad" },
+      indexed_tags: [42],
+    } as unknown as IndexEntry;
+    await t.upsertPageObjects("Bad", [bad]);
+    await t.replacePagesBatch([
+      { page: "Bad2", entries: [bad] },
+      { page: "Fine", entries: [pageEntry("Fine")] },
+    ]);
+    expect(t.generation()).toBe(5);
+    expect(await pageNames(t)).toEqual(["Fine", "Good"]);
+
+    await t.replacePage("Later", [pageEntry("Later")]);
+    await t.clearPage("Good");
+    expect(await pageNames(t)).toEqual(["Fine", "Later"]);
+    await t.close();
+
+    // Replaying the same records on reload skips them the same way instead
+    // of wiping the index and asking for a reindex.
+    const t2 = await open(dbName);
+    expect(t2.generation()).toBe(7);
+    expect(await t2.isReindexInProgress()).toBe(false);
+    expect(await pageNames(t2)).toEqual(["Fine", "Later"]);
+    await t2.replacePage("Bad", [pageEntry("Bad")]);
+    expect(await pageNames(t2)).toEqual(["Bad", "Fine", "Later"]);
+  });
+
+  test("another tab catching up skips a rejected record too", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const dbName = uniqueDbName("rejected_record_peer");
+    const a = await open(dbName);
+    const b = await open(dbName);
+    await a.replacePage("Good", [pageEntry("Good")]);
+    await a.upsertPageObjects("Bad", [
+      {
+        object: { ref: "Bad", tag: "page", name: "Bad" },
+        indexed_tags: [42],
+      } as unknown as IndexEntry,
+    ]);
+    await b.replacePage("FromB", [pageEntry("FromB")]);
+    expect(b.generation()).toBe(3);
+    expect(await pageNames(b)).toEqual(["FromB", "Good"]);
   });
 });

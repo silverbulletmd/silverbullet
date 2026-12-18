@@ -4,6 +4,11 @@ import { describe, expect, test, vi } from "vitest";
 import { Config } from "../config.ts";
 import { EventHook } from "../plugos/hooks/event.ts";
 import { System } from "../plugos/system.ts";
+import { parseMarkdown } from "../markdown_parser/parser.ts";
+import { createMockSystem } from "../../plug-api/system_mock.ts";
+import { extractFrontMatter } from "../../plugs/index/frontmatter.ts";
+import { indexPage } from "../../plugs/index/page.ts";
+import { evalExpression } from "../space_lua/compiler/compile.ts";
 import { parseExpressionString } from "../space_lua/parse.ts";
 import { LuaEnv, LuaStackFrame, LuaTable } from "../space_lua/runtime.ts";
 import { luaBuildStandardEnv } from "../space_lua/stdlib.ts";
@@ -1242,5 +1247,55 @@ describe("ObjectIndex with LocalWasmTransport", () => {
     } finally {
       await objectIndex.close();
     }
+  });
+});
+
+describe("ObjectIndex with lone UTF-16 surrogates", () => {
+  test("a string.sub that cuts an emoji in half doesn't stop later writes", async () => {
+    const objectIndex = makeObjectIndex();
+    const half = await evalExpression(
+      parseExpressionString(`string.sub("😀 smile", 1, 1)`),
+      luaBuildStandardEnv(),
+      LuaStackFrame.lostFrame,
+    );
+    expect(half).toBe("😀".slice(0, 1));
+    await objectIndex.indexObjects("Emoji", [
+      { ...pageObject("Emoji"), short: half },
+    ]);
+    await objectIndex.indexObjects("After", [pageObject("After")]);
+    await objectIndex.clearFileIndex("Emoji.md");
+    await objectIndex.indexObjects("Later", [pageObject("Later")]);
+    expect((await queryPages(objectIndex)).map((p) => p.name).sort()).toEqual([
+      "After",
+      "Later",
+    ]);
+  });
+
+  test("a frontmatter value with a lone surrogate indexes and is queryable", async () => {
+    createMockSystem();
+    const objectIndex = makeObjectIndex();
+    const tree = parseMarkdown(`---\nmood: "\\uD83D"\n---\nBody.\n`);
+    const objects = await indexPage(
+      {
+        ref: "Moody",
+        name: "Moody",
+        tag: "page",
+        created: "",
+        lastModified: "",
+        perm: "rw",
+      },
+      extractFrontMatter(tree),
+      tree,
+    );
+    expect(objects[0].mood).toBe("\uD83D");
+    await objectIndex.indexObjects("Moody", objects);
+    await objectIndex.indexObjects("Calm", [pageObject("Calm")]);
+    const moody = await queryWhere(objectIndex, "page", `_.mood ~= nil`);
+    expect(moody.map((p) => p.name)).toEqual(["Moody"]);
+    expect(moody[0].mood).toBe("\uD83D");
+    expect((await queryPages(objectIndex)).map((p) => p.name).sort()).toEqual([
+      "Calm",
+      "Moody",
+    ]);
   });
 });

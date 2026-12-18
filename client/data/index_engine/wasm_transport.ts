@@ -339,6 +339,50 @@ async function getDefaultCompiledModule(): Promise<WebAssembly.Module> {
   return cachedDefaultModulePromise;
 }
 
+/**
+ * The engine refused a call's input (it couldn't parse or accept it). Unlike a
+ * `WebAssembly.RuntimeError`, the instance is unharmed and keeps its state.
+ */
+export class WasmInputError extends Error {}
+
+const LONE_SURROGATE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+/** `String.prototype.toWellFormed`, with a fallback for older engines. */
+export function toWellFormed(s: string): string {
+  const native = (s as { toWellFormed?: () => string }).toWellFormed;
+  return native ? native.call(s) : s.replace(LONE_SURROGATE, "\uFFFD");
+}
+
+function wellFormedReplacer(_key: string, value: unknown): unknown {
+  if (typeof value === "string") return toWellFormed(value);
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const keys = Object.keys(value);
+    if (keys.some((k) => toWellFormed(k) !== k)) {
+      return Object.fromEntries(
+        keys.map((k) => [
+          toWellFormed(k),
+          (value as Record<string, unknown>)[k],
+        ]),
+      );
+    }
+  }
+  return value;
+}
+
+/**
+ * JSON for the engine. Lua strings can hold lone UTF-16 surrogates (say, a
+ * `string.sub` that cuts an emoji in half). `JSON.stringify` escapes those as
+ * `\udXXX`, which the engine's JSON parser rejects, so they become U+FFFD,
+ * in values and keys alike. Paired surrogates are emitted as raw characters,
+ * so JSON without a `\ud` escape is already fine and takes the fast path.
+ */
+export function wellFormedJson(payload: unknown): string {
+  const json = JSON.stringify(payload);
+  if (json === undefined || !json.includes("\\ud")) return json;
+  return JSON.stringify(payload, wellFormedReplacer);
+}
+
 function wrapWasmInstance(instance: WebAssembly.Instance): WasmInstanceWrapper {
   const exports = instance.exports as unknown as WasmExports;
   const encoder = new TextEncoder();
@@ -370,7 +414,7 @@ function wrapWasmInstance(instance: WebAssembly.Instance): WasmInstanceWrapper {
     try {
       const rc = fn(ptr, len);
       if (rc < 0) {
-        throw new Error(`Wasm call failed (${rc}): ${readLastText()}`);
+        throw new WasmInputError(`Wasm call failed (${rc}): ${readLastText()}`);
       }
       return readLastJson<T>();
     } finally {
@@ -381,7 +425,7 @@ function wrapWasmInstance(instance: WebAssembly.Instance): WasmInstanceWrapper {
   const callJson = <T>(
     fn: (ptr: number, len: number) => number,
     payload: unknown,
-  ): T => callBytes<T>(fn, encoder.encode(JSON.stringify(payload)));
+  ): T => callBytes<T>(fn, encoder.encode(wellFormedJson(payload)));
 
   const callStr = <T>(
     fn: (ptr: number, len: number) => number,
@@ -997,10 +1041,24 @@ export class LocalWasmTransport implements IndexTransport {
       );
       const res = await this.applyCommitted(records, firstGen, () => {
         const wasm = this.requireWasm();
-        return wasm.callJson<MutationResult>(
-          wasm.exports.replace_pages_batch,
-          pages,
-        );
+        try {
+          return wasm.callJson<MutationResult>(
+            wasm.exports.replace_pages_batch,
+            pages,
+          );
+        } catch (err) {
+          if (!(err instanceof WasmInputError)) throw err;
+          // The engine applies nothing from a batch it refuses, so apply the
+          // pages one by one and let applyWalRecordToWasm drop the bad ones.
+          const changed = new Set<string>();
+          let generation = this.currentGeneration;
+          for (const record of records) {
+            const one = this.applyWalRecordToWasm(record);
+            generation = one.generation;
+            for (const t of one.changed_tags) changed.add(t);
+          }
+          return { generation, changed_tags: [...changed] };
+        }
       });
 
       for (const p of pages) {
@@ -1308,7 +1366,29 @@ export class LocalWasmTransport implements IndexTransport {
     };
   }
 
+  /**
+   * Applies one record to the engine. The store already holds it, so if the
+   * engine refuses it, it must not stop every later write (they all replay
+   * it first) or wipe the index on reload (the reindex would write it
+   * again). Instead the record's page is dropped from the engine, which
+   * still takes up the record's generation, the same way on every replay and
+   * in every tab. The page comes back the next time it is indexed.
+   */
   private applyWalRecordToWasm(record: WalRecord): MutationResult {
+    try {
+      return this.sendWalRecordToWasm(record);
+    } catch (err) {
+      if (!(err instanceof WasmInputError)) throw err;
+      console.error(
+        `[index] The engine refused the ${record.op} record for page "${record.page}"; dropping the page from the index until it is indexed again:`,
+        err.message,
+      );
+      const wasm = this.requireWasm();
+      return wasm.callStr<MutationResult>(wasm.exports.clear_page, record.page);
+    }
+  }
+
+  private sendWalRecordToWasm(record: WalRecord): MutationResult {
     const wasm = this.requireWasm();
     switch (record.op) {
       case "replace_page":
