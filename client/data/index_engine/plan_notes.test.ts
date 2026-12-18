@@ -3,8 +3,8 @@ import { Config } from "../../config.ts";
 import { LuaTable } from "../../space_lua/runtime.ts";
 import { DataStore } from "../datastore.ts";
 import { MemoryKvPrimitives } from "../memory_kv_primitives.ts";
-import { InMemoryPayloadStore } from "./idb_store.ts";
 import { KvIndexTransport } from "./kv_transport.ts";
+import { InMemoryPayloadStore } from "./memory_store.ts";
 import {
   type PlanClause,
   type PlanNoteReason,

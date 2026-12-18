@@ -2,11 +2,8 @@ import "fake-indexeddb/auto";
 import { deriveCTRKeyFromPassword } from "@silverbulletmd/silverbullet/lib/crypto";
 import { openDB } from "idb";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import {
-  INDEX_STORE_FORMAT_VERSION,
-  IndexedDBStore,
-  InMemoryPayloadStore,
-} from "./idb_store.ts";
+import { INDEX_STORE_FORMAT_VERSION, IndexedDBStore } from "./idb_store.ts";
+import { InMemoryPayloadStore } from "./memory_store.ts";
 import { type IndexEntry, toWellFormed } from "./query_plan.ts";
 import type { BroadcastChannelLike } from "./store_sync.ts";
 import { seedPage } from "./test_seed.ts";

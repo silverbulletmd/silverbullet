@@ -13,7 +13,7 @@ import { parseExpressionString } from "../space_lua/parse.ts";
 import { LuaEnv, LuaStackFrame, LuaTable } from "../space_lua/runtime.ts";
 import { luaBuildStandardEnv } from "../space_lua/stdlib.ts";
 import { DataStore } from "./datastore.ts";
-import { InMemoryPayloadStore } from "./index_engine/idb_store.ts";
+import { InMemoryPayloadStore } from "./index_engine/memory_store.ts";
 import {
   type IndexQueryCollection,
   isIndexQueryCollection,

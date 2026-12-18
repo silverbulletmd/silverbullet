@@ -20,7 +20,7 @@ import { DataStore } from "../datastore.ts";
 import { MemoryKvPrimitives } from "../memory_kv_primitives.ts";
 import { DataStoreMQ } from "../mq.datastore.ts";
 import { ObjectIndex } from "../object_index.ts";
-import { InMemoryPayloadStore } from "./idb_store.ts";
+import { InMemoryPayloadStore } from "./memory_store.ts";
 import type { IndexEntry } from "./query_plan.ts";
 import { seedPage } from "./test_seed.ts";
 import type { IndexStats } from "./wasm_module.ts";

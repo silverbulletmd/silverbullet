@@ -2,7 +2,7 @@
 // `object_index.wasm.test.ts` switches it to Wasm before loading that file,
 // so the same tests cover both transports.
 import type { DataStore } from "../datastore.ts";
-import { InMemoryPayloadStore } from "./idb_store.ts";
+import { InMemoryPayloadStore } from "./memory_store.ts";
 import type { IndexTransport } from "./query_plan.ts";
 import { LocalWasmTransport } from "./wasm_transport.ts";
 

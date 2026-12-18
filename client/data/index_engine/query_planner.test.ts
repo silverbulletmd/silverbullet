@@ -11,7 +11,7 @@ import {
 } from "../../space_lua/runtime.ts";
 import { SLIQ_NULL } from "../../space_lua/sliq_null.ts";
 import { executeHybridQuery } from "./hybrid_executor.ts";
-import { InMemoryPayloadStore } from "./idb_store.ts";
+import { InMemoryPayloadStore } from "./memory_store.ts";
 import type { IndexQueryCollection } from "./planner_source.ts";
 import type { IndexEntry, IndexTransport, QueryPlan } from "./query_plan.ts";
 import { planSingleQuery } from "./query_planner.ts";

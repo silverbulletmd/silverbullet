@@ -56,11 +56,9 @@ import { openClientKv } from "./data/client_kv.ts";
 import { Augmenter } from "./data/data_augmenter.ts";
 import { DataStore } from "./data/datastore.ts";
 import { EncryptedKvPrimitives } from "./data/encrypted_kv_primitives.ts";
-import {
-  IndexedDBStore,
-  InMemoryPayloadStore,
-} from "./data/index_engine/idb_store.ts";
+import { IndexedDBStore } from "./data/index_engine/idb_store.ts";
 import { KvIndexTransport } from "./data/index_engine/kv_transport.ts";
+import { InMemoryPayloadStore } from "./data/index_engine/memory_store.ts";
 import type { IndexTransport } from "./data/index_engine/query_plan.ts";
 import { LocalWasmTransport } from "./data/index_engine/wasm_transport.ts";
 import type { KvPrimitives } from "./data/kv_primitives.ts";

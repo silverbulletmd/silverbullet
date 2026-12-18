@@ -21,8 +21,8 @@ import { DataStore } from "../datastore.ts";
 import { MemoryKvPrimitives } from "../memory_kv_primitives.ts";
 import { DataStoreMQ } from "../mq.datastore.ts";
 import { ObjectIndex } from "../object_index.ts";
-import { InMemoryPayloadStore } from "./idb_store.ts";
 import { KvIndexTransport } from "./kv_transport.ts";
+import { InMemoryPayloadStore } from "./memory_store.ts";
 import { isIndexQueryCollection } from "./planner_source.ts";
 import { LocalWasmTransport } from "./wasm_transport.ts";
 

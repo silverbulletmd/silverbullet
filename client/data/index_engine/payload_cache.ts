@@ -1,8 +1,8 @@
+import type { WalRecord } from "./idb_store.ts";
 import {
   applyDeleteObjectToEntries,
   mergeUpsertEntries,
-  type WalRecord,
-} from "./idb_store.ts";
+} from "./page_entries.ts";
 import { cleanRefKey, type DocLocator, type IndexEntry } from "./query_plan.ts";
 
 type CachedPage = {

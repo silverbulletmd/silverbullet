@@ -6,7 +6,8 @@ import {
   encryptStringDeterministic,
 } from "@silverbulletmd/silverbullet/lib/crypto";
 import { type IDBPDatabase, type IDBPObjectStore, openDB } from "idb";
-import { cleanRefKey, type IndexEntry } from "./query_plan.ts";
+import { pageHeadEntries, resolveNextPageEntries } from "./page_entries.ts";
+import type { IndexEntry } from "./query_plan.ts";
 
 // 3: snapshot sections are stored in packs of SECTIONS_PER_PACK.
 // 4: replace/upsert WAL records no longer carry entries (see slimWalRecord).
@@ -17,17 +18,24 @@ export const INDEX_STORE_FORMAT_VERSION = 5;
 const WAL_READ_ATTEMPTS = 20;
 
 const PAGES_STORE = "pages";
+
 // Each page's `page` objects alone, written with its payload: a page list
 // reads these instead of every page's whole payload (a few % of the bytes)
 const HEADS_STORE = "page_heads";
+
 const SECTIONS_STORE = "index_sections";
+
 const WAL_STORE = "wal";
+
 const META_STORE = "meta";
+
 const META_KEY = "meta";
+
 // Plaintext bookkeeping records (counters and random ids only, never page
 // data), kept unencrypted so a readwrite transaction can check them without
 // awaiting WebCrypto, which would auto-commit the transaction.
 const HEAD_KEY = "head";
+
 const SNAP_KEY = "snap";
 
 // Page payloads are read with one `getAll` per run of wanted keys that sit
@@ -35,13 +43,16 @@ const SNAP_KEY = "snap";
 // readRawPages).
 /** Below this many pages, a read is one `get` per page. */
 const RANGE_READ_MIN_PAGES = 16;
+
 /**
  * A range read needs the span's keys first; when the span holds more than
  * this many keys per wanted page, the pages are read one `get` each.
  */
 const RANGE_READ_MAX_KEYS_PER_PAGE = 4;
+
 /** Unwanted records one `getAll` may read past before the run splits. */
 const RANGE_READ_MAX_GAP = 2;
+
 /**
  * Records per `getAll`. All of a read's requests are in flight at once, and
  * in Chromium many small `getAll`s finish sooner than one large one.
@@ -91,7 +102,7 @@ export class SnapshotConflictError extends Error {
   }
 }
 
-function newStoreId(): string {
+export function newStoreId(): string {
   if (typeof globalThis.crypto?.randomUUID === "function") {
     return globalThis.crypto.randomUUID();
   }
@@ -116,7 +127,7 @@ function toSnapshotInfo(raw: unknown): SnapshotInfo {
 }
 
 /** Plaintext snapshot info is authoritative over the encrypted meta copy. */
-function withSnapshotInfo(
+export function withSnapshotInfo(
   meta: IndexStoreMeta | undefined,
   snap: SnapshotInfo,
 ): IndexStoreMeta | undefined {
@@ -124,7 +135,7 @@ function withSnapshotInfo(
   return { ...meta, snapshotGen: snap.gen, sectionCount: snap.sectionCount };
 }
 
-function checkHead(
+export function checkHead(
   head: StoreHead,
   walGen: number,
   epoch: string | undefined,
@@ -138,7 +149,7 @@ function checkHead(
 }
 
 /** Returns the lineage the store holds after a guarded compaction. */
-function checkCompactionGuard(
+export function checkCompactionGuard(
   snap: SnapshotInfo,
   head: StoreHead,
   snapshotGen: number,
@@ -157,6 +168,7 @@ function checkCompactionGuard(
   }
   return guard.expected.lineage;
 }
+
 const DB_VERSION = 2;
 
 const ENCODE_OPTIONS = { ignoreUndefined: true } as const;
@@ -201,11 +213,6 @@ function slimWalRecord(record: WalRecord): StoredWalRecord {
     default:
       return record;
   }
-}
-
-/** A page payload's `page` objects: what `getPageHeads` returns. */
-export function pageHeadEntries(entries: IndexEntry[]): IndexEntry[] {
-  return entries.filter((entry) => entry.object?.tag === "page");
 }
 
 export type ColdBootData = {
@@ -292,96 +299,6 @@ function packKey(pack: number): string {
 /** Sections in the pack whose first section is `start`, of `total` sections. */
 function packLength(start: number, total: number): number {
   return Math.max(0, Math.min(SECTIONS_PER_PACK, total - start));
-}
-
-export function mergeUpsertEntries(
-  existing: IndexEntry[],
-  incoming: IndexEntry[],
-  page: string,
-): IndexEntry[] {
-  const merged = existing.map((e) => ({
-    object: e.object,
-    indexed_tags: [...e.indexed_tags],
-  }));
-  for (const item of incoming) {
-    if (!item.object?.tag) continue;
-    const incomingRefKey = cleanRefKey(item.object.ref ?? page, page);
-    const idx = merged.findIndex(
-      (e) =>
-        e.object.tag === item.object.tag &&
-        cleanRefKey(e.object.ref ?? page, page) === incomingRefKey,
-    );
-    const copy: IndexEntry = {
-      object: item.object,
-      indexed_tags: [...item.indexed_tags],
-    };
-    if (idx >= 0) {
-      merged[idx] = copy;
-    } else {
-      merged.push(copy);
-    }
-  }
-  return merged;
-}
-
-export function applyDeleteObjectToEntries(
-  existing: IndexEntry[],
-  page: string,
-  tag: string,
-  ref: string,
-): IndexEntry[] {
-  const refKey = cleanRefKey(ref, page);
-  const rootIdx = existing.findIndex(
-    (e) =>
-      e.object.tag === tag &&
-      cleanRefKey(e.object.ref ?? page, page) === refKey,
-  );
-  if (rootIdx >= 0) {
-    return existing.filter((_, i) => i !== rootIdx);
-  }
-  return existing.map((e) => {
-    if (
-      cleanRefKey(e.object.ref ?? page, page) === refKey &&
-      e.indexed_tags.includes(tag)
-    ) {
-      return {
-        object: e.object,
-        indexed_tags: e.indexed_tags.filter((t) => t !== tag),
-      };
-    }
-    return e;
-  });
-}
-
-/** The page's payload after `record`, or `undefined` when none is left. */
-async function resolveNextPageEntries(
-  record: WalRecord,
-  getExisting: () => Promise<IndexEntry[]>,
-): Promise<IndexEntry[] | undefined> {
-  let next: IndexEntry[];
-  switch (record.op) {
-    case "replace_page":
-      next = record.entries;
-      break;
-    case "clear_page":
-      return undefined;
-    case "upsert_page_objects":
-      next = mergeUpsertEntries(
-        await getExisting(),
-        record.entries,
-        record.page,
-      );
-      break;
-    case "delete_object":
-      next = applyDeleteObjectToEntries(
-        await getExisting(),
-        record.page,
-        record.tag,
-        record.ref,
-      );
-      break;
-  }
-  return next.length > 0 ? next : undefined;
 }
 
 function isRecoverableIdbError(err: unknown): boolean {
@@ -1250,179 +1167,5 @@ export class IndexedDBStore implements IndexStore {
       }
       this.db = undefined;
     }
-  }
-}
-
-export class InMemoryPayloadStore implements IndexStore {
-  readonly isPersistent = false;
-  private pages = new Map<string, IndexEntry[]>();
-  private sections = new Map<number, Uint8Array>();
-  private wal = new Map<number, WalRecord>();
-  private meta?: IndexStoreMeta;
-  private head: StoreHead = { gen: 0, epoch: "" };
-  private snap: SnapshotInfo = { gen: 0, sectionCount: 0 };
-
-  constructor(readonly dbName = "ephemeral") {}
-
-  async init(): Promise<void> {}
-
-  async close(): Promise<void> {}
-
-  async getMeta(): Promise<IndexStoreMeta | undefined> {
-    return withSnapshotInfo(
-      this.meta ? structuredClone(this.meta) : undefined,
-      this.snap,
-    );
-  }
-
-  async getHead(): Promise<StoreHead> {
-    return { ...this.head };
-  }
-
-  async setMeta(meta: IndexStoreMeta): Promise<void> {
-    this.meta = structuredClone(meta);
-  }
-
-  async updateMeta(
-    updater: (current: IndexStoreMeta | undefined) => IndexStoreMeta,
-  ): Promise<IndexStoreMeta> {
-    const next = updater(this.meta ? structuredClone(this.meta) : undefined);
-    this.meta = structuredClone(next);
-    return structuredClone(next);
-  }
-
-  async readColdBootData(): Promise<ColdBootData> {
-    const snapshotGen = this.snap.gen;
-    const sectionCount = this.snap.sectionCount;
-    const sections: Uint8Array[] = [];
-    for (let i = 0; i < sectionCount; i++) {
-      const bytes = this.sections.get(i);
-      if (bytes) {
-        sections.push(bytes.slice());
-      }
-    }
-    const walTail = await this.readWalAfter(snapshotGen);
-    return {
-      meta: await this.getMeta(),
-      sections,
-      walTail,
-      head: { ...this.head },
-      lineage: this.snap.lineage,
-    };
-  }
-
-  async getPages(pages: string[]): Promise<Map<string, IndexEntry[]>> {
-    const out = new Map<string, IndexEntry[]>();
-    for (const page of pages) {
-      const entries = this.pages.get(page);
-      if (entries !== undefined) {
-        out.set(page, structuredClone(entries));
-      }
-    }
-    return out;
-  }
-
-  async getPageHeads(pages: string[]): Promise<Map<string, IndexEntry[]>> {
-    const out = new Map<string, IndexEntry[]>();
-    for (const page of pages) {
-      const heads = pageHeadEntries(this.pages.get(page) ?? []);
-      if (heads.length > 0) out.set(page, structuredClone(heads));
-    }
-    return out;
-  }
-
-  async writePageMutation(
-    record: WalRecord,
-    walGen: number,
-    epoch?: string,
-  ): Promise<IndexEntry[] | undefined> {
-    checkHead(this.head, walGen, epoch);
-    const page = record.page;
-    const resolved = await resolveNextPageEntries(
-      record,
-      async () => this.pages.get(page) ?? [],
-    );
-    const nextEntries = resolved ? structuredClone(resolved) : undefined;
-
-    if (nextEntries !== undefined) {
-      this.pages.set(page, nextEntries);
-    } else {
-      this.pages.delete(page);
-    }
-    this.wal.set(walGen, structuredClone(record));
-    this.head = { gen: walGen, epoch: this.head.epoch };
-    return nextEntries ? structuredClone(nextEntries) : undefined;
-  }
-
-  async readWalAfter(generation: number): Promise<WalEntry[]> {
-    const out: WalEntry[] = [];
-    for (const [gen, record] of this.wal.entries()) {
-      if (gen > generation) {
-        out.push({ generation: gen, record: structuredClone(record) });
-      }
-    }
-    out.sort((a, b) => a.generation - b.generation);
-    return out;
-  }
-
-  async writeCompactedSnapshot(
-    dirtySections: { index: number; bytes: Uint8Array }[],
-    totalSectionCount: number,
-    snapshotGen: number,
-    prevSectionCount = 0,
-    guard?: CompactionGuard,
-  ): Promise<string> {
-    const lineage = checkCompactionGuard(
-      this.snap,
-      this.head,
-      snapshotGen,
-      guard,
-    );
-    for (const { index, bytes } of dirtySections) {
-      this.sections.set(index, bytes.slice());
-    }
-    const prevCount = Math.max(prevSectionCount, this.snap.sectionCount);
-    for (let i = totalSectionCount; i < prevCount; i++) {
-      this.sections.delete(i);
-    }
-    this.snap = { gen: snapshotGen, sectionCount: totalSectionCount, lineage };
-    this.meta = {
-      formatVersion: INDEX_STORE_FORMAT_VERSION,
-      indexVersion: this.meta?.indexVersion,
-      snapshotGen,
-      sectionCount: totalSectionCount,
-      reindexInProgress: this.meta?.reindexInProgress ?? false,
-    };
-    for (const gen of [...this.wal.keys()]) {
-      if (gen <= snapshotGen) {
-        this.wal.delete(gen);
-      }
-    }
-    return lineage;
-  }
-
-  async clearCorruptSnapshots(markReindexNeeded: boolean): Promise<void> {
-    this.sections.clear();
-    this.wal.clear();
-    this.snap = { gen: 0, sectionCount: 0 };
-    this.head = { gen: 0, epoch: newStoreId() };
-    this.meta = {
-      formatVersion: INDEX_STORE_FORMAT_VERSION,
-      indexVersion: undefined,
-      snapshotGen: 0,
-      sectionCount: 0,
-      reindexInProgress: markReindexNeeded
-        ? true
-        : (this.meta?.reindexInProgress ?? false),
-    };
-  }
-
-  async clearAll(): Promise<void> {
-    this.pages.clear();
-    this.sections.clear();
-    this.wal.clear();
-    this.meta = undefined;
-    this.snap = { gen: 0, sectionCount: 0 };
-    this.head = { gen: 0, epoch: newStoreId() };
   }
 }
