@@ -3,7 +3,6 @@
 // `index.explainQuery` takes only the first step, so an explanation is the
 // plan a run executes.
 import type { Config } from "../../config.ts";
-import { setCrossJoinExecutor } from "../../space_lua/query_build.ts";
 import type { LuaCollectionQuery } from "../../space_lua/query_collection.ts";
 import type {
   LuaEnv,
@@ -202,13 +201,14 @@ export function makeIndexCollection(
     ...fields,
     query: (query, env, sf, config) =>
       executeHybridQuery(collection, query, env, sf, config ?? fields.config),
+    crossJoin: tryExecuteEvaluatedJoin,
   };
   return collection;
 }
 
 /**
  * Intercept multi-source `from a = ..., b = ...` queries (`runCrossJoin` in
- * `query_build.ts`) when every evaluated source is an `IndexQueryCollection`
+ * `query_build.ts` asks the first source's collection) when every evaluated source is an `IndexQueryCollection`
  * sharing one `IndexTransport` and the `where` clause contains at least one
  * pushable join predicate.
  */
@@ -234,5 +234,3 @@ export async function tryExecuteEvaluatedJoin(
   );
   return planned && runPlanned(planned);
 }
-
-setCrossJoinExecutor(tryExecuteEvaluatedJoin);

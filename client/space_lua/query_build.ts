@@ -244,25 +244,6 @@ export async function crossJoinItems(
   return Array.isArray(jsVal) ? jsVal : [jsVal];
 }
 
-/**
- * Runs a cross join over a whole query, or returns null to have it run here.
- * The object index registers one to push joins over its collections into the
- * index engine.
- */
-export type CrossJoinExecutor = (
-  sources: { name: string; value: LuaValue }[],
-  query: LuaCollectionQuery,
-  env: LuaEnv,
-  sf: LuaStackFrame,
-  config: ReturnType<typeof clientConfig>,
-) => Promise<any[] | null>;
-
-let crossJoinExecutor: CrossJoinExecutor | undefined;
-
-export function setCrossJoinExecutor(executor: CrossJoinExecutor | undefined) {
-  crossJoinExecutor = executor;
-}
-
 /** A cross-join source's value; nil is an error. */
 export function crossJoinSource(
   name: string,
@@ -281,8 +262,8 @@ export function crossJoinSource(
 
 /**
  * Runs `query` over the cross join of `values` (checked with
- * crossJoinSource): through the registered executor if it takes the join,
- * otherwise over the full cross product.
+ * crossJoinSource): through the first source's collection if it takes the
+ * join, otherwise over the full cross product.
  */
 export async function runCrossJoin(
   names: string[],
@@ -292,10 +273,15 @@ export async function runCrossJoin(
   env: LuaEnv,
   sf: LuaStackFrame,
 ): Promise<LuaValue> {
-  if (crossJoinExecutor) {
+  const first = values[0];
+  if (
+    typeof first === "object" &&
+    first !== null &&
+    typeof (first as LuaQueryCollection).crossJoin === "function"
+  ) {
     let rows: any[] | null;
     try {
-      rows = await crossJoinExecutor(
+      rows = await (first as LuaQueryCollection).crossJoin!(
         names.map((name, i) => ({ name, value: values[i] })),
         query,
         env,

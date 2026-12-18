@@ -182,6 +182,9 @@ export function isIndexQueryCollection(
     "indexSource" in val &&
     typeof (val as { indexSource?: unknown }).indexSource === "object" &&
     (val as { indexSource?: unknown }).indexSource !== null &&
+    "transport" in val &&
+    typeof (val as { transport?: unknown }).transport === "object" &&
+    (val as { transport?: unknown }).transport !== null &&
     "query" in val &&
     typeof (val as { query?: unknown }).query === "function"
   );

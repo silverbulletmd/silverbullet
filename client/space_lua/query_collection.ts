@@ -168,6 +168,18 @@ export type LuaQueryCollection = {
     sf: LuaStackFrame,
     config?: Config,
   ): Promise<any[]>;
+  /**
+   * Runs a cross join over a whole query when this collection is the first
+   * source and can take the join (the index pushes it into its engine), or
+   * returns null to have the join run over the cross product in Lua.
+   */
+  crossJoin?(
+    sources: { name: string; value: LuaValue }[],
+    query: LuaCollectionQuery,
+    env: LuaEnv,
+    sf: LuaStackFrame,
+    config: Config,
+  ): Promise<any[] | null>;
 };
 
 export class ArrayQueryCollection<T> implements LuaQueryCollection {
