@@ -132,6 +132,8 @@ async function createTransport(): Promise<LocalWasmTransport> {
   return transport;
 }
 
+const PAGE_ROOT: IndexSourceSpec = { kind: "root_tag", rootTag: "page" };
+
 describe("QueryPlanner", () => {
   test("test_pushdown_common_queries_zero_residual", async () => {
     const { env, sf } = makeEnv({ page: "Projects/Alpha" });
@@ -1315,140 +1317,202 @@ describe("QueryPlanner edge cases", () => {
   });
 });
 
-describe("QueryPlanner review fixes", () => {
-  test("1. left_prefix_right join keeps non-provable string fields residual to preserve nil LuaRuntimeError", async () => {
-    const transport = await createTransport();
-    await seedPage(transport, "Projects/Alpha", [
-      pageEntry("Projects/Alpha", {
-        tags: ["project"],
-        prefix: "Al",
-      }),
-    ]);
-    await seedPage(transport, "Projects/Alpha/Work", [
-      taskEntry("Projects/Alpha/Work", "Projects/Alpha/Work@1", {
-        title: "Alpha item",
-        ilinks: ["Projects/Alpha"],
-      }),
-      taskEntry("Projects/Alpha/Work", "Projects/Alpha/Work@2", {
-        // title omitted (nil)
-        ilinks: ["Projects/Alpha"],
-      }),
-    ]);
+type RuntimeCase = {
+  name: string;
+  /** Pages to index first, as [page, entries]. */
+  seed: [string, IndexEntry[]][];
+  source: IndexSourceSpec;
+  query: string;
+  config?: () => Config;
+  expected: unknown;
+};
 
-    const taskCol = makeIndexCollection({
-      indexSource: { kind: "root_tag", rootTag: "task" },
-      transport,
-      config: new Config(),
-      rows: "lua",
-    });
-    const projCol = makeIndexCollection({
-      indexSource: { kind: "root_tag", rootTag: "page", tag: "project" },
-      transport,
-      config: new Config(),
-      rows: "lua",
-    });
+const GRP_TASKS: IndexEntry[] = [
+  ["bug", "s1", 10],
+  ["bug", "s1", 10],
+  ["bug", "s1", 10],
+  ["chore", "s2", 5],
+  ["feat", "s3", 1],
+  ["feat", "s3", 1],
+].map(([kind, status, pts], i) =>
+  taskEntry("Tasks", `Tasks@${i + 1}`, { tags: ["grp"], kind, status, pts }),
+);
 
-    const executedPlans: QueryPlan[] = [];
-    const spyTransport: IndexTransport = {
-      ...transport,
-      init: () => transport.init(),
-      close: () => transport.close(),
-      isAvailable: () => transport.isAvailable(),
-      hasFullIndexCompleted: () => transport.hasFullIndexCompleted(),
-      markFullIndexComplete: () => transport.markFullIndexComplete(),
-      markFullIndexIncomplete: () => transport.markFullIndexIncomplete(),
-      markReindexInProgress: () => transport.markReindexInProgress(),
-      isReindexInProgress: () => transport.isReindexInProgress(),
-      upsertPageObjects: (p, e) => transport.upsertPageObjects(p, e),
-      clearPage: (p) => transport.clearPage(p),
-      deleteObject: (p, t, r) => transport.deleteObject(p, t, r),
-      getByRef: (p, t, r) => transport.getByRef(p, t, r),
-      execute: (plan) => {
-        executedPlans.push(plan);
-        return transport.execute(plan);
-      },
-      hydrateLocators: (locs) => transport.hydrateLocators(locs),
-      clearAll: () => transport.clearAll(),
-      countTag: (tag) => transport.countTag(tag),
-      tagNames: () => transport.tagNames(),
-      onChanged: (l) => transport.onChanged(l),
-      getReindexLockName: () => transport.getReindexLockName(),
-      catchUp: () => transport.catchUp(),
-    };
+const BOOK_METATABLE = () => {
+  const mt = new LuaTable();
+  void mt.set(
+    "__index",
+    new LuaNativeJSFunction((_tbl: LuaTable, key: string) => {
+      if (key === "page") return "virtual-page";
+      if (key === "tags") return new LuaTable(["book", "virtual-tag"]);
+      return null;
+    }),
+  );
+  const config = new Config();
+  config.set(["tags", "book", "metatable"], mt);
+  return config;
+};
 
-    const spyTasks: IndexQueryCollection = {
-      ...taskCol,
-      transport: spyTransport,
-    };
-    const spyProjs: IndexQueryCollection = {
-      ...projCol,
-      transport: spyTransport,
-    };
-    const indexTbl = new LuaTable({
-      tasks: new LuaNativeJSFunction(() => spyTasks),
-      projects: new LuaNativeJSFunction(() => spyProjs),
-    });
-    const { env, sf } = makeEnv({ index: indexTbl });
-
-    // (a) Unpushable startsWith on arbitrary fields falls back / stays residual -> throws on nil `title`
-    await expect(
-      evalExpression(
-        parseExpressionString(
-          `query[[from t = index.tasks(), p = index.projects() where table.includes(t.ilinks, p.name) and string.startsWith(t.title, p.prefix)]]`,
-        ),
-        env,
-        sf,
-      ),
-    ).rejects.toThrowError(LuaRuntimeError);
-
-    const joinPlanA = executedPlans.find((p) => p.kind === "join")!;
-    expect(joinPlanA.edges).toEqual([
+const BOOKS: [string, IndexEntry[]][] = [
+  [
+    "Books/One",
+    [
+      pageEntry("Books/One", { tags: ["book"] }), // omits `.page`
+      // Untagged root_tag "book" object omitting both `.page` and `.tags` so `__index` runs
       {
-        left_source: 0,
-        left_field: "ilinks",
-        right_source: 1,
-        right_field: "name",
-        mode: "left_includes_right",
+        object: {
+          ref: "Books/One@0",
+          tag: "book",
+          name: "Untagged Book",
+          itags: ["book"],
+        },
+        indexed_tags: ["book"],
       },
-    ]);
+    ],
+  ],
+];
 
-    // (b) Standalone startsWith on arbitrary fields throws rather than returning [] cleanly
-    await expect(
-      evalExpression(
-        parseExpressionString(
-          `query[[from t = index.tasks(), p = index.projects() where string.startsWith(t.title, p.prefix)]]`,
-        ),
-        env,
-        sf,
-      ),
-    ).rejects.toThrowError(LuaRuntimeError);
+const NOTES: [string, IndexEntry[]][] = [
+  [
+    "Notes/A",
+    [
+      relationEntry("Notes/A", "Notes/A@10", {
+        to: "Target",
+        toTag: "page",
+        range: [10, 22],
+        snippet: "See [[Target]]",
+        pageLastModified: "2026-06-01T00:00:00Z",
+      }),
+      relationEntry("Notes/A", "Notes/A@50", {
+        to: "Other",
+        toTag: "page",
+        range: [50, 61],
+        snippet: "See [[Other]]",
+        pageLastModified: "2026-06-02T00:00:00Z",
+      }),
+    ],
+  ],
+];
 
-    // (c) Provably string-typed `t.page:startsWith(p.name)` DOES push `left_prefix_right`
-    executedPlans.length = 0;
-    const prefixRes = await evalExpression(
-      parseExpressionString(
-        `query[[from t = index.tasks(), p = index.projects() where t.page:startsWith(p.name) select { ref = t.ref }]]`,
-      ),
+// What the engine returns for queries whose planning is pinned in
+// plan_notes.test.ts: only the rows here.
+const RUNTIME_CASES: RuntimeCase[] = [
+  {
+    name: "a metatable's virtual `.page` and `.tags` are what a where sees",
+    seed: BOOKS,
+    source: { kind: "tag", tag: "book" },
+    query:
+      'query[[from b = src where b.ref == "Books/One@0" and b.tag == "book" and b.page == "virtual-page" and table.includes(b.tags, "virtual-tag") select { ref = b.ref, pg = b.page }]]',
+    config: BOOK_METATABLE,
+    expected: [{ ref: "Books/One@0", pg: "virtual-page" }],
+  },
+  {
+    name: "`.page == nil` finds the page object that omits `.page`",
+    seed: BOOKS,
+    source: PAGE_ROOT,
+    query: "query[[from p = src where p.page == nil select { name = p.name }]]",
+    expected: [{ name: "Books/One" }],
+  },
+  {
+    name: "`.page == <name>` finds nothing when `.page` is absent",
+    seed: BOOKS,
+    source: PAGE_ROOT,
+    query:
+      'query[[from p = src where p.page == "Books/One" select { name = p.name }]]',
+    expected: [],
+  },
+  {
+    name: "`links` with a limit skips malformed relations before slicing",
+    seed: [
+      [
+        "Source",
+        [
+          // Malformed relation (no range) drops in `relationToLink`
+          relationEntry("Source", "Source@bad", {
+            to: "Broken",
+            toTag: "page",
+            range: undefined,
+          }),
+          relationEntry("Source", "Source@good", {
+            to: "ValidTarget",
+            toTag: "page",
+            range: [10, 25],
+          }),
+        ],
+      ],
+    ],
+    source: { kind: "links" },
+    query: "query[[from l = src limit 1 select { to = l.toPage }]]",
+    expected: [{ to: "ValidTarget" }],
+  },
+  {
+    // `select` shadows `kind` with `count()`: `order by i.kind asc` must sort
+    // alphabetically ("bug"=3, "chore"=1, "feat"=2), not numerically by count
+    name: "a grouped `order by i.kind` shadowed by a select alias sorts by the group key",
+    seed: [["Tasks", GRP_TASKS]],
+    source: { kind: "tag", tag: "grp" },
+    query:
+      "query[[from i = src group by i.kind select { kind = count(), pts = sum(i.pts) } order by i.kind asc]]",
+    expected: [
+      { kind: 3, pts: 30 },
+      { kind: 1, pts: 5 },
+      { kind: 2, pts: 2 },
+    ],
+  },
+  {
+    name: "a multi-key `order by key.kind` shadowed by a select alias sorts by the group key",
+    seed: [["Tasks", GRP_TASKS]],
+    source: { kind: "tag", tag: "grp" },
+    query:
+      "query[[from i = src group by i.kind, i.status select { kind = count(), s = key.status } order by key.kind desc]]",
+    // Reverse alphabetical on key.kind: "feat" (2), "chore" (1), "bug" (3)
+    expected: [
+      { kind: 2, s: "s3" },
+      { kind: 1, s: "s2" },
+      { kind: 3, s: "s1" },
+    ],
+  },
+  {
+    name: "relation `snippet` and `range` hydrate from the payload",
+    seed: NOTES,
+    source: { kind: "relations" },
+    query:
+      'query[[from r = src where r.to == "Target" and r.snippet == "See [[Target]]" select { to = r.to, snippet = r.snippet, range = r.range }]]',
+    expected: [{ to: "Target", snippet: "See [[Target]]", range: [10, 22] }],
+  },
+  {
+    name: "relations sort by `pageLastModified`",
+    seed: NOTES,
+    source: { kind: "relations" },
+    query:
+      "query[[from r = src order by r.pageLastModified desc select { to = r.to, snippet = r.snippet }]]",
+    expected: [
+      { to: "Other", snippet: "See [[Other]]" },
+      { to: "Target", snippet: "See [[Target]]" },
+    ],
+  },
+];
+
+describe("QueryPlanner runtime behaviour", () => {
+  test.each(RUNTIME_CASES)("$name", async (c) => {
+    const transport = await createTransport();
+    for (const [page, entries] of c.seed) {
+      await seedPage(transport, page, entries);
+    }
+    const { env, sf } = makeEnv();
+    const { query } = parseCollectionQuery(c.query);
+    const rows = await executeHybridQuery(
+      transport,
+      c.source,
+      query,
       env,
       sf,
+      c.config?.() ?? new Config(),
     );
-    expect(luaValueToJS(prefixRes, sf)).toEqual([
-      { ref: "Projects/Alpha/Work@1" },
-      { ref: "Projects/Alpha/Work@2" },
-    ]);
-    const joinPlanC = executedPlans.find((p) => p.kind === "join")!;
-    expect(joinPlanC.edges).toEqual([
-      {
-        left_source: 0,
-        left_field: "page",
-        right_source: 1,
-        right_field: "name",
-        mode: "left_prefix_right",
-      },
-    ]);
+    expect(rows.map((r) => luaValueToJS(r, sf))).toEqual(c.expected);
   });
 
-  test("2. multi-key group by with scalar `select key` preserves array indices and named keys", async () => {
+  test("a multi-key group by with scalar `select key` keeps array indices and named keys", async () => {
     const transport = await createTransport();
     await seedPage(transport, "Items", [
       taskEntry("Items", "Items@1", {
@@ -1462,10 +1526,7 @@ describe("QueryPlanner review fixes", () => {
         status: "closed",
       }),
     ]);
-
     const { env, sf } = makeEnv();
-    const config = new Config();
-
     const { query } = parseCollectionQuery(
       `query[[from i = src group by i.kind, i.status select key]]`,
     );
@@ -1475,7 +1536,7 @@ describe("QueryPlanner review fixes", () => {
       query,
       env,
       sf,
-      config,
+      new Config(),
     );
     expect(rows).toHaveLength(2);
     const bugRow = rows.find((r) => r.rawGet("kind") === "bug");
@@ -1486,372 +1547,72 @@ describe("QueryPlanner review fixes", () => {
     expect(bugRow.rawGet("status")).toBe("open");
   });
 
-  test("3. METATABLE_SAFE_FIELDS excludes `page`/`tags`, while `.page` pushes cleanly everywhere without metatable", async () => {
-    const transport = await createTransport();
-    await seedPage(transport, "Books/One", [
-      pageEntry("Books/One", { tags: ["book"] }), // omits `.page`
-      // Untagged root_tag "book" object omitting both `.page` and `.tags` so `__index` runs
-      {
-        object: {
-          ref: "Books/One@0",
-          tag: "book",
-          name: "Untagged Book",
-          itags: ["book"],
-        },
-        indexed_tags: ["book"],
-      },
-    ]);
-
-    const { env, sf } = makeEnv();
-
-    // (a) With metatable: `.page` and `.tags` stay residual so `__index` runs; `.ref`/`.tag` push
-    {
-      const mt = new LuaTable();
-      await mt.set(
-        "__index",
-        new LuaNativeJSFunction((_tbl: LuaTable, key: string) => {
-          if (key === "page") return "virtual-page";
-          if (key === "tags") return new LuaTable(["book", "virtual-tag"]);
-          return null;
+  describe("a join on string fields", () => {
+    const FROM = "from t = index.tasks(), p = index.projects()";
+    const setup = async () => {
+      const transport = await createTransport();
+      await seedPage(transport, "Projects/Alpha", [
+        pageEntry("Projects/Alpha", { tags: ["project"], prefix: "Al" }),
+      ]);
+      await seedPage(transport, "Projects/Alpha/Work", [
+        taskEntry("Projects/Alpha/Work", "Projects/Alpha/Work@1", {
+          title: "Alpha item",
+          ilinks: ["Projects/Alpha"],
         }),
-      );
-      const config = new Config();
-      config.set(["tags", "book", "metatable"], mt);
-
-      const { query } = parseCollectionQuery(
-        `query[[from b = src where b.ref == "Books/One@0" and b.tag == "book" and b.page == "virtual-page" and table.includes(b.tags, "virtual-tag") select { ref = b.ref, pg = b.page }]]`,
-      );
-      const { plan, residual } = await planSingleQuery(
-        { kind: "tag", tag: "book" },
-        query,
-        env,
-        sf,
-        config,
-      );
-      expect(plan.pred).toEqual({
-        kind: "and",
-        preds: [
-          { kind: "tag", tag: "book" },
-          { kind: "eq", field: "ref", value: "Books/One@0" },
-          { kind: "eq", field: "tag", value: "book" },
-        ],
+        taskEntry("Projects/Alpha/Work", "Projects/Alpha/Work@2", {
+          // title omitted (nil)
+          ilinks: ["Projects/Alpha"],
+        }),
+      ]);
+      const collection = (indexSource: IndexSourceSpec) =>
+        makeIndexCollection({
+          indexSource,
+          transport,
+          config: new Config(),
+          rows: "lua",
+        });
+      return makeEnv({
+        index: new LuaTable({
+          tasks: new LuaNativeJSFunction(() =>
+            collection({ kind: "root_tag", rootTag: "task" }),
+          ),
+          projects: new LuaNativeJSFunction(() =>
+            collection({ kind: "root_tag", rootTag: "page", tag: "project" }),
+          ),
+        }),
       });
-      expect(residual.where).toBeDefined();
-
-      const rows = await executeHybridQuery(
-        transport,
-        { kind: "tag", tag: "book" },
-        query,
-        env,
+    };
+    const run = async (text: string) => {
+      const { env, sf } = await setup();
+      return luaValueToJS(
+        await evalExpression(parseExpressionString(text), env, sf),
         sf,
-        config,
       );
-      expect(rows.map((r) => luaValueToJS(r, sf))).toEqual([
-        { ref: "Books/One@0", pg: "virtual-page" },
-      ]);
-    }
+    };
 
-    // (b) Without metatable on `index.pages()` / `index.tag()`: `.page == nil` pushes cleanly into Rust
-    // via `page_field_absent` and still returns `[{ name: "Books/One" }]`.
-    {
-      const config = new Config();
-      const { query } = parseCollectionQuery(
-        `query[[from p = src where p.page == nil select { name = p.name }]]`,
-      );
-      const { plan, residual } = await planSingleQuery(
-        { kind: "root_tag", rootTag: "page" },
-        query,
-        env,
-        sf,
-        config,
-      );
-      expect(plan.pred).toEqual({
-        kind: "and",
-        preds: [
-          { kind: "tag", tag: "page" },
-          { kind: "eq", field: "page", value: null },
-        ],
-      });
-      expect(plan.project).toEqual([{ alias: "name", field: "name" }]);
-      expect(residual.where).toBeUndefined();
-      expect(residual.isEmpty).toBe(true);
-
-      const rows = await executeHybridQuery(
-        transport,
-        { kind: "root_tag", rootTag: "page" },
-        query,
-        env,
-        sf,
-        config,
-      );
-      expect(rows.map((r) => luaValueToJS(r, sf))).toEqual([
-        { name: "Books/One" },
-      ]);
-
-      // Conversely, `p.page == "Books/One"` pushes and returns [] when `.page` is absent.
-      const eqQuery = parseCollectionQuery(
-        `query[[from p = src where p.page == "Books/One" select { name = p.name }]]`,
-      ).query;
-      const eqPlanned = await planSingleQuery(
-        { kind: "root_tag", rootTag: "page" },
-        eqQuery,
-        env,
-        sf,
-        config,
-      );
-      expect(eqPlanned.residual.isEmpty).toBe(true);
-      const eqRows = await executeHybridQuery(
-        transport,
-        { kind: "root_tag", rootTag: "page" },
-        eqQuery,
-        env,
-        sf,
-        config,
-      );
-      expect(eqRows).toEqual([]);
-    }
-  });
-
-  test("4. `links` keeps limit/offset residual so pre-limit filtering never drops valid rows", async () => {
-    const transport = await createTransport();
-    await seedPage(transport, "Source", [
-      // Malformed relation (no range) drops in `relationToLink`
-      relationEntry("Source", "Source@bad", {
-        kind: "link",
-        to: "Broken",
-        toTag: "page",
-        range: undefined,
-      }),
-      relationEntry("Source", "Source@good", {
-        kind: "link",
-        to: "ValidTarget",
-        toTag: "page",
-        range: [10, 25],
-      }),
-      pageEntry("P1", { tags: ["custom"], keep: false }),
-      pageEntry("P2", { tags: ["custom"], keep: false }),
-      pageEntry("P3", { tags: ["custom"], keep: true }),
-    ]);
-
-    const { env, sf } = makeEnv();
-    const config = new Config();
-
-    // (a) `links` with `limit 1` must skip dropped malformed relations before slicing
-    {
-      const q = parseCollectionQuery(`query[[from l = src limit 1]]`).query;
-      const { plan, residual } = await planSingleQuery(
-        { kind: "links" },
-        q,
-        env,
-        sf,
-        config,
-      );
-      expect(plan.limit).toBeUndefined();
-      expect(residual.limit).toBe(1);
-
-      const rows = await executeHybridQuery(
-        transport,
-        { kind: "links" },
-        q,
-        env,
-        sf,
-        config,
-      );
-      expect(rows).toHaveLength(1);
-      expect(rows[0].toPage).toBe("ValidTarget");
-    }
-  });
-
-  test("5. grouped `order by i.<field>` / `key.<field>` shadowed by `select` alias stays faithful to Space Lua scoping", async () => {
-    const transport = await createTransport();
-    await seedPage(transport, "Tasks", [
-      taskEntry("Tasks", "Tasks@1", {
-        tags: ["grp"],
-        kind: "bug",
-        status: "s1",
-        pts: 10,
-      }),
-      taskEntry("Tasks", "Tasks@2", {
-        tags: ["grp"],
-        kind: "bug",
-        status: "s1",
-        pts: 10,
-      }),
-      taskEntry("Tasks", "Tasks@3", {
-        tags: ["grp"],
-        kind: "bug",
-        status: "s1",
-        pts: 10,
-      }),
-      taskEntry("Tasks", "Tasks@4", {
-        tags: ["grp"],
-        kind: "chore",
-        status: "s2",
-        pts: 5,
-      }),
-      taskEntry("Tasks", "Tasks@5", {
-        tags: ["grp"],
-        kind: "feat",
-        status: "s3",
-        pts: 1,
-      }),
-      taskEntry("Tasks", "Tasks@6", {
-        tags: ["grp"],
-        kind: "feat",
-        status: "s3",
-        pts: 1,
-      }),
-    ]);
-
-    const { env, sf } = makeEnv();
-    const config = new Config();
-
-    // `select` shadows `kind` with `count()`: `order by i.kind asc` must sort alphabetically
-    // ("bug"=3, "chore"=1, "feat"=2), NOT numerically by count (1, 2, 3)!
-    {
-      const { query } = parseCollectionQuery(
-        `query[[from i = src group by i.kind select { kind = count(), pts = sum(i.pts) } order by i.kind asc]]`,
-      );
-      const { plan, residual } = await planSingleQuery(
-        { kind: "tag", tag: "grp" },
-        query,
-        env,
-        sf,
-        config,
-      );
-      expect(plan.group_by).toBeUndefined();
-      expect(residual.groupBy).toBeDefined();
-
-      const rows = await executeHybridQuery(
-        transport,
-        { kind: "tag", tag: "grp" },
-        query,
-        env,
-        sf,
-        config,
-      );
-      expect(rows.map((r) => luaValueToJS(r, sf))).toEqual([
-        { kind: 3, pts: 30 },
-        { kind: 1, pts: 5 },
-        { kind: 2, pts: 2 },
-      ]);
-    }
-
-    // Multi-key `order by key.kind desc` shadowed by `select { kind = count(), s = key.status }`
-    {
-      const qMulti = parseCollectionQuery(
-        `query[[from i = src group by i.kind, i.status select { kind = count(), s = key.status } order by key.kind desc]]`,
-      ).query;
-      const { plan } = await planSingleQuery(
-        { kind: "tag", tag: "grp" },
-        qMulti,
-        env,
-        sf,
-        config,
-      );
-      expect(plan.group_by).toBeUndefined();
-
-      const rows = await executeHybridQuery(
-        transport,
-        { kind: "tag", tag: "grp" },
-        qMulti,
-        env,
-        sf,
-        config,
-      );
-      // Reverse alphabetical on key.kind: "feat" (2), "chore" (1), "bug" (3)
-      expect(rows.map((r) => luaValueToJS(r, sf))).toEqual([
-        { kind: 2, s: "s3" },
-        { kind: 1, s: "s2" },
-        { kind: 3, s: "s1" },
-      ]);
-    }
-  });
-
-  test("6. `relation.snippet` and `relation.range` stay residual on `index.relations()` and hydrate from payload", async () => {
-    const transport = await createTransport();
-    await seedPage(transport, "Notes/A", [
-      relationEntry("Notes/A", "Notes/A@10", {
-        kind: "link",
-        to: "Target",
-        toTag: "page",
-        range: [10, 22],
-        snippet: "See [[Target]]",
-        pageLastModified: "2026-06-01T00:00:00Z",
-      }),
-      relationEntry("Notes/A", "Notes/A@50", {
-        kind: "link",
-        to: "Other",
-        toTag: "page",
-        range: [50, 61],
-        snippet: "See [[Other]]",
-        pageLastModified: "2026-06-02T00:00:00Z",
-      }),
-    ]);
-
-    const { env, sf } = makeEnv();
-    const config = new Config();
-
-    const { query } = parseCollectionQuery(
-      `query[[from r = src where r.to == "Target" and r.snippet == "See [[Target]]" select { to = r.to, snippet = r.snippet, range = r.range }]]`,
-    );
-    const { plan, residual } = await planSingleQuery(
-      { kind: "relations" },
-      query,
-      env,
-      sf,
-      config,
-    );
-    // `r.to == "Target"` pushes down; `r.snippet` and `r.range` stay residual.
-    expect(plan.pred).toEqual({
-      kind: "and",
-      preds: [
-        { kind: "tag", tag: "relation" },
-        { kind: "eq", field: "to", value: "Target" },
+    test.each([
+      [
+        "startsWith with a nil field in the join where",
+        `query[[${FROM} where table.includes(t.ilinks, p.name) and string.startsWith(t.title, p.prefix)]]`,
       ],
+      [
+        "a standalone startsWith with a nil field",
+        `query[[${FROM} where string.startsWith(t.title, p.prefix)]]`,
+      ],
+    ])("%s throws rather than returning no rows", async (_name, text) => {
+      await expect(run(text)).rejects.toThrowError(LuaRuntimeError);
     });
-    expect(plan.project).toBeUndefined();
-    expect(residual.where).toBeDefined();
-    expect(residual.select).toBeDefined();
 
-    const rows = await executeHybridQuery(
-      transport,
-      { kind: "relations" },
-      query,
-      env,
-      sf,
-      config,
-    );
-    expect(rows.map((r) => luaValueToJS(r, sf))).toEqual([
-      { to: "Target", snippet: "See [[Target]]", range: [10, 22] },
-    ]);
-
-    // `pageLastModified` on relations pushes down for sorting cleanly.
-    const sortedQuery = parseCollectionQuery(
-      `query[[from r = src order by r.pageLastModified desc select { to = r.to, snippet = r.snippet }]]`,
-    ).query;
-    const sortedPlan = await planSingleQuery(
-      { kind: "relations" },
-      sortedQuery,
-      env,
-      sf,
-      config,
-    );
-    expect(sortedPlan.plan.order_by).toEqual([
-      { field: "pageLastModified", desc: true, nulls_first: true },
-    ]);
-    const sortedRows = await executeHybridQuery(
-      transport,
-      { kind: "relations" },
-      sortedQuery,
-      env,
-      sf,
-      config,
-    );
-    expect(sortedRows.map((r) => luaValueToJS(r, sf))).toEqual([
-      { to: "Other", snippet: "See [[Other]]" },
-      { to: "Target", snippet: "See [[Target]]" },
-    ]);
+    test("a provably string `t.page:startsWith(p.name)` returns every task below the page", async () => {
+      expect(
+        await run(
+          `query[[${FROM} where t.page:startsWith(p.name) select { ref = t.ref }]]`,
+        ),
+      ).toEqual([
+        { ref: "Projects/Alpha/Work@1" },
+        { ref: "Projects/Alpha/Work@2" },
+      ]);
+    });
   });
 });
 

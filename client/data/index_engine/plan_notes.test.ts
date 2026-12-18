@@ -12,7 +12,9 @@ import {
   buildSourcePredicate,
   type IndexSourceSpec,
 } from "./planner_source.ts";
+import type { JoinEdge, Predicate, SingleQuery } from "./query_plan.ts";
 import { planSingleQuery } from "./query_planner.ts";
+import { ENGINE_CAPS, TEST_ENGINES } from "./test_engine.ts";
 import {
   makeEnv,
   PLANNER_QUERIES,
@@ -557,6 +559,194 @@ describe("plan notes", () => {
       "select_shape",
       "after_lua_select",
     ]);
+  });
+});
+
+const REL_ORDER: Predicate = { kind: "tag", tag: "relation" };
+
+/**
+ * What a query pushes into the engine and what stays in Lua. `pushed` lists
+ * `plan` fields to compare (`undefined` means "not pushed"); `residualSet`
+ * and `residualUnset` the residual clauses that must be present or absent.
+ */
+type Shape = {
+  pushed: Partial<Record<keyof SingleQuery, unknown>>;
+  residualSet?: string[];
+  residualUnset?: string[];
+  residual?: Record<string, unknown>;
+};
+
+const BOOK_FIELDS_QUERY =
+  'query[[from b = index.tag "book" where b.ref == "Books/One@0" and b.tag == "book" and b.page == "virtual-page" and table.includes(b.tags, "virtual-tag") select { ref = b.ref, pg = b.page }]]';
+
+const PAGE_SOURCE: IndexSourceSpec = { kind: "root_tag", rootTag: "page" };
+const GRP: IndexSourceSpec = { kind: "tag", tag: "grp" };
+
+const SHAPE_CASES: [string, IndexSourceSpec, string, Shape, ConfigName?][] = [
+  [
+    "with a metatable, `.page` and `.tags` stay in Lua while `.ref` and `.tag` push",
+    { kind: "tag", tag: "book" },
+    BOOK_FIELDS_QUERY,
+    {
+      pushed: {
+        pred: {
+          kind: "and",
+          preds: [
+            { kind: "tag", tag: "book" },
+            { kind: "eq", field: "ref", value: "Books/One@0" },
+            { kind: "eq", field: "tag", value: "book" },
+          ],
+        },
+      },
+      residualSet: ["where"],
+    },
+    "book_metatable",
+  ],
+  [
+    "without a metatable, `.page == nil` pushes as an absent field",
+    PAGE_SOURCE,
+    "query[[from p = index.pages() where p.page == nil select { name = p.name }]]",
+    {
+      pushed: {
+        pred: {
+          kind: "and",
+          preds: [
+            { kind: "tag", tag: "page" },
+            { kind: "eq", field: "page", value: null },
+          ],
+        },
+        project: [{ alias: "name", field: "name" }],
+      },
+      residualUnset: ["where"],
+      residual: { isEmpty: true },
+    },
+  ],
+  [
+    "without a metatable, `.page == <name>` pushes too",
+    PAGE_SOURCE,
+    'query[[from p = index.pages() where p.page == "Books/One" select { name = p.name }]]',
+    { pushed: {}, residualUnset: ["where"], residual: { isEmpty: true } },
+  ],
+  [
+    "`links` keeps limit and offset in Lua, so pre-limit filtering drops no valid rows",
+    LINKS,
+    "query[[from l = index.links() limit 1]]",
+    { pushed: { limit: undefined }, residual: { limit: 1 } },
+  ],
+  [
+    "a grouped `order by i.kind` shadowed by a `select` alias keeps the group in Lua",
+    GRP,
+    'query[[from i = index.tag "grp" group by i.kind select { kind = count(), pts = sum(i.pts) } order by i.kind asc]]',
+    { pushed: { group_by: undefined }, residualSet: ["groupBy"] },
+  ],
+  [
+    "a multi-key `order by key.kind` shadowed by a `select` alias keeps the group in Lua",
+    GRP,
+    'query[[from i = index.tag "grp" group by i.kind, i.status select { kind = count(), s = key.status } order by key.kind desc]]',
+    { pushed: { group_by: undefined } },
+  ],
+  [
+    "`snippet` and `range` stay in Lua on relations while `to` pushes",
+    RELATIONS,
+    'query[[from r = index.relations() where r.to == "Target" and r.snippet == "See [[Target]]" select { to = r.to, snippet = r.snippet, range = r.range }]]',
+    {
+      pushed: {
+        pred: {
+          kind: "and",
+          preds: [REL_ORDER, { kind: "eq", field: "to", value: "Target" }],
+        },
+        project: undefined,
+      },
+      residualSet: ["where", "select"],
+    },
+  ],
+  [
+    "`pageLastModified` on relations pushes for sorting",
+    RELATIONS,
+    "query[[from r = index.relations() order by r.pageLastModified desc select { to = r.to, snippet = r.snippet }]]",
+    {
+      pushed: {
+        order_by: [
+          { field: "pageLastModified", desc: true, nulls_first: true },
+        ],
+      },
+    },
+  ],
+];
+
+// Plans are only pushed by an engine that takes them: the Wasm one. The KV
+// engine reads the source and keeps every clause in Lua, which the "a
+// transport that pushes nothing down" tests pin.
+const PUSHDOWN_ENGINES = TEST_ENGINES.filter((e) => ENGINE_CAPS[e].pushdown);
+
+describe.each(PUSHDOWN_ENGINES)("pushed plan shapes on %s", () => {
+  test.each(SHAPE_CASES)(
+    "%s",
+    async (_name, source, text, shape, configName) => {
+      const { plan: pushed, residual } = await plan(text, source, configName);
+      for (const [key, value] of Object.entries(shape.pushed)) {
+        expect(pushed[key as keyof SingleQuery], key).toEqual(value);
+      }
+      for (const key of shape.residualSet ?? []) {
+        expect(residual[key as keyof typeof residual], key).toBeDefined();
+      }
+      for (const key of shape.residualUnset ?? []) {
+        expect(residual[key as keyof typeof residual], key).toBeUndefined();
+      }
+      for (const [key, value] of Object.entries(shape.residual ?? {})) {
+        expect(residual[key as keyof typeof residual], key).toEqual(value);
+      }
+    },
+  );
+
+  const TASK_PROJECT: JoinSources = [
+    { name: "t", source: { kind: "root_tag", rootTag: "task" } },
+    {
+      name: "p",
+      source: { kind: "root_tag", rootTag: "page", tag: "project" },
+    },
+  ];
+  const INCLUDES_EDGE: JoinEdge = {
+    left_source: 0,
+    left_field: "ilinks",
+    right_source: 1,
+    right_field: "name",
+    mode: "left_includes_right",
+  };
+  const FROM_TP = "from t = index.tasks(), p = index.projects()";
+
+  test.each([
+    [
+      "a startsWith on arbitrary fields stays in Lua beside the includes edge",
+      `${FROM_TP} where table.includes(t.ilinks, p.name) and string.startsWith(t.title, p.prefix)`,
+      [INCLUDES_EDGE],
+    ],
+    [
+      "a provably string `t.page:startsWith(p.name)` pushes a prefix edge",
+      `${FROM_TP} where t.page:startsWith(p.name) select { ref = t.ref }`,
+      [
+        {
+          left_source: 0,
+          left_field: "page",
+          right_source: 1,
+          right_field: "name",
+          mode: "left_prefix_right",
+        },
+      ],
+    ],
+  ] as [string, string, JoinEdge[]][])("join: %s", async (_n, from, edges) => {
+    const planned = await planJoin(`query[[${from}]]`, TASK_PROJECT);
+    expect(planned!.plan.edges).toEqual(edges);
+  });
+
+  test("join: a standalone startsWith on arbitrary fields leaves the join to Lua", async () => {
+    const trace = new PlanTrace();
+    const planned = await planJoin(
+      `query[[${FROM_TP} where string.startsWith(t.title, p.prefix)]]`,
+      TASK_PROJECT,
+      trace,
+    );
+    expect(planned).toBeNull();
   });
 });
 
