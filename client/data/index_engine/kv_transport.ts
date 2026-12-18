@@ -202,15 +202,33 @@ export class KvIndexTransport implements IndexTransport {
     };
   }
 
-  upsertPageObjects(
+  async upsertPageObjects(
     page: string,
     entries: IndexEntry[],
   ): Promise<MutationResult> {
     const finalBatch: KV[] = [];
     const tags = new Set<string>();
+    // Like the engine, announce the tags of an object this one replaces (same
+    // root tag and ref) as well as its own, and always its root tag.
+    let pageKeys: KvKey[] | undefined;
     for (const entry of entries) {
       if (!entry.object?.tag) continue;
+      const rootTag = entry.object.tag;
       const refKey = cleanRefKey(entry.object.ref ?? page, page);
+      tags.add(rootTag);
+      const replaced = await this.ds.get([KV_INDEX_KEY, rootTag, refKey, page]);
+      if (replaced) {
+        if (!pageKeys) {
+          pageKeys = [];
+          for await (const { key } of this.ds.query({
+            prefix: [KV_PAGE_KEY, page],
+          }))
+            pageKeys.push(key);
+        }
+        for (const key of pageKeys) {
+          if (key[3] === refKey) tags.add(String(key[2]));
+        }
+      }
       for (const tag of new Set(entry.indexed_tags)) {
         tags.add(tag);
         finalBatch.push(

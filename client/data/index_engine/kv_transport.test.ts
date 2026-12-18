@@ -69,6 +69,18 @@ describe("KvIndexTransport", () => {
     expect(res.changed_tags).toEqual(["t", "task"]);
   });
 
+  // The engine announces the tags a replaced object loses and its root tag.
+  test("an upsert announces the tags the replaced object lost and the root tag", async () => {
+    const transport = await makeTransport();
+    const res = await transport.upsertPageObjects("A", [
+      {
+        object: { ref: "A@1", tag: "task", page: "A", tags: [] },
+        indexed_tags: [],
+      },
+    ]);
+    expect(res.changed_tags).toEqual(["t", "task"]);
+  });
+
   test("counts what a source predicate matches", async () => {
     const transport = await makeTransport();
     const resp = await transport.execute({
