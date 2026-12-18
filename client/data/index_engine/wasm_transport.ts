@@ -229,8 +229,12 @@ class PayloadLruCache {
     return entry;
   }
 
-  set(page: string, entries: IndexEntry[]): CachedPage {
-    const cloned = structuredClone(entries);
+  /**
+   * Caches `entries` for `page`. They are cloned unless `owned`: entries just
+   * read from the store are a fresh copy no one else holds.
+   */
+  set(page: string, entries: IndexEntry[], owned = false): CachedPage {
+    const cloned = owned ? entries : structuredClone(entries);
     const byKey = buildEntryLookup(page, cloned);
     const bytes = 64 + page.length * 2 + estimateValueBytes(cloned);
     const cached: CachedPage = { entries: cloned, byKey, bytes };
@@ -1625,7 +1629,7 @@ export class LocalWasmTransport implements IndexTransport {
         fill(
           page,
           !this.closed && this.currentGeneration === genBefore
-            ? this.lru.set(page, entries).byKey
+            ? this.lru.set(page, entries, true).byKey
             : buildEntryLookup(page, entries),
         );
       }

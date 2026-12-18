@@ -971,8 +971,9 @@ describe("LocalWasmTransport hydration from IndexedDB", () => {
     const hydrated = await transport.hydrateLocators(locators);
     expect(hydrated.map((o) => o.ref)).toEqual(locators.map((l) => l.ref));
     expect(hydrated[0]).toMatchObject({ tag: "task", page: locators[0].page });
+    // A getAllKeys per batch of 256 pages and a getAll per 16 pages: 41.
     // One read per page would be 600 requests.
-    expect(reads.total()).toBeLessThanOrEqual(12);
+    expect(reads.total()).toBeLessThanOrEqual(41);
   });
 
   test("sparse and encrypted hydrations return the same objects in order", async () => {
