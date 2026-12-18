@@ -1,3 +1,4 @@
+import { indentMoreWithBlockquote } from "./codemirror/editing/blockquote_indent.ts";
 import {
   acceptCompletion,
   closeCompletion,
@@ -27,7 +28,6 @@ import {
   deleteLineBoundaryBackward,
   deleteLineBoundaryForward,
   indentLess,
-  indentMore,
   insertNewlineAndIndent,
   redo,
   selectAll,
@@ -502,7 +502,7 @@ export function registerEditorCommands(
     run: async () => {
       const v = view();
       if (acceptCompletion(v)) return true;
-      return indentMore({ state: v.state, dispatch: v.dispatch });
+      return indentMoreWithBlockquote({ state: v.state, dispatch: v.dispatch });
     },
   });
   hook.registerCommand({
