@@ -2,16 +2,9 @@ use serde_json::json;
 use silverbullet_index::{
     cmp_utf16, IndexEngine, IndexEntry, PostingRef, Reader, Roaring, SnapshotError, StringPool,
 };
+mod common;
+use common::*;
 use std::cmp::Ordering;
-
-/// Number of docs the page posting holds for `page`.
-fn page_doc_count(engine: &IndexEngine, page: &str) -> u32 {
-    engine
-        .pool()
-        .lookup(page)
-        .and_then(|sym| engine.field_index("page")?.get_str_posting(sym))
-        .map_or(0, |p| p.len())
-}
 
 #[test]
 fn test_roaring_array_bitmap_transitions() {

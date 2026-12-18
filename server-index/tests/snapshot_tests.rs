@@ -1,33 +1,12 @@
-use serde_json::{json, Value};
+use serde_json::json;
 use silverbullet_index::{
-    AggregateOp, AggregateSelect, CompareOp, HavingPredicate, IndexEngine, IndexEntry, JoinEdge,
-    JoinMode, JoinQuery, JoinSource, OrderBySpec, Output, Predicate, ProjectField, QueryPlan,
-    QueryResponse, RangeBound, Reader, Roaring, SingleQuery, SnapshotError,
+    AggregateOp, AggregateSelect, CompareOp, HavingPredicate, IndexEngine, JoinEdge, JoinMode,
+    JoinQuery, JoinSource, OrderBySpec, Output, Predicate, ProjectField, QueryPlan, QueryResponse,
+    RangeBound, Reader, Roaring, SingleQuery, SnapshotError,
 };
+mod common;
+use common::*;
 use std::collections::HashSet;
-
-fn entry(obj: Value, tags: &[&str]) -> IndexEntry {
-    IndexEntry {
-        object: obj,
-        indexed_tags: tags.iter().map(|s| (*s).to_string()).collect(),
-    }
-}
-
-/// Number of docs the page posting holds for `page`.
-fn page_doc_count(engine: &IndexEngine, page: &str) -> u32 {
-    engine
-        .pool()
-        .lookup(page)
-        .and_then(|sym| engine.field_index("page")?.get_str_posting(sym))
-        .map_or(0, |p| p.len())
-}
-
-fn single_query(pred: Predicate) -> QueryPlan {
-    QueryPlan::Single(SingleQuery {
-        pred,
-        ..Default::default()
-    })
-}
 
 fn save_all_sections(engine: &mut IndexEngine) -> Vec<Vec<u8>> {
     let sections = engine.save_snapshot(true);

@@ -1,24 +1,13 @@
 use serde_json::{json, Value};
 use silverbullet_index::{
-    AggregateOp, AggregateSelect, CompareOp, HavingPredicate, IndexEngine, IndexEntry, JoinEdge,
-    JoinMode, JoinQuery, JoinSource, OrderBySpec, Output, Predicate, ProjectField, QueryPlan,
-    QueryResponse, RangeBound, SingleQuery,
+    AggregateOp, AggregateSelect, CompareOp, HavingPredicate, IndexEngine, JoinEdge, JoinMode,
+    JoinQuery, JoinSource, OrderBySpec, Output, Predicate, ProjectField, QueryPlan, QueryResponse,
+    RangeBound, SingleQuery,
 };
 use std::collections::HashSet;
 
-fn entry(obj: Value, tags: &[&str]) -> IndexEntry {
-    IndexEntry {
-        object: obj,
-        indexed_tags: tags.iter().map(|s| (*s).to_string()).collect(),
-    }
-}
-
-fn single_query(pred: Predicate) -> QueryPlan {
-    QueryPlan::Single(SingleQuery {
-        pred,
-        ..Default::default()
-    })
-}
+mod common;
+use common::*;
 
 fn locator_refs(res: QueryResponse) -> Vec<String> {
     match res {
@@ -29,229 +18,139 @@ fn locator_refs(res: QueryResponse) -> Vec<String> {
 
 #[test]
 fn test_predicates_and_falsy_semantics() {
-    let mut engine = IndexEngine::new();
-    engine.replace_page(
-        "Projects/Alpha",
-        &[
-            entry(
-                json!({
-                    "tag": "page",
-                    "ref": "Projects/Alpha",
-                    "page": "Projects/Alpha",
-                    "name": "Projects/Alpha",
-                    "tags": ["page", "active"],
-                    "status": "open",
-                    "priority": 1,
-                    "archived": false,
-                    "ilinks": ["People/Alice", "Notes/Spec"],
-                    "due": "2026-05-01",
-                    "lastModified": 1000,
-                }),
-                &["page", "active"],
+    let engine = engine_of(json!([
+        ["Projects/Alpha", [
+            [{
+                "tag": "page", "ref": "Projects/Alpha", "page": "Projects/Alpha",
+                "name": "Projects/Alpha", "tags": ["page", "active"], "status": "open",
+                "priority": 1, "archived": false, "ilinks": ["People/Alice", "Notes/Spec"],
+                "due": "2026-05-01", "lastModified": 1000,
+            }, ["page", "active"]],
+            [{
+                "tag": "task", "ref": "Projects/Alpha@10", "page": "Projects/Alpha",
+                "done": false, "priority": 2, "status": ["open"], "ilinks": ["People/Bob"],
+                "due": "2026-03-15", "lastModified": 2000,
+            }, ["task"]],
+        ]],
+        ["Library/Core", [
+            [{
+                "tag": "page", "ref": "Library/Core", "page": "Library/Core",
+                "name": "Library/Core", "tags": ["page"], "status": "closed", "priority": 3,
+                "archived": true, "ilinks": [], "due": "2026-01-10", "lastModified": 3000,
+            }, ["page"]],
+        ]],
+    ]));
+    let (core, alpha, task) = ("Library/Core", "Projects/Alpha", "Projects/Alpha@10");
+    let q = |pred: Value| json!({ "kind": "single", "pred": pred });
+    let range = |field: &str, min: Value, max: Value| {
+        q(json!({ "kind": "range", "field": field, "min": min, "max": max }))
+    };
+    let rows = [
+        (
+            "tag page",
+            q(json!({"kind": "tag", "tag": "page"})),
+            json!({"docs": [core, alpha]}),
+        ),
+        (
+            "tag active",
+            q(json!({"kind": "tag", "tag": "active"})),
+            json!({"docs": [alpha]}),
+        ),
+        (
+            "root_tag active",
+            q(json!({"kind": "root_tag", "tag": "active"})),
+            json!({"docs": []}),
+        ),
+        // Eq on a scalar does not match an array holding the same string.
+        (
+            "eq scalar status",
+            q(json!({"kind": "eq", "field": "status", "value": "open"})),
+            json!({"docs": [alpha]}),
+        ),
+        // Includes matches the array but not the scalar string.
+        (
+            "includes array status",
+            q(json!({"kind": "includes", "field": "status", "value": "open"})),
+            json!({"docs": [task]}),
+        ),
+        (
+            "includes ilinks",
+            q(json!({"kind": "includes", "field": "ilinks", "value": "People/Alice"})),
+            json!({"docs": [alpha]}),
+        ),
+        // Ne includes a missing field: the task has no `archived`.
+        (
+            "ne includes missing",
+            q(json!({"kind": "ne", "field": "archived", "value": false})),
+            json!({"docs": [core, task]}),
+        ),
+        (
+            "truthy",
+            q(json!({"kind": "truthy", "field": "archived"})),
+            json!({"docs": [core]}),
+        ),
+        // Falsy matches both `false` and a missing field.
+        (
+            "falsy false and missing",
+            q(json!({"kind": "falsy", "field": "archived"})),
+            json!({"docs": [alpha, task]}),
+        ),
+        (
+            "prefix on built-in name",
+            q(json!({"kind": "prefix", "field": "name", "prefix": "Library/"})),
+            json!({"docs": [core]}),
+        ),
+        (
+            "not prefix",
+            q(json!({"kind": "and", "preds": [
+                {"kind": "root_tag", "tag": "page"},
+                {"kind": "not", "pred": {"kind": "prefix", "field": "name", "prefix": "Library/"}},
+            ]})),
+            json!({"docs": [alpha]}),
+        ),
+        (
+            "string range",
+            range(
+                "due",
+                json!({"value": "2026-02-01", "inclusive": true}),
+                json!({"value": "2026-04-01", "inclusive": false}),
             ),
-            entry(
-                json!({
-                    "tag": "task",
-                    "ref": "Projects/Alpha@10",
-                    "page": "Projects/Alpha",
-                    "done": false,
-                    "priority": 2,
-                    "status": ["open"],
-                    "ilinks": ["People/Bob"],
-                    "due": "2026-03-15",
-                    "lastModified": 2000,
-                }),
-                &["task"],
+            json!({"docs": [task]}),
+        ),
+        (
+            "numeric range",
+            range(
+                "priority",
+                json!({"value": 1, "inclusive": false}),
+                json!({"value": 3, "inclusive": true}),
             ),
-        ],
-    );
-    engine.replace_page(
-        "Library/Core",
-        &[entry(
-            json!({
-                "tag": "page",
-                "ref": "Library/Core",
-                "page": "Library/Core",
-                "name": "Library/Core",
-                "tags": ["page"],
-                "status": "closed",
-                "priority": 3,
-                "archived": true,
-                "ilinks": [],
-                "due": "2026-01-10",
-                "lastModified": 3000,
-            }),
-            &["page"],
-        )],
-    );
-
-    // Tag vs RootTag
-    let tag_page: HashSet<_> =
-        locator_refs(engine.execute_query(&single_query(Predicate::Tag { tag: "page".into() })))
-            .into_iter()
-            .collect();
-    assert_eq!(
-        tag_page,
-        HashSet::from(["Projects/Alpha".into(), "Library/Core".into()])
-    );
-
-    let tag_active = locator_refs(engine.execute_query(&single_query(Predicate::Tag {
-        tag: "active".into(),
-    })));
-    assert_eq!(tag_active, vec!["Projects/Alpha"]);
-
-    let root_active = locator_refs(engine.execute_query(&single_query(Predicate::RootTag {
-        tag: "active".into(),
-    })));
-    assert!(root_active.is_empty());
-
-    // Eq on scalar vs array holding same string ("status": ["open"] must NOT match Eq)
-    let eq_open = locator_refs(engine.execute_query(&single_query(Predicate::Eq {
-        field: "status".into(),
-        value: json!("open"),
-    })));
-    assert_eq!(eq_open, vec!["Projects/Alpha"]);
-
-    // Includes matches array but NOT scalar string
-    let inc_open = locator_refs(engine.execute_query(&single_query(Predicate::Includes {
-        field: "status".into(),
-        value: json!("open"),
-    })));
-    assert_eq!(inc_open, vec!["Projects/Alpha@10"]);
-
-    let inc_alice = locator_refs(engine.execute_query(&single_query(Predicate::Includes {
-        field: "ilinks".into(),
-        value: json!("People/Alice"),
-    })));
-    assert_eq!(inc_alice, vec!["Projects/Alpha"]);
-
-    // Ne includes missing field (task has no `archived` field, Library/Core has `archived: true`, Alpha has `archived: false`)
-    let ne_false: HashSet<_> = locator_refs(engine.execute_query(&single_query(Predicate::Ne {
-        field: "archived".into(),
-        value: json!(false),
-    })))
-    .into_iter()
-    .collect();
-    assert_eq!(
-        ne_false,
-        HashSet::from(["Projects/Alpha@10".into(), "Library/Core".into()])
-    );
-
-    // Truthy vs Falsy (Falsy matches BOTH `false` and missing field!)
-    let truthy_archived = locator_refs(engine.execute_query(&single_query(Predicate::Truthy {
-        field: "archived".into(),
-    })));
-    assert_eq!(truthy_archived, vec!["Library/Core"]);
-
-    let falsy_archived: HashSet<_> =
-        locator_refs(engine.execute_query(&single_query(Predicate::Falsy {
-            field: "archived".into(),
-        })))
-        .into_iter()
-        .collect();
-    assert_eq!(
-        falsy_archived,
-        HashSet::from(["Projects/Alpha".into(), "Projects/Alpha@10".into()])
-    );
-
-    // Prefix on built-in `name` + Not
-    let lib_pages = locator_refs(engine.execute_query(&single_query(Predicate::Prefix {
-        field: "name".into(),
-        prefix: "Library/".into(),
-    })));
-    assert_eq!(lib_pages, vec!["Library/Core"]);
-
-    let non_lib_pages: HashSet<_> =
-        locator_refs(engine.execute_query(&single_query(Predicate::And {
-            preds: vec![
-                Predicate::RootTag { tag: "page".into() },
-                Predicate::Not {
-                    pred: Box::new(Predicate::Prefix {
-                        field: "name".into(),
-                        prefix: "Library/".into(),
-                    }),
-                },
-            ],
-        })))
-        .into_iter()
-        .collect();
-    assert_eq!(non_lib_pages, HashSet::from(["Projects/Alpha".into()]));
-
-    // String Range
-    let due_range: HashSet<_> =
-        locator_refs(engine.execute_query(&single_query(Predicate::Range {
-            field: "due".into(),
-            min: Some(RangeBound {
-                value: json!("2026-02-01"),
-                inclusive: true,
-            }),
-            max: Some(RangeBound {
-                value: json!("2026-04-01"),
-                inclusive: false,
-            }),
-        })))
-        .into_iter()
-        .collect();
-    assert_eq!(due_range, HashSet::from(["Projects/Alpha@10".into()]));
-
-    // Numeric Range + monotonic forward-only `lastModified` Eq and Range
-    let prio_range: HashSet<_> =
-        locator_refs(engine.execute_query(&single_query(Predicate::Range {
-            field: "priority".into(),
-            min: Some(RangeBound {
-                value: json!(1),
-                inclusive: false,
-            }),
-            max: Some(RangeBound {
-                value: json!(3),
-                inclusive: true,
-            }),
-        })))
-        .into_iter()
-        .collect();
-    assert_eq!(
-        prio_range,
-        HashSet::from(["Projects/Alpha@10".into(), "Library/Core".into()])
-    );
-
-    let lm_eq = locator_refs(engine.execute_query(&single_query(Predicate::Eq {
-        field: "lastModified".into(),
-        value: json!(2000),
-    })));
-    assert_eq!(lm_eq, vec!["Projects/Alpha@10"]);
-
-    let lm_range = locator_refs(engine.execute_query(&single_query(Predicate::Range {
-        field: "lastModified".into(),
-        min: Some(RangeBound {
-            value: json!(1500),
-            inclusive: true,
-        }),
-        max: Some(RangeBound {
-            value: json!(2500),
-            inclusive: true,
-        }),
-    })));
-    assert_eq!(lm_range, vec!["Projects/Alpha@10"]);
-
-    // Or + ref equality/prefix
-    let or_res: HashSet<_> = locator_refs(engine.execute_query(&single_query(Predicate::Or {
-        preds: vec![
-            Predicate::Eq {
-                field: "ref".into(),
-                value: json!("Projects/Alpha@10"),
-            },
-            Predicate::Prefix {
-                field: "ref".into(),
-                prefix: "Library/".into(),
-            },
-        ],
-    })))
-    .into_iter()
-    .collect();
-    assert_eq!(
-        or_res,
-        HashSet::from(["Projects/Alpha@10".into(), "Library/Core".into()])
-    );
+            json!({"docs": [core, task]}),
+        ),
+        // `lastModified` is monotonic forward-only.
+        (
+            "monotonic eq",
+            q(json!({"kind": "eq", "field": "lastModified", "value": 2000})),
+            json!({"docs": [task]}),
+        ),
+        (
+            "monotonic range",
+            range(
+                "lastModified",
+                json!({"value": 1500, "inclusive": true}),
+                json!({"value": 2500, "inclusive": true}),
+            ),
+            json!({"docs": [task]}),
+        ),
+        (
+            "or ref eq and prefix",
+            q(json!({"kind": "or", "preds": [
+                {"kind": "eq", "field": "ref", "value": task},
+                {"kind": "prefix", "field": "ref", "prefix": "Library/"},
+            ]})),
+            json!({"docs": [core, task]}),
+        ),
+    ];
+    check_rows(&engine, &rows);
 }
 
 #[test]
@@ -821,433 +720,177 @@ fn test_project_and_distinct() {
 
 #[test]
 fn test_joins_equi_array_prefix_and_3way() {
-    // 1. 2-way equi-join <= 256 (index nested-loop) and > 256 (interned-u32 hash join)
-    let run_equi = |count: usize| -> Vec<(String, String)> {
-        let mut engine = IndexEngine::new();
-        for i in 0..count {
-            let page = format!("P{i}");
-            let dept = format!("dept-{}", i % 20);
-            engine.replace_page(
-                &page,
-                &[
-                    entry(
-                        json!({ "tag": "emp", "ref": format!("{page}@1"), "page": page, "dept": dept }),
-                        &["emp"],
-                    ),
-                    entry(
-                        json!({ "tag": "dept", "ref": format!("{page}@2"), "page": page, "code": format!("dept-{i}") }),
-                        &["dept"],
-                    ),
-                ],
-            );
-        }
-        let q = QueryPlan::Join(JoinQuery {
-            sources: vec![
-                JoinSource {
-                    alias: "e".into(),
-                    pred: Predicate::Tag { tag: "emp".into() },
-                },
-                JoinSource {
-                    alias: "d".into(),
-                    pred: Predicate::Tag { tag: "dept".into() },
-                },
-            ],
-            edges: vec![JoinEdge {
-                left_source: 0,
-                left_field: "dept".into(),
-                right_source: 1,
-                right_field: "code".into(),
-                mode: JoinMode::Eq,
-            }],
-            order_by: vec![OrderBySpec {
-                field: "e.ref".into(),
-                desc: false,
-                nulls_first: None,
-            }],
-            limit: None,
-            offset: 0,
-        });
-        match engine.execute_query(&q) {
-            QueryResponse::JoinPairs {
-                tuples,
-                overflow_candidates,
-                ..
-            } => {
-                assert!(overflow_candidates.is_empty());
-                tuples
-                    .into_iter()
-                    .map(|t| (t[0].r#ref.clone(), t[1].r#ref.clone()))
-                    .collect()
-            }
-            other => panic!("expected JoinPairs, got {other:?}"),
-        }
-    };
+    // 2-way equi-join <= 256 (index nested-loop) and > 256 (interned-u32 hash join).
+    for count in [40usize, 300] {
+        let pages: Vec<Value> = (0..count)
+            .map(|i| {
+                let page = format!("P{i}");
+                json!([page, [
+                    [{ "tag": "emp", "ref": format!("{page}@1"), "page": page, "dept": format!("dept-{}", i % 20) }, ["emp"]],
+                    [{ "tag": "dept", "ref": format!("{page}@2"), "page": page, "code": format!("dept-{i}") }, ["dept"]],
+                ]])
+            })
+            .collect();
+        let engine = engine_of(json!(pages));
+        let mut want: Vec<Vec<String>> = (0..count)
+            .map(|i| vec![format!("P{i}@1"), format!("P{}@2", i % 20)])
+            .collect();
+        want.sort();
+        let got = run(
+            &engine,
+            equi_plan("e", "emp", "dept", "d", "dept", "code", "e.ref"),
+        );
+        assert_eq!(got["tuples"], json!(want), "{count} employees");
+        assert_eq!(got["overflow"], json!([]), "{count} employees");
+    }
 
-    let small_equi = run_equi(40);
-    assert_eq!(small_equi.len(), 40);
-    let large_equi = run_equi(300);
-    assert_eq!(large_equi.len(), 300);
-
-    // 2. Array-containment join + Prefix join + 3-way greedy cardinality-ordered join
-    let mut engine = IndexEngine::new();
-    engine.replace_page(
-        "Projects/Alpha",
-        &[
-            entry(
-                json!({
-                    "tag": "page",
-                    "ref": "Projects/Alpha",
-                    "page": "Projects/Alpha",
-                    "name": "Projects/Alpha",
-                    "status": "active",
-                    "owner": "People/Alice",
-                }),
-                &["page"],
-            ),
-            entry(
-                json!({
-                    "tag": "task",
-                    "ref": "Projects/Alpha@10",
-                    "page": "Projects/Alpha",
-                    "done": false,
-                    "ilinks": ["Projects/Alpha", "People/Alice"],
-                }),
-                &["task"],
-            ),
-        ],
-    );
-    engine.replace_page(
-        "Projects/Alpha/Sub",
-        &[entry(
-            json!({
-                "tag": "task",
-                "ref": "Projects/Alpha/Sub@20",
-                "page": "Projects/Alpha/Sub",
-                "done": false,
-                "ilinks": ["People/Alice"],
-            }),
-            &["task"],
-        )],
-    );
-    engine.replace_page(
-        "People/Alice",
-        &[entry(
-            json!({
-                "tag": "person",
-                "ref": "People/Alice",
-                "page": "People/Alice",
-                "name": "People/Alice",
-            }),
-            &["person"],
-        )],
-    );
-    // Add unrelated tasks so task cardinality > person/page cardinality
+    // Array-containment, prefix and 3-way greedy cardinality-ordered joins.
+    // Tasks (32 docs) outnumber the page (1) and the person (1).
+    let mut pages = vec![
+        json!(["Projects/Alpha", [
+            [{ "tag": "page", "ref": "Projects/Alpha", "page": "Projects/Alpha", "name": "Projects/Alpha",
+               "status": "active", "owner": "People/Alice" }, ["page"]],
+            [{ "tag": "task", "ref": "Projects/Alpha@10", "page": "Projects/Alpha", "done": false,
+               "ilinks": ["Projects/Alpha", "People/Alice"] }, ["task"]],
+        ]]),
+        json!(["Projects/Alpha/Sub", [
+            [{ "tag": "task", "ref": "Projects/Alpha/Sub@20", "page": "Projects/Alpha/Sub", "done": false,
+               "ilinks": ["People/Alice"] }, ["task"]],
+        ]]),
+        json!(["People/Alice", [
+            [{ "tag": "person", "ref": "People/Alice", "page": "People/Alice", "name": "People/Alice" }, ["person"]],
+        ]]),
+    ];
     for i in 0..30 {
         let p = format!("Inbox/Note{i}");
-        engine.replace_page(
-            &p,
-            &[entry(
-                json!({
-                    "tag": "task",
-                    "ref": format!("{p}@1"),
-                    "page": p,
-                    "done": false,
-                    "ilinks": [],
-                }),
-                &["task"],
-            )],
-        );
+        pages.push(json!([p, [
+            [{ "tag": "task", "ref": format!("{p}@1"), "page": p, "done": false, "ilinks": [] }, ["task"]],
+        ]]));
     }
+    let projects = engine_of(json!(pages));
+    let tag = |t: &str| json!({"kind": "tag", "tag": t});
+    let by_ref = json!([{"field": "t.ref"}]);
+    let edge = |l: usize, lf: &str, r: usize, rf: &str, mode: &str| json!({"left_source": l, "left_field": lf, "right_source": r, "right_field": rf, "mode": mode});
+    let task_page =
+        json!([{"alias": "t", "pred": tag("task")}, {"alias": "p", "pred": tag("page")}]);
+    let rows = [
+        (
+            "array containment",
+            json!({"kind": "join", "sources": task_page,
+            "edges": [edge(0, "ilinks", 1, "name", "left_includes_right")]}),
+            json!({"tuples": [["Projects/Alpha@10", "Projects/Alpha"]]}),
+        ),
+        (
+            "prefix",
+            json!({"kind": "join", "sources": task_page,
+            "edges": [edge(0, "page", 1, "name", "left_prefix_right")], "order_by": by_ref}),
+            json!({"tuples": [["Projects/Alpha/Sub@20", "Projects/Alpha"], ["Projects/Alpha@10", "Projects/Alpha"]]}),
+        ),
+        (
+            "3-way: prefix then equi",
+            json!({"kind": "join",
+            "sources": [
+                {"alias": "t", "pred": tag("task")},
+                {"alias": "p", "pred": {"kind": "and", "preds": [tag("page"), {"kind": "eq", "field": "status", "value": "active"}]}},
+                {"alias": "u", "pred": tag("person")},
+            ],
+            "edges": [edge(0, "page", 1, "name", "left_prefix_right"), edge(1, "owner", 2, "name", "eq")],
+            "order_by": by_ref}),
+            json!({"tuples": [
+                ["Projects/Alpha/Sub@20", "Projects/Alpha", "People/Alice"],
+                ["Projects/Alpha@10", "Projects/Alpha", "People/Alice"],
+            ]}),
+        ),
+    ];
+    check_rows(&projects, &rows);
 
-    // Array-containment join: includes(t.ilinks, p.name)
-    let arr_join = QueryPlan::Join(JoinQuery {
-        sources: vec![
-            JoinSource {
-                alias: "t".into(),
-                pred: Predicate::Tag { tag: "task".into() },
-            },
-            JoinSource {
-                alias: "p".into(),
-                pred: Predicate::Tag { tag: "page".into() },
-            },
-        ],
-        edges: vec![JoinEdge {
-            left_source: 0,
-            left_field: "ilinks".into(),
-            right_source: 1,
-            right_field: "name".into(),
-            mode: JoinMode::LeftIncludesRight,
-        }],
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-    });
-    match engine.execute_query(&arr_join) {
-        QueryResponse::JoinPairs { tuples, .. } => {
-            assert_eq!(tuples.len(), 1);
-            assert_eq!(tuples[0][0].r#ref, "Projects/Alpha@10");
-            assert_eq!(tuples[0][1].r#ref, "Projects/Alpha");
-        }
-        other => panic!("expected JoinPairs, got {other:?}"),
-    }
+    // RightIncludesLeft, a numeric equi-join (negative floats, -0.0 and 0.0),
+    // and a left value that overflows.
+    let numbers = engine_of(json!([["J", [
+        [{ "tag": "left", "ref": "J@1", "page": "J", "key": -2.5, "label": "alpha" }, ["left"]],
+        [{ "tag": "left", "ref": "J@2", "page": "J", "key": -0.0, "label": "beta" }, ["left"]],
+        [{ "tag": "left", "ref": "J@3", "page": "J", "key": 10, "label": "t".repeat(120) }, ["left"]],
+        [{ "tag": "right", "ref": "J@10", "page": "J", "num": -2.5, "labels": ["alpha", "gamma"] }, ["right"]],
+        [{ "tag": "right", "ref": "J@11", "page": "J", "num": 0.0, "labels": ["delta"] }, ["right"]],
+    ]]]));
+    let left_right =
+        json!([{"alias": "l", "pred": tag("left")}, {"alias": "r", "pred": tag("right")}]);
+    let rows = [
+        (
+            "numeric equi",
+            json!({"kind": "join", "sources": left_right,
+            "edges": [edge(0, "key", 1, "num", "eq")], "order_by": [{"field": "l.ref"}]}),
+            json!({"tuples": [["J@1", "J@10"], ["J@2", "J@11"]]}),
+        ),
+        // J@3 overflows on `label`, so it conservatively pairs with J@10 and J@11.
+        (
+            "right includes left with overflow",
+            json!({"kind": "join", "sources": left_right,
+            "edges": [edge(0, "label", 1, "labels", "right_includes_left")]}),
+            json!({"tuples": [["J@1", "J@10"]], "overflow": [["J@3", "J@10"], ["J@3", "J@11"]]}),
+        ),
+    ];
+    check_rows(&numbers, &rows);
+}
 
-    // Prefix join: startsWith(t.page, p.name)
-    let prefix_join = QueryPlan::Join(JoinQuery {
-        sources: vec![
-            JoinSource {
-                alias: "t".into(),
-                pred: Predicate::Tag { tag: "task".into() },
-            },
-            JoinSource {
-                alias: "p".into(),
-                pred: Predicate::Tag { tag: "page".into() },
-            },
+/// An equi-join plan over two tags, ordered by `order`.
+fn equi_plan(la: &str, lt: &str, rt: &str, ra: &str, lf: &str, rf: &str, order: &str) -> Value {
+    json!({
+        "kind": "join",
+        "sources": [
+            {"alias": la, "pred": {"kind": "tag", "tag": lt}},
+            {"alias": ra, "pred": {"kind": "tag", "tag": rt}},
         ],
-        edges: vec![JoinEdge {
-            left_source: 0,
-            left_field: "page".into(),
-            right_source: 1,
-            right_field: "name".into(),
-            mode: JoinMode::LeftPrefixRight,
-        }],
-        order_by: vec![OrderBySpec {
-            field: "t.ref".into(),
-            desc: false,
-            nulls_first: None,
-        }],
-        limit: None,
-        offset: 0,
-    });
-    match engine.execute_query(&prefix_join) {
-        QueryResponse::JoinPairs { tuples, .. } => {
-            let pairs: Vec<_> = tuples
-                .into_iter()
-                .map(|t| (t[0].r#ref.clone(), t[1].r#ref.clone()))
-                .collect();
-            assert_eq!(
-                pairs,
-                vec![
-                    ("Projects/Alpha/Sub@20".into(), "Projects/Alpha".into()),
-                    ("Projects/Alpha@10".into(), "Projects/Alpha".into()),
-                ]
-            );
-        }
-        other => panic!("expected JoinPairs, got {other:?}"),
-    }
-
-    // 3-way join: task (32 docs), page (1 doc), person (1 doc)
-    // Edges: startsWith(t.page, p.name) AND p.owner == u.name
-    let three_way = QueryPlan::Join(JoinQuery {
-        sources: vec![
-            JoinSource {
-                alias: "t".into(),
-                pred: Predicate::Tag { tag: "task".into() },
-            },
-            JoinSource {
-                alias: "p".into(),
-                pred: Predicate::And {
-                    preds: vec![
-                        Predicate::Tag { tag: "page".into() },
-                        Predicate::Eq {
-                            field: "status".into(),
-                            value: json!("active"),
-                        },
-                    ],
-                },
-            },
-            JoinSource {
-                alias: "u".into(),
-                pred: Predicate::Tag {
-                    tag: "person".into(),
-                },
-            },
-        ],
-        edges: vec![
-            JoinEdge {
-                left_source: 0,
-                left_field: "page".into(),
-                right_source: 1,
-                right_field: "name".into(),
-                mode: JoinMode::LeftPrefixRight,
-            },
-            JoinEdge {
-                left_source: 1,
-                left_field: "owner".into(),
-                right_source: 2,
-                right_field: "name".into(),
-                mode: JoinMode::Eq,
-            },
-        ],
-        order_by: vec![OrderBySpec {
-            field: "t.ref".into(),
-            desc: false,
-            nulls_first: None,
-        }],
-        limit: None,
-        offset: 0,
-    });
-    match engine.execute_query(&three_way) {
-        QueryResponse::JoinPairs { tuples, .. } => {
-            assert_eq!(tuples.len(), 2);
-            assert_eq!(tuples[0][0].r#ref, "Projects/Alpha/Sub@20");
-            assert_eq!(tuples[0][1].r#ref, "Projects/Alpha");
-            assert_eq!(tuples[0][2].r#ref, "People/Alice");
-            assert_eq!(tuples[1][0].r#ref, "Projects/Alpha@10");
-        }
-        other => panic!("expected JoinPairs, got {other:?}"),
-    }
-
-    // 3. RightIncludesLeft + numeric equi-join (including negative floats and -0.0/0.0) + join overflow
-    let mut j_engine = IndexEngine::new();
-    let long_tag = "t".repeat(120);
-    j_engine.replace_page(
-        "J",
-        &[
-            entry(
-                json!({ "tag": "left", "ref": "J@1", "page": "J", "key": -2.5, "label": "alpha" }),
-                &["left"],
-            ),
-            entry(
-                json!({ "tag": "left", "ref": "J@2", "page": "J", "key": -0.0, "label": "beta" }),
-                &["left"],
-            ),
-            entry(
-                json!({ "tag": "left", "ref": "J@3", "page": "J", "key": 10, "label": long_tag }),
-                &["left"],
-            ),
-            entry(
-                json!({ "tag": "right", "ref": "J@10", "page": "J", "num": -2.5, "labels": ["alpha", "gamma"] }),
-                &["right"],
-            ),
-            entry(
-                json!({ "tag": "right", "ref": "J@11", "page": "J", "num": 0.0, "labels": ["delta"] }),
-                &["right"],
-            ),
-        ],
-    );
-
-    let num_equi = QueryPlan::Join(JoinQuery {
-        sources: vec![
-            JoinSource {
-                alias: "l".into(),
-                pred: Predicate::Tag { tag: "left".into() },
-            },
-            JoinSource {
-                alias: "r".into(),
-                pred: Predicate::Tag {
-                    tag: "right".into(),
-                },
-            },
-        ],
-        edges: vec![JoinEdge {
-            left_source: 0,
-            left_field: "key".into(),
-            right_source: 1,
-            right_field: "num".into(),
-            mode: JoinMode::Eq,
-        }],
-        order_by: vec![OrderBySpec {
-            field: "l.ref".into(),
-            desc: false,
-            nulls_first: None,
-        }],
-        limit: None,
-        offset: 0,
-    });
-    match j_engine.execute_query(&num_equi) {
-        QueryResponse::JoinPairs { tuples, .. } => {
-            let pairs: Vec<_> = tuples
-                .into_iter()
-                .map(|t| (t[0].r#ref.clone(), t[1].r#ref.clone()))
-                .collect();
-            assert_eq!(
-                pairs,
-                vec![("J@1".into(), "J@10".into()), ("J@2".into(), "J@11".into()),]
-            );
-        }
-        other => panic!("expected JoinPairs, got {other:?}"),
-    }
-
-    let right_inc = QueryPlan::Join(JoinQuery {
-        sources: vec![
-            JoinSource {
-                alias: "l".into(),
-                pred: Predicate::Tag { tag: "left".into() },
-            },
-            JoinSource {
-                alias: "r".into(),
-                pred: Predicate::Tag {
-                    tag: "right".into(),
-                },
-            },
-        ],
-        edges: vec![JoinEdge {
-            left_source: 0,
-            left_field: "label".into(),
-            right_source: 1,
-            right_field: "labels".into(),
-            mode: JoinMode::RightIncludesLeft,
-        }],
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-    });
-    match j_engine.execute_query(&right_inc) {
-        QueryResponse::JoinPairs {
-            tuples,
-            overflow_candidates,
-            ..
-        } => {
-            assert_eq!(tuples.len(), 1);
-            assert_eq!(tuples[0][0].r#ref, "J@1");
-            assert_eq!(tuples[0][1].r#ref, "J@10");
-            // J@3 overflows on `label`, so it conservatively pairs with J@10 and J@11 in overflow_candidates
-            assert_eq!(overflow_candidates.len(), 2);
-            assert!(overflow_candidates.iter().all(|t| t[0].r#ref == "J@3"));
-        }
-        other => panic!("expected JoinPairs, got {other:?}"),
-    }
+        "edges": [{"left_source": 0, "left_field": lf, "right_source": 1, "right_field": rf, "mode": "eq"}],
+        "order_by": [{"field": order}],
+    })
 }
 
 #[test]
 fn test_serde_wire_format_demoted_fields_and_count_only() {
-    let mut engine = IndexEngine::new();
-    for i in 0..2100u32 {
-        let p = format!("Item/{i:04}");
-        engine.replace_page(
-            &p,
-            &[entry(
-                json!({
-                    "tag": "item",
-                    "ref": p,
-                    "page": p,
-                    "uid": format!("u-{i:04}"),
-                    "bucket": if i % 2 == 0 { "even" } else { "odd" },
-                    "score": i,
-                }),
-                &["item"],
-            )],
-        );
-    }
+    let pages: Vec<Value> = (0..2100u32)
+        .map(|i| {
+            let p = format!("Item/{i:04}");
+            json!([p, [[{
+                "tag": "item", "ref": p, "page": p, "uid": format!("u-{i:04}"),
+                "bucket": if i % 2 == 0 { "even" } else { "odd" }, "score": i,
+            }, ["item"]]]])
+        })
+        .collect();
+    let engine = engine_of(json!(pages));
     assert!(engine.field_index("uid").unwrap().is_demoted_forward_only());
 
-    // Demoted field Eq, Prefix, Range, and CountOnly
-    let demoted_eq = locator_refs(engine.execute_query(&single_query(Predicate::Eq {
-        field: "uid".into(),
-        value: json!("u-0420"),
-    })));
-    assert_eq!(demoted_eq, vec!["Item/0420"]);
+    // Demoted field Eq, Range, and CountOnly.
+    let q = |pred: Value| json!({ "kind": "single", "pred": pred });
+    check_rows(
+        &engine,
+        &[
+            (
+                "demoted eq",
+                q(json!({"kind": "eq", "field": "uid", "value": "u-0420"})),
+                json!({"docs": ["Item/0420"]}),
+            ),
+            (
+                "demoted range",
+                q(
+                    json!({"kind": "range", "field": "uid", "min": {"value": "u-2098", "inclusive": true}}),
+                ),
+                json!({"docs": ["Item/2098", "Item/2099"]}),
+            ),
+            (
+                "count only",
+                json!({"kind": "single", "pred": {"kind": "eq", "field": "bucket", "value": "even"}, "count_only": true}),
+                json!({"kind": "count", "count": 1050, "overflow": []}),
+            ),
+        ],
+    );
 
-    let demoted_range = locator_refs(engine.execute_query(&single_query(Predicate::Range {
-        field: "uid".into(),
-        min: Some(RangeBound {
-            value: json!("u-2098"),
-            inclusive: true,
-        }),
-        max: None,
-    })));
-    assert_eq!(demoted_range, vec!["Item/2098", "Item/2099"]);
-
+    // The wire JSON reads as the tagged plan, and a response survives its own JSON.
+    let count_wire = json!({
+        "kind": "single",
+        "pred": {"kind": "eq", "field": "bucket", "value": "even"},
+        "count_only": true,
+    });
     let count_q = QueryPlan::Single(SingleQuery {
         pred: Predicate::Eq {
             field: "bucket".into(),
@@ -1256,25 +899,12 @@ fn test_serde_wire_format_demoted_fields_and_count_only() {
         output: Output::Count,
         ..Default::default()
     });
-    match engine.execute_query(&count_q) {
-        QueryResponse::Count {
-            count,
-            overflow_candidates,
-        } => {
-            assert_eq!(count, 1050);
-            assert!(overflow_candidates.is_empty());
-        }
-        other => panic!("expected Count, got {other:?}"),
-    }
+    assert_eq!(
+        serde_json::from_value::<QueryPlan>(count_wire).unwrap(),
+        count_q
+    );
 
-    // Serde tagged JSON round-trip check for QueryPlan and QueryResponse
-    let json_plan = serde_json::to_value(&count_q).unwrap();
-    assert_eq!(json_plan["kind"], "single");
-    assert_eq!(json_plan["pred"]["kind"], "eq");
-    let decoded_plan: QueryPlan = serde_json::from_value(json_plan).unwrap();
-    assert_eq!(decoded_plan, count_q);
-
-    let resp = engine.execute_query(&decoded_plan);
+    let resp = engine.execute_query(&count_q);
     let json_resp = serde_json::to_value(&resp).unwrap();
     assert_eq!(json_resp["kind"], "count");
     assert_eq!(json_resp["count"], 1050);
@@ -1284,218 +914,72 @@ fn test_serde_wire_format_demoted_fields_and_count_only() {
 
 #[test]
 fn test_short_circuit_and_or_with_overflow_under_strict_errors() {
-    let mut engine = IndexEngine::new();
     let long_note = "n".repeat(150);
-    engine.replace_page(
-        "Flow",
-        &[
-            // Flow@1: `note` overflows, `due` is missing (nil)
-            entry(
-                json!({ "tag": "task", "ref": "Flow@1", "page": "Flow", "note": long_note }),
-                &["task"],
-            ),
-            // Flow@2: short `note`, valid string `due`
-            entry(
-                json!({ "tag": "task", "ref": "Flow@2", "page": "Flow", "note": "absent", "due": "2026-01-01" }),
-                &["task"],
-            ),
-            // Flow@3: `due` is an overflowing nested object `{}`
-            entry(
-                json!({ "tag": "task", "ref": "Flow@3", "page": "Flow", "note": "ok", "due": { "nested": 1 } }),
-                &["task"],
-            ),
-        ],
-    );
+    // Flow@1: `note` overflows, `due` is missing (nil). Flow@2: short `note`,
+    // valid string `due`. Flow@3: `due` is an overflowing nested object.
+    let flow = engine_of(json!([["Flow", [
+        [{ "tag": "task", "ref": "Flow@1", "page": "Flow", "note": long_note }, ["task"]],
+        [{ "tag": "task", "ref": "Flow@2", "page": "Flow", "note": "absent", "due": "2026-01-01" }, ["task"]],
+        [{ "tag": "task", "ref": "Flow@3", "page": "Flow", "note": "ok", "due": { "nested": 1 } }, ["task"]],
+    ]]]));
+    let ov_only = engine_of(json!([["Ov", [
+        [{ "tag": "task", "ref": "Ov@1", "page": "Ov", "note": long_note }, ["task"]],
+    ]]]));
+    // Flow@1 would rightfully raise ErrorBailout on a Range over its nil `due`.
+    let two_doc = engine_of(json!([["Flow", [
+        [{ "tag": "task", "ref": "Flow@2", "page": "Flow", "due": "2026-01-01" }, ["task"]],
+        [{ "tag": "task", "ref": "Flow@3", "page": "Flow", "due": { "nested": 1 } }, ["task"]],
+    ]]]));
+    let strict = |pred: Value| json!({ "kind": "single", "pred": pred, "strict_errors": true });
+    let before_2027 = json!({"kind": "range", "field": "due", "max": {"value": "2026-12-31", "inclusive": false}});
+    let eq_note = |v: &str| json!({"kind": "eq", "field": "note", "value": v});
+    let task = json!({"kind": "tag", "tag": "task"});
 
-    // 1. `And([Eq("note", "absent"), Range("due", max: "2026-12-31")])` with `strict_errors: true`
-    // Flow@1 overflows on `note` and has missing `due`: must NOT raise ErrorBailout AND must NOT be dropped.
-    let and_q = QueryPlan::Single(SingleQuery {
-        pred: Predicate::And {
-            preds: vec![
-                Predicate::Eq {
-                    field: "note".into(),
-                    value: json!("absent"),
-                },
-                Predicate::Range {
-                    field: "due".into(),
-                    min: None,
-                    max: Some(RangeBound {
-                        value: json!("2026-12-31"),
-                        inclusive: false,
-                    }),
-                },
-            ],
-        },
-        strict_errors: true,
-        ..Default::default()
-    });
-    match engine.execute_query(&and_q) {
-        QueryResponse::Locators {
-            docs,
-            overflow_candidates,
-            ..
-        } => {
-            let doc_refs: Vec<_> = docs.into_iter().map(|d| d.r#ref).collect();
-            let ov_refs: HashSet<_> = overflow_candidates.into_iter().map(|d| d.r#ref).collect();
-            assert_eq!(doc_refs, vec!["Flow@2"]);
-            assert!(ov_refs.contains("Flow@1"));
-        }
-        other => panic!("expected Locators without ErrorBailout, got {other:?}"),
-    }
-
-    // 2. `Or([Eq("note", "x"), Range("due", max: "2026-12-31")])` over only Flow@1 (overflows `note`, nil `due`):
-    // Must NOT fire ErrorBailout on Flow@1, and must keep Flow@1 in overflow_candidates.
-    let mut ov_only = IndexEngine::new();
-    ov_only.replace_page(
-        "Ov",
-        &[entry(
-            json!({ "tag": "task", "ref": "Ov@1", "page": "Ov", "note": long_note }),
-            &["task"],
+    // Flow@1 overflows on `note` and has a nil `due`: no ErrorBailout, and not dropped.
+    check_rows(
+        &flow,
+        &[(
+            "and keeps the overflowing doc",
+            strict(json!({"kind": "and", "preds": [eq_note("absent"), before_2027]})),
+            json!({"kind": "locators", "docs": ["Flow@2"], "overflow": ["Flow@1"]}),
         )],
     );
-    let or_ov = QueryPlan::Single(SingleQuery {
-        pred: Predicate::Or {
-            preds: vec![
-                Predicate::Eq {
-                    field: "note".into(),
-                    value: json!("x"),
-                },
-                Predicate::Range {
-                    field: "due".into(),
-                    min: None,
-                    max: Some(RangeBound {
-                        value: json!("2026-12-31"),
-                        inclusive: false,
-                    }),
-                },
-            ],
-        },
-        strict_errors: true,
-        ..Default::default()
-    });
-    match ov_only.execute_query(&or_ov) {
-        QueryResponse::Locators {
-            docs,
-            overflow_candidates,
-            ..
-        } => {
-            assert!(docs.is_empty());
-            let ov_refs: Vec<_> = overflow_candidates.into_iter().map(|d| d.r#ref).collect();
-            assert_eq!(ov_refs, vec!["Ov@1"]);
-        }
-        other => panic!("expected Locators with Ov@1 in overflow, got {other:?}"),
-    }
-
-    // 3. `Or([Range("due", ...), Tag("task")])` where Flow@3 has overflowing object `due`:
-    // Left branch may throw in Lua, so Tag("task") must NOT strip Flow@3 from overflow into confirmed.
-    let or_throw_left = QueryPlan::Single(SingleQuery {
-        pred: Predicate::Or {
-            preds: vec![
-                Predicate::Range {
-                    field: "due".into(),
-                    min: None,
-                    max: Some(RangeBound {
-                        value: json!("2026-12-31"),
-                        inclusive: false,
-                    }),
-                },
-                Predicate::Tag { tag: "task".into() },
-            ],
-        },
-        strict_errors: true,
-        ..Default::default()
-    });
-    // Narrow to Flow@2 + Flow@3 (Flow@1 would rightfully trigger ErrorBailout on Range since due is nil)
-    let mut two_doc = IndexEngine::new();
-    two_doc.replace_page(
-        "Flow",
+    check_rows(
+        &ov_only,
         &[
-            entry(
-                json!({ "tag": "task", "ref": "Flow@2", "page": "Flow", "due": "2026-01-01" }),
-                &["task"],
+            // No ErrorBailout on Ov@1, which stays an overflow candidate.
+            (
+                "or keeps the overflowing doc",
+                strict(json!({"kind": "or", "preds": [eq_note("x"), before_2027]})),
+                json!({"kind": "locators", "docs": [], "overflow": ["Ov@1"]}),
             ),
-            entry(
-                json!({ "tag": "task", "ref": "Flow@3", "page": "Flow", "due": { "nested": 1 } }),
-                &["task"],
+            // A non-throwing left branch can promote Ov@1 to confirmed.
+            (
+                "or with a safe left branch promotes",
+                strict(json!({"kind": "or", "preds": [eq_note("x"), task]})),
+                json!({"kind": "locators", "docs": ["Ov@1"], "overflow": []}),
             ),
         ],
     );
-    match two_doc.execute_query(&or_throw_left) {
-        QueryResponse::Locators {
-            docs,
-            overflow_candidates,
-            ..
-        } => {
-            let doc_refs: Vec<_> = docs.into_iter().map(|d| d.r#ref).collect();
-            let ov_refs: Vec<_> = overflow_candidates.into_iter().map(|d| d.r#ref).collect();
-            assert_eq!(doc_refs, vec!["Flow@2"]);
-            assert_eq!(ov_refs, vec!["Flow@3"]);
-        }
-        other => panic!("expected Flow@3 in overflow_candidates, got {other:?}"),
-    }
-
-    // 4. `And([Range("due", ...), Tag("nonexistent")])` on Flow@3 (overflowing object `due`):
-    // Left branch may throw in Lua, so Tag("nonexistent") must NOT prune Flow@3 from overflow.
-    let and_throw_left = QueryPlan::Single(SingleQuery {
-        pred: Predicate::And {
-            preds: vec![
-                Predicate::Range {
-                    field: "due".into(),
-                    min: None,
-                    max: Some(RangeBound {
-                        value: json!("2026-12-31"),
-                        inclusive: false,
-                    }),
-                },
-                Predicate::Tag {
-                    tag: "nonexistent".into(),
-                },
-            ],
-        },
-        strict_errors: true,
-        ..Default::default()
-    });
-    match two_doc.execute_query(&and_throw_left) {
-        QueryResponse::Locators {
-            docs,
-            overflow_candidates,
-            ..
-        } => {
-            assert!(docs.is_empty());
-            let ov_refs: Vec<_> = overflow_candidates.into_iter().map(|d| d.r#ref).collect();
-            assert_eq!(ov_refs, vec!["Flow@3"]);
-        }
-        other => panic!("expected Flow@3 in overflow_candidates, got {other:?}"),
-    }
-
-    // 5. Non-throwing left branch `Or([Eq("note", "x"), Tag("task")])` CAN promote Ov@1 to confirmed.
-    let or_safe_left = QueryPlan::Single(SingleQuery {
-        pred: Predicate::Or {
-            preds: vec![
-                Predicate::Eq {
-                    field: "note".into(),
-                    value: json!("x"),
-                },
-                Predicate::Tag { tag: "task".into() },
-            ],
-        },
-        strict_errors: true,
-        ..Default::default()
-    });
-    match ov_only.execute_query(&or_safe_left) {
-        QueryResponse::Locators {
-            docs,
-            overflow_candidates,
-            ..
-        } => {
-            assert_eq!(
-                docs.into_iter().map(|d| d.r#ref).collect::<Vec<_>>(),
-                vec!["Ov@1"]
-            );
-            assert!(overflow_candidates.is_empty());
-        }
-        other => panic!("expected Ov@1 promoted to confirmed, got {other:?}"),
-    }
+    check_rows(
+        &two_doc,
+        &[
+            // The left branch may throw in Lua, so the tag must not move Flow@3 to confirmed.
+            (
+                "or with a throwing left branch",
+                strict(json!({"kind": "or", "preds": [before_2027, task]})),
+                json!({"docs": ["Flow@2"], "overflow": ["Flow@3"]}),
+            ),
+            // ... nor prune it from overflow.
+            (
+                "and with a throwing left branch",
+                strict(
+                    json!({"kind": "and", "preds": [before_2027, {"kind": "tag", "tag": "nonexistent"}]}),
+                ),
+                json!({"docs": [], "overflow": ["Flow@3"]}),
+            ),
+        ],
+    );
 }
 
 #[test]
@@ -1878,347 +1362,140 @@ fn test_strict_dotted_parent_error_bailout_and_guarded_success() {
 
 #[test]
 fn test_page_field_absent_and_weird_page_parity() {
-    let mut engine = IndexEngine::new();
-    engine.replace_page(
-        "P1",
+    let mut engine = engine_of(json!([
+        ["P1", [
+            [{ "tag": "page", "ref": "P1", "name": "P1" }, ["page", "item"]],
+            [{ "tag": "task", "ref": "P1@10", "page": "P1", "done": false }, ["task", "item"]],
+        ]],
+        ["P2", [
+            [{ "tag": "page", "ref": "P2", "name": "P2", "page": null }, ["page", "item"]],
+            [{ "tag": "task", "ref": "P2@20", "page": "OtherPage", "done": false }, ["task", "item"]],
+            [{ "tag": "task", "ref": "P2@30", "page": 42, "done": false }, ["task", "item"]],
+        ]],
+    ]));
+    let q = |pred: Value| json!({ "kind": "single", "pred": pred });
+    let strict = |mut plan: Value| {
+        plan["kind"] = json!("single");
+        plan["strict_errors"] = json!(true);
+        plan
+    };
+    let item = json!({"kind": "tag", "tag": "item"});
+    let weird = json!(["P2@20", "P2@30"]);
+    let group_by_page = |aggregates: Value, project: Value| {
+        strict(json!({
+            "pred": item,
+            "order_by": [{"field": "pg", "nulls_first": true}],
+            "group_by": ["page"], "aggregates": aggregates, "project": project,
+        }))
+    };
+    let join_on_page = json!({
+        "kind": "join",
+        "sources": [
+            {"alias": "t", "pred": item},
+            {"alias": "p", "pred": {"kind": "root_tag", "tag": "page"}},
+        ],
+        "edges": [{"left_source": 0, "left_field": "page", "right_source": 1, "right_field": "name", "mode": "eq"}],
+    });
+
+    check_rows(
+        &engine,
         &[
-            entry(
-                json!({
-                    "tag": "page",
-                    "ref": "P1",
-                    "name": "P1",
-                }),
-                &["page", "item"],
+            // `page == nil` confirms the page objects, excludes P1@10, routes weird `.page` to overflow.
+            (
+                "eq nil",
+                q(json!({"kind": "eq", "field": "page", "value": null})),
+                json!({"docs": ["P1", "P2"], "overflow": weird}),
             ),
-            entry(
-                json!({
-                    "tag": "task",
-                    "ref": "P1@10",
-                    "page": "P1",
-                    "done": false,
-                }),
-                &["task", "item"],
+            // `page == "P1"` matches only P1@10, not the P1 page object.
+            (
+                "eq P1",
+                q(json!({"kind": "eq", "field": "page", "value": "P1"})),
+                json!({"docs": ["P1@10"], "overflow": weird}),
+            ),
+            // `page ~= "P1"`: nil ~= "P1" is true, so both page objects match.
+            (
+                "ne P1",
+                q(json!({"kind": "ne", "field": "page", "value": "P1"})),
+                json!({"docs": ["P1", "P2"], "overflow": weird}),
+            ),
+            (
+                "truthy",
+                q(json!({"kind": "truthy", "field": "page"})),
+                json!({"docs": ["P1@10"], "overflow": weird}),
+            ),
+            (
+                "falsy",
+                q(json!({"kind": "falsy", "field": "page"})),
+                json!({"docs": ["P1", "P2"], "overflow": weird}),
+            ),
+            // Strict `startsWith(p.page, "P")` on a page object is an ErrorBailout.
+            (
+                "strict prefix on absent page",
+                strict(json!({"pred": {"kind": "and", "preds": [
+                    {"kind": "root_tag", "tag": "page"}, {"kind": "prefix", "field": "page", "prefix": "P"},
+                ]}})),
+                json!({"kind": "error_bailout"}),
+            ),
+            // Projecting `page` gives null for an absent `.page`.
+            (
+                "project absent page",
+                strict(json!({
+                    "pred": {"kind": "root_tag", "tag": "page"},
+                    "order_by": [{"field": "name"}],
+                    "project": [{"alias": "name", "field": "name"}, {"alias": "pg", "field": "page"}],
+                })),
+                json!({"kind": "projected", "rows": [{"name": "P1", "pg": null}, {"name": "P2", "pg": null}]}),
+            ),
+            // `order_by` on `page` over a weird custom `.page` is an OverflowBailout.
+            (
+                "order by weird page",
+                strict(json!({"pred": item, "order_by": [{"field": "page"}]})),
+                json!({"kind": "overflow_bailout"}),
+            ),
+            // So is `group_by` with `count(page)` over it.
+            (
+                "group by weird page",
+                strict(json!({
+                    "pred": {"kind": "and", "preds": [item, {"kind": "ne", "field": "page", "value": "OtherPage"}]},
+                    "group_by": ["page"],
+                    "aggregates": [{"alias": "cnt_page", "op": "count", "field": "page"}],
+                })),
+                json!({"kind": "overflow_bailout"}),
             ),
         ],
     );
-    engine.replace_page(
-        "P2",
-        &[
-            entry(
-                json!({
-                    "tag": "page",
-                    "ref": "P2",
-                    "name": "P2",
-                    "page": null,
-                }),
-                &["page", "item"],
-            ),
-            entry(
-                json!({
-                    "tag": "task",
-                    "ref": "P2@20",
-                    "page": "OtherPage",
-                    "done": false,
-                }),
-                &["task", "item"],
-            ),
-            entry(
-                json!({
-                    "tag": "task",
-                    "ref": "P2@30",
-                    "page": 42,
-                    "done": false,
-                }),
-                &["task", "item"],
-            ),
-        ],
-    );
 
-    // 1. `page == nil` confirms P1 and P2 (page objects), excludes P1@10, routes weird `.page` to overflow.
-    match engine.execute_query(&single_query(Predicate::Eq {
-        field: "page".into(),
-        value: json!(null),
-    })) {
-        QueryResponse::Locators {
-            docs,
-            overflow_candidates,
-            ..
-        } => {
-            let mut refs: Vec<_> = docs.into_iter().map(|d| d.r#ref).collect();
-            refs.sort();
-            assert_eq!(refs, vec!["P1", "P2"]);
-            let mut ov_refs: Vec<_> = overflow_candidates.into_iter().map(|d| d.r#ref).collect();
-            ov_refs.sort();
-            assert_eq!(ov_refs, vec!["P2@20", "P2@30"]);
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-
-    // 2. `page == "P1"` matches only P1@10 (not P1 page object), routes weird `.page` to overflow.
-    match engine.execute_query(&single_query(Predicate::Eq {
-        field: "page".into(),
-        value: json!("P1"),
-    })) {
-        QueryResponse::Locators {
-            docs,
-            overflow_candidates,
-            ..
-        } => {
-            assert_eq!(docs.len(), 1);
-            assert_eq!(docs[0].r#ref, "P1@10");
-            assert_eq!(overflow_candidates.len(), 2);
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-
-    // 3. `page ~= "P1"` matches P1 and P2 (nil ~= "P1" is true), excludes P1@10.
-    match engine.execute_query(&single_query(Predicate::Ne {
-        field: "page".into(),
-        value: json!("P1"),
-    })) {
-        QueryResponse::Locators {
-            docs,
-            overflow_candidates,
-            ..
-        } => {
-            let mut refs: Vec<_> = docs.into_iter().map(|d| d.r#ref).collect();
-            refs.sort();
-            assert_eq!(refs, vec!["P1", "P2"]);
-            assert_eq!(overflow_candidates.len(), 2);
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-
-    // 4. `truthy("page")` / `falsy("page")`
-    match engine.execute_query(&single_query(Predicate::Truthy {
-        field: "page".into(),
-    })) {
-        QueryResponse::Locators {
-            docs,
-            overflow_candidates,
-            ..
-        } => {
-            assert_eq!(
-                docs.iter().map(|d| d.r#ref.as_str()).collect::<Vec<_>>(),
-                vec!["P1@10"]
-            );
-            assert_eq!(overflow_candidates.len(), 2);
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-    match engine.execute_query(&single_query(Predicate::Falsy {
-        field: "page".into(),
-    })) {
-        QueryResponse::Locators {
-            docs,
-            overflow_candidates,
-            ..
-        } => {
-            let mut refs: Vec<_> = docs.into_iter().map(|d| d.r#ref).collect();
-            refs.sort();
-            assert_eq!(refs, vec!["P1", "P2"]);
-            assert_eq!(overflow_candidates.len(), 2);
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-
-    // 5. Strict `startsWith(p.page, "P")` on page object returns ErrorBailout.
-    assert!(matches!(
-        engine.execute_query(&QueryPlan::Single(SingleQuery {
-            pred: Predicate::And {
-                preds: vec![
-                    Predicate::RootTag { tag: "page".into() },
-                    Predicate::Prefix {
-                        field: "page".into(),
-                        prefix: "P".into(),
-                    },
-                ],
-            },
-            strict_errors: true,
-            ..Default::default()
-        })),
-        QueryResponse::ErrorBailout { .. }
-    ));
-
-    // 6. Projection of `page` returns null for absent `.page`.
-    match engine.execute_query(&QueryPlan::Single(SingleQuery {
-        pred: Predicate::RootTag { tag: "page".into() },
-        order_by: vec![OrderBySpec {
-            field: "name".into(),
-            desc: false,
-            nulls_first: None,
-        }],
-        output: Output::Project(vec![
-            ProjectField {
-                alias: "name".into(),
-                field: "name".into(),
-            },
-            ProjectField {
-                alias: "pg".into(),
-                field: "page".into(),
-            },
-        ]),
-        strict_errors: true,
-        ..Default::default()
-    })) {
-        QueryResponse::Projected { rows, .. } => {
-            assert_eq!(
-                rows,
-                vec![
-                    json!({ "name": "P1", "pg": null }),
-                    json!({ "name": "P2", "pg": null }),
-                ]
-            );
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-
-    // 7. `order_by` on `page` over weird custom `.page` returns OverflowBailout.
-    assert!(matches!(
-        engine.execute_query(&QueryPlan::Single(SingleQuery {
-            pred: Predicate::Tag { tag: "item".into() },
-            order_by: vec![OrderBySpec {
-                field: "page".into(),
-                desc: false,
-                nulls_first: None,
-            }],
-            strict_errors: true,
-            ..Default::default()
-        })),
-        QueryResponse::OverflowBailout { .. }
-    ));
-
-    // 8. `group_by` + `count(page)` ignores absent `.page` and groups absent `.page` under null.
-    match engine.execute_query(&QueryPlan::Single(SingleQuery {
-        pred: Predicate::And {
-            preds: vec![
-                Predicate::Tag { tag: "item".into() },
-                Predicate::Ne {
-                    field: "page".into(),
-                    value: json!("OtherPage"),
-                },
-            ],
-        },
-        output: Output::Group {
-            by: vec!["page".into()],
-            aggregates: vec![AggregateSelect {
-                alias: "cnt_page".into(),
-                op: AggregateOp::Count,
-                field: Some("page".into()),
-            }],
-            having: Vec::new(),
-            project: None,
-        },
-        strict_errors: true,
-        ..Default::default()
-    })) {
-        QueryResponse::OverflowBailout { .. } => {
-            // `P2@20` / `P2@30` were in `Ne` overflow, so grouped query bails out as expected.
-        }
-        other => panic!("expected OverflowBailout due to weird .page, got {other:?}"),
-    }
-
-    // Remove P2@20 and P2@30 (weird `.page`), verify `order by page` and `group by page` run cleanly in Rust.
+    // Without the weird `.page` docs, `order by page` and `group by page` run in Rust.
     engine.delete_object("P2", "task", "P2@20");
     engine.delete_object("P2", "task", "P2@30");
-    match engine.execute_query(&QueryPlan::Single(SingleQuery {
-        pred: Predicate::Tag { tag: "item".into() },
-        order_by: vec![OrderBySpec {
-            field: "page".into(),
-            desc: false,
-            nulls_first: Some(true),
-        }],
-        strict_errors: true,
-        ..Default::default()
-    })) {
-        QueryResponse::Locators { docs, .. } => {
-            assert_eq!(docs.len(), 3);
-            assert_eq!(docs[2].r#ref, "P1@10");
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-    match engine.execute_query(&QueryPlan::Single(SingleQuery {
-        pred: Predicate::Tag { tag: "item".into() },
-        order_by: vec![OrderBySpec {
-            field: "pg".into(),
-            desc: false,
-            nulls_first: Some(true),
-        }],
-        output: Output::Group {
-            by: vec!["page".into()],
-            aggregates: vec![
-                AggregateSelect {
-                    alias: "cnt_all".into(),
-                    op: AggregateOp::Count,
-                    field: None,
-                },
-                AggregateSelect {
-                    alias: "cnt_page".into(),
-                    op: AggregateOp::Count,
-                    field: Some("page".into()),
-                },
-            ],
-            having: Vec::new(),
-            project: Some(vec![
-                ProjectField {
-                    alias: "pg".into(),
-                    field: "page".into(),
-                },
-                ProjectField {
-                    alias: "cnt_all".into(),
-                    field: "cnt_all".into(),
-                },
-                ProjectField {
-                    alias: "cnt_page".into(),
-                    field: "cnt_page".into(),
-                },
-            ]),
-        },
-        strict_errors: true,
-        ..Default::default()
-    })) {
-        QueryResponse::Groups { groups } => {
-            assert_eq!(
-                groups,
-                vec![
-                    json!({ "pg": null, "cnt_all": 2, "cnt_page": 0 }),
-                    json!({ "pg": "P1", "cnt_all": 1, "cnt_page": 1 }),
-                ]
-            );
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-
-    // 9. Join on `t.page == p.name` excludes `page` objects whose `.page` is absent.
-    match engine.execute_query(&QueryPlan::Join(JoinQuery {
-        sources: vec![
-            JoinSource {
-                alias: "t".into(),
-                pred: Predicate::Tag { tag: "item".into() },
-            },
-            JoinSource {
-                alias: "p".into(),
-                pred: Predicate::RootTag { tag: "page".into() },
-            },
+    check_rows(
+        &engine,
+        &[
+            (
+                "order by page",
+                strict(json!({"pred": item, "order_by": [{"field": "page", "nulls_first": true}]})),
+                json!({"kind": "locators", "docs": ["P1", "P2", "P1@10"]}),
+            ),
+            // Absent `.page` groups under null and `count(page)` ignores it.
+            (
+                "group by page",
+                group_by_page(
+                    json!([{"alias": "cnt_all", "op": "count"}, {"alias": "cnt_page", "op": "count", "field": "page"}]),
+                    json!([{"alias": "pg", "field": "page"}, {"alias": "cnt_all", "field": "cnt_all"}, {"alias": "cnt_page", "field": "cnt_page"}]),
+                ),
+                json!({"kind": "groups", "groups": [
+                    {"pg": null, "cnt_all": 2, "cnt_page": 0},
+                    {"pg": "P1", "cnt_all": 1, "cnt_page": 1},
+                ]}),
+            ),
+            // A join on `t.page == p.name` excludes page objects whose `.page` is absent.
+            (
+                "join on page",
+                join_on_page,
+                json!({"tuples": [["P1@10", "P1"]]}),
+            ),
         ],
-        edges: vec![JoinEdge {
-            left_source: 0,
-            left_field: "page".into(),
-            right_source: 1,
-            right_field: "name".into(),
-            mode: JoinMode::Eq,
-        }],
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-    })) {
-        QueryResponse::JoinPairs { tuples, .. } => {
-            assert_eq!(tuples.len(), 1);
-            assert_eq!(tuples[0][0].r#ref, "P1@10");
-            assert_eq!(tuples[0][1].r#ref, "P1");
-        }
-        other => panic!("unexpected {other:?}"),
-    }
+    );
 }
 
 #[test]
