@@ -685,6 +685,12 @@ const nextFunction = new LuaBuiltinFunction({
     if (!table) {
       return null;
     }
+    if (index === null && table instanceof LuaTable) {
+      // `next(t) == nil` is the emptiness test: no key list for it
+      const key = table.firstKey();
+      if (key === undefined) return null;
+      return new LuaMultiRes([key, luaGet(table, key, sf.astCtx ?? null, sf)]);
+    }
     const keys = luaKeys(table);
 
     if (keys.length === 0) {

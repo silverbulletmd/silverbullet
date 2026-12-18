@@ -294,7 +294,7 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
         void this.emit("onlineStatusUpdated", this.online);
       }
     } else {
-      console.info(
+      console.debug(
         "Sync engine not initialized yet, cannot check online status",
       );
     }
@@ -629,7 +629,7 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
       }
     } catch (err: any) {
       if (err.message === notFoundError.message && this.online) {
-        console.info("No local copy of", path, "proxying to server");
+        console.debug("No local copy of", path, "proxying to server");
         return fetch(request);
       } else if (err.message === notFoundError.message) {
         console.warn(

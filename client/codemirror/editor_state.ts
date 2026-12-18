@@ -100,11 +100,11 @@ type DecoratedCompletion = Completion & {
 export const externalUpdate = Annotation.define<boolean>();
 
 // Rejects every document change in a read-only editor (dispatch, replaceRange,
-// insertAtCursor, task checkbox clicks, ...). Selection-only transactions are
-// untouched (changeFilter only sees doc-changing ones), and so are changes
-// marked externalUpdate: the app's own loading/syncing of page content.
+// insertAtCursor, task checkbox clicks, ...). Changes marked externalUpdate
+// pass: the app's own loading/syncing of page content. CodeMirror runs change
+// filters on every transaction, so effect- and selection-only ones pass too.
 export const readOnlyChangeFilter = EditorState.changeFilter.of((tr) => {
-  if (tr.annotation(externalUpdate)) return true;
+  if (tr.changes.empty || tr.annotation(externalUpdate)) return true;
   console.warn("Ignoring document change: the editor is read-only");
   return false;
 });

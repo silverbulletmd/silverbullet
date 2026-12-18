@@ -221,7 +221,7 @@ async function loadSpaceBundle(
       ),
     });
     // No compiled-script cache for this space (e.g. a read-only built-in one)
-    if (response.status === 404) return undefined;
+    if (response.status === 204) return undefined;
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     text = await response.text();
     fetched = true;

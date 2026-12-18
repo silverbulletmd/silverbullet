@@ -412,7 +412,7 @@ export class ClientSystem {
   }
 
   async reloadPlugsFromSpace(space: Space) {
-    console.log("(Re)loading plugs");
+    console.debug("(Re)loading plugs");
     await this.system.unloadAll();
 
     let allPlugs = await space.listPlugs();

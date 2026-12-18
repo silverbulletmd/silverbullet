@@ -38,7 +38,7 @@ export class WorkerSandbox<HookT> implements Sandbox<HookT> {
    * Should only invoked lazily (either by invoke, or by a ManifestCache to load the manifest)
    */
   init(): Promise<void> {
-    console.log("Booting up worker from", this.workerUrl.pathname);
+    console.debug("Booting up worker from", this.workerUrl.pathname);
     if (this.worker) {
       console.warn("Double init of sandbox, ignoring");
       return Promise.resolve();

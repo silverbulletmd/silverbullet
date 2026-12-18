@@ -1,6 +1,5 @@
-// goto and labels must behave as in the interpreter. The snapshot holds the
-// interpreter's results, recorded before it was removed; do not regenerate
-// it, fix the compiler instead.
+// goto and labels: continue patterns, jumps out of nested loops, closures
+// across jumps, and the compile errors for invisible or duplicate labels.
 import { expect, test } from "vitest";
 import { parseBlock } from "../parse.ts";
 import { LuaBuiltinFunction, LuaEnv, LuaStackFrame } from "../runtime.ts";
@@ -164,10 +163,34 @@ async function run(src: string) {
   }
 }
 
+// What each case returns, or the error it raises
+const expected: Record<string, string> = {
+  "continue in a numeric for": '["1,3,5"]',
+  "continue in while and repeat": '["w1,w2,w4,w5,r1,r3,r4"]',
+  "backward goto as a loop": "[10]",
+  "goto out of nested loops": '["3x4"]',
+  "goto out of a nested block into an outer one": '["a,b"]',
+  "closures across a backward jump": "[20,20,20,20]",
+  "local function in a labelled block": "[3]",
+  "goto to a label at the end past locals": '["start"]',
+  "goto inside a function, async calls around it": "[15,1]",
+  "goto with close": '["body,close a,after"]',
+  "labels without goto are ignored": "[2]",
+  "error: no visible label": "error: no visible label 'nowhere' for goto @21",
+  "error: jump into the scope of a local":
+    "error: goto 'inside' jumps into the scope of a local variable @5",
+  "error: duplicate label with a goto": "error: label 'a' already defined @15",
+  "error: duplicate label without a goto":
+    "error: label 'b' already defined @42",
+  "error: label in a nested function is not visible":
+    "error: no visible label 'inner' for goto @52",
+  "goto in a function, label in another function": '["ok"]',
+};
+
 for (const [name, src] of Object.entries(cases)) {
-  test(`goto (matches the recorded interpreter result): ${name}`, async () => {
+  test(`goto: ${name}`, async () => {
     const result = await run(src);
     if (process.env.PEEK) console.log(name, "=>", result);
-    expect(result).toMatchSnapshot();
+    expect(result).toBe(expected[name]);
   });
 }

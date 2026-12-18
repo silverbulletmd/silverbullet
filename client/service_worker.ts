@@ -313,7 +313,7 @@ self.addEventListener("message", async (event: any) => {
       // worker booted must stop being answered locally right away.
       proxyRouter.setSpacePrefixes(config.spacePrefixes ?? []);
       if (isConfigured()) {
-        console.info(
+        console.debug(
           "Service worker already configured: updating configs and syncing",
         );
         proxyRouter.pageAttached({
@@ -323,10 +323,10 @@ self.addEventListener("message", async (event: any) => {
 
         return;
       } else {
-        console.info("Service being configured with", config);
+        console.debug("Service being configured with", config);
       }
       if (configuring) {
-        console.info("Configuration already in progress, skipping");
+        console.debug("Configuration already in progress, skipping");
         return;
       }
       configuring = true;
@@ -365,7 +365,7 @@ self.addEventListener("message", async (event: any) => {
 
         let kv: KvPrimitives = new IndexedDBKvPrimitives(dbName);
         await (kv as IndexedDBKvPrimitives).init();
-        console.log("Using IndexedDB database", dbName);
+        console.debug("Using IndexedDB database", dbName);
 
         if (encryptionKey) {
           kv = new EncryptedKvPrimitives(kv, encryptionKey);
@@ -414,7 +414,7 @@ self.addEventListener("message", async (event: any) => {
         }
         syncDatabaseName = dbName;
         proxyRouter.configure(syncEngine);
-        console.log(
+        console.debug(
           `[Boot] service worker configured in ${Math.round(
             performance.now() - configureStart,
           )}ms (sync engine start: ${Math.round(
@@ -508,7 +508,7 @@ function broadcastMessage(message: ServiceWorkerSourceMessage) {
         client.postMessage(message);
       });
       if (clients.length === 0) {
-        console.info(
+        console.debug(
           "No clients are listening for messages, dropping message",
           message,
         );
@@ -563,17 +563,17 @@ self.addEventListener("fetch", (event: any) => {
 });
 
 self.addEventListener("install", (event: any) => {
-  console.log("Installing service worker...");
+  console.debug("Installing service worker...");
   event.waitUntil(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
-      console.log("Now pre-caching client files");
+      console.debug("Now pre-caching client files");
       await cache.addAll(
         Object.values<string>(precacheFiles).map(
           (url) => new Request(url, { cache: "reload" }),
         ),
       );
-      console.log(Object.keys(precacheFiles).length, "client files cached");
+      console.debug(Object.keys(precacheFiles).length, "client files cached");
       // @ts-expect-error: Force the waiting service worker to become the active service worker
       await self.skipWaiting();
     })(),
@@ -581,7 +581,7 @@ self.addEventListener("install", (event: any) => {
 });
 
 self.addEventListener("activate", (event: any) => {
-  console.log("Activating new service worker!");
+  console.debug("Activating new service worker!");
 
   if (!isConfigured()) {
     throttledServiceWorkerStarted();
@@ -601,7 +601,7 @@ self.addEventListener("activate", (event: any) => {
   );
 });
 
-console.log("Service worker loaded");
+console.debug("Service worker loaded");
 
 function isConfigured() {
   return !!proxyRouter.syncEngine;

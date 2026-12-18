@@ -228,7 +228,7 @@ safeRun(async () => {
   }
   recordMark("sb:config-loaded");
   console.log("Booting SilverBullet client");
-  console.log("Boot config", bootConfig, config.values);
+  console.debug("Boot config", bootConfig, config.values);
 
   const swDisabled = !!bootConfig?.disableServiceWorker;
   if (swDisabled && navigator.serviceWorker) {
@@ -250,27 +250,30 @@ safeRun(async () => {
         config: bootConfig,
       });
     };
-    let startNotificationCount = 0;
-    let lastStartNotification = 0;
+    // An unconfigured worker announces itself on every request it serves,
+    // and the browser can deliver a backlog of those at once (on first
+    // install, for one). Answer once per configuration attempt: the worker
+    // gives an attempt this long before it accepts another.
+    const configAttemptMs = 5000;
+    let configAttempts = 0;
+    let lastConfigSent = 0;
     navigator.serviceWorker.addEventListener("message", (event) => {
       if (event.data.type === "service-worker-started") {
-        console.log(
-          "Got notified that service worker has just started, sending config",
-          bootConfig,
-        );
+        const now = Date.now();
+        if (now - lastConfigSent < configAttemptMs) return;
+        configAttempts =
+          now - lastConfigSent < 3 * configAttemptMs ? configAttempts + 1 : 1;
+        lastConfigSent = now;
+        console.debug("Service worker started, sending config");
         navigator.serviceWorker.ready.then(configureWorker);
-        startNotificationCount++;
-        if (Date.now() - lastStartNotification > 5000) {
-          startNotificationCount = 0;
-        }
-        if (startNotificationCount > 2) {
-          // This is not normal. Safari sometimes gets stuck on a database connection if the service worker is updated which means it cannot boot properly
-          // the only know fix is to quit the browser and restart it
+        if (configAttempts > 2) {
+          // Attempts failing back to back are not normal: Safari sometimes gets
+          // stuck on a database connection when the service worker is updated,
+          // and only restarting the browser fixes it
           console.warn(
             "Something is wrong with the sync engine, please quit your browser and restart it.",
           );
         }
-        lastStartNotification = Date.now();
       }
     });
     navigator.serviceWorker
@@ -283,15 +286,16 @@ safeRun(async () => {
         ),
       })
       .then((registration) => {
-        console.log("Service worker registered...");
+        console.debug("Service worker registered...");
 
         // Send the shared encryption key before configuration initializes the
         // encrypted data store for this prefix.
+        if (registration.active) lastConfigSent = Date.now();
         void configureWorker(registration);
 
         registration.addEventListener("updatefound", () => {
           const newWorker = registration.installing;
-          console.log("New service worker installing...");
+          console.debug("New service worker installing...");
 
           if (newWorker) {
             newWorker.addEventListener("statechange", () => {
@@ -307,6 +311,11 @@ safeRun(async () => {
             });
           }
         });
+      })
+      .catch((e) => {
+        // Some browsers refuse service workers (private windows, embedded
+        // views); the client works without one, only not offline
+        console.warn("Service worker unavailable, running without it:", e);
       });
   } else {
     console.info("Service worker disabled.");

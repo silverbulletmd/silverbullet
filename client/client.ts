@@ -688,7 +688,7 @@ export class Client implements ClientCore {
     this.eventHook.addLocalListener(
       "file:changedBatch",
       async (changed: ChangedFile[]) => {
-        console.log("Queueing index for", changed.length, "file(s)");
+        console.debug("Queueing index for", changed.length, "file(s)");
         await this.mq.batchSend(
           "indexQueue",
           changed.map(
@@ -999,9 +999,11 @@ export class Client implements ClientCore {
       return;
     }
 
-    console.error(`Error during ${context}:`, e);
+    console.error(context ? `Error during ${context}:` : "Unhandled error:", e);
 
+    // Errors can arrive before the UI exists, e.g. while booting
     if (
+      !this.ui ||
       e.message === "Offline" ||
       e.name === "AbortError" ||
       e.name === "TimeoutError"
@@ -1110,7 +1112,7 @@ export class Client implements ClientCore {
   private async loadPageList(): Promise<
     { allPages: PageMeta[]; indexAvailable: boolean } | undefined
   > {
-    console.log("Updating page list cache");
+    console.debug("Updating page list cache");
     // Use the looser `isIndexAvailable` check: stale-but-present index
     // entries are still queryable, so we can take the index branch.
     const indexAvailable = await this.objectIndex.isIndexAvailable();
@@ -1118,7 +1120,9 @@ export class Client implements ClientCore {
     let allPages: PageMeta[] = [];
 
     if (indexAvailable) {
-      console.log("Initial index complete, loading full page list via index.");
+      console.debug(
+        "Initial index complete, loading full page list via index.",
+      );
       allPages = await timedSpan("page-list-query", () =>
         this.queryLuaObjects<PageMeta>("page", {}),
       );
@@ -1145,7 +1149,7 @@ export class Client implements ClientCore {
         ),
       );
     } else {
-      console.log(
+      console.debug(
         "Initial sync not complete or index plug not loaded. Fetching page list directly using space.fetchPageList().",
       );
       try {
@@ -1280,7 +1284,7 @@ export class Client implements ClientCore {
             !m.name.startsWith("sb:lua-script:") &&
             !m.name.startsWith("sb:widget:"),
         );
-      console.log(
+      console.debug(
         "[Boot spans]",
         spans
           .map((m) => `${m.name.slice(3)}=${Math.round(m.duration)}ms`)
@@ -1288,7 +1292,7 @@ export class Client implements ClientCore {
       );
       const idbStats = (globalThis as any).sbIdbStats;
       if (idbStats) {
-        console.log("[Boot idb]", JSON.stringify(idbStats));
+        console.debug("[Boot idb]", JSON.stringify(idbStats));
       }
     }
   }
@@ -1897,7 +1901,7 @@ export class Client implements ClientCore {
     this.pageNavigator = new PathPageNavigator(this);
 
     this.pageNavigator.subscribe(async (locationState) => {
-      console.log(`Now navigating to ${encodeRef(locationState)}`);
+      console.debug(`Now navigating to ${encodeRef(locationState)}`);
 
       if (isMarkdownPath(locationState.path)) {
         await this.contentManager.loadPage(locationState);
@@ -1925,7 +1929,7 @@ export class Client implements ClientCore {
 
     await this.navigate(ref, true);
 
-    console.log("Focusing editor");
+    console.debug("Focusing editor");
     this.focus();
   }
 

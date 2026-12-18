@@ -726,7 +726,7 @@ export class ContentManager {
   async reloadEditor() {
     if (!this.client.systemReady) return;
 
-    console.log("Reloading editor");
+    console.debug("Reloading editor");
     clearTimeout(this.saveTimeout);
 
     try {

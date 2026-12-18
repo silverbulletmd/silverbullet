@@ -177,7 +177,7 @@ export class ObjectIndex {
     void this.isIndexAvailable().then((available) => {
       if (!available) {
         const emptyQueueHandler = async () => {
-          console.log("Index queue empty, checking if index is complete");
+          console.debug("Index queue empty, checking if index is complete");
           // Theoretically we could get empty queue notifications before the file:listed event has been triggered, so let's account for this
           if (indexStarted) {
             await finishInitialIndex?.();
@@ -622,7 +622,7 @@ export class ObjectIndex {
       currentIndexVersion === undefined &&
       !(await this.isReindexInProgress())
     ) {
-      console.log("No index version found, assuming fresh install");
+      console.debug("No index version found, assuming fresh install");
       return;
     }
 
