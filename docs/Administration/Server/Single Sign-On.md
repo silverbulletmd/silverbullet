@@ -2,7 +2,7 @@ SilverBullet Server supports SSO via OpenID Connect (OIDC). Administrators provi
 
 ## Connect a provider
 1. Sign in as a local administrator and open **Settings → Authentication** in the Dashboard.
-2. Choose Google Workspace or OpenID Connect.
+2. Choose Google Workspace, Microsoft Entra ID or OpenID Connect.
 3. The central login origin comes from **Settings → Server** when a primary URL is configured.
 4. Copy the displayed callback URL into the provider’s client configuration. The path is `/.auth/central/oidc/callback`. Each space does not need a separate provider callback.
 5. Enter the issuer URL, client ID and client secret. Save and test sign-in, then finish provider sign-in in the test window.
@@ -12,6 +12,9 @@ An enabled SSO administrator can be the sole administrator: you can delete, demo
 
 ### Google Workspace
 Create a **Web application** OAuth client in Google Cloud, configure its consent audience for your organization, and register the exact callback shown by SilverBullet. Enter your Workspace domain in the wizard. SilverBullet checks the signed `hd` organization claim and requires a verified email, an email suffix alone is not proof of Workspace membership. See [Google’s OpenID Connect documentation](https://developers.google.com/identity/openid-connect/openid-connect).
+
+### Microsoft Entra ID
+Register a single-tenant application in the Microsoft Entra admin center, add the callback shown by SilverBullet as a **Web** redirect URI, and create a client secret. Enter the application’s **Directory (tenant) ID** in the wizard; SilverBullet derives the issuer URL `https://login.microsoftonline.com/<TENANT_ID>/v2.0` from it. Use the **Application (client) ID** and the secret’s value as the client credentials. Under **Token configuration**, add the `xms_edov` optional claim to the ID token. Entra does not send the standard `email_verified` claim, so SilverBullet instead requires `xms_edov` (email domain owner verified) to be `true`. See [Microsoft’s OpenID Connect documentation](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc).
 
 ### OpenID Connect providers
 Create a confidential OIDC client, register the displayed callback and enable Authorization Code with PKCE. Use the provider’s issuer URL and client credentials. The provider must supply a stable subject and a verified email, using the `openid`, `email` and `profile` scopes.
