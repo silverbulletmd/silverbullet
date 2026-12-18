@@ -1,11 +1,18 @@
 use crate::field_index::FieldIndex;
-use crate::plan::{unexpected, Parsed};
 use crate::roaring::Roaring;
 use crate::snapshot::{Sections, SEC_META_POOL, SEC_TAGS_LIVEDOCS};
 use crate::strings::StringPool;
 use rustc_hash::{FxHashMap, FxHashSet};
-use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+
+mod lookup;
+mod mutation;
+mod policy;
+
+pub use lookup::{DocLocator, IndexStats};
+pub use mutation::{IndexEntry, Mutation, MutationResult};
+pub(crate) use policy::is_builtin_exempt;
+use policy::{is_monotonic_forward_only, is_payload_only};
 
 pub(crate) const VAL_FALSE: u8 = 1;
 pub(crate) const VAL_TRUE: u8 = 2;
@@ -62,154 +69,11 @@ const MAX_USER_STR_BYTES: usize = 96;
 const MAX_USER_ARR_LEN: usize = 64;
 const MAX_NESTED_DEPTH: u8 = 3;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IndexEntry {
-    pub object: Value,
-    pub indexed_tags: Vec<String>,
-}
-
-/// One write to the index. Hosts persist and replay it as-is: the JSON form
-/// (`{"op": "replace_page", ...}`) is the WAL record and the wire command.
-/// Deserialized by hand (see `mutation` below): serde's derive for an
-/// internally tagged enum costs about 8 KiB of gzipped Wasm.
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum Mutation {
-    ReplacePage {
-        page: String,
-        entries: Vec<IndexEntry>,
-    },
-    UpsertPageObjects {
-        page: String,
-        entries: Vec<IndexEntry>,
-    },
-    ClearPage {
-        page: String,
-    },
-    DeleteObject {
-        page: String,
-        tag: String,
-        r#ref: String,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum MutationOp {
-    ReplacePage,
-    UpsertPageObjects,
-    ClearPage,
-    DeleteObject,
-}
-
-/// Moves each field out of `v`, so entries are never copied.
-fn mutation(v: Value) -> Parsed<Mutation> {
-    let mut o = match v {
-        Value::Object(o) => o,
-        other => {
-            return Err(de::Error::invalid_type(
-                unexpected(&other),
-                &"internally tagged enum Mutation",
-            ))
-        }
-    };
-    let mut take = |name: &'static str| -> Parsed<Value> {
-        o.remove(name).ok_or_else(|| de::Error::missing_field(name))
-    };
-    let op: MutationOp = serde_json::from_value(take("op")?)?;
-    let page: String = serde_json::from_value(take("page")?)?;
-    Ok(match op {
-        MutationOp::ReplacePage => Mutation::ReplacePage {
-            page,
-            entries: serde_json::from_value(take("entries")?)?,
-        },
-        MutationOp::UpsertPageObjects => Mutation::UpsertPageObjects {
-            page,
-            entries: serde_json::from_value(take("entries")?)?,
-        },
-        MutationOp::ClearPage => Mutation::ClearPage { page },
-        MutationOp::DeleteObject => Mutation::DeleteObject {
-            page,
-            tag: serde_json::from_value(take("tag")?)?,
-            r#ref: serde_json::from_value(take("ref")?)?,
-        },
-    })
-}
-
-impl<'de> Deserialize<'de> for Mutation {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        mutation(Value::deserialize(d)?).map_err(de::Error::custom)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MutationResult {
-    pub generation: u64,
-    pub changed_tags: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DocLocator {
-    pub doc_id: u32,
-    pub page: String,
-    pub tag: String,
-    #[serde(rename = "ref")]
-    pub r#ref: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IndexStats {
-    pub generation: u64,
-    pub pages: usize,
-    pub live_docs: u32,
-    pub total_slots: usize,
-    pub unique_strings: usize,
-    pub fields: usize,
-    pub bitmap_bytes: usize,
-    pub forward_bytes: usize,
-    pub string_bytes: usize,
-    /// Forward-column slots, dead ones included.
-    pub scalar_slots: usize,
-    pub arr_slots: usize,
-    pub dead_scalar_slots: usize,
-    pub dead_arr_slots: usize,
-    pub tag_sets: usize,
-    /// String postings in the delta overlays, merged into the cold store at
-    /// the next save.
-    pub delta_strings: usize,
-}
-
 pub fn clean_key<'a>(ref_str: &'a str, page: &str) -> &'a str {
     ref_str
         .strip_prefix(page)
         .and_then(|rest| rest.strip_prefix('@'))
         .unwrap_or(ref_str)
-}
-
-/// Field policy lists generated from `field_policy.json` (shared with the TS query planner).
-mod policy {
-    include!(concat!(env!("OUT_DIR"), "/field_policy.rs"));
-}
-
-fn contains(list: &[&str], s: &str) -> bool {
-    list.contains(&s)
-}
-
-pub(crate) fn is_builtin_exempt(root_tag: &str, key: &str) -> bool {
-    contains(policy::BUILTIN_EXEMPT_KEYS, key)
-        || (key == "name" && contains(policy::BUILTIN_EXEMPT_NAME_ROOT_TAGS, root_tag))
-}
-
-fn is_payload_only(root_tag: &str, key: &str) -> bool {
-    contains(policy::PAYLOAD_ALWAYS, key)
-        || contains(policy::PAYLOAD_ENGINE_ONLY, key)
-        || (contains(policy::PAYLOAD_PROSE_FIELDS, key)
-            && contains(policy::PAYLOAD_PROSE_ROOT_TAGS, root_tag))
-        || (contains(policy::PAYLOAD_RELATION_FIELDS, key) && root_tag == "relation")
-}
-
-fn is_monotonic_forward_only(key: &str) -> bool {
-    contains(policy::MONOTONIC_FORWARD_ONLY, key)
 }
 
 #[derive(Clone, Copy)]
@@ -1053,193 +917,5 @@ impl IndexEngine {
         for fi in &mut self.fields {
             fi.merge_delta_to_cold(&self.pool);
         }
-    }
-
-    pub fn get_by_ref(&self, page: &str, tag: &str, ref_str: &str) -> Option<DocLocator> {
-        let page_sym = self.pool.lookup(page)?;
-        let tag_sym = self.pool.lookup(tag)?;
-        let ref_key = clean_key(ref_str, page);
-        let parsed_num = Self::parse_canonical_u32(ref_key);
-        let posting = self.fields[self.f_page as usize].get_str_posting(page_sym)?;
-
-        if let Some(&root_tag_id) = self.root_tag_id_map.get(&tag_sym) {
-            let mut found = None;
-            posting.for_each(|doc_id| {
-                if self.docs[doc_id as usize].root_tag_id == root_tag_id
-                    && self.doc_matches_ref_key(doc_id, page, ref_key, parsed_num)
-                {
-                    found = Some(doc_id);
-                    return false;
-                }
-                true
-            });
-            if let Some(doc_id) = found {
-                return Some(self.doc_locator(doc_id));
-            }
-        }
-
-        let tag_bm = self.tag_index.get(&tag_sym)?;
-        let mut found = None;
-        posting.for_each(|doc_id| {
-            if tag_bm.contains(doc_id)
-                && self.doc_matches_ref_key(doc_id, page, ref_key, parsed_num)
-            {
-                found = Some(doc_id);
-                return false;
-            }
-            true
-        });
-        found.map(|doc_id| self.doc_locator(doc_id))
-    }
-
-    pub fn get_doc_field_json(&self, doc_id: u32, field_name: &str) -> Value {
-        if !self.live_docs.contains(doc_id) {
-            return Value::Null;
-        }
-        let hdr = self.docs[doc_id as usize];
-        if field_name == "page" {
-            if self.page_field_absent.contains(doc_id) {
-                return Value::Null;
-            }
-            return Value::String(self.pool.get(hdr.page_sym).to_string());
-        }
-        if field_name == "tag" {
-            return Value::String(self.pool.get(self.doc_root_tag_sym(doc_id)).to_string());
-        }
-        if field_name == "ref" {
-            return Value::String(self.format_ref(doc_id));
-        }
-        let Some(fid) = self.lookup_field(field_name) else {
-            return Value::Null;
-        };
-        let s = hdr.scalar_start as usize;
-        let e = s + hdr.scalar_len as usize;
-        for i in s..e {
-            let (sfid, tag) = unpack_scalar_field_tag(self.scalar_field_tag[i]);
-            if sfid == fid {
-                return match tag {
-                    VAL_FALSE => Value::Bool(false),
-                    VAL_TRUE => Value::Bool(true),
-                    VAL_STR => Value::String(self.pool.get(self.scalar_val[i]).to_string()),
-                    VAL_I32 => Value::Number((self.scalar_val[i] as i32).into()),
-                    VAL_F64 => {
-                        serde_json::Number::from_f64(self.floats[self.scalar_val[i] as usize])
-                            .map(Value::Number)
-                            .unwrap_or(Value::Null)
-                    }
-                    VAL_EMPTY_ARR => Value::Array(Vec::new()),
-                    _ => Value::Null,
-                };
-            }
-        }
-
-        let a_s = hdr.arr_start as usize;
-        let a_e = a_s + hdr.arr_len as usize;
-        let mut arr = Vec::new();
-        for i in a_s..a_e {
-            if self.arr_field[i] == fid {
-                arr.push(Value::String(self.pool.get(self.arr_sym[i]).to_string()));
-            }
-        }
-        if !arr.is_empty() {
-            Value::Array(arr)
-        } else {
-            Value::Null
-        }
-    }
-
-    pub fn stats(&self) -> IndexStats {
-        let bitmap_bytes = self.live_docs.heap_bytes()
-            + self.page_field_absent.heap_bytes()
-            + self
-                .tag_index
-                .values()
-                .map(|b| b.heap_bytes())
-                .sum::<usize>()
-            + self
-                .root_tag_index
-                .values()
-                .map(|b| b.heap_bytes())
-                .sum::<usize>()
-            + self.fields.iter().map(|f| f.heap_bytes()).sum::<usize>();
-        let forward_bytes = self.docs.len() * std::mem::size_of::<DocHeader>()
-            + self.scalar_field_tag.len() * 6
-            + self.floats.len() * 8
-            + self.arr_field.len() * 6;
-        IndexStats {
-            generation: self.generation,
-            pages: self.fields[self.f_page as usize].str_unique_count,
-            live_docs: self.live_docs.len(),
-            total_slots: self.docs.len(),
-            unique_strings: self.pool.len(),
-            fields: self.fields.len(),
-            bitmap_bytes,
-            forward_bytes,
-            string_bytes: self.pool.heap_bytes(),
-            scalar_slots: self.scalar_field_tag.len(),
-            arr_slots: self.arr_field.len(),
-            dead_scalar_slots: self.dead_scalar_slots,
-            dead_arr_slots: self.dead_arr_slots,
-            tag_sets: self.tag_sets.len(),
-            delta_strings: self.fields.iter().map(|f| f.delta_str.len()).sum(),
-        }
-    }
-}
-
-#[cfg(test)]
-mod field_policy_tests {
-    use super::*;
-
-    fn file() -> serde_json::Value {
-        serde_json::from_str(include_str!("../field_policy.json")).unwrap()
-    }
-    fn strs(v: &serde_json::Value) -> Vec<&str> {
-        v.as_array()
-            .unwrap()
-            .iter()
-            .map(|x| x.as_str().unwrap())
-            .collect()
-    }
-
-    #[test]
-    fn payload_only_follows_the_file() {
-        let f = file();
-        let p = &f["payloadOnly"];
-        for k in strs(&p["always"]).into_iter().chain(strs(&p["engineOnly"])) {
-            assert!(is_payload_only("anything", k), "{k}");
-        }
-        for rt in strs(&p["proseRootTags"]) {
-            for k in strs(&p["proseFields"]) {
-                assert!(is_payload_only(rt, k), "{rt}.{k}");
-                assert!(!is_payload_only("page", k), "page.{k}");
-            }
-        }
-        for k in strs(&p["relationFields"]) {
-            assert!(is_payload_only("relation", k), "{k}");
-            assert!(!is_payload_only("task", k), "{k}");
-        }
-        assert!(!is_payload_only("task", "due"));
-    }
-
-    #[test]
-    fn builtin_exempt_follows_the_file() {
-        let f = file();
-        let p = &f["builtinExempt"];
-        for k in strs(&p["keys"]) {
-            assert!(is_builtin_exempt("anything", k), "{k}");
-        }
-        for rt in strs(&p["nameRootTags"]) {
-            assert!(is_builtin_exempt(rt, "name"), "{rt}");
-        }
-        assert!(!is_builtin_exempt("task", "name"));
-        assert!(!is_builtin_exempt("task", "due"));
-    }
-
-    #[test]
-    fn monotonic_forward_only_follows_the_file() {
-        for k in strs(&file()["monotonicForwardOnly"]) {
-            assert!(is_monotonic_forward_only(k), "{k}");
-        }
-        assert!(!is_monotonic_forward_only("due"));
     }
 }

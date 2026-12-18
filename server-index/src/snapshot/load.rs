@@ -1,259 +1,4 @@
-use crate::field_index::{FieldIndex, OrderedF64, PostingRef, COLD_INLINE_MAX};
-use crate::reader::{corrupt, Reader};
-use crate::roaring::Roaring;
-use crate::storage::{
-    capacity_with_headroom, push_column, unpack_scalar_field_tag, DocHeader, IndexEngine,
-    REF_CUSTOM, REF_IS_PAGE, SCALAR_FID_MASK, TAG_IS_ROOT, VAL_EMPTY_ARR, VAL_F64, VAL_FALSE,
-    VAL_I32, VAL_OVERFLOW, VAL_STR, VAL_TRUE,
-};
-use crate::strings::{cmp_utf16, StringPool};
-use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::BTreeMap;
-use std::fmt;
-
-const SNAPSHOT_MAGIC: [u8; 4] = *b"SBS1";
-const SNAPSHOT_VERSION: u16 = 4;
-const HEADER_BYTES: usize = 20;
-
-pub(crate) const DOC_CHUNK_SIZE: usize = 1024;
-pub(crate) const SEC_META_POOL: usize = 0;
-pub(crate) const SEC_TAGS_LIVEDOCS: usize = 1;
-
-const KIND_META_POOL: u8 = 0;
-const KIND_TAGS_LIVEDOCS: u8 = 1;
-const KIND_DOC_CHUNK: u8 = 2;
-const KIND_FIELD: u8 = 3;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SectionDesc {
-    MetaAndPool,
-    TagsAndLiveDocs,
-    DocChunk { start_doc: u32, end_doc: u32 },
-    Field { fid: u16 },
-}
-
-/// The snapshot's section layout: what each section holds, where each doc
-/// chunk and field lives, and which sections changed since the last save.
-pub(crate) struct Sections {
-    directory: Vec<SectionDesc>,
-    /// Section index per doc chunk.
-    doc_chunks: Vec<usize>,
-    /// Section index per field id.
-    fields: Vec<usize>,
-    dirty: Vec<bool>,
-}
-
-impl Sections {
-    pub(crate) fn new() -> Self {
-        Self {
-            directory: vec![SectionDesc::MetaAndPool, SectionDesc::TagsAndLiveDocs],
-            doc_chunks: Vec::new(),
-            fields: Vec::new(),
-            dirty: vec![false, false],
-        }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.directory.len()
-    }
-
-    /// One past the highest doc id the doc chunks can hold.
-    fn doc_capacity(&self) -> u64 {
-        (self.doc_chunks.len() as u64) * (DOC_CHUNK_SIZE as u64)
-    }
-
-    pub(crate) fn mark(&mut self, section_idx: usize) {
-        if let Some(flag) = self.dirty.get_mut(section_idx) {
-            *flag = true;
-        }
-    }
-
-    pub(crate) fn mark_doc(&mut self, doc_id: u32) {
-        if let Some(&idx) = self.doc_chunks.get(doc_id as usize / DOC_CHUNK_SIZE) {
-            self.mark(idx);
-        }
-    }
-
-    pub(crate) fn mark_field(&mut self, fid: u16) {
-        if let Some(&idx) = self.fields.get(fid as usize) {
-            self.mark(idx);
-        }
-    }
-
-    pub(crate) fn clear_dirty(&mut self) {
-        self.dirty.fill(false);
-    }
-
-    fn push(&mut self, desc: SectionDesc) -> usize {
-        self.directory.push(desc);
-        self.dirty.push(true);
-        self.mark(SEC_META_POOL);
-        self.directory.len() - 1
-    }
-
-    /// Adds the section of a newly interned field.
-    pub(crate) fn add_field(&mut self, fid: u16) {
-        let idx = self.push(SectionDesc::Field { fid });
-        self.fields.push(idx);
-    }
-
-    /// Adds the doc chunk section holding `doc_id` if there is none yet.
-    pub(crate) fn cover_doc(&mut self, doc_id: u32) {
-        let chunk_idx = doc_id as usize / DOC_CHUNK_SIZE;
-        if chunk_idx >= self.doc_chunks.len() {
-            let start_doc = (chunk_idx * DOC_CHUNK_SIZE) as u32;
-            let end_doc = start_doc + DOC_CHUNK_SIZE as u32;
-            let idx = self.push(SectionDesc::DocChunk { start_doc, end_doc });
-            self.doc_chunks.push(idx);
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SnapshotError {
-    BadMagic,
-    UnsupportedVersion(u16),
-    UnexpectedEof,
-    SectionIndexMismatch { expected: usize, actual: usize },
-    SectionOutOfRange { section_idx: usize, count: usize },
-    MissingHeaderSection,
-    CorruptData(String),
-}
-
-impl fmt::Display for SnapshotError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SnapshotError::BadMagic => write!(f, "invalid snapshot magic"),
-            SnapshotError::UnsupportedVersion(v) => write!(f, "unsupported snapshot version {v}"),
-            SnapshotError::UnexpectedEof => write!(f, "unexpected end of snapshot section"),
-            SnapshotError::SectionIndexMismatch { expected, actual } => {
-                write!(
-                    f,
-                    "snapshot section index mismatch: expected {expected}, got {actual}"
-                )
-            }
-            SnapshotError::SectionOutOfRange { section_idx, count } => {
-                write!(
-                    f,
-                    "snapshot section index {section_idx} out of range (count: {count})"
-                )
-            }
-            SnapshotError::MissingHeaderSection => {
-                write!(f, "snapshot has no sections")
-            }
-            SnapshotError::CorruptData(msg) => write!(f, "corrupt snapshot data: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for SnapshotError {}
-
-fn check_bitmap_bound(bm: &Roaring, limit: u64, label: &str) -> Result<(), SnapshotError> {
-    if let Some(max_id) = bm.max() {
-        if u64::from(max_id) >= limit {
-            return Err(SnapshotError::CorruptData(format!(
-                "{label} contains out-of-range doc_id {max_id} (limit {limit})"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn write_header(out: &mut Vec<u8>, kind: u8, section_idx: usize, generation: u64) {
-    out.extend_from_slice(&SNAPSHOT_MAGIC);
-    out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
-    out.push(kind);
-    out.push(0);
-    out.extend_from_slice(&(section_idx as u32).to_le_bytes());
-    out.extend_from_slice(&generation.to_le_bytes());
-}
-
-fn parse_header(
-    r: &mut Reader<'_>,
-    expected_section_idx: usize,
-) -> Result<(u8, u64), SnapshotError> {
-    if r.bytes(4)? != SNAPSHOT_MAGIC {
-        return Err(SnapshotError::BadMagic);
-    }
-    if r.remaining() < HEADER_BYTES - 4 {
-        return Err(SnapshotError::UnexpectedEof);
-    }
-    let version = r.u16()?;
-    if version != SNAPSHOT_VERSION {
-        return Err(SnapshotError::UnsupportedVersion(version));
-    }
-    let kind = r.u8()?;
-    if r.u8()? != 0 {
-        return Err(corrupt("non-zero header reserved byte"));
-    }
-    let actual_idx = r.u32()? as usize;
-    if actual_idx != expected_section_idx {
-        return Err(SnapshotError::SectionIndexMismatch {
-            expected: expected_section_idx,
-            actual: actual_idx,
-        });
-    }
-    let generation = r.u64()?;
-    Ok((kind, generation))
-}
-
-/// Reads a field's string sym order: indices into `cold_syms`, which must
-/// cover every sym once and list them in UTF-16 order.
-fn read_sorted_syms(
-    r: &mut Reader<'_>,
-    cold_syms: &[u32],
-    pool: &StringPool,
-) -> Result<Vec<u32>, SnapshotError> {
-    let count = r.u32()? as usize;
-    if count != cold_syms.len() {
-        return Err(corrupt("field string order length mismatch"));
-    }
-    if count > r.remaining() / 4 {
-        return Err(SnapshotError::UnexpectedEof);
-    }
-    let mut seen = vec![0u64; count.div_ceil(64)];
-    let mut sorted = alloc_exact(count)?;
-    let mut prev: Option<&str> = None;
-    for _ in 0..count {
-        let rank = r.u32()? as usize;
-        let sym = *cold_syms
-            .get(rank)
-            .ok_or_else(|| corrupt("field string order index out of range"))?;
-        let (word, bit) = (rank / 64, 1u64 << (rank % 64));
-        if seen[word] & bit != 0 {
-            return Err(corrupt("field string order repeats a sym"));
-        }
-        seen[word] |= bit;
-        let s = pool.get(sym);
-        if prev.is_some_and(|p| cmp_utf16(p, s).is_gt()) {
-            return Err(corrupt("field string order not sorted"));
-        }
-        prev = Some(s);
-        sorted.push(sym);
-    }
-    Ok(sorted)
-}
-
-fn alloc_exact<T>(cap: usize) -> Result<Vec<T>, SnapshotError> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(cap).map_err(|_| {
-        SnapshotError::CorruptData("snapshot allocation exceeds memory limit".into())
-    })?;
-    Ok(v)
-}
-
-fn dead_placeholder_hdr() -> DocHeader {
-    DocHeader {
-        page_sym: 0,
-        ref_pos: REF_IS_PAGE,
-        scalar_start: 0,
-        arr_start: 0,
-        root_tag_id: 0,
-        scalar_len: 0,
-        arr_len: 0,
-        tag_set_id: TAG_IS_ROOT,
-    }
-}
+use super::*;
 
 /// Builds an engine from its snapshot sections, fed in order (section 0
 /// first). Hosts that stream sections use this directly; others call
@@ -345,6 +90,62 @@ impl SnapshotLoader {
     }
 }
 
+/// Reads a field's string sym order: indices into `cold_syms`, which must
+/// cover every sym once and list them in UTF-16 order.
+fn read_sorted_syms(
+    r: &mut Reader<'_>,
+    cold_syms: &[u32],
+    pool: &StringPool,
+) -> Result<Vec<u32>, SnapshotError> {
+    let count = r.u32()? as usize;
+    if count != cold_syms.len() {
+        return Err(corrupt("field string order length mismatch"));
+    }
+    if count > r.remaining() / 4 {
+        return Err(SnapshotError::UnexpectedEof);
+    }
+    let mut seen = vec![0u64; count.div_ceil(64)];
+    let mut sorted = alloc_exact(count)?;
+    let mut prev: Option<&str> = None;
+    for _ in 0..count {
+        let rank = r.u32()? as usize;
+        let sym = *cold_syms
+            .get(rank)
+            .ok_or_else(|| corrupt("field string order index out of range"))?;
+        let (word, bit) = (rank / 64, 1u64 << (rank % 64));
+        if seen[word] & bit != 0 {
+            return Err(corrupt("field string order repeats a sym"));
+        }
+        seen[word] |= bit;
+        let s = pool.get(sym);
+        if prev.is_some_and(|p| cmp_utf16(p, s).is_gt()) {
+            return Err(corrupt("field string order not sorted"));
+        }
+        prev = Some(s);
+        sorted.push(sym);
+    }
+    Ok(sorted)
+}
+fn alloc_exact<T>(cap: usize) -> Result<Vec<T>, SnapshotError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(cap).map_err(|_| {
+        SnapshotError::CorruptData("snapshot allocation exceeds memory limit".into())
+    })?;
+    Ok(v)
+}
+fn dead_placeholder_hdr() -> DocHeader {
+    DocHeader {
+        page_sym: 0,
+        ref_pos: REF_IS_PAGE,
+        scalar_start: 0,
+        arr_start: 0,
+        root_tag_id: 0,
+        scalar_len: 0,
+        arr_len: 0,
+        tag_set_id: TAG_IS_ROOT,
+    }
+}
+
 impl IndexEngine {
     /// Loads an engine from every section [`IndexEngine::save_snapshot`]
     /// wrote, in index order.
@@ -356,116 +157,6 @@ impl IndexEngine {
             loader.push(data)?;
         }
         loader.finish()
-    }
-
-    /// Number of sections the snapshot has; stored sections at or past it
-    /// are stale.
-    pub fn section_count(&self) -> usize {
-        self.sections.len()
-    }
-
-    /// Compacts the engine, then returns the sections a store must rewrite
-    /// (every section when `full`) and clears the dirty flags. When nothing
-    /// changed but the generation, section 0 alone carries the new one.
-    pub fn save_snapshot(&mut self, full: bool) -> Vec<(usize, Vec<u8>)> {
-        self.compact();
-        let mut out: Vec<(usize, Vec<u8>)> = (0..self.sections.len())
-            .filter(|&idx| full || self.sections.dirty[idx])
-            .map(|idx| (idx, self.write_section(idx)))
-            .collect();
-        if out.is_empty() && self.generation != self.saved_generation {
-            out.push((SEC_META_POOL, self.write_section(SEC_META_POOL)));
-        }
-        self.sections.clear_dirty();
-        self.saved_generation = self.generation;
-        out
-    }
-
-    fn write_section(&self, section_idx: usize) -> Vec<u8> {
-        let mut out = Vec::new();
-        match self.sections.directory[section_idx] {
-            SectionDesc::MetaAndPool => self.write_meta_pool_section(&mut out),
-            SectionDesc::TagsAndLiveDocs => self.write_tags_livedocs_section(&mut out),
-            SectionDesc::DocChunk { start_doc, end_doc } => {
-                self.write_doc_chunk_section(section_idx, start_doc, end_doc, &mut out);
-            }
-            SectionDesc::Field { fid } => self.write_field_section(section_idx, fid, &mut out),
-        }
-        out
-    }
-
-    fn count_live_floats(&self) -> u32 {
-        if self.dead_scalar_slots == 0 {
-            return self.floats.len() as u32;
-        }
-        let mut count = 0u32;
-        self.live_docs.for_each(|doc_id| {
-            let hdr = self.docs[doc_id as usize];
-            let s = hdr.scalar_start as usize;
-            let e = s + hdr.scalar_len as usize;
-            for i in s..e {
-                let (_, tag) = unpack_scalar_field_tag(self.scalar_field_tag[i]);
-                if tag == VAL_F64 {
-                    count += 1;
-                }
-            }
-            true
-        });
-        count
-    }
-
-    fn write_meta_pool_section(&self, out: &mut Vec<u8>) {
-        write_header(out, KIND_META_POOL, SEC_META_POOL, self.generation);
-        self.pool.write_bytes(out);
-        out.extend_from_slice(&self.f_page.to_le_bytes());
-        out.extend_from_slice(&self.f_tag.to_le_bytes());
-        out.extend_from_slice(&(self.field_names.len() as u16).to_le_bytes());
-        for name in &self.field_names {
-            let bytes = name.as_bytes();
-            out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
-            out.extend_from_slice(bytes);
-        }
-
-        let total_docs = self.docs.len() as u32;
-        let total_scalars = (self.scalar_field_tag.len() - self.dead_scalar_slots) as u32;
-        let total_arrs = (self.arr_field.len() - self.dead_arr_slots) as u32;
-        let total_floats = self.count_live_floats();
-        out.extend_from_slice(&total_docs.to_le_bytes());
-        out.extend_from_slice(&total_scalars.to_le_bytes());
-        out.extend_from_slice(&total_arrs.to_le_bytes());
-        out.extend_from_slice(&total_floats.to_le_bytes());
-
-        out.extend_from_slice(&(self.root_tag_syms.len() as u32).to_le_bytes());
-        for &sym in &self.root_tag_syms {
-            out.extend_from_slice(&sym.to_le_bytes());
-        }
-
-        out.extend_from_slice(&(self.tag_sets.len() as u32).to_le_bytes());
-        for tset in &self.tag_sets {
-            out.extend_from_slice(&(tset.len() as u16).to_le_bytes());
-            for &sym in tset.iter() {
-                out.extend_from_slice(&sym.to_le_bytes());
-            }
-        }
-
-        self.page_field_absent.write_bytes(out);
-
-        out.extend_from_slice(&(self.sections.len() as u32).to_le_bytes());
-        for &desc in &self.sections.directory {
-            match desc {
-                SectionDesc::MetaAndPool => out.push(KIND_META_POOL),
-                SectionDesc::TagsAndLiveDocs => out.push(KIND_TAGS_LIVEDOCS),
-                SectionDesc::DocChunk { start_doc, end_doc } => {
-                    out.push(KIND_DOC_CHUNK);
-                    out.extend_from_slice(&start_doc.to_le_bytes());
-                    out.extend_from_slice(&end_doc.to_le_bytes());
-                }
-                SectionDesc::Field { fid } => {
-                    out.push(KIND_FIELD);
-                    out.extend_from_slice(&fid.to_le_bytes());
-                }
-            }
-        }
     }
 
     fn parse_meta_pool_section(
@@ -724,29 +415,6 @@ impl IndexEngine {
         Ok((engine, total_docs))
     }
 
-    fn write_tags_livedocs_section(&self, out: &mut Vec<u8>) {
-        write_header(out, KIND_TAGS_LIVEDOCS, SEC_TAGS_LIVEDOCS, self.generation);
-        self.live_docs.write_bytes(out);
-
-        let mut root_entries: Vec<(u32, &Roaring)> =
-            self.root_tag_index.iter().map(|(&s, b)| (s, b)).collect();
-        root_entries.sort_unstable_by_key(|&(s, _)| s);
-        out.extend_from_slice(&(root_entries.len() as u32).to_le_bytes());
-        for (sym, bm) in root_entries {
-            out.extend_from_slice(&sym.to_le_bytes());
-            bm.write_bytes(out);
-        }
-
-        let mut tag_entries: Vec<(u32, &Roaring)> =
-            self.tag_index.iter().map(|(&s, b)| (s, b)).collect();
-        tag_entries.sort_unstable_by_key(|&(s, _)| s);
-        out.extend_from_slice(&(tag_entries.len() as u32).to_le_bytes());
-        for (sym, bm) in tag_entries {
-            out.extend_from_slice(&sym.to_le_bytes());
-            bm.write_bytes(out);
-        }
-    }
-
     fn load_tags_livedocs_section(&mut self, r: &mut Reader<'_>) -> Result<(), SnapshotError> {
         let max_doc_cap = self.sections.doc_capacity();
         let live_docs = Roaring::read(r)?;
@@ -810,68 +478,6 @@ impl IndexEngine {
         self.root_tag_index = root_tag_index;
         self.tag_index = tag_index;
         Ok(())
-    }
-
-    fn write_doc_chunk_section(
-        &self,
-        section_idx: usize,
-        start_doc: u32,
-        end_doc: u32,
-        out: &mut Vec<u8>,
-    ) {
-        write_header(out, KIND_DOC_CHUNK, section_idx, self.generation);
-        let actual_end = (end_doc as usize).min(self.docs.len()) as u32;
-        out.extend_from_slice(&start_doc.to_le_bytes());
-        out.extend_from_slice(&actual_end.to_le_bytes());
-
-        for doc_id in start_doc..actual_end {
-            if !self.live_docs.contains(doc_id) {
-                out.push(0);
-                continue;
-            }
-            out.push(1);
-            let hdr = self.docs[doc_id as usize];
-            out.extend_from_slice(&hdr.page_sym.to_le_bytes());
-            out.extend_from_slice(&hdr.root_tag_id.to_le_bytes());
-            out.extend_from_slice(&hdr.tag_set_id.to_le_bytes());
-            out.extend_from_slice(&hdr.ref_pos.to_le_bytes());
-            if hdr.ref_pos == REF_CUSTOM {
-                let custom = self
-                    .custom_refs
-                    .get(&doc_id)
-                    .map(|s| s.as_bytes())
-                    .unwrap_or(&[]);
-                out.extend_from_slice(&(custom.len() as u32).to_le_bytes());
-                out.extend_from_slice(custom);
-            }
-
-            out.extend_from_slice(&hdr.scalar_len.to_le_bytes());
-            let s_start = hdr.scalar_start as usize;
-            let s_end = s_start + hdr.scalar_len as usize;
-            for i in s_start..s_end {
-                let packed = self.scalar_field_tag[i];
-                out.extend_from_slice(&packed.to_le_bytes());
-                let (_, tag) = unpack_scalar_field_tag(packed);
-                match tag {
-                    VAL_STR | VAL_I32 => {
-                        out.extend_from_slice(&self.scalar_val[i].to_le_bytes());
-                    }
-                    VAL_F64 => {
-                        let f = self.floats[self.scalar_val[i] as usize];
-                        out.extend_from_slice(&f.to_bits().to_le_bytes());
-                    }
-                    _ => {}
-                }
-            }
-
-            out.extend_from_slice(&hdr.arr_len.to_le_bytes());
-            let a_start = hdr.arr_start as usize;
-            let a_end = a_start + hdr.arr_len as usize;
-            for i in a_start..a_end {
-                out.extend_from_slice(&self.arr_field[i].to_le_bytes());
-                out.extend_from_slice(&self.arr_sym[i].to_le_bytes());
-            }
-        }
     }
 
     fn load_doc_chunk_section(
@@ -1010,55 +616,6 @@ impl IndexEngine {
         }
 
         Ok(())
-    }
-
-    fn write_field_section(&self, section_idx: usize, fid: u16, out: &mut Vec<u8>) {
-        write_header(out, KIND_FIELD, section_idx, self.generation);
-        let fi = &self.fields[fid as usize];
-        out.extend_from_slice(&fid.to_le_bytes());
-        out.push(u8::from(fi.demoted_forward_only));
-
-        fi.exists.write_bytes(out);
-        fi.str_docs.write_bytes(out);
-        fi.num_docs.write_bytes(out);
-        fi.bool_docs.write_bytes(out);
-        fi.overflow_docs.write_bytes(out);
-        fi.bool_true.write_bytes(out);
-        fi.bool_false.write_bytes(out);
-
-        debug_assert!(fi.delta_str.is_empty(), "save_snapshot compacts first");
-        let str_entries: Vec<(u32, PostingRef<'_>)> = (0..fi.cold_syms.len())
-            .map(|idx| (fi.cold_syms[idx], fi.cold_posting_at(idx)))
-            .collect();
-
-        let inline_doc_id_count: u32 = str_entries
-            .iter()
-            .filter(|(_, p)| p.is_inline_eligible())
-            .map(|(_, p)| p.len())
-            .sum();
-        out.extend_from_slice(&inline_doc_id_count.to_le_bytes());
-        out.extend_from_slice(&(str_entries.len() as u32).to_le_bytes());
-        for (sym, posting) in str_entries {
-            out.extend_from_slice(&sym.to_le_bytes());
-            posting.write_bytes(out);
-        }
-
-        // The UTF-16 order of the string syms, as indices into the list above,
-        // so loading sorts nothing.
-        out.extend_from_slice(&(fi.sorted_syms.len() as u32).to_le_bytes());
-        for sym in &fi.sorted_syms {
-            let rank = fi
-                .cold_syms
-                .binary_search(sym)
-                .expect("sorted_syms mirrors cold_syms");
-            out.extend_from_slice(&(rank as u32).to_le_bytes());
-        }
-
-        out.extend_from_slice(&(fi.nums.len() as u32).to_le_bytes());
-        for (ord_f, bm) in &fi.nums {
-            out.extend_from_slice(&ord_f.0.to_le_bytes());
-            bm.write_bytes(out);
-        }
     }
 
     fn load_field_section(
