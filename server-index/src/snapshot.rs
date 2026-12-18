@@ -1,8 +1,9 @@
+use crate::field_index::{FieldIndex, OrderedF64, PostingRef, COLD_INLINE_MAX};
 use crate::roaring::Roaring;
 use crate::storage::{
-    capacity_with_headroom, push_column, unpack_scalar_field_tag, DocHeader, FieldIndex,
-    IndexEngine, OrderedF64, PostingRef, COLD_INLINE_MAX, REF_CUSTOM, REF_IS_PAGE, SCALAR_FID_MASK,
-    TAG_IS_ROOT, VAL_EMPTY_ARR, VAL_F64, VAL_FALSE, VAL_I32, VAL_OVERFLOW, VAL_STR, VAL_TRUE,
+    capacity_with_headroom, push_column, unpack_scalar_field_tag, DocHeader, IndexEngine,
+    REF_CUSTOM, REF_IS_PAGE, SCALAR_FID_MASK, TAG_IS_ROOT, VAL_EMPTY_ARR, VAL_F64, VAL_FALSE,
+    VAL_I32, VAL_OVERFLOW, VAL_STR, VAL_TRUE,
 };
 use crate::strings::StringPool;
 use rustc_hash::{FxHashMap, FxHashSet};

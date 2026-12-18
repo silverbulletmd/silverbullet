@@ -5,9 +5,10 @@ use super::value::{
     matches_str_range, str_prefix_syms, str_range_syms, ExpectedRange, FieldRef, ScalarVal,
 };
 use super::{Bail, Exec};
+use crate::field_index::{OrderedF64, PostingRef};
 use crate::plan::{Predicate, RangeBound};
 use crate::roaring::Roaring;
-use crate::storage::{IndexEngine, OrderedF64, PostingRef};
+use crate::storage::IndexEngine;
 use serde_json::Value;
 use std::borrow::Cow;
 

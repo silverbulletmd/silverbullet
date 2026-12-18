@@ -5,12 +5,13 @@ use super::value::{
     compare_json_vals, dedup_values, lua_eq_json, slice_vec, FieldRef, ScalarKey, ScalarVal,
 };
 use super::{Bail, Exec};
+use crate::field_index::OrderedF64;
 use crate::plan::{
     AggregateOp, AggregateSelect, CompareOp, HavingPredicate, ProjectField, QueryResponse,
     SingleQuery,
 };
 use crate::roaring::Roaring;
-use crate::storage::{IndexEngine, OrderedF64};
+use crate::storage::IndexEngine;
 use crate::strings::cmp_utf16;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Map, Number, Value};

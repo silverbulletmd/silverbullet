@@ -1,11 +1,12 @@
 //! Reading a doc's field values; comparing, hashing and range-matching
 //! values as Lua does.
 
+use crate::field_index::{FieldIndex, OrderedF64};
 use crate::plan::RangeBound;
 use crate::roaring::Roaring;
 use crate::storage::{
-    unpack_scalar_field_tag, FieldIndex, IndexEngine, OrderedF64, VAL_EMPTY_ARR, VAL_F64,
-    VAL_FALSE, VAL_I32, VAL_OVERFLOW, VAL_STR, VAL_TRUE,
+    unpack_scalar_field_tag, IndexEngine, VAL_EMPTY_ARR, VAL_F64, VAL_FALSE, VAL_I32, VAL_OVERFLOW,
+    VAL_STR, VAL_TRUE,
 };
 use crate::strings::{cmp_utf16, StringPool};
 use rustc_hash::FxHashMap;

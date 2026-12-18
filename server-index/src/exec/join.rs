@@ -2,9 +2,10 @@
 
 use super::value::{compare_scalar_vals, slice_vec, FieldRef, JoinKey, ScalarVal};
 use super::Exec;
+use crate::field_index::OrderedF64;
 use crate::plan::{JoinEdge, JoinMode, JoinQuery, JoinSource, OrderBySpec, QueryResponse};
 use crate::roaring::Roaring;
-use crate::storage::{DocLocator, IndexEngine, OrderedF64};
+use crate::storage::{DocLocator, IndexEngine};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Ordering;
 
