@@ -194,59 +194,30 @@ pub fn clean_key<'a>(ref_str: &'a str, page: &str) -> &'a str {
         .unwrap_or(ref_str)
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FieldPolicy {
-    builtin_exempt: BuiltinExempt,
-    payload_only: PayloadOnly,
-    monotonic_forward_only: Vec<String>,
+/// Field policy lists generated from `field_policy.json` (shared with the TS query planner).
+mod policy {
+    include!(concat!(env!("OUT_DIR"), "/field_policy.rs"));
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BuiltinExempt {
-    keys: Vec<String>,
-    name_root_tags: Vec<String>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PayloadOnly {
-    always: Vec<String>,
-    engine_only: Vec<String>,
-    prose_root_tags: Vec<String>,
-    prose_fields: Vec<String>,
-    relation_fields: Vec<String>,
-}
-
-/// The field policy shared with the TS query planner (`field_policy.json`).
-fn field_policy() -> &'static FieldPolicy {
-    static POLICY: std::sync::OnceLock<FieldPolicy> = std::sync::OnceLock::new();
-    POLICY.get_or_init(|| {
-        serde_json::from_str(include_str!("../field_policy.json"))
-            .expect("field_policy.json is valid")
-    })
-}
-
-fn contains(list: &[String], s: &str) -> bool {
-    list.iter().any(|x| x == s)
+fn contains(list: &[&str], s: &str) -> bool {
+    list.contains(&s)
 }
 
 pub(crate) fn is_builtin_exempt(root_tag: &str, key: &str) -> bool {
-    let p = &field_policy().builtin_exempt;
-    contains(&p.keys, key) || (key == "name" && contains(&p.name_root_tags, root_tag))
+    contains(policy::BUILTIN_EXEMPT_KEYS, key)
+        || (key == "name" && contains(policy::BUILTIN_EXEMPT_NAME_ROOT_TAGS, root_tag))
 }
 
 fn is_payload_only(root_tag: &str, key: &str) -> bool {
-    let p = &field_policy().payload_only;
-    contains(&p.always, key)
-        || contains(&p.engine_only, key)
-        || (contains(&p.prose_fields, key) && contains(&p.prose_root_tags, root_tag))
-        || (contains(&p.relation_fields, key) && root_tag == "relation")
+    contains(policy::PAYLOAD_ALWAYS, key)
+        || contains(policy::PAYLOAD_ENGINE_ONLY, key)
+        || (contains(policy::PAYLOAD_PROSE_FIELDS, key)
+            && contains(policy::PAYLOAD_PROSE_ROOT_TAGS, root_tag))
+        || (contains(policy::PAYLOAD_RELATION_FIELDS, key) && root_tag == "relation")
 }
 
 fn is_monotonic_forward_only(key: &str) -> bool {
-    contains(&field_policy().monotonic_forward_only, key)
+    contains(policy::MONOTONIC_FORWARD_ONLY, key)
 }
 
 #[derive(Clone, Copy, Debug)]

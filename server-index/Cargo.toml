@@ -3,6 +3,7 @@ name = "silverbullet-index"
 edition.workspace = true
 license.workspace = true
 publish = false
+build = "build.rs"
 
 [dependencies]
 serde = { workspace = true }
@@ -11,3 +12,6 @@ rustc-hash = { workspace = true }
 
 [lints]
 workspace = true
+
+[build-dependencies]
+serde_json = { workspace = true }
