@@ -1,3 +1,8 @@
+import {
+  applyDeleteObjectToEntries,
+  mergeUpsertEntries,
+  type WalRecord,
+} from "./idb_store.ts";
 import { cleanRefKey, type DocLocator, type IndexEntry } from "./query_plan.ts";
 
 type CachedPage = {
@@ -153,5 +158,56 @@ export class PayloadLruCache {
   clear(): void {
     this.map.clear();
     this.currentBytes = 0;
+  }
+}
+
+export function applyWalRecordToLru(
+  lru: PayloadLruCache,
+  record: WalRecord,
+): void {
+  switch (record.op) {
+    case "replace_page":
+      if (record.entries.length > 0) {
+        lru.set(record.page, record.entries);
+      } else {
+        lru.delete(record.page);
+      }
+      break;
+    case "clear_page":
+      lru.delete(record.page);
+      break;
+    case "upsert_page_objects": {
+      const cached = lru.get(record.page);
+      if (cached) {
+        const merged = mergeUpsertEntries(
+          cached.entries,
+          record.entries,
+          record.page,
+        );
+        if (merged.length > 0) {
+          lru.set(record.page, merged);
+        } else {
+          lru.delete(record.page);
+        }
+      }
+      break;
+    }
+    case "delete_object": {
+      const cached = lru.get(record.page);
+      if (cached) {
+        const updated = applyDeleteObjectToEntries(
+          cached.entries,
+          record.page,
+          record.tag,
+          record.ref,
+        );
+        if (updated.length > 0) {
+          lru.set(record.page, updated);
+        } else {
+          lru.delete(record.page);
+        }
+      }
+      break;
+    }
   }
 }

@@ -15,11 +15,9 @@ import {
   type WalRecord,
 } from "./idb_store.ts";
 import type { IndexEntry } from "./query_plan.ts";
+import type { BroadcastChannelLike } from "./store_sync.ts";
 import { seedPage } from "./test_seed.ts";
-import {
-  type BroadcastChannelLike,
-  LocalWasmTransport,
-} from "./wasm_transport.ts";
+import { LocalWasmTransport } from "./wasm_transport.ts";
 
 let seq = 0;
 function uniqueDbName(prefix: string): string {
