@@ -42,8 +42,9 @@ function resolveWasmOpt(): string {
 }
 
 export async function buildWasm(): Promise<void> {
-  // `execFileSync` resolves a bare `cargo` through PATH (and `.exe` on Windows).
-  const cargoBin = process.env.CARGO ?? "cargo";
+  // An unset or empty CARGO falls back to `cargo`, which `execFileSync`
+  // resolves through PATH (and `.exe` on Windows).
+  const cargoBin = process.env.CARGO || "cargo";
 
   console.log("Building silverbullet-index-wasm (wasm32-unknown-unknown)...");
   execFileSync(
