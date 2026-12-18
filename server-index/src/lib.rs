@@ -1,6 +1,7 @@
 pub mod exec;
 pub mod field_index;
 pub mod plan;
+pub mod reader;
 pub mod roaring;
 pub mod snapshot;
 pub mod storage;
@@ -12,6 +13,7 @@ pub use plan::{
     JoinSource, OrderBySpec, Output, Predicate, ProjectField, QueryPlan, QueryResponse, RangeBound,
     SingleQuery,
 };
+pub use reader::Reader;
 pub use roaring::Roaring;
 pub use snapshot::{SnapshotError, SnapshotLoader};
 pub use storage::{

@@ -1,3 +1,5 @@
+use crate::reader::{corrupt, Reader};
+use crate::snapshot::SnapshotError;
 use rustc_hash::FxHasher;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
@@ -144,31 +146,18 @@ impl StringPool {
         }
     }
 
-    pub fn try_read_bytes(data: &[u8], pos: &mut usize) -> Result<Self, &'static str> {
-        let hdr_end = pos.checked_add(8).ok_or("overflow")?;
-        let hdr = data
-            .get(*pos..hdr_end)
-            .ok_or("unexpected EOF reading StringPool header")?;
-        let n = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-        let bytes_len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-        *pos = hdr_end;
-
-        let bytes_end = pos.checked_add(bytes_len).ok_or("overflow")?;
-        let raw_bytes = data
-            .get(*pos..bytes_end)
-            .ok_or("unexpected EOF reading StringPool bytes")?;
-        let bytes_str = std::str::from_utf8(raw_bytes)
-            .map_err(|_| "invalid UTF-8 in StringPool")?
+    pub fn read(r: &mut Reader<'_>) -> Result<Self, SnapshotError> {
+        let n = r.u32()? as usize;
+        let bytes_len = r.u32()? as usize;
+        let bytes_str = std::str::from_utf8(r.bytes(bytes_len)?)
+            .map_err(|_| corrupt("invalid UTF-8 in StringPool"))?
             .to_owned();
-        *pos = bytes_end;
 
-        let offs_bytes = n.checked_mul(4).ok_or("StringPool offset table overflow")?;
-        let offs_end = pos.checked_add(offs_bytes).ok_or("overflow")?;
-        let raw_offs = data
-            .get(*pos..offs_end)
-            .ok_or("unexpected EOF reading StringPool offsets")?;
-        let offsets_cap = n.checked_add(1).ok_or("overflow")?;
-        let mut offsets = Vec::with_capacity(offsets_cap);
+        let offs_bytes = n
+            .checked_mul(4)
+            .ok_or_else(|| corrupt("StringPool offset table overflow"))?;
+        let raw_offs = r.bytes(offs_bytes)?;
+        let mut offsets = Vec::with_capacity(n + 1);
         offsets.push(0);
         let mut prev = 0u32;
         for chunk in raw_offs.chunks_exact(4) {
@@ -177,18 +166,17 @@ impl StringPool {
                 || (off as usize) > bytes_str.len()
                 || !bytes_str.is_char_boundary(off as usize)
             {
-                return Err("corrupt StringPool offset");
+                return Err(corrupt("corrupt StringPool offset"));
             }
             prev = off;
             offsets.push(off);
         }
-        *pos = offs_end;
 
         let bucket_cap = n
             .checked_mul(10)
             .and_then(|v| (v / 7).checked_add(1))
             .and_then(usize::checked_next_power_of_two)
-            .ok_or("StringPool bucket capacity overflow")?
+            .ok_or_else(|| corrupt("StringPool bucket capacity overflow"))?
             .max(16);
         let mut pool = Self {
             bytes: bytes_str,

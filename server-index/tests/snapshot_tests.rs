@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 use silverbullet_index::{
     AggregateOp, AggregateSelect, CompareOp, HavingPredicate, IndexEngine, IndexEntry, JoinEdge,
     JoinMode, JoinQuery, JoinSource, OrderBySpec, Output, Predicate, ProjectField, QueryPlan,
-    QueryResponse, RangeBound, Roaring, SingleQuery, SnapshotError,
+    QueryResponse, RangeBound, Reader, Roaring, SingleQuery, SnapshotError,
 };
 use std::collections::HashSet;
 
@@ -852,7 +852,7 @@ fn test_save_snapshot_writes_section_0_when_only_the_generation_moved() {
 
 #[test]
 fn test_csr_multi_chunk_inline_and_large_roundtrip() {
-    // Direct test of Roaring::try_read_into_slice_or_roaring across multiple 16-bit high chunks.
+    // Direct test of Roaring::read_into_slice_or_roaring across multiple 16-bit high chunks.
     let mut bm = Roaring::new();
     bm.insert(5);
     bm.insert(10);
@@ -860,20 +860,20 @@ fn test_csr_multi_chunk_inline_and_large_roundtrip() {
     let mut bytes = Vec::new();
     bm.write_bytes(&mut bytes);
 
-    let mut pos = 0;
+    let mut r = Reader::new(&bytes);
     let mut dst = Vec::new();
-    let res = Roaring::try_read_into_slice_or_roaring(&bytes, &mut pos, 256, &mut dst).unwrap();
+    let res = Roaring::read_into_slice_or_roaring(&mut r, 256, &mut dst).unwrap();
     assert!(res.is_none());
-    assert_eq!(pos, bytes.len());
+    assert!(r.is_empty());
     assert_eq!(dst, vec![5, 10, (2u32 << 16) | 77]);
 
     // Exceeding inline_limit falls back cleanly to Roaring without corrupting dst.
-    pos = 0;
+    let mut r = Reader::new(&bytes);
     dst.clear();
     dst.push(999);
-    let res_large = Roaring::try_read_into_slice_or_roaring(&bytes, &mut pos, 2, &mut dst).unwrap();
+    let res_large = Roaring::read_into_slice_or_roaring(&mut r, 2, &mut dst).unwrap();
     assert_eq!(dst, vec![999]);
-    assert_eq!(pos, bytes.len());
+    assert!(r.is_empty());
     assert_eq!(res_large.unwrap().to_vec(), vec![5, 10, (2u32 << 16) | 77]);
 
     // End-to-end snapshot roundtrip with > 256 cold_large posting and <= 256 inline slice posting.

@@ -1,4 +1,5 @@
 use crate::field_index::{FieldIndex, OrderedF64, PostingRef, COLD_INLINE_MAX};
+use crate::reader::{corrupt, Reader};
 use crate::roaring::Roaring;
 use crate::storage::{
     capacity_with_headroom, push_column, unpack_scalar_field_tag, DocHeader, IndexEngine,
@@ -147,53 +148,6 @@ impl fmt::Display for SnapshotError {
 
 impl std::error::Error for SnapshotError {}
 
-fn read_slice<'a>(data: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], SnapshotError> {
-    let end = pos.checked_add(len).ok_or(SnapshotError::UnexpectedEof)?;
-    let slice = data.get(*pos..end).ok_or(SnapshotError::UnexpectedEof)?;
-    *pos = end;
-    Ok(slice)
-}
-
-fn read_u8(data: &[u8], pos: &mut usize) -> Result<u8, SnapshotError> {
-    Ok(read_slice(data, pos, 1)?[0])
-}
-
-fn read_u16(data: &[u8], pos: &mut usize) -> Result<u16, SnapshotError> {
-    let b = read_slice(data, pos, 2)?;
-    Ok(u16::from_le_bytes([b[0], b[1]]))
-}
-
-fn read_u32(data: &[u8], pos: &mut usize) -> Result<u32, SnapshotError> {
-    let b = read_slice(data, pos, 4)?;
-    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-fn read_u64(data: &[u8], pos: &mut usize) -> Result<u64, SnapshotError> {
-    let b = read_slice(data, pos, 8)?;
-    Ok(u64::from_le_bytes([
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-    ]))
-}
-
-fn read_str(data: &[u8], pos: &mut usize, len: usize) -> Result<String, SnapshotError> {
-    let bytes = read_slice(data, pos, len)?;
-    std::str::from_utf8(bytes)
-        .map(|s| s.to_owned())
-        .map_err(|_| SnapshotError::CorruptData("invalid UTF-8 string".into()))
-}
-
-fn map_decode_err(err: &'static str) -> SnapshotError {
-    if err.starts_with("unexpected EOF") {
-        SnapshotError::UnexpectedEof
-    } else {
-        SnapshotError::CorruptData(err.into())
-    }
-}
-
-fn read_roaring(data: &[u8], pos: &mut usize) -> Result<Roaring, SnapshotError> {
-    Roaring::try_read_bytes(data, pos).map_err(map_decode_err)
-}
-
 fn check_bitmap_bound(bm: &Roaring, limit: u64, label: &str) -> Result<(), SnapshotError> {
     if let Some(max_id) = bm.max() {
         if u64::from(max_id) >= limit {
@@ -215,39 +169,32 @@ fn write_header(out: &mut Vec<u8>, kind: u8, section_idx: usize, generation: u64
 }
 
 fn parse_header(
-    data: &[u8],
+    r: &mut Reader<'_>,
     expected_section_idx: usize,
-) -> Result<(u8, u64, usize), SnapshotError> {
-    if data.len() < 4 {
-        return Err(SnapshotError::UnexpectedEof);
-    }
-    if data[0..4] != SNAPSHOT_MAGIC {
+) -> Result<(u8, u64), SnapshotError> {
+    if r.bytes(4)? != SNAPSHOT_MAGIC {
         return Err(SnapshotError::BadMagic);
     }
-    if data.len() < HEADER_BYTES {
+    if r.remaining() < HEADER_BYTES - 4 {
         return Err(SnapshotError::UnexpectedEof);
     }
-    let mut pos = 4;
-    let version = read_u16(data, &mut pos)?;
+    let version = r.u16()?;
     if version != SNAPSHOT_VERSION {
         return Err(SnapshotError::UnsupportedVersion(version));
     }
-    let kind = read_u8(data, &mut pos)?;
-    let reserved = read_u8(data, &mut pos)?;
-    if reserved != 0 {
-        return Err(SnapshotError::CorruptData(
-            "non-zero header reserved byte".into(),
-        ));
+    let kind = r.u8()?;
+    if r.u8()? != 0 {
+        return Err(corrupt("non-zero header reserved byte"));
     }
-    let actual_idx = read_u32(data, &mut pos)? as usize;
+    let actual_idx = r.u32()? as usize;
     if actual_idx != expected_section_idx {
         return Err(SnapshotError::SectionIndexMismatch {
             expected: expected_section_idx,
             actual: actual_idx,
         });
     }
-    let generation = read_u64(data, &mut pos)?;
-    Ok((kind, generation, pos))
+    let generation = r.u64()?;
+    Ok((kind, generation))
 }
 
 fn alloc_exact<T>(cap: usize) -> Result<Vec<T>, SnapshotError> {
@@ -271,54 +218,6 @@ fn dead_placeholder_hdr() -> DocHeader {
     }
 }
 
-#[inline(always)]
-fn take_u8(rem: &mut &[u8]) -> Result<u8, SnapshotError> {
-    let (&b, tail) = rem.split_first().ok_or(SnapshotError::UnexpectedEof)?;
-    *rem = tail;
-    Ok(b)
-}
-
-#[inline(always)]
-fn take_u16(rem: &mut &[u8]) -> Result<u16, SnapshotError> {
-    if rem.len() < 2 {
-        return Err(SnapshotError::UnexpectedEof);
-    }
-    let (b, tail) = rem.split_at(2);
-    *rem = tail;
-    Ok(u16::from_le_bytes([b[0], b[1]]))
-}
-
-#[inline(always)]
-fn take_u32(rem: &mut &[u8]) -> Result<u32, SnapshotError> {
-    if rem.len() < 4 {
-        return Err(SnapshotError::UnexpectedEof);
-    }
-    let (b, tail) = rem.split_at(4);
-    *rem = tail;
-    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-#[inline(always)]
-fn take_u64(rem: &mut &[u8]) -> Result<u64, SnapshotError> {
-    if rem.len() < 8 {
-        return Err(SnapshotError::UnexpectedEof);
-    }
-    let (b, tail) = rem.split_at(8);
-    *rem = tail;
-    Ok(u64::from_le_bytes([
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-    ]))
-}
-
-fn take_str<'a>(rem: &mut &'a [u8], len: usize) -> Result<&'a str, SnapshotError> {
-    if rem.len() < len {
-        return Err(SnapshotError::UnexpectedEof);
-    }
-    let (b, tail) = rem.split_at(len);
-    *rem = tail;
-    std::str::from_utf8(b).map_err(|_| SnapshotError::CorruptData("invalid UTF-8 string".into()))
-}
-
 /// Builds an engine from its snapshot sections, fed in order (section 0
 /// first). Hosts that stream sections use this directly; others call
 /// [`IndexEngine::from_snapshot`]. After an error the loader is unusable:
@@ -338,7 +237,8 @@ impl SnapshotLoader {
     /// Loads the next section. Returns the snapshot's section count.
     pub fn push(&mut self, data: &[u8]) -> Result<usize, SnapshotError> {
         let idx = self.next;
-        let (kind, gen, mut pos) = parse_header(data, idx)?;
+        let mut r = Reader::new(data);
+        let (kind, gen) = parse_header(&mut r, idx)?;
         let engine = match &mut self.engine {
             None => {
                 if kind != KIND_META_POOL {
@@ -346,8 +246,7 @@ impl SnapshotLoader {
                         "section 0 does not have meta/pool kind".into(),
                     ));
                 }
-                let (engine, total_docs) =
-                    IndexEngine::parse_meta_pool_section(gen, data, &mut pos)?;
+                let (engine, total_docs) = IndexEngine::parse_meta_pool_section(gen, &mut r)?;
                 self.total_docs = total_docs;
                 self.engine.insert(engine)
             }
@@ -361,13 +260,13 @@ impl SnapshotLoader {
                 )?;
                 match (desc, kind) {
                     (SectionDesc::TagsAndLiveDocs, KIND_TAGS_LIVEDOCS) => {
-                        engine.load_tags_livedocs_section(data, &mut pos)?;
+                        engine.load_tags_livedocs_section(&mut r)?;
                     }
                     (SectionDesc::DocChunk { start_doc, end_doc }, KIND_DOC_CHUNK) => {
-                        engine.load_doc_chunk_section(start_doc, end_doc, data, &mut pos)?;
+                        engine.load_doc_chunk_section(start_doc, end_doc, &mut r)?;
                     }
                     (SectionDesc::Field { fid }, KIND_FIELD) => {
-                        engine.load_field_section(fid, data, &mut pos)?;
+                        engine.load_field_section(fid, &mut r)?;
                     }
                     _ => {
                         return Err(SnapshotError::CorruptData(
@@ -379,7 +278,7 @@ impl SnapshotLoader {
                 engine
             }
         };
-        if pos != data.len() {
+        if !r.is_empty() {
             return Err(SnapshotError::CorruptData(format!(
                 "trailing bytes in snapshot section {idx}"
             )));
@@ -534,29 +433,27 @@ impl IndexEngine {
 
     fn parse_meta_pool_section(
         gen: u64,
-        data: &[u8],
-        pos: &mut usize,
+        r: &mut Reader<'_>,
     ) -> Result<(IndexEngine, u32), SnapshotError> {
-        let pool = StringPool::try_read_bytes(data, pos).map_err(map_decode_err)?;
-        let f_page = read_u16(data, pos)?;
-        let f_tag = read_u16(data, pos)?;
-        let field_count = read_u16(data, pos)? as usize;
+        let pool = StringPool::read(r)?;
+        let f_page = r.u16()?;
+        let f_tag = r.u16()?;
+        let field_count = r.u16()? as usize;
 
         if field_count > (SCALAR_FID_MASK as usize) + 1 {
             return Err(SnapshotError::CorruptData(
                 "field count exceeds 4096 limit".into(),
             ));
         }
-        let max_fields = (data.len().saturating_sub(*pos)) / 2;
+        let max_fields = r.remaining() / 2;
         if field_count > max_fields {
             return Err(SnapshotError::UnexpectedEof);
         }
         let mut field_names = Vec::with_capacity(field_count);
         let mut field_map = FxHashMap::default();
         for fid in 0..field_count {
-            let name_len = read_u16(data, pos)? as usize;
-            let name = read_str(data, pos, name_len)?;
-            let boxed: Box<str> = name.into();
+            let name_len = r.u16()? as usize;
+            let boxed: Box<str> = r.str(name_len)?.into();
             if field_map.insert(boxed.clone(), fid as u16).is_some() {
                 return Err(SnapshotError::CorruptData("duplicate field name".into()));
             }
@@ -575,15 +472,13 @@ impl IndexEngine {
             ));
         }
 
-        let total_docs = read_u32(data, pos)?;
-        let total_scalars = read_u32(data, pos)?;
-        let total_arrs = read_u32(data, pos)?;
-        let total_floats = read_u32(data, pos)?;
+        let total_docs = r.u32()?;
+        let total_scalars = r.u32()?;
+        let total_arrs = r.u32()?;
+        let total_floats = r.u32()?;
 
-        let root_tag_count = read_u32(data, pos)? as usize;
-        if root_tag_count > u16::MAX as usize + 1
-            || root_tag_count > data.len().saturating_sub(*pos) / 4
-        {
+        let root_tag_count = r.u32()? as usize;
+        if root_tag_count > u16::MAX as usize + 1 || root_tag_count > r.remaining() / 4 {
             return Err(SnapshotError::CorruptData(
                 "invalid root_tag_syms count".into(),
             ));
@@ -591,7 +486,7 @@ impl IndexEngine {
         let mut root_tag_syms = Vec::with_capacity(root_tag_count);
         let mut root_tag_id_map = FxHashMap::default();
         for id in 0..root_tag_count {
-            let sym = read_u32(data, pos)?;
+            let sym = r.u32()?;
             if (sym as usize) >= pool.len() || root_tag_id_map.insert(sym, id as u16).is_some() {
                 return Err(SnapshotError::CorruptData(
                     "invalid or duplicate root_tag_syms entry".into(),
@@ -600,23 +495,21 @@ impl IndexEngine {
             root_tag_syms.push(sym);
         }
 
-        let tag_set_count = read_u32(data, pos)? as usize;
-        if tag_set_count >= TAG_IS_ROOT as usize
-            || tag_set_count > data.len().saturating_sub(*pos) / 2
-        {
+        let tag_set_count = r.u32()? as usize;
+        if tag_set_count >= TAG_IS_ROOT as usize || tag_set_count > r.remaining() / 2 {
             return Err(SnapshotError::CorruptData("invalid tag_sets count".into()));
         }
         let mut tag_sets = Vec::with_capacity(tag_set_count);
         let mut tag_set_map = FxHashMap::default();
         for id in 0..tag_set_count {
-            let len = read_u16(data, pos)? as usize;
-            if len > data.len().saturating_sub(*pos) / 4 {
+            let len = r.u16()? as usize;
+            if len > r.remaining() / 4 {
                 return Err(SnapshotError::UnexpectedEof);
             }
             let mut syms = Vec::with_capacity(len);
             let mut prev: Option<u32> = None;
             for _ in 0..len {
-                let sym = read_u32(data, pos)?;
+                let sym = r.u32()?;
                 if (sym as usize) >= pool.len() {
                     return Err(SnapshotError::CorruptData(
                         "tag_set symbol out of range".into(),
@@ -639,10 +532,10 @@ impl IndexEngine {
             tag_sets.push(boxed);
         }
 
-        let page_field_absent = read_roaring(data, pos)?;
+        let page_field_absent = Roaring::read(r)?;
 
-        let dir_len = read_u32(data, pos)? as usize;
-        if dir_len < 2 || dir_len > data.len().saturating_sub(*pos) {
+        let dir_len = r.u32()? as usize;
+        if dir_len < 2 || dir_len > r.remaining() {
             return Err(SnapshotError::CorruptData(
                 "invalid section directory length".into(),
             ));
@@ -654,7 +547,7 @@ impl IndexEngine {
         let mut next_doc_start = 0u32;
 
         for idx in 0..dir_len {
-            let kind = read_u8(data, pos)?;
+            let kind = r.u8()?;
             match kind {
                 KIND_META_POOL => {
                     if idx != SEC_META_POOL {
@@ -678,8 +571,8 @@ impl IndexEngine {
                             "doc chunk descriptor in reserved slot".into(),
                         ));
                     }
-                    let start_doc = read_u32(data, pos)?;
-                    let end_doc = read_u32(data, pos)?;
+                    let start_doc = r.u32()?;
+                    let end_doc = r.u32()?;
                     if start_doc != next_doc_start
                         || end_doc <= start_doc
                         || (end_doc - start_doc) as usize != DOC_CHUNK_SIZE
@@ -698,7 +591,7 @@ impl IndexEngine {
                             "field descriptor in reserved slot".into(),
                         ));
                     }
-                    let fid = read_u16(data, pos)?;
+                    let fid = r.u16()?;
                     let slot = field_sections.get_mut(fid as usize).ok_or_else(|| {
                         SnapshotError::CorruptData("field id out of range".into())
                     })?;
@@ -817,30 +710,26 @@ impl IndexEngine {
         }
     }
 
-    fn load_tags_livedocs_section(
-        &mut self,
-        data: &[u8],
-        pos: &mut usize,
-    ) -> Result<(), SnapshotError> {
+    fn load_tags_livedocs_section(&mut self, r: &mut Reader<'_>) -> Result<(), SnapshotError> {
         let max_doc_cap = self.sections.doc_capacity();
-        let live_docs = read_roaring(data, pos)?;
+        let live_docs = Roaring::read(r)?;
         check_bitmap_bound(&live_docs, max_doc_cap, "live_docs")?;
 
-        let root_count = read_u32(data, pos)? as usize;
-        let max_root = (data.len().saturating_sub(*pos)) / 6;
+        let root_count = r.u32()? as usize;
+        let max_root = r.remaining() / 6;
         if root_count > max_root {
             return Err(SnapshotError::UnexpectedEof);
         }
         let mut root_tag_index = FxHashMap::default();
         let mut seen_root = FxHashSet::default();
         for _ in 0..root_count {
-            let sym = read_u32(data, pos)?;
+            let sym = r.u32()?;
             if (sym as usize) >= self.pool.len() || !seen_root.insert(sym) {
                 return Err(SnapshotError::CorruptData(
                     "invalid or duplicate root tag symbol".into(),
                 ));
             }
-            let bm = read_roaring(data, pos)?;
+            let bm = Roaring::read(r)?;
             check_bitmap_bound(&bm, max_doc_cap, "root_tag_index")?;
             if !bm.and_not(&live_docs).is_empty() {
                 return Err(SnapshotError::CorruptData(
@@ -850,21 +739,21 @@ impl IndexEngine {
             root_tag_index.insert(sym, bm);
         }
 
-        let tag_count = read_u32(data, pos)? as usize;
-        let max_tag = (data.len().saturating_sub(*pos)) / 6;
+        let tag_count = r.u32()? as usize;
+        let max_tag = r.remaining() / 6;
         if tag_count > max_tag {
             return Err(SnapshotError::UnexpectedEof);
         }
         let mut tag_index = FxHashMap::default();
         let mut seen_tag = FxHashSet::default();
         for _ in 0..tag_count {
-            let sym = read_u32(data, pos)?;
+            let sym = r.u32()?;
             if (sym as usize) >= self.pool.len() || !seen_tag.insert(sym) {
                 return Err(SnapshotError::CorruptData(
                     "invalid or duplicate tag symbol".into(),
                 ));
             }
-            let bm = read_roaring(data, pos)?;
+            let bm = Roaring::read(r)?;
             check_bitmap_bound(&bm, max_doc_cap, "tag_index")?;
             if !bm.and_not(&live_docs).is_empty() {
                 return Err(SnapshotError::CorruptData(
@@ -952,12 +841,10 @@ impl IndexEngine {
         &mut self,
         desc_start_doc: u32,
         desc_end_doc: u32,
-        data: &[u8],
-        pos: &mut usize,
+        r: &mut Reader<'_>,
     ) -> Result<(), SnapshotError> {
-        let mut rem = &data[*pos..];
-        let start_doc = take_u32(&mut rem)?;
-        let actual_end = take_u32(&mut rem)?;
+        let start_doc = r.u32()?;
+        let actual_end = r.u32()?;
         if start_doc != desc_start_doc
             || start_doc as usize != self.docs.len()
             || actual_end <= start_doc
@@ -967,7 +854,7 @@ impl IndexEngine {
                 "doc chunk range mismatch".into(),
             ));
         }
-        if (actual_end - start_doc) as usize > rem.len() {
+        if (actual_end - start_doc) as usize > r.remaining() {
             return Err(SnapshotError::UnexpectedEof);
         }
 
@@ -977,7 +864,7 @@ impl IndexEngine {
         let tag_set_count = self.tag_sets.len();
 
         for doc_id in start_doc..actual_end {
-            let is_live = match take_u8(&mut rem)? {
+            let is_live = match r.u8()? {
                 0 => false,
                 1 => true,
                 _ => {
@@ -995,9 +882,9 @@ impl IndexEngine {
                 continue;
             }
 
-            let page_sym = take_u32(&mut rem)?;
-            let root_tag_id = take_u16(&mut rem)?;
-            let tag_set_id = take_u16(&mut rem)?;
+            let page_sym = r.u32()?;
+            let root_tag_id = r.u16()?;
+            let tag_set_id = r.u16()?;
             if (page_sym as usize) >= pool_len
                 || (root_tag_id as usize) >= root_tag_count
                 || (tag_set_id != TAG_IS_ROOT && (tag_set_id as usize) >= tag_set_count)
@@ -1006,20 +893,19 @@ impl IndexEngine {
                     "doc page/root_tag_id/tag_set_id out of range".into(),
                 ));
             }
-            let ref_pos = take_u32(&mut rem)?;
+            let ref_pos = r.u32()?;
             if ref_pos == REF_CUSTOM {
-                let clen = take_u32(&mut rem)? as usize;
-                self.custom_refs
-                    .insert(doc_id, take_str(&mut rem, clen)?.into());
+                let clen = r.u32()? as usize;
+                self.custom_refs.insert(doc_id, r.str(clen)?.into());
             }
 
             let scalar_start = self.scalar_field_tag.len() as u32;
-            let scalar_len = take_u16(&mut rem)?;
-            if (scalar_len as usize) > rem.len() / 2 {
+            let scalar_len = r.u16()?;
+            if (scalar_len as usize) > r.remaining() / 2 {
                 return Err(SnapshotError::UnexpectedEof);
             }
             for _ in 0..scalar_len {
-                let packed = take_u16(&mut rem)?;
+                let packed = r.u16()?;
                 let (fid, tag) = unpack_scalar_field_tag(packed);
                 if (fid as usize) >= field_count {
                     return Err(SnapshotError::CorruptData(
@@ -1029,7 +915,7 @@ impl IndexEngine {
                 let val = match tag {
                     VAL_FALSE | VAL_TRUE | VAL_OVERFLOW | VAL_EMPTY_ARR => 0,
                     VAL_STR => {
-                        let sym = take_u32(&mut rem)?;
+                        let sym = r.u32()?;
                         if (sym as usize) >= pool_len {
                             return Err(SnapshotError::CorruptData(
                                 "scalar string sym out of range".into(),
@@ -1037,9 +923,9 @@ impl IndexEngine {
                         }
                         sym
                     }
-                    VAL_I32 => take_u32(&mut rem)?,
+                    VAL_I32 => r.u32()?,
                     VAL_F64 => {
-                        let bits = take_u64(&mut rem)?;
+                        let bits = r.u64()?;
                         let f_idx = self.floats.len() as u32;
                         push_column(&mut self.floats, f64::from_bits(bits));
                         f_idx
@@ -1055,13 +941,13 @@ impl IndexEngine {
             }
 
             let arr_start = self.arr_field.len() as u32;
-            let arr_len = take_u16(&mut rem)?;
-            if (arr_len as usize) > rem.len() / 6 {
+            let arr_len = r.u16()?;
+            if (arr_len as usize) > r.remaining() / 6 {
                 return Err(SnapshotError::UnexpectedEof);
             }
             for _ in 0..arr_len {
-                let fid = take_u16(&mut rem)?;
-                let sym = take_u32(&mut rem)?;
+                let fid = r.u16()?;
+                let sym = r.u32()?;
                 if (fid as usize) >= field_count || (sym as usize) >= pool_len {
                     return Err(SnapshotError::CorruptData(
                         "array entry field/sym out of range".into(),
@@ -1086,7 +972,6 @@ impl IndexEngine {
             );
         }
 
-        *pos = data.len() - rem.len();
         Ok(())
     }
 
@@ -1131,14 +1016,13 @@ impl IndexEngine {
     fn load_field_section(
         &mut self,
         expected_fid: u16,
-        data: &[u8],
-        pos: &mut usize,
+        r: &mut Reader<'_>,
     ) -> Result<(), SnapshotError> {
-        let fid = read_u16(data, pos)?;
+        let fid = r.u16()?;
         if fid != expected_fid || (fid as usize) >= self.fields.len() {
             return Err(SnapshotError::CorruptData("field id mismatch".into()));
         }
-        let demoted_byte = read_u8(data, pos)?;
+        let demoted_byte = r.u8()?;
         let demoted_forward_only = match demoted_byte {
             0 => false,
             1 => true,
@@ -1155,7 +1039,7 @@ impl IndexEngine {
         }
 
         let max_doc_cap = self.sections.doc_capacity();
-        let exists = read_roaring(data, pos)?;
+        let exists = Roaring::read(r)?;
         check_bitmap_bound(&exists, max_doc_cap, "field exists")?;
         if !exists.and_not(&self.live_docs).is_empty() {
             return Err(SnapshotError::CorruptData(
@@ -1163,12 +1047,12 @@ impl IndexEngine {
             ));
         }
 
-        let str_docs = read_roaring(data, pos)?;
-        let num_docs = read_roaring(data, pos)?;
-        let bool_docs = read_roaring(data, pos)?;
-        let overflow_docs = read_roaring(data, pos)?;
-        let bool_true = read_roaring(data, pos)?;
-        let bool_false = read_roaring(data, pos)?;
+        let str_docs = Roaring::read(r)?;
+        let num_docs = Roaring::read(r)?;
+        let bool_docs = Roaring::read(r)?;
+        let overflow_docs = Roaring::read(r)?;
+        let bool_true = Roaring::read(r)?;
+        let bool_false = Roaring::read(r)?;
         for (name, bm) in [
             ("str_docs", &str_docs),
             ("num_docs", &num_docs),
@@ -1185,14 +1069,14 @@ impl IndexEngine {
             }
         }
 
-        let inline_doc_id_count = read_u32(data, pos)? as usize;
-        let str_count = read_u32(data, pos)? as usize;
+        let inline_doc_id_count = r.u32()? as usize;
+        let str_count = r.u32()? as usize;
         if demoted_forward_only && (str_count > 0 || inline_doc_id_count > 0) {
             return Err(SnapshotError::CorruptData(
                 "demoted field has string postings".into(),
             ));
         }
-        let rem = data.len().saturating_sub(*pos);
+        let rem = r.remaining();
         if str_count > rem / 6 || inline_doc_id_count > rem / 2 {
             return Err(SnapshotError::UnexpectedEof);
         }
@@ -1205,7 +1089,7 @@ impl IndexEngine {
         let mut prev_sym: Option<u32> = None;
 
         for _ in 0..str_count {
-            let sym = read_u32(data, pos)?;
+            let sym = r.u32()?;
             if (sym as usize) >= self.pool.len() {
                 return Err(SnapshotError::CorruptData(
                     "field string sym out of range".into(),
@@ -1221,14 +1105,7 @@ impl IndexEngine {
             prev_sym = Some(sym);
 
             let start_doc_idx = cold_doc_ids.len();
-            match Roaring::try_read_into_slice_or_roaring(
-                data,
-                pos,
-                COLD_INLINE_MAX,
-                &mut cold_doc_ids,
-            )
-            .map_err(map_decode_err)?
-            {
+            match Roaring::read_into_slice_or_roaring(r, COLD_INLINE_MAX, &mut cold_doc_ids)? {
                 None => {
                     let slice = &cold_doc_ids[start_doc_idx..];
                     if slice.is_empty() {
@@ -1273,20 +1150,20 @@ impl IndexEngine {
             }
         }
 
-        let num_count = read_u32(data, pos)? as usize;
+        let num_count = r.u32()? as usize;
         if demoted_forward_only && num_count > 0 {
             return Err(SnapshotError::CorruptData(
                 "demoted field has numeric postings".into(),
             ));
         }
-        let max_num = (data.len().saturating_sub(*pos)) / 10;
+        let max_num = r.remaining() / 10;
         if num_count > max_num {
             return Err(SnapshotError::UnexpectedEof);
         }
         let mut nums = BTreeMap::new();
         let mut prev_num: Option<OrderedF64> = None;
         for _ in 0..num_count {
-            let key = OrderedF64(read_u64(data, pos)?);
+            let key = OrderedF64(r.u64()?);
             if let Some(prev) = prev_num {
                 if key <= prev {
                     return Err(SnapshotError::CorruptData(
@@ -1295,7 +1172,7 @@ impl IndexEngine {
                 }
             }
             prev_num = Some(key);
-            let bm = read_roaring(data, pos)?;
+            let bm = Roaring::read(r)?;
             if bm.is_empty() {
                 return Err(SnapshotError::CorruptData(
                     "empty roaring bitmap in field numeric postings".into(),

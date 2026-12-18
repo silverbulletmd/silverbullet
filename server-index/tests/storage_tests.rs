@@ -1,5 +1,7 @@
 use serde_json::json;
-use silverbullet_index::{cmp_utf16, IndexEngine, IndexEntry, PostingRef, Roaring, StringPool};
+use silverbullet_index::{
+    cmp_utf16, IndexEngine, IndexEntry, PostingRef, Reader, Roaring, SnapshotError, StringPool,
+};
 use std::cmp::Ordering;
 
 #[test]
@@ -51,9 +53,9 @@ fn test_roaring_array_bitmap_transitions() {
     // Round-trip serialization in Bitmap form (with multi-chunk union).
     let mut buf = Vec::new();
     union.write_bytes(&mut buf);
-    let mut pos = 0;
-    let decoded_union = Roaring::read_bytes(&buf, &mut pos);
-    assert_eq!(pos, buf.len());
+    let mut r = Reader::new(&buf);
+    let decoded_union = Roaring::read(&mut r).unwrap();
+    assert!(r.is_empty());
     assert_eq!(decoded_union.to_vec(), union.to_vec());
 
     // Remove down to 1,000 IDs -> transitions Bitmap -> Array.
@@ -69,9 +71,9 @@ fn test_roaring_array_bitmap_transitions() {
     // Round-trip serialization in Array form.
     buf.clear();
     a.write_bytes(&mut buf);
-    pos = 0;
-    let decoded_a = Roaring::read_bytes(&buf, &mut pos);
-    assert_eq!(pos, buf.len());
+    let mut r = Reader::new(&buf);
+    let decoded_a = Roaring::read(&mut r).unwrap();
+    assert!(r.is_empty());
     assert_eq!(decoded_a.to_vec(), a.to_vec());
 }
 
@@ -106,9 +108,9 @@ fn test_utf16_string_ordering_emoji() {
 
     let mut bytes = Vec::new();
     pool.write_bytes(&mut bytes);
-    let mut pos = 0;
-    let decoded = StringPool::try_read_bytes(&bytes, &mut pos).unwrap();
-    assert_eq!(pos, bytes.len());
+    let mut r = Reader::new(&bytes);
+    let decoded = StringPool::read(&mut r).ok().unwrap();
+    assert!(r.is_empty());
     assert_eq!(decoded.get(id1), "Projects/\u{1F680}");
     assert_eq!(decoded.lookup("Projects/\u{FF01}"), Some(id2));
 }
@@ -435,16 +437,20 @@ fn test_edge_cases_custom_refs_empty_arrays_neg_zero_and_corrupt_bytes() {
     let task = engine.get_by_ref("P", "task", "P@007").unwrap();
     assert_eq!(task.r#ref, "P@007");
 
-    // Corrupt Roaring / StringPool payloads return Err rather than panicking.
-    let mut pos = 0;
-    assert!(Roaring::try_read_bytes(&[1, 0], &mut pos).is_err());
-    pos = 0;
-    assert!(Roaring::try_read_bytes(&[1, 0, 0, 0, 99], &mut pos).is_err());
-    pos = 0;
-    assert!(StringPool::try_read_bytes(&[1, 0, 0, 0, 2, 0, 0, 0, 0xFF, 0xFF], &mut pos).is_err());
+    // Corrupt Roaring / StringPool payloads return typed errors rather than panicking.
+    let roaring = |bytes: &[u8]| Roaring::read(&mut Reader::new(bytes)).err();
+    let pool = |bytes: &[u8]| StringPool::read(&mut Reader::new(bytes)).err();
+    assert_eq!(roaring(&[1, 0]), Some(SnapshotError::UnexpectedEof));
+    assert!(matches!(
+        roaring(&[1, 0, 0, 0, 99]),
+        Some(SnapshotError::CorruptData(_))
+    ));
+    assert!(matches!(
+        pool(&[1, 0, 0, 0, 2, 0, 0, 0, 0xFF, 0xFF]),
+        Some(SnapshotError::CorruptData(_))
+    ));
     // Regression: n = u32::MAX on a tiny buffer must return Err without integer overflow.
-    pos = 0;
-    assert!(StringPool::try_read_bytes(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0], &mut pos).is_err());
+    assert!(pool(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]).is_some());
 }
 
 #[test]

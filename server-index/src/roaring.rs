@@ -1,3 +1,5 @@
+use crate::reader::{corrupt, Reader};
+use crate::snapshot::SnapshotError;
 use std::mem;
 
 const ARRAY_MAX: usize = 4096;
@@ -402,71 +404,45 @@ impl Container {
         }
     }
 
-    fn try_read_bytes(data: &[u8], pos: &mut usize) -> Result<Self, &'static str> {
-        let kind = *data
-            .get(*pos)
-            .ok_or("unexpected EOF reading container kind")?;
-        *pos += 1;
-        match kind {
+    fn read(r: &mut Reader<'_>) -> Result<Self, SnapshotError> {
+        match r.u8()? {
             0 => {
-                let end = pos.checked_add(2).ok_or("overflow")?;
-                let bytes = data
-                    .get(*pos..end)
-                    .ok_or("unexpected EOF reading array len")?;
-                let n = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
-                *pos = end;
+                let n = r.u16()? as usize;
                 if n == 0 || n > ARRAY_MAX {
-                    return Err("invalid array container length");
+                    return Err(corrupt("invalid array container length"));
                 }
-                let data_end = pos.checked_add(n * 2).ok_or("overflow")?;
-                let raw = data
-                    .get(*pos..data_end)
-                    .ok_or("unexpected EOF reading array items")?;
+                let raw = r.bytes(n * 2)?;
                 let mut v = Vec::with_capacity(n);
                 for chunk in raw.chunks_exact(2) {
                     let item = u16::from_le_bytes([chunk[0], chunk[1]]);
                     if let Some(&prev) = v.last() {
                         if item <= prev {
-                            return Err("array container not strictly sorted");
+                            return Err(corrupt("array container not strictly sorted"));
                         }
                     }
                     v.push(item);
                 }
-                *pos = data_end;
                 Ok(Container::Array(v))
             }
             1 => {
-                let end = pos.checked_add(4).ok_or("overflow")?;
-                let len_bytes = data
-                    .get(*pos..end)
-                    .ok_or("unexpected EOF reading bitmap len")?;
-                let len =
-                    u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]);
-                *pos = end;
+                let len = r.u32()?;
                 if len == 0 || len > BITMAP_MAX_LEN {
-                    return Err("invalid bitmap container length");
+                    return Err(corrupt("invalid bitmap container length"));
                 }
-                let data_end = pos.checked_add(BITMAP_WORDS * 8).ok_or("overflow")?;
-                let raw = data
-                    .get(*pos..data_end)
-                    .ok_or("unexpected EOF reading bitmap words")?;
+                let raw = r.bytes(BITMAP_WORDS * 8)?;
                 let mut words = Box::new([0u64; BITMAP_WORDS]);
                 let mut actual_len = 0u32;
                 for (dst, chunk) in words.iter_mut().zip(raw.chunks_exact(8)) {
-                    let w = u64::from_le_bytes([
-                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
-                        chunk[7],
-                    ]);
+                    let w = u64::from_le_bytes(chunk.try_into().unwrap());
                     *dst = w;
                     actual_len += w.count_ones();
                 }
                 if actual_len != len {
-                    return Err("bitmap container len mismatch");
+                    return Err(corrupt("bitmap container len mismatch"));
                 }
-                *pos = data_end;
                 Ok(Container::Bitmap { words, len })
             }
-            _ => Err("unknown roaring container kind"),
+            _ => Err(corrupt("unknown roaring container kind")),
         }
     }
 }
@@ -792,119 +768,73 @@ impl Roaring {
     }
 
     /// Decodes `Array`-only postings with `len <= inline_limit` straight into `dst` without
-    /// allocating a temporary `Roaring` or `Container`, falling back to `Roaring::try_read_bytes`.
-    pub fn try_read_into_slice_or_roaring(
-        data: &[u8],
-        pos: &mut usize,
+    /// allocating a temporary `Roaring` or `Container`, falling back to `Roaring::read`.
+    pub fn read_into_slice_or_roaring(
+        r: &mut Reader<'_>,
         inline_limit: usize,
         dst: &mut Vec<u32>,
-    ) -> Result<Option<Self>, &'static str> {
-        let start_pos = *pos;
+    ) -> Result<Option<Self>, SnapshotError> {
+        let start = *r;
         let start_dst = dst.len();
+        let fail = |dst: &mut Vec<u32>, msg: &str| {
+            dst.truncate(start_dst);
+            Err(corrupt(msg))
+        };
 
-        let end = pos.checked_add(2).ok_or("overflow")?;
-        let n_bytes = data
-            .get(*pos..end)
-            .ok_or("unexpected EOF reading chunk count")?;
-        let n = u16::from_le_bytes([n_bytes[0], n_bytes[1]]) as usize;
-        *pos = end;
-
+        let n = r.u16()? as usize;
         let mut prev_high: Option<u16> = None;
         let mut total_added = 0usize;
 
         for _ in 0..n {
-            let h_end = pos.checked_add(2).ok_or("overflow")?;
-            let h_bytes = data
-                .get(*pos..h_end)
-                .ok_or("unexpected EOF reading chunk key")?;
-            let high = u16::from_le_bytes([h_bytes[0], h_bytes[1]]);
-            if let Some(prev) = prev_high {
-                if high <= prev {
-                    dst.truncate(start_dst);
-                    return Err("roaring chunks not strictly sorted");
-                }
+            let high = r.u16()?;
+            if prev_high.is_some_and(|prev| high <= prev) {
+                return fail(dst, "roaring chunks not strictly sorted");
             }
             prev_high = Some(high);
-            *pos = h_end;
 
-            let kind = *data
-                .get(*pos)
-                .ok_or("unexpected EOF reading container kind")?;
-            *pos += 1;
-            if kind != 0 {
+            if r.u8()? != 0 {
                 dst.truncate(start_dst);
-                *pos = start_pos;
-                return Self::try_read_bytes(data, pos).map(Some);
+                *r = start;
+                return Self::read(r).map(Some);
             }
-
-            let cnt_end = pos.checked_add(2).ok_or("overflow")?;
-            let cnt_bytes = data
-                .get(*pos..cnt_end)
-                .ok_or("unexpected EOF reading array len")?;
-            let cnt = u16::from_le_bytes([cnt_bytes[0], cnt_bytes[1]]) as usize;
-            *pos = cnt_end;
+            let cnt = r.u16()? as usize;
             if cnt == 0 || cnt > ARRAY_MAX {
-                dst.truncate(start_dst);
-                return Err("invalid array container length");
+                return fail(dst, "invalid array container length");
             }
             if total_added + cnt > inline_limit {
                 dst.truncate(start_dst);
-                *pos = start_pos;
-                return Self::try_read_bytes(data, pos).map(Some);
+                *r = start;
+                return Self::read(r).map(Some);
             }
 
-            let data_end = pos.checked_add(cnt * 2).ok_or("overflow")?;
-            let raw = data
-                .get(*pos..data_end)
-                .ok_or("unexpected EOF reading array items")?;
+            let raw = r.bytes(cnt * 2)?;
             let base = (high as u32) << 16;
             let mut prev_low: Option<u16> = None;
             dst.reserve(cnt);
             for chunk in raw.chunks_exact(2) {
                 let low = u16::from_le_bytes([chunk[0], chunk[1]]);
-                if let Some(prev) = prev_low {
-                    if low <= prev {
-                        dst.truncate(start_dst);
-                        return Err("array container not strictly sorted");
-                    }
+                if prev_low.is_some_and(|prev| low <= prev) {
+                    return fail(dst, "array container not strictly sorted");
                 }
                 prev_low = Some(low);
                 dst.push(base | (low as u32));
             }
             total_added += cnt;
-            *pos = data_end;
         }
 
         Ok(None)
     }
 
-    pub fn try_read_bytes(data: &[u8], pos: &mut usize) -> Result<Self, &'static str> {
-        let end = pos.checked_add(2).ok_or("overflow")?;
-        let n_bytes = data
-            .get(*pos..end)
-            .ok_or("unexpected EOF reading chunk count")?;
-        let n = u16::from_le_bytes([n_bytes[0], n_bytes[1]]) as usize;
-        *pos = end;
-        let mut chunks = Vec::with_capacity(n.min((data.len() - *pos) / 4));
+    pub fn read(r: &mut Reader<'_>) -> Result<Self, SnapshotError> {
+        let n = r.u16()? as usize;
+        let mut chunks: Vec<(u16, Container)> = Vec::with_capacity(n.min(r.remaining() / 4));
         for _ in 0..n {
-            let h_end = pos.checked_add(2).ok_or("overflow")?;
-            let h_bytes = data
-                .get(*pos..h_end)
-                .ok_or("unexpected EOF reading chunk key")?;
-            let h = u16::from_le_bytes([h_bytes[0], h_bytes[1]]);
-            if let Some(&(prev_h, _)) = chunks.last() {
-                if h <= prev_h {
-                    return Err("roaring chunks not strictly sorted");
-                }
+            let h = r.u16()?;
+            if chunks.last().is_some_and(|&(prev_h, _)| h <= prev_h) {
+                return Err(corrupt("roaring chunks not strictly sorted"));
             }
-            *pos = h_end;
-            let c = Container::try_read_bytes(data, pos)?;
-            chunks.push((h, c));
+            chunks.push((h, Container::read(r)?));
         }
         Ok(Roaring { chunks })
-    }
-
-    pub fn read_bytes(data: &[u8], pos: &mut usize) -> Self {
-        Self::try_read_bytes(data, pos).expect("invalid roaring bytes")
     }
 }
