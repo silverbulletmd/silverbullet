@@ -614,8 +614,9 @@ describe("readRawPages", () => {
       (_, i) => `k${String(i).padStart(3, "0")}`,
     );
     const db = await storeWith(all);
-    // Runs 0-19 and 22-39 (a gap of 2 is bridged), then 43-59 (a gap of 3
-    // splits), asked for out of order and with a key that isn't stored.
+    // 0-19 and 22-39 join (a gap of 2 is bridged) and split every 16
+    // records; 43-59 is its own run (a gap of 3 splits). Asked for out of
+    // order and with a key that isn't stored.
     const wanted = [
       ...all.slice(43, 60),
       "k0505",
@@ -632,7 +633,7 @@ describe("readRawPages", () => {
       wanted.map((k) => (k === "k0505" ? undefined : `v:${k}`)),
     );
     expect(getAllKeys).toHaveBeenCalledTimes(1);
-    expect(getAll).toHaveBeenCalledTimes(2);
+    expect(getAll).toHaveBeenCalledTimes(5);
     expect(get).not.toHaveBeenCalled();
     db.close();
   });

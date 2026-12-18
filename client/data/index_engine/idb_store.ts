@@ -40,6 +40,11 @@ const RANGE_READ_MIN_PAGES = 16;
 const RANGE_READ_MAX_KEYS_PER_PAGE = 4;
 /** Unwanted records one `getAll` may read past before the run splits. */
 const RANGE_READ_MAX_GAP = 2;
+/**
+ * Records per `getAll`. All of a read's requests are in flight at once, and
+ * in Chromium many small `getAll`s finish sooner than one large one.
+ */
+const RANGE_READ_MAX_RUN = 16;
 
 /**
  * The store's write position, shared by every tab. `gen` is the generation of
@@ -421,7 +426,8 @@ type PagesReadStore = Pick<
  * possible. Wanted keys are sorted into key order (IndexedDB orders string
  * keys by code unit, as `Array.prototype.sort` does), the keys in their span
  * are read, and each run of wanted keys, with at most RANGE_READ_MAX_GAP
- * unwanted ones inside, becomes one `getAll`. A sparse span, or a short
+ * unwanted ones between two wanted ones and at most RANGE_READ_MAX_RUN
+ * records in all, becomes one `getAll`. A sparse span, or a short
  * list, is read one `get` per key instead.
  */
 export async function readRawPages(
@@ -446,6 +452,10 @@ export async function readRawPages(
   let last = -1;
   for (let i = 0; i < spanKeys.length; i++) {
     if (wanted.has(spanKeys[i])) {
+      if (first >= 0 && i - first >= RANGE_READ_MAX_RUN) {
+        runs.push([first, last]);
+        first = -1;
+      }
       if (first < 0) first = i;
       last = i;
     } else if (first >= 0 && i - last > RANGE_READ_MAX_GAP) {
