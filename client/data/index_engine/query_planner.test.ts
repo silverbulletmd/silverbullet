@@ -1888,7 +1888,7 @@ describe("aggregate detection", () => {
   test("a filtered call of a non-aggregate is not planned as grouped", async () => {
     const { env, sf } = makeEnv();
     const { query } = parseCollectionQuery(
-      `query[[from i = src select { n = notAnAggregate(i.points) filter(where i.points > 1) }]]`,
+      `query[[from i = src order by i.points limit 2 select { n = notAnAggregate(i.points) filter(where i.points > 1) }]]`,
     );
     const { plan } = await planSingleQuery(
       { kind: "tag", tag: "ticket" },
@@ -1897,8 +1897,10 @@ describe("aggregate detection", () => {
       sf,
       new Config(),
     );
+    // Planned as grouped, order and limit would stay in Lua (`grouped_in_lua`)
     expect(plan.group_by).toBeUndefined();
-    expect(plan.aggregates).toBeUndefined();
+    expect(plan.limit).toBe(2);
+    expect(plan.order_by).toBeDefined();
   });
 });
 
