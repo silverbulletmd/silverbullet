@@ -631,8 +631,6 @@ export function tick(b: any): Promise<void> | undefined {
 // values, these build and run the query (query_build.ts).
 export {
   buildQuery,
-  crossJoinCollection,
-  crossJoinItems,
   crossJoinSource,
   queryCollection,
   runCrossJoin,

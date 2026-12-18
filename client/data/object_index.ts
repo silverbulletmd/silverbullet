@@ -278,6 +278,11 @@ export class ObjectIndex {
     if (this.kvTransport) {
       return { query: legacyQuery };
     }
+    return this.engineCollection(source);
+  }
+
+  /** A collection the index engine answers; callers handle KV themselves. */
+  private engineCollection(source: IndexSourceSpec): LuaQueryCollection {
     const collection: IndexQueryCollection = {
       indexSource: source,
       transport: this.transport,
@@ -346,18 +351,14 @@ export class ObjectIndex {
     if (this.kvTransport) {
       return this.pagesWhere((v) => `not (${libraryPageLua(v)})`, tagName);
     }
-    return this.createCollection({ kind: "content_pages", tag: tagName }, () =>
-      Promise.resolve([]),
-    );
+    return this.engineCollection({ kind: "content_pages", tag: tagName });
   }
 
   libraryPages(tagName?: string): LuaQueryCollection {
     if (this.kvTransport) {
       return this.pagesWhere(libraryPageLua, tagName);
     }
-    return this.createCollection({ kind: "library_pages", tag: tagName }, () =>
-      Promise.resolve([]),
-    );
+    return this.engineCollection({ kind: "library_pages", tag: tagName });
   }
 
   /** Pages matching `condition`, optionally only those carrying a user tag */
@@ -412,9 +413,7 @@ export class ObjectIndex {
           (varName) => `${varName}.tag == "${rootTag}"`,
         );
       }
-      return this.createCollection({ kind: "root_tag", rootTag, tag }, () =>
-        Promise.resolve([]),
-      );
+      return this.engineCollection({ kind: "root_tag", rootTag, tag });
     }
     return this.objectsWithTag(rootTag);
   }
@@ -427,9 +426,7 @@ export class ObjectIndex {
     if (this.kvTransport) {
       return this.filteredTag("tag", (varName) => `${varName}.tag == "tag"`);
     }
-    return this.createCollection({ kind: "tag_records" }, () =>
-      Promise.resolve([]),
-    );
+    return this.engineCollection({ kind: "tag_records" });
   }
 
   /**
@@ -446,9 +443,7 @@ export class ObjectIndex {
             `table.find(${varName}.itags, function(t) return t == "data" end)`,
         );
       }
-      return this.createCollection({ kind: "data", tag }, () =>
-        Promise.resolve([]),
-      );
+      return this.engineCollection({ kind: "data", tag });
     }
     return this.createCollection(
       { kind: "data" },
@@ -484,9 +479,7 @@ export class ObjectIndex {
         (varName) => `string.startsWith(${varName}.name, ${prefix})`,
       );
     }
-    return this.createCollection({ kind: "sub_pages", page: pageName }, () =>
-      Promise.resolve([]),
-    );
+    return this.engineCollection({ kind: "sub_pages", page: pageName });
   }
 
   private filteredTag(

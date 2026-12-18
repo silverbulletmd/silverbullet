@@ -9,7 +9,7 @@ import {
   luaValueToJS,
 } from "../../space_lua/runtime.ts";
 import { SLIQ_NULL } from "../../space_lua/sliq_null.ts";
-import { executeHybridQuery, executeJoinQuery } from "./hybrid_executor.ts";
+import { executeHybridQuery } from "./hybrid_executor.ts";
 import { InMemoryPayloadStore } from "./idb_store.ts";
 import type { IndexEntry, IndexTransport, QueryPlan } from "./query_plan.ts";
 import { type IndexQueryCollection, planSingleQuery } from "./query_planner.ts";
@@ -627,7 +627,6 @@ describe("QueryPlanner", () => {
       onChanged: (l) => transport.onChanged(l),
     };
 
-    const config = new Config();
     const taskQuerySpy = vi.fn(() => {
       throw new Error(
         "evalCrossJoinSources fallback should not call collection.query()",
@@ -675,27 +674,6 @@ describe("QueryPlanner", () => {
         right_field: "name",
         mode: "left_includes_right",
       },
-    ]);
-
-    // Ensure direct executeJoinQuery export also works
-    const directJoin = await executeJoinQuery(
-      spyTransport,
-      [
-        { name: "t", source: { kind: "root_tag", rootTag: "task" } },
-        {
-          name: "p",
-          source: { kind: "root_tag", rootTag: "page", tag: "project" },
-        },
-      ],
-      parseCollectionQuery(
-        `query[[from t = s1 where not t.done and p.status == "active" and table.includes(t.ilinks, p.name) select { task = t.ref, project = p.name }]]`,
-      ).query,
-      env,
-      sf,
-      config,
-    );
-    expect(directJoin.map((r) => luaValueToJS(r, sf))).toEqual([
-      { task: "Today@1", project: "Projects/Active" },
     ]);
   });
 });

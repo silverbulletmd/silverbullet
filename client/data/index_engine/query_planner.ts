@@ -213,10 +213,6 @@ export function getCollectionTransport(
   return col.transport ?? col.indexSource.transport;
 }
 
-export function hasResidualStages(residual: ResidualPlan): boolean {
-  return !residual.isEmpty;
-}
-
 /** Build the base Rust `Predicate` representing an `IndexSourceSpec`. */
 export function buildSourcePredicate(
   source: IndexSourceSpec,

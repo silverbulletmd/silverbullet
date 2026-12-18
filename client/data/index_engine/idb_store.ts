@@ -4,8 +4,6 @@ import {
   deriveGCMKeyFromCTR,
   encryptAesGcm,
   encryptStringDeterministic,
-  exportKey,
-  hashSHA256,
 } from "@silverbulletmd/silverbullet/lib/crypto";
 import { type IDBPDatabase, type IDBPObjectStore, openDB } from "idb";
 import { cleanRefKey, type IndexEntry } from "./query_plan.ts";
@@ -268,18 +266,6 @@ export class SnapshotCorruptError extends Error {
     super(message);
     this.name = "SnapshotCorruptError";
   }
-}
-
-export async function deriveIndexDbName(
-  spaceFolderPath: string,
-  baseURI: string,
-  encryptionKey?: CryptoKey,
-): Promise<string> {
-  const keyPart = encryptionKey ? await exportKey(encryptionKey) : "";
-  const spaceHash = await hashSHA256(
-    `${spaceFolderPath}:${baseURI}:${keyPart}`,
-  );
-  return `sb_index_${spaceHash}`;
 }
 
 /**
