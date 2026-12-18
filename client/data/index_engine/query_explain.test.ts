@@ -1,7 +1,6 @@
 import type { ObjectValue } from "@silverbulletmd/silverbullet/type/index";
 import { afterEach, describe, expect, type Mock, test, vi } from "vitest";
-import { Config } from "../../config.ts";
-import { EventHook } from "../../plugos/hooks/event.ts";
+import type { Config } from "../../config.ts";
 import {
   LuaEnv,
   LuaNativeJSFunction,
@@ -9,13 +8,10 @@ import {
   LuaTable,
 } from "../../space_lua/runtime.ts";
 import { luaBuildStandardEnv } from "../../space_lua/stdlib.ts";
-import { DataStore } from "../datastore.ts";
-import { MemoryKvPrimitives } from "../memory_kv_primitives.ts";
-import { DataStoreMQ } from "../mq.datastore.ts";
-import { ObjectIndex } from "../object_index.ts";
+import type { ObjectIndex } from "../object_index.ts";
 import { REASON_MESSAGES } from "./plan_notes.ts";
 import { explainQuery, parseQueryText } from "./query_explain.ts";
-import { setTestIndexEngine, testTransport } from "./test_engine.ts";
+import { createTestIndex } from "./test_engine.ts";
 
 type Harness = {
   index: ObjectIndex;
@@ -28,7 +24,6 @@ type Harness = {
 const open: ObjectIndex[] = [];
 
 afterEach(async () => {
-  setTestIndexEngine("kv");
   await Promise.allSettled(open.splice(0).map((i) => i.close()));
 });
 
@@ -62,17 +57,7 @@ async function makeHarness(
   engine: "wasm" | "kv",
   seed = true,
 ): Promise<Harness> {
-  setTestIndexEngine(engine);
-  const ds = new DataStore(new MemoryKvPrimitives());
-  const eventHook = new EventHook();
-  const config = new Config();
-  const index = new ObjectIndex(
-    ds,
-    config,
-    eventHook,
-    new DataStoreMQ(ds, eventHook),
-    testTransport(ds),
-  );
+  const { index, config } = await createTestIndex(engine);
   open.push(index);
   if (seed) await index.indexObjects("Work", SEED);
   const env = new LuaEnv(luaBuildStandardEnv());

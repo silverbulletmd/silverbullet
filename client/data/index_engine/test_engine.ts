@@ -1,28 +1,27 @@
-// Test helper: which index engine `object_index.test.ts` runs against.
-// `object_index.wasm.test.ts` switches it to Wasm before loading that file,
-// so the same tests cover both transports.
-import type { DataStore } from "../datastore.ts";
+// Test helper: builds an ObjectIndex over the KV scan or the Wasm engine, so
+// one suite can run against both with `describe.each(TEST_ENGINES)`.
+import { Config } from "../../config.ts";
+import { EventHook } from "../../plugos/hooks/event.ts";
+import { DataStore } from "../datastore.ts";
+import { MemoryKvPrimitives } from "../memory_kv_primitives.ts";
+import { DataStoreMQ } from "../mq.datastore.ts";
+import { ObjectIndex } from "../object_index.ts";
 import { InMemoryPayloadStore } from "./memory_store.ts";
 import type { IndexTransport } from "./query_plan.ts";
 import { LocalWasmTransport } from "./wasm_transport.ts";
 
 export type TestIndexEngine = "kv" | "wasm";
 
-let engine: TestIndexEngine = "kv";
+export const TEST_ENGINES: TestIndexEngine[] = ["kv", "wasm"];
 
-export function setTestIndexEngine(next: TestIndexEngine): void {
-  engine = next;
-}
-
-export function testIndexEngine(): TestIndexEngine {
-  return engine;
-}
-
-const SYNC_METHODS = new Set<PropertyKey>([
-  "generation",
-  "onChanged",
-  "getReindexLockName",
-]);
+/**
+ * What an engine can do. The KV engine scans every row, so it never pushes a
+ * plan; tests asserting a pushed plan run for engines with `pushdown` only.
+ */
+export const ENGINE_CAPS: Record<TestIndexEngine, { pushdown: boolean }> = {
+  kv: { pushdown: false },
+  wasm: { pushdown: true },
+};
 
 // Indexes sharing a DataStore stand for windows sharing one browser profile,
 // so their Wasm transports share one payload store.
@@ -30,10 +29,12 @@ const sharedStores = new WeakMap<DataStore, InMemoryPayloadStore>();
 
 /**
  * The transport for an ObjectIndex over `ds`: undefined (ObjectIndex's own
- * KV default) or a Wasm transport. Its async methods wait for `init()`, so
- * tests build indexes synchronously as they do on KV.
+ * KV default) or a Wasm transport that has finished `init()`.
  */
-export function testTransport(ds: DataStore): IndexTransport | undefined {
+export async function testTransport(
+  engine: TestIndexEngine,
+  ds: DataStore,
+): Promise<IndexTransport | undefined> {
   if (engine === "kv") return undefined;
   let store = sharedStores.get(ds);
   if (!store) {
@@ -41,17 +42,33 @@ export function testTransport(ds: DataStore): IndexTransport | undefined {
     sharedStores.set(ds, store);
   }
   const transport = new LocalWasmTransport(store);
-  const ready = transport.init();
-  return new Proxy(transport, {
-    get(target, key) {
-      const value = Reflect.get(target, key, target);
-      if (typeof value !== "function") return value;
-      if (key === "init") return () => ready;
-      if (SYNC_METHODS.has(key)) return value.bind(target);
-      return async (...args: unknown[]) => {
-        await ready;
-        return value.apply(target, args);
-      };
-    },
-  });
+  await transport.init();
+  return transport;
+}
+
+export type TestIndex = {
+  index: ObjectIndex;
+  ds: DataStore;
+  eventHook: EventHook;
+  mq: DataStoreMQ;
+  config: Config;
+};
+
+/** An ObjectIndex on `engine`; pass `ds`, `eventHook`, `mq` or `config` to share them with another index. */
+export async function createTestIndex(
+  engine: TestIndexEngine,
+  parts: Partial<Omit<TestIndex, "index">> = {},
+): Promise<TestIndex> {
+  const ds = parts.ds ?? new DataStore(new MemoryKvPrimitives());
+  const eventHook = parts.eventHook ?? new EventHook();
+  const mq = parts.mq ?? new DataStoreMQ(ds, eventHook);
+  const config = parts.config ?? new Config();
+  const index = new ObjectIndex(
+    ds,
+    config,
+    eventHook,
+    mq,
+    await testTransport(engine, ds),
+  );
+  return { index, ds, eventHook, mq, config };
 }
