@@ -278,9 +278,7 @@ export function indexSyscalls(
         await client.clientSystem.localSyscall("sync.performSpaceSync", []);
         await client.eventedSpacePrimitives.fetchFileListWhenIdle();
         await client.mq.awaitEmptyQueue("indexQueue");
-        // Another window on the same space may have indexed the change, which
-        // this client would not show until its memoized scans expire (KV) or
-        // that window's change message arrives (Wasm)
+        // Another window may have indexed the change (see `catchUp`)
         await objectIndex.catchUpWithOtherWindows();
       },
       description:

@@ -7,7 +7,7 @@ import * as sass from "sass";
 import { patchBundledJS } from "../client/plugos/plug_compile.ts";
 import { writeIconAssets } from "./build_icons.ts";
 import { buildLuaStdBundle } from "./build_lua_std.ts";
-import { buildWasm, WASM_DIST_PATH } from "./build_wasm.ts";
+import { WASM_DIST_PATH } from "./build_wasm.ts";
 
 export async function buildClient(): Promise<void> {
   // esbuild never prunes its outdir: without this, every build's content-hashed
@@ -171,8 +171,12 @@ export async function buildClient(): Promise<void> {
 
 async function copyAssets(dist: string) {
   await mkdir(dist, { recursive: true });
+  // The Wasm build (`npm run build:wasm`, run first by `npm run build`) owns
+  // `dist/`; this is the only copy into the client bundle.
   if (!existsSync(WASM_DIST_PATH)) {
-    await buildWasm();
+    throw new Error(
+      `${WASM_DIST_PATH} is missing: run \`npm run build:wasm\` before building the client`,
+    );
   }
   await cp(WASM_DIST_PATH, `${dist}/silverbullet_index.wasm`);
   await writeIconAssets(dist);

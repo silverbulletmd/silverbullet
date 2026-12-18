@@ -5,7 +5,6 @@ import {
   cleanRefKey,
   DESIRED_INDEX_VERSION,
   type DocLocator,
-  type ExecuteOptions,
   type IndexChangeEvent,
   type IndexEntry,
   type IndexTransport,
@@ -146,9 +145,12 @@ export class KvIndexTransport implements IndexTransport {
     this.listeners.clear();
   }
 
-  generation(): number {
-    return this.currentGeneration;
+  getReindexLockName(): string {
+    return `sb-reindex:${(this.ds.kv as any).dbName ?? "default"}`;
   }
+
+  /** Reads go to the shared KV store, so there is no local copy to refresh. */
+  async catchUp(): Promise<void> {}
 
   async getCurrentIndexVersion(): Promise<number | undefined> {
     const val = await this.ds.get(KV_INDEX_VERSION_KEY);
@@ -197,43 +199,6 @@ export class KvIndexTransport implements IndexTransport {
       generation: this.currentGeneration,
       changed_tags: changedTags,
     };
-  }
-
-  async replacePage(
-    page: string,
-    entries: IndexEntry[],
-  ): Promise<MutationResult> {
-    const existingKeys: KvKey[] = [];
-    const tags = new Set<string>();
-    for await (const { key } of this.ds.query({
-      prefix: [KV_PAGE_KEY, page],
-    })) {
-      existingKeys.push(key);
-      existingKeys.push([KV_INDEX_KEY, ...key.slice(2), page]);
-      tags.add(String(key[2]));
-    }
-
-    const newBatch: KV[] = [];
-    for (const entry of entries) {
-      if (!entry.object?.tag) continue;
-      const refKey = cleanRefKey(entry.object.ref ?? page, page);
-      for (const tag of new Set(entry.indexed_tags)) {
-        tags.add(tag);
-        newBatch.push(
-          { key: [KV_INDEX_KEY, tag, refKey, page], value: entry.object },
-          { key: [KV_PAGE_KEY, page, tag, refKey], value: true },
-        );
-      }
-    }
-
-    return this.commit(tags, async () => {
-      if (existingKeys.length > 0) {
-        await this.ds.batchDelete(existingKeys);
-      }
-      if (newBatch.length > 0) {
-        await this.ds.batchSet(newBatch);
-      }
-    });
   }
 
   upsertPageObjects(
@@ -417,10 +382,7 @@ export class KvIndexTransport implements IndexTransport {
     }
   }
 
-  async execute(
-    plan: QueryPlan,
-    _opts?: ExecuteOptions,
-  ): Promise<QueryResponse> {
+  async execute(plan: QueryPlan): Promise<QueryResponse> {
     if (plan.kind !== "single") throw unsupported("a join");
     if (plan.group_by || plan.aggregates || plan.having?.length) {
       throw unsupported("grouping");

@@ -16,16 +16,33 @@ import {
   cleanRefKey,
   DESIRED_INDEX_VERSION,
   type DocLocator,
-  type ExecuteOptions,
   type IndexChangeEvent,
   type IndexEntry,
-  type IndexStats,
   type IndexTransport,
   type MutationResult,
   type QueryPlan,
   type QueryResponse,
   toWellFormed,
 } from "./query_plan.ts";
+
+/** What the engine reports about itself (`getStats`). */
+export type IndexStats = {
+  generation: number;
+  pages: number;
+  live_docs: number;
+  total_slots: number;
+  unique_strings: number;
+  fields: number;
+  bitmap_bytes: number;
+  forward_bytes: number;
+  string_bytes: number;
+  scalar_slots: number;
+  arr_slots: number;
+  dead_scalar_slots: number;
+  dead_arr_slots: number;
+  tag_sets: number;
+  delta_strings: number;
+};
 
 export type BroadcastChannelLike = {
   onmessage: ((event: { data: unknown }) => void) | null;
@@ -529,6 +546,8 @@ export class LocalWasmTransport implements IndexTransport {
       options.compactionIdleDelayMs ?? DEFAULT_IDLE_COMPACTION_DELAY_MS;
   }
 
+  // `cacheBytes` to `wasmMemoryBytes` are for tests and the bench, which use
+  // this concrete class; they are not part of `IndexTransport`.
   cacheBytes(): number {
     return this.lru.bytes();
   }
@@ -980,10 +999,6 @@ export class LocalWasmTransport implements IndexTransport {
   async isReindexInProgress(): Promise<boolean> {
     const meta = await this.store.getMeta();
     return meta?.reindexInProgress === true;
-  }
-
-  replacePage(page: string, entries: IndexEntry[]): Promise<MutationResult> {
-    return this.mutate({ op: "replace_page", page, entries });
   }
 
   upsertPageObjects(
@@ -1440,22 +1455,9 @@ export class LocalWasmTransport implements IndexTransport {
     return obj;
   }
 
-  async execute(
-    plan: QueryPlan,
-    opts?: ExecuteOptions,
-  ): Promise<QueryResponse> {
+  async execute(plan: QueryPlan): Promise<QueryResponse> {
     this.assertOpen();
     await this.writeQueue.catch(() => {});
-    if (
-      opts?.minGeneration !== undefined &&
-      this.currentGeneration < opts.minGeneration
-    ) {
-      await this.enqueueWrite(async () => {
-        if (this.currentGeneration < opts.minGeneration!) {
-          await this.syncFromStore(opts.minGeneration);
-        }
-      });
-    }
     return this.queryEngine((wasm) =>
       wasm.callJson<QueryResponse>(wasm.exports.execute_query, plan),
     );

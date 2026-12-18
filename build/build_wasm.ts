@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { copyFile, mkdir, readFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,7 +8,6 @@ import { gzipSync } from "node:zlib";
 export const WASM_DIST_PATH = "dist/silverbullet_index.wasm";
 const CARGO_WASM_PATH =
   "target/wasm32-unknown-unknown/wasm-release/silverbullet_index_wasm.wasm";
-const CLIENT_WASM_PATH = "client_bundle/client/.client/silverbullet_index.wasm";
 
 // The Wasm features rustc enables for wasm32-unknown-unknown; wasm-opt must
 // accept exactly these (`rustc --print cfg --target wasm32-unknown-unknown`).
@@ -75,9 +74,6 @@ export async function buildWasm(): Promise<void> {
     ],
     { stdio: "inherit" },
   );
-
-  await mkdir("client_bundle/client/.client", { recursive: true });
-  await copyFile(WASM_DIST_PATH, CLIENT_WASM_PATH);
 
   const rawBytes = await readFile(WASM_DIST_PATH);
   const gzipBytes = gzipSync(rawBytes);

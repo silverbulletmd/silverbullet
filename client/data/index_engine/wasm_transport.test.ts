@@ -8,6 +8,7 @@ import {
   InMemoryPayloadStore,
 } from "./idb_store.ts";
 import { type IndexEntry, toWellFormed } from "./query_plan.ts";
+import { seedPage } from "./test_seed.ts";
 import {
   type BroadcastChannelLike,
   LocalWasmTransport,
@@ -152,7 +153,7 @@ describe("LocalWasmTransport", () => {
 
     // Persist 10 mutations (generations 1..10) and compact snapshot at gen 10.
     for (let i = 1; i <= 10; i++) {
-      await tabA.replacePage(`Notes/P${i}`, [
+      await seedPage(tabA, `Notes/P${i}`, [
         pageEntry(`Notes/P${i}`, { num: i }),
       ]);
     }
@@ -163,7 +164,7 @@ describe("LocalWasmTransport", () => {
     await tabA.markFullIndexComplete();
 
     // Append WAL deltas 11..13 without compacting.
-    await tabA.replacePage("Notes/P11", [
+    await seedPage(tabA, "Notes/P11", [
       pageEntry("Notes/P11", { num: 11 }),
       taskEntry("Notes/P11", 5, "Delta task 11", { done: false }),
     ]);
@@ -223,13 +224,13 @@ describe("LocalWasmTransport", () => {
     await transport.init();
 
     // Seed 3 pages with distinct fields so multiple field sections exist.
-    await transport.replacePage("Alpha", [
+    await seedPage(transport, "Alpha", [
       pageEntry("Alpha", { alphaOnly: "a1", shared: "s1" }),
     ]);
-    await transport.replacePage("Beta", [
+    await seedPage(transport, "Beta", [
       pageEntry("Beta", { betaOnly: "b1", shared: "s2" }),
     ]);
-    await transport.replacePage("Gamma", [
+    await seedPage(transport, "Gamma", [
       pageEntry("Gamma", { gammaOnly: "g1", shared: "s3" }),
     ]);
 
@@ -240,13 +241,13 @@ describe("LocalWasmTransport", () => {
 
     // Mutate only Alpha (3 edits to exceed walCompactionThreshold = 3)
     // without touching betaOnly or gammaOnly.
-    await transport.replacePage("Alpha", [
+    await seedPage(transport, "Alpha", [
       pageEntry("Alpha", { alphaOnly: "a2", shared: "s1" }),
     ]);
-    await transport.replacePage("Alpha", [
+    await seedPage(transport, "Alpha", [
       pageEntry("Alpha", { alphaOnly: "a3", shared: "s1" }),
     ]);
-    await transport.replacePage("Alpha", [
+    await seedPage(transport, "Alpha", [
       pageEntry("Alpha", { alphaOnly: "a4", shared: "s4" }),
     ]);
 
@@ -291,11 +292,11 @@ describe("LocalWasmTransport", () => {
     const transport = new LocalWasmTransport(store, { autoCompact: false });
     openTransports.push(transport);
     await transport.init();
-    await transport.replacePage("Alpha", [pageEntry("Alpha", { a: "1" })]);
-    await transport.replacePage("Beta", [pageEntry("Beta", { b: "1" })]);
+    await seedPage(transport, "Alpha", [pageEntry("Alpha", { a: "1" })]);
+    await seedPage(transport, "Beta", [pageEntry("Beta", { b: "1" })]);
     expect((await transport.compact()).compacted).toBe(true);
 
-    await transport.replacePage("Alpha", [pageEntry("Alpha", { a: "2" })]);
+    await seedPage(transport, "Alpha", [pageEntry("Alpha", { a: "2" })]);
     const writeSpy = vi
       .spyOn(store, "writeCompactedSnapshot")
       .mockRejectedValueOnce(new Error("disk full"));
@@ -320,12 +321,12 @@ describe("LocalWasmTransport", () => {
     openTransports.push(tabA);
     await tabA.init();
 
-    await tabA.replacePage("Vault/SecretNote", [
+    await seedPage(tabA, "Vault/SecretNote", [
       pageEntry("Vault/SecretNote", { code: "ORCHID-99" }),
       taskEntry("Vault/SecretNote", 10, "Encrypt everything"),
     ]);
     await tabA.compact();
-    await tabA.replacePage("Vault/WalNote", [
+    await seedPage(tabA, "Vault/WalNote", [
       pageEntry("Vault/WalNote", { code: "LOTUS-77" }),
     ]);
     await tabA.markFullIndexComplete();
@@ -389,13 +390,13 @@ describe("LocalWasmTransport", () => {
     openTransports.push(tabA);
     await tabA.init();
 
-    await tabA.replacePage("Journal/Day1", [pageEntry("Journal/Day1")]);
+    await seedPage(tabA, "Journal/Day1", [pageEntry("Journal/Day1")]);
     await tabA.compact();
     await tabA.markFullIndexComplete();
 
     // Simulate iOS backgrounding killing the IDB handle mid-session.
     storeA.getRawDb()!.close();
-    await tabA.replacePage("Journal/Day2", [pageEntry("Journal/Day2")]);
+    await seedPage(tabA, "Journal/Day2", [pageEntry("Journal/Day2")]);
     expect(
       (await tabA.getByRef("Journal/Day2", "page", "Journal/Day2"))?.name,
     ).toBe("Journal/Day2");
@@ -442,7 +443,7 @@ describe("LocalWasmTransport", () => {
     openTransports.push(transport);
     await transport.init();
 
-    await transport.replacePage("Scratch/One", [
+    await seedPage(transport, "Scratch/One", [
       pageEntry("Scratch/One", { tag: "page" }),
       taskEntry("Scratch/One", 12, "Ephemeral task"),
     ]);
@@ -501,7 +502,7 @@ describe("LocalWasmTransport", () => {
     const bootSpy = vi.spyOn(storeB, "readColdBootData");
     const pagesSpy = vi.spyOn(storeB, "getPages");
 
-    await tabA.replacePage("Notes/SyncOne", [
+    await seedPage(tabA, "Notes/SyncOne", [
       pageEntry("Notes/SyncOne", { rev: 1 }),
       taskEntry("Notes/SyncOne", 10, "Initial synced task"),
     ]);
@@ -528,11 +529,11 @@ describe("LocalWasmTransport", () => {
     const chB = channels.get("B")!;
     chB.pause();
 
-    await tabA.replacePage("Notes/SyncOne", [
+    await seedPage(tabA, "Notes/SyncOne", [
       pageEntry("Notes/SyncOne", { rev: 2 }),
     ]);
     for (let i = 1; i <= 4; i++) {
-      await tabA.replacePage(`Notes/Gap${i}`, [
+      await seedPage(tabA, `Notes/Gap${i}`, [
         pageEntry(`Notes/Gap${i}`, { gap: i }),
       ]);
     }
@@ -541,7 +542,7 @@ describe("LocalWasmTransport", () => {
     // (simulating a missed gap where msg.generation > local + 1).
     (chB as unknown as { dropQueued: () => void }).dropQueued();
 
-    await tabA.replacePage("Notes/GapTail", [
+    await seedPage(tabA, "Notes/GapTail", [
       pageEntry("Notes/GapTail", { gap: 99 }),
     ]);
     expect(tabA.generation()).toBe(7);
@@ -588,7 +589,7 @@ describe("LocalWasmTransport", () => {
 
     const longBody = "x".repeat(300);
     for (let i = 1; i <= 20; i++) {
-      await transport.replacePage(`Pages/P${i}`, [
+      await seedPage(transport, `Pages/P${i}`, [
         pageEntry(`Pages/P${i}`, {
           body: longBody,
           tags: ["note"],
@@ -635,7 +636,7 @@ describe("LocalWasmTransport", () => {
     openTransports.push(transport);
     await transport.init();
 
-    await transport.replacePage("Projects/Alpha", [
+    await seedPage(transport, "Projects/Alpha", [
       {
         object: {
           ref: "Projects/Alpha@100",
@@ -721,7 +722,7 @@ describe("LocalWasmTransport", () => {
     ).toBe("Task at 100");
   });
 
-  test("auto-compacts on WAL threshold, handles format version mismatch, and supports tagNames + minGeneration", async () => {
+  test("auto-compacts on WAL threshold, handles format version mismatch, and supports tagNames + catchUp", async () => {
     const dbName = uniqueDbName("auto_compact_meta");
     const tabA = new LocalWasmTransport(new IndexedDBStore(dbName), {
       walCompactionThreshold: 3,
@@ -731,7 +732,7 @@ describe("LocalWasmTransport", () => {
     openTransports.push(tabA);
     await tabA.init();
 
-    await tabA.replacePage("Tags/Defs", [
+    await seedPage(tabA, "Tags/Defs", [
       {
         object: { ref: "tag:zebra", tag: "tag", name: "zebra" },
         indexed_tags: ["tag"],
@@ -741,8 +742,8 @@ describe("LocalWasmTransport", () => {
         indexed_tags: ["tag"],
       },
     ]);
-    await tabA.replacePage("Notes/Two", [pageEntry("Notes/Two")]);
-    await tabA.replacePage("Notes/Three", [pageEntry("Notes/Three")]);
+    await seedPage(tabA, "Notes/Two", [pageEntry("Notes/Two")]);
+    await seedPage(tabA, "Notes/Three", [pageEntry("Notes/Three")]);
     await tabA.markFullIndexComplete();
 
     // Wait for idle auto-compaction timer to prune WAL.
@@ -757,7 +758,7 @@ describe("LocalWasmTransport", () => {
 
     expect(await tabA.tagNames()).toEqual(["alpha", "zebra"]);
 
-    // Second transport with no BroadcastChannel catches up via minGeneration.
+    // Second transport with no BroadcastChannel catches up via catchUp.
     const tabB = new LocalWasmTransport(new IndexedDBStore(dbName), {
       autoCompact: false,
     });
@@ -765,14 +766,12 @@ describe("LocalWasmTransport", () => {
     await tabB.init();
     expect(tabB.generation()).toBe(3);
 
-    await tabA.replacePage("Notes/Four", [pageEntry("Notes/Four")]);
-    const minGenResp = await tabB.execute(
-      {
-        kind: "single",
-        pred: { kind: "eq", field: "name", value: "Notes/Four" },
-      },
-      { minGeneration: 4 },
-    );
+    await seedPage(tabA, "Notes/Four", [pageEntry("Notes/Four")]);
+    await tabB.catchUp();
+    const minGenResp = await tabB.execute({
+      kind: "single",
+      pred: { kind: "eq", field: "name", value: "Notes/Four" },
+    });
     expect(minGenResp.kind).toBe("locators");
     if (minGenResp.kind === "locators") {
       expect(minGenResp.docs).toHaveLength(1);
@@ -811,7 +810,7 @@ describe("LocalWasmTransport", () => {
     openTransports.push(tabA);
     await tabA.init();
 
-    await tabA.replacePage("Notes/Base", [pageEntry("Notes/Base", { v: 1 })]);
+    await seedPage(tabA, "Notes/Base", [pageEntry("Notes/Base", { v: 1 })]);
     const c1 = await tabA.compact();
     expect(c1.compacted).toBe(true);
     expect(c1.snapshotGen).toBe(1);
@@ -833,7 +832,7 @@ describe("LocalWasmTransport", () => {
     await tabB.init();
     expect(tabB.generation()).toBe(2);
 
-    await tabB.replacePage("Notes/AfterNoop", [
+    await seedPage(tabB, "Notes/AfterNoop", [
       pageEntry("Notes/AfterNoop", { v: 3 }),
     ]);
     expect(tabB.generation()).toBe(3);
@@ -864,7 +863,7 @@ describe("LocalWasmTransport", () => {
       const entry = taskEntry("Notes/RacePage", 1, "race");
       return { ...entry, object: { ...entry.object, rev } };
     };
-    await tabA.replacePage("Notes/RacePage", [raceTask(1)]);
+    await seedPage(tabA, "Notes/RacePage", [raceTask(1)]);
     await tabA.compact();
     await tabA.close();
 
@@ -902,7 +901,7 @@ describe("LocalWasmTransport", () => {
     await startedPromise;
 
     // Concurrent write updates Notes/RacePage to rev=2 and populates LRU with rev=2.
-    await tabB.replacePage("Notes/RacePage", [raceTask(2)]);
+    await seedPage(tabB, "Notes/RacePage", [raceTask(2)]);
 
     // Release stale getPages read (rev=1); it must NOT overwrite LRU with rev=1.
     releaseGetPages();
@@ -1119,7 +1118,7 @@ describe("LocalWasmTransport with strings and records the engine can't take", ()
   test("a lone surrogate in an object neither fails the write nor wedges later ones", async () => {
     const dbName = uniqueDbName("lone_surrogate");
     const t = await open(dbName);
-    await t.replacePage("A", [pageEntry("A")]);
+    await seedPage(t, "A", [pageEntry("A")]);
     await t.upsertPageObjects("B", [
       pageEntry("B", { x: half, [`k${half}`]: "v", list: [`a${half}b`] }),
     ]);
@@ -1149,7 +1148,7 @@ describe("LocalWasmTransport with strings and records the engine can't take", ()
     expect(t2.generation()).toBe(5);
     expect(await t2.isReindexInProgress()).toBe(false);
     expect(await pageNames(t2)).toEqual(["B", "C", "D"]);
-    await t2.replacePage("E", [pageEntry("E")]);
+    await seedPage(t2, "E", [pageEntry("E")]);
     expect(await pageNames(t2)).toEqual(["B", "C", "D", "E"]);
   });
 
@@ -1157,8 +1156,8 @@ describe("LocalWasmTransport with strings and records the engine can't take", ()
     vi.spyOn(console, "error").mockImplementation(() => {});
     const dbName = uniqueDbName("rejected_record");
     const t = await open(dbName);
-    await t.replacePage("Good", [pageEntry("Good")]);
-    await t.replacePage("Bad", [pageEntry("Bad")]);
+    await seedPage(t, "Good", [pageEntry("Good")]);
+    await seedPage(t, "Bad", [pageEntry("Bad")]);
     // An entry whose shape the engine refuses (a tag that isn't a string).
     const bad = {
       object: { ref: "Bad", tag: "page", name: "Bad" },
@@ -1170,7 +1169,7 @@ describe("LocalWasmTransport with strings and records the engine can't take", ()
     expect(t.generation()).toBe(5);
     expect(await pageNames(t)).toEqual(["Fine", "Good"]);
 
-    await t.replacePage("Later", [pageEntry("Later")]);
+    await seedPage(t, "Later", [pageEntry("Later")]);
     await t.clearPage("Good");
     expect(await pageNames(t)).toEqual(["Fine", "Later"]);
     await t.close();
@@ -1181,7 +1180,7 @@ describe("LocalWasmTransport with strings and records the engine can't take", ()
     expect(t2.generation()).toBe(7);
     expect(await t2.isReindexInProgress()).toBe(false);
     expect(await pageNames(t2)).toEqual(["Fine", "Later"]);
-    await t2.replacePage("Bad", [pageEntry("Bad")]);
+    await seedPage(t2, "Bad", [pageEntry("Bad")]);
     expect(await pageNames(t2)).toEqual(["Bad", "Fine", "Later"]);
   });
 
@@ -1190,14 +1189,14 @@ describe("LocalWasmTransport with strings and records the engine can't take", ()
     const dbName = uniqueDbName("rejected_record_peer");
     const a = await open(dbName);
     const b = await open(dbName);
-    await a.replacePage("Good", [pageEntry("Good")]);
+    await seedPage(a, "Good", [pageEntry("Good")]);
     await a.upsertPageObjects("Bad", [
       {
         object: { ref: "Bad", tag: "page", name: "Bad" },
         indexed_tags: [42],
       } as unknown as IndexEntry,
     ]);
-    await b.replacePage("FromB", [pageEntry("FromB")]);
+    await seedPage(b, "FromB", [pageEntry("FromB")]);
     expect(b.generation()).toBe(3);
     expect(await pageNames(b)).toEqual(["FromB", "Good"]);
   });

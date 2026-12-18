@@ -15,6 +15,7 @@ import { InMemoryPayloadStore } from "./idb_store.ts";
 import type { IndexEntry, IndexTransport, QueryPlan } from "./query_plan.ts";
 import { type IndexQueryCollection, planSingleQuery } from "./query_planner.ts";
 import { makeEnv, parseCollectionQuery } from "./test_queries.ts";
+import { seedPage } from "./test_seed.ts";
 import { LocalWasmTransport } from "./wasm_transport.ts";
 
 function pageEntry(page: string, extra?: Record<string, any>): IndexEntry {
@@ -294,7 +295,7 @@ describe("QueryPlanner", () => {
 
   test("test_short_circuit_and_error_preservation", async () => {
     const transport = await createTransport();
-    await transport.replacePage("Inbox", [
+    await seedPage(transport, "Inbox", [
       taskEntry("Inbox", "Inbox@1", { done: false, tags: ["flagged"] }), // due is missing (nil), rejected by guard
       taskEntry("Inbox", "Inbox@2", {
         done: false,
@@ -377,10 +378,10 @@ describe("QueryPlanner", () => {
 
   test("a rawObjects source pushes every field past a tag metatable and returns plain rows", async () => {
     const transport = await createTransport();
-    await transport.replacePage("Books/One", [
+    await seedPage(transport, "Books/One", [
       pageEntry("Books/One", { tags: ["book"], rating: 5 }),
     ]);
-    await transport.replacePage("Books/Two", [
+    await seedPage(transport, "Books/Two", [
       pageEntry("Books/Two", { tags: ["book"], rating: 3 }),
     ]);
     const { env, sf } = makeEnv();
@@ -423,14 +424,14 @@ describe("QueryPlanner", () => {
 
   test("test_metatable_and_collation_guards", async () => {
     const transport = await createTransport();
-    await transport.replacePage("Books/One", [
+    await seedPage(transport, "Books/One", [
       pageEntry("Books/One", {
         tags: ["book"],
         rating: 5,
         status: "read",
       }),
     ]);
-    await transport.replacePage("Books/Two", [
+    await seedPage(transport, "Books/Two", [
       pageEntry("Books/Two", {
         tags: ["book"],
         rating: 3,
@@ -491,10 +492,10 @@ describe("QueryPlanner", () => {
 
     // 2. Collation guard: string order by stays residual when queryCollation.enabled is true
     {
-      await transport.replacePage("alpha", [
+      await seedPage(transport, "alpha", [
         pageEntry("alpha", { tags: ["note"] }),
       ]);
-      await transport.replacePage("Beta", [
+      await seedPage(transport, "Beta", [
         pageEntry("Beta", { tags: ["note"] }),
       ]);
 
@@ -554,12 +555,12 @@ describe("QueryPlanner", () => {
     const long150ByteStr = "s".repeat(150);
     const shortStr = "short";
 
-    await transport.replacePage("Notes", [
+    await seedPage(transport, "Notes", [
       pageEntry("Notes", { summary: long150ByteStr, tags: ["doc"] }),
       taskEntry("Notes", "Notes@1", { done: false, due: "2026-06-01" }),
       taskEntry("Notes", "Notes@2", { done: false }), // missing due (nil)
     ]);
-    await transport.replacePage("Other", [
+    await seedPage(transport, "Other", [
       pageEntry("Other", { summary: shortStr, tags: ["doc"] }),
     ]);
 
@@ -620,19 +621,19 @@ describe("QueryPlanner", () => {
 
   test("test_multi_source_index_join_in_eval", async () => {
     const transport = await createTransport();
-    await transport.replacePage("Projects/Active", [
+    await seedPage(transport, "Projects/Active", [
       pageEntry("Projects/Active", {
         tags: ["project"],
         status: "active",
       }),
     ]);
-    await transport.replacePage("Projects/Paused", [
+    await seedPage(transport, "Projects/Paused", [
       pageEntry("Projects/Paused", {
         tags: ["project"],
         status: "paused",
       }),
     ]);
-    await transport.replacePage("Today", [
+    await seedPage(transport, "Today", [
       taskEntry("Today", "Today@1", {
         done: false,
         ilinks: ["Projects/Active"],
@@ -652,27 +653,27 @@ describe("QueryPlanner", () => {
       pushdown: true,
       init: () => transport.init(),
       close: () => transport.close(),
-      generation: () => transport.generation(),
       isAvailable: () => transport.isAvailable(),
       hasFullIndexCompleted: () => transport.hasFullIndexCompleted(),
       markFullIndexComplete: () => transport.markFullIndexComplete(),
       markFullIndexIncomplete: () => transport.markFullIndexIncomplete(),
       markReindexInProgress: () => transport.markReindexInProgress(),
       isReindexInProgress: () => transport.isReindexInProgress(),
-      replacePage: (p, e) => transport.replacePage(p, e),
       upsertPageObjects: (p, e) => transport.upsertPageObjects(p, e),
       clearPage: (p) => transport.clearPage(p),
       deleteObject: (p, t, r) => transport.deleteObject(p, t, r),
       getByRef: (p, t, r) => transport.getByRef(p, t, r),
-      execute: (plan, opts) => {
+      execute: (plan) => {
         executedPlans.push(plan);
-        return transport.execute(plan, opts);
+        return transport.execute(plan);
       },
       hydrateLocators: (locs) => transport.hydrateLocators(locs),
       clearAll: () => transport.clearAll(),
       countTag: (tag) => transport.countTag(tag),
       tagNames: () => transport.tagNames(),
       onChanged: (l) => transport.onChanged(l),
+      getReindexLockName: () => transport.getReindexLockName(),
+      catchUp: () => transport.catchUp(),
     };
 
     const taskQuerySpy = vi.fn(() => {
@@ -866,26 +867,24 @@ describe("QueryPlanner edge cases", () => {
         }),
       );
     }
-    await transport.replacePage("Bulk", batch);
+    await seedPage(transport, "Bulk", batch);
 
     const hydratedCounts: number[] = [];
     const countingTransport: IndexTransport = {
       ...transport,
       init: () => transport.init(),
       close: () => transport.close(),
-      generation: () => transport.generation(),
       isAvailable: () => transport.isAvailable(),
       hasFullIndexCompleted: () => transport.hasFullIndexCompleted(),
       markFullIndexComplete: () => transport.markFullIndexComplete(),
       markFullIndexIncomplete: () => transport.markFullIndexIncomplete(),
       markReindexInProgress: () => transport.markReindexInProgress(),
       isReindexInProgress: () => transport.isReindexInProgress(),
-      replacePage: (p, e) => transport.replacePage(p, e),
       upsertPageObjects: (p, e) => transport.upsertPageObjects(p, e),
       clearPage: (p) => transport.clearPage(p),
       deleteObject: (p, t, r) => transport.deleteObject(p, t, r),
       getByRef: (p, t, r) => transport.getByRef(p, t, r),
-      execute: (plan, opts) => transport.execute(plan, opts),
+      execute: (plan) => transport.execute(plan),
       hydrateLocators: (locs) => {
         hydratedCounts.push(locs.length);
         return transport.hydrateLocators(locs);
@@ -894,6 +893,8 @@ describe("QueryPlanner edge cases", () => {
       countTag: (tag) => transport.countTag(tag),
       tagNames: () => transport.tagNames(),
       onChanged: (l) => transport.onChanged(l),
+      getReindexLockName: () => transport.getReindexLockName(),
+      catchUp: () => transport.catchUp(),
     };
 
     const { env, sf } = makeEnv({
@@ -936,7 +937,7 @@ describe("QueryPlanner edge cases", () => {
 
   test("test_group_by_aggregates_and_having", async () => {
     const transport = await createTransport();
-    await transport.replacePage("Items", [
+    await seedPage(transport, "Items", [
       pageEntry("Items", {
         tags: ["ticket"],
         kind: "bug",
@@ -1050,7 +1051,7 @@ describe("QueryPlanner edge cases", () => {
 
   test("test_virtual_collections_links_data_tag_records", async () => {
     const transport = await createTransport();
-    await transport.replacePage("Source", [
+    await seedPage(transport, "Source", [
       relationEntry("Source", "Source@1", {
         kind: "link",
         to: "TargetPage",
@@ -1139,21 +1140,21 @@ describe("QueryPlanner edge cases", () => {
     const long150A = "z".repeat(150);
     const long150B = "a".repeat(150);
 
-    await transport.replacePage("ProjA", [
+    await seedPage(transport, "ProjA", [
       pageEntry("ProjA", {
         tags: ["project"],
         status: "active",
         summary: long150A,
       }),
     ]);
-    await transport.replacePage("ProjB", [
+    await seedPage(transport, "ProjB", [
       pageEntry("ProjB", {
         tags: ["project"],
         status: "active",
         summary: long150B,
       }),
     ]);
-    await transport.replacePage("Tasks", [
+    await seedPage(transport, "Tasks", [
       taskEntry("Tasks", "Tasks@1", {
         done: false,
         due: "2026-04-01",
@@ -1254,13 +1255,13 @@ describe("QueryPlanner edge cases", () => {
 describe("QueryPlanner review fixes", () => {
   test("1. left_prefix_right join keeps non-provable string fields residual to preserve nil LuaRuntimeError", async () => {
     const transport = await createTransport();
-    await transport.replacePage("Projects/Alpha", [
+    await seedPage(transport, "Projects/Alpha", [
       pageEntry("Projects/Alpha", {
         tags: ["project"],
         prefix: "Al",
       }),
     ]);
-    await transport.replacePage("Projects/Alpha/Work", [
+    await seedPage(transport, "Projects/Alpha/Work", [
       taskEntry("Projects/Alpha/Work", "Projects/Alpha/Work@1", {
         title: "Alpha item",
         ilinks: ["Projects/Alpha"],
@@ -1303,27 +1304,27 @@ describe("QueryPlanner review fixes", () => {
       ...transport,
       init: () => transport.init(),
       close: () => transport.close(),
-      generation: () => transport.generation(),
       isAvailable: () => transport.isAvailable(),
       hasFullIndexCompleted: () => transport.hasFullIndexCompleted(),
       markFullIndexComplete: () => transport.markFullIndexComplete(),
       markFullIndexIncomplete: () => transport.markFullIndexIncomplete(),
       markReindexInProgress: () => transport.markReindexInProgress(),
       isReindexInProgress: () => transport.isReindexInProgress(),
-      replacePage: (p, e) => transport.replacePage(p, e),
       upsertPageObjects: (p, e) => transport.upsertPageObjects(p, e),
       clearPage: (p) => transport.clearPage(p),
       deleteObject: (p, t, r) => transport.deleteObject(p, t, r),
       getByRef: (p, t, r) => transport.getByRef(p, t, r),
-      execute: (plan, opts) => {
+      execute: (plan) => {
         executedPlans.push(plan);
-        return transport.execute(plan, opts);
+        return transport.execute(plan);
       },
       hydrateLocators: (locs) => transport.hydrateLocators(locs),
       clearAll: () => transport.clearAll(),
       countTag: (tag) => transport.countTag(tag),
       tagNames: () => transport.tagNames(),
       onChanged: (l) => transport.onChanged(l),
+      getReindexLockName: () => transport.getReindexLockName(),
+      catchUp: () => transport.catchUp(),
     };
 
     const spyTasks: IndexQueryCollection = {
@@ -1400,7 +1401,7 @@ describe("QueryPlanner review fixes", () => {
 
   test("2. multi-key group by with scalar `select key` preserves array indices and named keys", async () => {
     const transport = await createTransport();
-    await transport.replacePage("Items", [
+    await seedPage(transport, "Items", [
       taskEntry("Items", "Items@1", {
         tags: ["ticket"],
         kind: "bug",
@@ -1438,7 +1439,7 @@ describe("QueryPlanner review fixes", () => {
 
   test("3. METATABLE_SAFE_FIELDS excludes `page`/`tags`, while `.page` pushes cleanly everywhere without metatable", async () => {
     const transport = await createTransport();
-    await transport.replacePage("Books/One", [
+    await seedPage(transport, "Books/One", [
       pageEntry("Books/One", { tags: ["book"] }), // omits `.page`
       // Untagged root_tag "book" object omitting both `.page` and `.tags` so `__index` runs
       {
@@ -1564,7 +1565,7 @@ describe("QueryPlanner review fixes", () => {
 
   test("4. `links` and custom `enricher` keep limit/offset residual so pre-limit filtering never drops valid rows", async () => {
     const transport = await createTransport();
-    await transport.replacePage("Source", [
+    await seedPage(transport, "Source", [
       // Malformed relation (no range) drops in `relationToLink`
       relationEntry("Source", "Source@bad", {
         kind: "link",
@@ -1629,7 +1630,7 @@ describe("QueryPlanner review fixes", () => {
 
   test("5. grouped `order by i.<field>` / `key.<field>` shadowed by `select` alias stays faithful to Space Lua scoping", async () => {
     const transport = await createTransport();
-    await transport.replacePage("Tasks", [
+    await seedPage(transport, "Tasks", [
       taskEntry("Tasks", "Tasks@1", {
         tags: ["grp"],
         kind: "bug",
@@ -1735,7 +1736,7 @@ describe("QueryPlanner review fixes", () => {
 
   test("6. `relation.snippet` and `relation.range` stay residual on `index.relations()` and hydrate from payload", async () => {
     const transport = await createTransport();
-    await transport.replacePage("Notes/A", [
+    await seedPage(transport, "Notes/A", [
       relationEntry("Notes/A", "Notes/A@10", {
         kind: "link",
         to: "Target",

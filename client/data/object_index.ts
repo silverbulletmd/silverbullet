@@ -552,9 +552,7 @@ export class ObjectIndex {
     if (!locks?.request) {
       return fn();
     }
-    const dbName = (this.ds.kv as any).dbName ?? "default";
-    const lockName =
-      this.transport.getReindexLockName?.() ?? `sb-reindex:${dbName}`;
+    const lockName = this.transport.getReindexLockName();
     try {
       return await locks.request(lockName, fn);
     } catch (err) {
@@ -646,7 +644,7 @@ export class ObjectIndex {
    * instead of waiting for broadcasts.
    */
   async catchUpWithOtherWindows(): Promise<void> {
-    await this.transport.catchUp?.();
+    await this.transport.catchUp();
   }
 
   private scheduleTagNotifications(tags: Iterable<string>): void {

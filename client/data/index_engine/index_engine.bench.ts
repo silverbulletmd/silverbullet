@@ -21,8 +21,9 @@ import { MemoryKvPrimitives } from "../memory_kv_primitives.ts";
 import { DataStoreMQ } from "../mq.datastore.ts";
 import { ObjectIndex } from "../object_index.ts";
 import { InMemoryPayloadStore } from "./idb_store.ts";
-import type { IndexEntry, IndexStats } from "./query_plan.ts";
-import { LocalWasmTransport } from "./wasm_transport.ts";
+import type { IndexEntry } from "./query_plan.ts";
+import { seedPage } from "./test_seed.ts";
+import { type IndexStats, LocalWasmTransport } from "./wasm_transport.ts";
 
 const PAGE_COUNT = 25_000;
 const PROJECT_PAGE_COUNT = 1_000;
@@ -425,7 +426,7 @@ async function measureColdQuery(
   );
   for (let i = 0; i < 50; i++) {
     const { page, entries } = buildPageEntries(3000 + i);
-    await transport.replacePage(page, entries);
+    await seedPage(transport, page, entries);
   }
   editedWasmMemoryBytes = transport.wasmMemoryBytes();
   await objectIndex.close();

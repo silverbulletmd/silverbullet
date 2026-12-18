@@ -109,24 +109,6 @@ export type MutationResult = {
   changed_tags: string[];
 };
 
-export type IndexStats = {
-  generation: number;
-  pages: number;
-  live_docs: number;
-  total_slots: number;
-  unique_strings: number;
-  fields: number;
-  bitmap_bytes: number;
-  forward_bytes: number;
-  string_bytes: number;
-  scalar_slots: number;
-  arr_slots: number;
-  dead_scalar_slots: number;
-  dead_arr_slots: number;
-  tag_sets: number;
-  delta_strings: number;
-};
-
 export type QueryResponse =
   | {
       kind: "count";
@@ -165,10 +147,6 @@ export type QueryResponse =
       docs: DocLocator[];
     };
 
-export type ExecuteOptions = {
-  minGeneration?: number;
-};
-
 export type IndexChangeEvent = {
   generation: number;
   changedTags: string[];
@@ -189,14 +167,12 @@ export type IndexTransport = {
   readonly pushdown: boolean;
   init(): Promise<void>;
   close(): Promise<void>;
-  generation(): number;
   isAvailable(): Promise<boolean>;
   hasFullIndexCompleted(): Promise<boolean>;
   markFullIndexComplete(): Promise<void>;
   markFullIndexIncomplete(): Promise<void>;
   markReindexInProgress(): Promise<void>;
   isReindexInProgress(): Promise<boolean>;
-  replacePage(page: string, entries: IndexEntry[]): Promise<MutationResult>;
   upsertPageObjects(
     page: string,
     entries: IndexEntry[],
@@ -208,18 +184,21 @@ export type IndexTransport = {
     tag: string,
     ref: string,
   ): Promise<ObjectValue | undefined>;
-  execute(plan: QueryPlan, opts?: ExecuteOptions): Promise<QueryResponse>;
+  execute(plan: QueryPlan): Promise<QueryResponse>;
   hydrateLocators(locators: DocLocator[]): Promise<ObjectValue[]>;
   clearAll(): Promise<void>;
   countTag(tag: string): Promise<number>;
   tagNames(): Promise<string[]>;
   onChanged(listener: (event: IndexChangeEvent) => void): () => void;
-  getReindexLockName?(): string;
+  /** Name of the cross-window lock that serializes global reindex work. */
+  getReindexLockName(): string;
   /**
-   * Brings this engine up to date with what other windows committed to a
-   * store it shares with them, without waiting for their change messages.
+   * Brings this engine up to date with what other windows or runtimes
+   * committed to a store it shares with them, without waiting for their
+   * change messages. A Wasm engine reads the store's head; the KV engine
+   * has no copy of its own, so there is nothing to do.
    */
-  catchUp?(): Promise<void>;
+  catchUp(): Promise<void>;
 };
 
 /** Normalize a ref relative to its owning page to match `IndexEngine::clean_key`. */
