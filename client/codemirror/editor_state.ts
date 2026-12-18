@@ -74,6 +74,7 @@ import { pointerPreview } from "./editing/pointer_preview.ts";
 import { createSmartQuoteKeyBindings } from "./editing/smart_quotes.ts";
 import { externalPresence } from "./external_presence.ts";
 import { plugLinter } from "./lint.ts";
+import { middleClickLinks } from "./middle_click_link.ts";
 import { parseAhead } from "./parse_ahead.ts";
 import { selectedWidgets } from "./selected_widgets.ts";
 import { selectionEdges } from "./selection_edges.ts";
@@ -431,6 +432,18 @@ export function buildPageExtensions(
           }
         });
       },
+    }),
+    middleClickLinks((pos) => {
+      safeRun(async () => {
+        // Open the link the way Ctrl/Cmd-click does.
+        await client.dispatchAppEvent("page:click", {
+          page: pageName,
+          ctrlKey: true,
+          metaKey: false,
+          altKey: false,
+          pos,
+        } satisfies ClickEvent);
+      });
     }),
     pasteLinkExtension,
     documentExtension(client),
