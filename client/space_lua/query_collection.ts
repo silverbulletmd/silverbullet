@@ -731,7 +731,7 @@ export function planQuery(
     matches: (value) => {
       if (!where) return true;
       const r = evalExpression(where, itemEnv(value), sf);
-      return isPromise(r) ? r.then((v) => !!v) : !!r;
+      return isPromise(r) ? r.then((v) => luaTruthy(v)) : luaTruthy(r);
     },
     select:
       select && ((value) => evalSelectExpression(select, itemEnv(value), sf)),
@@ -904,7 +904,7 @@ async function finishQuery(
         const itemEnv = buildItemEnvLocal(query.objectVariable, value, env, sf);
         condResult = await evalExpression(query.having, itemEnv, sf);
       }
-      if (condResult) {
+      if (luaTruthy(condResult)) {
         filteredResults.push(value);
       }
     }

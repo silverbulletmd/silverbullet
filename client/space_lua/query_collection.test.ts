@@ -347,3 +347,30 @@ test("ArrayQueryCollection - SWO violation detection", async () => {
     ),
   ).rejects.toThrow("strict weak ordering");
 });
+
+test("where and having use Lua truthiness: only nil and false are false", async () => {
+  const rows = [
+    { id: "zero", x: 0 },
+    { id: "empty", x: "" },
+    { id: "nil" },
+    { id: "false", x: false },
+    { id: "true", x: true },
+    { id: "text", x: "a" },
+  ];
+  const env = new LuaEnv();
+  const run = async (query: any) =>
+    (
+      await new ArrayQueryCollection(rows).query(
+        { objectVariable: "p", ...query },
+        env,
+        LuaStackFrame.lostFrame,
+      )
+    ).map((r: any) => r.id);
+  const kept = ["zero", "empty", "true", "text"];
+  expect(await run({ where: parseExpressionString("p.x") })).toEqual(kept);
+  expect(await run({ having: parseExpressionString("p.x") })).toEqual(kept);
+  expect(await run({ where: parseExpressionString("not p.x") })).toEqual([
+    "nil",
+    "false",
+  ]);
+});

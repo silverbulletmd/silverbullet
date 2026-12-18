@@ -1834,6 +1834,9 @@ describe("anchored Lua patterns as prefix predicates", () => {
     ],
     // An empty literal
     [`string.find(p.name, "^")`, prefix("")],
+    // `match` returns "", which is true in Lua
+    [`p.name:match("^")`, prefix("")],
+    [`not string.match(p.name, "^")`, notPrefix("")],
     [`p.name:match("^") ~= nil`, prefix("")],
     [`string.match(p.name, "^") == nil`, notPrefix("")],
     [`string.sub(p.name, 1, 0) == ""`, prefix("")],
@@ -1879,9 +1882,6 @@ describe("anchored Lua patterns as prefix predicates", () => {
     `p.name:sub(1) == "Projects/"`,
     `p.name:sub(1, 1) == "😀"`,
     `p.name:sub(1, 3) == "Ün"`,
-    // `match` returns "", which `where` takes as false
-    `p.name:match("^")`,
-    `not string.match(p.name, "^")`,
     // Other comparisons than a truthy test
     `string.find(p.name, "^Projects/") == 1`,
     `string.match(p.name, "^Projects/") == "Projects/"`,

@@ -1375,4 +1375,61 @@ describe("Differential Parity Suite: KvIndexTransport vs LocalWasmTransport", ()
       if (prevConfig) setClientConfig(prevConfig);
     }
   });
+
+  test('12. a bare where tests Lua truthiness on both paths: 0 and "" are true, nil and false are false', async () => {
+    const h = await createParityHarness();
+    openHarnesses.push(h);
+    const vals: [string, unknown][] = [
+      ["zero", 0],
+      ["empty", ""],
+      ["nil", undefined],
+      ["false", false],
+      ["true", true],
+      ["text", "a"],
+    ];
+    await h.seedPage(
+      "Truth",
+      vals.map(([id, x]) => {
+        const o: Record<string, unknown> = {
+          ref: `Truth@${id}`,
+          tag: "truthy",
+          itags: ["truthy"],
+          page: "Truth",
+          label: id === "zero" ? "" : "x",
+        };
+        if (x !== undefined) o.x = x;
+        return o as ObjectValue<any>;
+      }),
+    );
+    const refs = async (expr: string) => {
+      const { kv, wasm } = await h.evalBoth(expr);
+      const names = (v: any) =>
+        (toParityComparable(v) as string[])
+          .map((r: any) => r.split("@")[1])
+          .sort();
+      expect(names(wasm)).toEqual(names(kv));
+      return names(kv);
+    };
+    expect(
+      await refs(
+        `query[[from p = index.tag("truthy") where p.x select p.ref]]`,
+      ),
+    ).toEqual(["empty", "text", "true", "zero"]);
+    expect(
+      await refs(
+        `query[[from p = index.tag("truthy") where not p.x select p.ref]]`,
+      ),
+    ).toEqual(["false", "nil"]);
+    // string.match(f, "^") returns "", which is true in Lua
+    expect(
+      await refs(
+        `query[[from p = index.tag("truthy") where p.label:match("^") select p.ref]]`,
+      ),
+    ).toEqual(["empty", "false", "nil", "text", "true", "zero"]);
+    expect(
+      await refs(
+        `query[[from p = index.tag("truthy") where not p.label:match("^") select p.ref]]`,
+      ),
+    ).toEqual([]);
+  });
 });

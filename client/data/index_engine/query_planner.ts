@@ -948,14 +948,9 @@ export function anchoredPatternPrefix(pattern: string): string | null {
  * `init` moves the anchor and `plain` makes `^` literal. The engine errors on
  * a non-string field, where `string.find` would format a number instead; that
  * bails out to Space Lua, which then decides the row as it always would.
- *
- * `string.match(f, "^")` returns `""`, which a `where` clause takes as false
- * (it tests the value it ends on with JavaScript truthiness), so with an empty
- * literal only the comparison with `nil` is a prefix test.
  */
 async function compileAnchoredMatch(
   call: { name: string; args: LuaExpression[] },
-  comparedWithNil: boolean,
   objectVariable: string | undefined,
   rowVars: ReadonlySet<string>,
   policy: SourceFieldPolicy,
@@ -972,10 +967,7 @@ async function compileAnchoredMatch(
     lit.ok && typeof lit.value === "string"
       ? anchoredPatternPrefix(lit.value)
       : null;
-  if (
-    prefix === null ||
-    (prefix === "" && call.name === "match" && !comparedWithNil)
-  ) {
+  if (prefix === null) {
     policy.trace?.why("function_call");
     return null;
   }
@@ -1037,7 +1029,6 @@ async function compilePrefixEquality(
   if (unwrapParens(other).type === "Nil") {
     const matched = await compileAnchoredMatch(
       call,
-      true,
       objectVariable,
       rowVars,
       policy,
@@ -1381,7 +1372,6 @@ async function compileSinglePredicate(
     if (call) {
       const matched = await compileAnchoredMatch(
         call,
-        false,
         objectVariable,
         rowVars,
         policy,
