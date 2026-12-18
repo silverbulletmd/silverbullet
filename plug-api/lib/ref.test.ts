@@ -4,6 +4,7 @@ import {
   decodePageURI,
   encodePageURI,
   encodeRef,
+  encodeRefTarget,
   getOffsetFromLineColumn,
   isValidName,
   isValidPath,
@@ -119,6 +120,14 @@ test("isValidPath() and isValidName()", () => {
   // Disallow < and > in ref names
   expect(!isValidName("hello<there")).toBeTruthy();
   expect(!isValidName("hello>there")).toBeTruthy();
+});
+
+test("encodeRefTarget() keeps bare header links on the current page", () => {
+  expect(encodeRefTarget(parseToRef("#hello world")!)).toBe("#hello%20world");
+  expect(encodeRefTarget(parseToRef("#test")!)).toBe("#test");
+  expect(encodeRefTarget(parseToRef("Some Page#hello world")!)).toBe(
+    "Some%20Page%23hello%20world",
+  );
 });
 
 describe("anchor refs", () => {
