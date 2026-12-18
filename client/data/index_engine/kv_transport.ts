@@ -207,17 +207,29 @@ export class KvIndexTransport implements IndexTransport {
     entries: IndexEntry[],
   ): Promise<MutationResult> {
     const finalBatch: KV[] = [];
+    const staleKeys: KvKey[] = [];
     const tags = new Set<string>();
-    // Like the engine, announce the tags of an object this one replaces (same
-    // root tag and ref) as well as its own, and always its root tag.
+    const objects = entries.filter((entry) => entry.object?.tag);
+    const refKeys = objects.map((entry) =>
+      cleanRefKey(entry.object.ref ?? page, page),
+    );
+    // Like the engine, an object replaces the one with its root tag and ref:
+    // the tags the old one had and the new one lacks are unindexed, and are
+    // announced with the new tags and the root tag.
+    const olds = await this.ds.batchGet(
+      objects.map((entry, i) => [
+        KV_INDEX_KEY,
+        entry.object.tag,
+        refKeys[i],
+        page,
+      ]),
+    );
     let pageKeys: KvKey[] | undefined;
-    for (const entry of entries) {
-      if (!entry.object?.tag) continue;
+    for (const [i, entry] of objects.entries()) {
       const rootTag = entry.object.tag;
-      const refKey = cleanRefKey(entry.object.ref ?? page, page);
+      const refKey = refKeys[i];
       tags.add(rootTag);
-      const replaced = await this.ds.get([KV_INDEX_KEY, rootTag, refKey, page]);
-      if (replaced) {
+      if (olds[i]) {
         if (!pageKeys) {
           pageKeys = [];
           for await (const { key } of this.ds.query({
@@ -225,8 +237,23 @@ export class KvIndexTransport implements IndexTransport {
           }))
             pageKeys.push(key);
         }
-        for (const key of pageKeys) {
-          if (key[3] === refKey) tags.add(String(key[2]));
+        const oldTags = pageKeys
+          .filter((key) => key[3] === refKey)
+          .map((key) => String(key[2]));
+        // The same ref can belong to an object of another root tag.
+        const stored = await this.ds.batchGet(
+          oldTags.map((t) => [KV_INDEX_KEY, t, refKey, page]),
+        );
+        const kept = new Set(entry.indexed_tags);
+        for (const [j, t] of oldTags.entries()) {
+          if (stored[j]?.tag !== rootTag) continue;
+          tags.add(t);
+          if (!kept.has(t)) {
+            staleKeys.push(
+              [KV_INDEX_KEY, t, refKey, page],
+              [KV_PAGE_KEY, page, t, refKey],
+            );
+          }
         }
       }
       for (const tag of new Set(entry.indexed_tags)) {
@@ -237,7 +264,10 @@ export class KvIndexTransport implements IndexTransport {
         );
       }
     }
-    return this.commit(tags, () => this.ds.batchSet(finalBatch));
+    return this.commit(tags, async () => {
+      if (staleKeys.length > 0) await this.ds.batchDelete(staleKeys);
+      await this.ds.batchSet(finalBatch);
+    });
   }
 
   async clearPage(page: string): Promise<MutationResult> {

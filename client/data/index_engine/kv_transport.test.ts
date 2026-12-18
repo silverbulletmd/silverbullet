@@ -70,15 +70,37 @@ describe("KvIndexTransport", () => {
   });
 
   // The engine announces the tags a replaced object loses and its root tag.
-  test("an upsert announces the tags the replaced object lost and the root tag", async () => {
+  test("an upsert unindexes and announces the tags the replaced object lost, and the root tag", async () => {
     const transport = await makeTransport();
     const res = await transport.upsertPageObjects("A", [
       {
         object: { ref: "A@1", tag: "task", page: "A", tags: [] },
-        indexed_tags: [],
+        indexed_tags: ["task"],
       },
     ]);
     expect(res.changed_tags).toEqual(["t", "task"]);
+    expect(await transport.countTag("t")).toBe(3 + 2);
+    const resp = await transport.execute({
+      kind: "single",
+      pred: { kind: "tag", tag: "t" },
+    });
+    expect(resp).toMatchObject({
+      kind: "locators",
+      docs: expect.not.arrayContaining([
+        expect.objectContaining({ ref: "A@1" }),
+      ]),
+    });
+  });
+
+  test("an upsert of a new object announces its root tag even when not indexed under it", async () => {
+    const transport = await makeTransport();
+    const res = await transport.upsertPageObjects("D", [
+      {
+        object: { ref: "D@1", tag: "task", page: "D", tags: ["u"] },
+        indexed_tags: ["u"],
+      },
+    ]);
+    expect(res.changed_tags).toEqual(["task", "u"]);
   });
 
   test("counts what a source predicate matches", async () => {
