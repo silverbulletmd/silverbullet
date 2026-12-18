@@ -185,6 +185,56 @@ impl Default for SingleQuery {
     }
 }
 
+/// Writes a `SingleQuery` back in its wire shape.
+impl Serialize for SingleQuery {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            pred: &'a Predicate,
+            order_by: &'a [OrderBySpec],
+            limit: Option<usize>,
+            offset: usize,
+            distinct: bool,
+            group_by: Option<&'a [String]>,
+            aggregates: Option<&'a [AggregateSelect]>,
+            having: Option<&'a [HavingPredicate]>,
+            project: Option<&'a [ProjectField]>,
+            count_only: bool,
+            strict_errors: bool,
+        }
+        let mut wire = Wire {
+            pred: &self.pred,
+            order_by: &self.order_by,
+            limit: self.limit,
+            offset: self.offset,
+            distinct: self.distinct,
+            group_by: None,
+            aggregates: None,
+            having: None,
+            project: None,
+            count_only: false,
+            strict_errors: self.strict_errors,
+        };
+        match &self.output {
+            Output::Locators => {}
+            Output::Count => wire.count_only = true,
+            Output::Project(fields) => wire.project = Some(fields),
+            Output::Group {
+                by,
+                aggregates,
+                having,
+                project,
+            } => {
+                wire.group_by = Some(by);
+                wire.aggregates = Some(aggregates);
+                wire.having = Some(having);
+                wire.project = project.as_deref();
+            }
+        }
+        wire.serialize(s)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JoinSource {
     pub alias: String,
@@ -223,7 +273,8 @@ pub struct JoinQuery {
 
 /// Deserialized by hand from a JSON value (see `query_plan` below).
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QueryPlan {
     Single(SingleQuery),
     Join(JoinQuery),
@@ -640,6 +691,45 @@ mod tests {
     }
 
     #[test]
+    fn plans_round_trip_through_json_in_every_output_mode() {
+        let fields = vec![ProjectField {
+            alias: "a".into(),
+            field: "f".into(),
+        }];
+        let outputs = [
+            Output::Locators,
+            Output::Count,
+            Output::Project(fields.clone()),
+            Output::Group {
+                by: vec!["f".into()],
+                aggregates: vec![AggregateSelect {
+                    alias: "n".into(),
+                    op: AggregateOp::Count,
+                    field: None,
+                }],
+                having: vec![HavingPredicate {
+                    alias: "n".into(),
+                    op: CompareOp::Gt,
+                    value: json!(1),
+                }],
+                project: Some(fields),
+            },
+        ];
+        for output in outputs {
+            let plan = QueryPlan::Single(SingleQuery {
+                pred: Predicate::Tag { tag: "t".into() },
+                limit: Some(2),
+                strict_errors: true,
+                output,
+                ..Default::default()
+            });
+            let wire = serde_json::to_value(&plan).unwrap();
+            assert_eq!(wire["kind"], "single");
+            assert_eq!(serde_json::from_value::<QueryPlan>(wire).unwrap(), plan);
+        }
+    }
+
+    #[test]
     fn from_wire_gives_count_only_then_group_by_then_project_precedence() {
         let by = || Some(vec!["f".to_string()]);
         let fields = || {
@@ -723,6 +813,9 @@ mod tests {
 
     /// What the reader produced for each line of `PLANNER_PLANS` when it was
     /// checked against the serde derives it replaced: one `Debug` line each.
+    /// `UPDATE_EXPECTED=1 cargo test -p silverbullet-index planner_plans`
+    /// rewrites the file. Do that only for an intended parser change, and
+    /// review the diff: it is the record of what each plan reads as.
     const PLANNER_PLANS_EXPECTED: &str = include_str!("../tests/fixtures/planner_plans.expected");
 
     #[test]
@@ -734,6 +827,18 @@ mod tests {
             "only {} plans in the fixture",
             plans.len()
         );
+        if std::env::var_os("UPDATE_EXPECTED").is_some() {
+            let out: String = plans
+                .iter()
+                .map(|l| format!("{:?}\n", serde_json::from_str::<QueryPlan>(l).unwrap()))
+                .collect();
+            let path = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/planner_plans.expected"
+            );
+            std::fs::write(path, out).unwrap();
+            return;
+        }
         assert_eq!(plans.len(), expected.len());
         for (line, want) in plans.iter().zip(expected) {
             let got: QueryPlan = serde_json::from_str(line).unwrap();

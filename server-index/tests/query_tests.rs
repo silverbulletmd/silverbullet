@@ -1381,13 +1381,6 @@ fn test_page_field_absent_and_weird_page_parity() {
     };
     let item = json!({"kind": "tag", "tag": "item"});
     let weird = json!(["P2@20", "P2@30"]);
-    let group_by_page = |aggregates: Value, project: Value| {
-        strict(json!({
-            "pred": item,
-            "order_by": [{"field": "pg", "nulls_first": true}],
-            "group_by": ["page"], "aggregates": aggregates, "project": project,
-        }))
-    };
     let join_on_page = json!({
         "kind": "join",
         "sources": [
@@ -1479,10 +1472,13 @@ fn test_page_field_absent_and_weird_page_parity() {
             // Absent `.page` groups under null and `count(page)` ignores it.
             (
                 "group by page",
-                group_by_page(
-                    json!([{"alias": "cnt_all", "op": "count"}, {"alias": "cnt_page", "op": "count", "field": "page"}]),
-                    json!([{"alias": "pg", "field": "page"}, {"alias": "cnt_all", "field": "cnt_all"}, {"alias": "cnt_page", "field": "cnt_page"}]),
-                ),
+                strict(json!({
+                    "pred": item,
+                    "order_by": [{"field": "pg", "nulls_first": true}],
+                    "group_by": ["page"],
+                    "aggregates": [{"alias": "cnt_all", "op": "count"}, {"alias": "cnt_page", "op": "count", "field": "page"}],
+                    "project": [{"alias": "pg", "field": "page"}, {"alias": "cnt_all", "field": "cnt_all"}, {"alias": "cnt_page", "field": "cnt_page"}],
+                })),
                 json!({"kind": "groups", "groups": [
                     {"pg": null, "cnt_all": 2, "cnt_page": 0},
                     {"pg": "P1", "cnt_all": 1, "cnt_page": 1},
