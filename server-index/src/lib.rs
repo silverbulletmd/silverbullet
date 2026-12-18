@@ -13,7 +13,7 @@ pub use plan::{
 pub use roaring::Roaring;
 pub use snapshot::{SnapshotError, SnapshotLoader};
 pub use storage::{
-    clean_key, DocLocator, FieldIndex, IndexEngine, IndexEntry, IndexStats, MutationResult,
-    PostingRef,
+    clean_key, DocLocator, FieldIndex, IndexEngine, IndexEntry, IndexStats, Mutation,
+    MutationResult, PostingRef,
 };
 pub use strings::{cmp_utf16, StringPool};

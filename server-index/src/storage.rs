@@ -1,8 +1,9 @@
+use crate::plan::{leaf, object, Parsed};
 use crate::roaring::Roaring;
 use crate::snapshot::{SectionDesc, DOC_CHUNK_SIZE, SEC_META_POOL, SEC_TAGS_LIVEDOCS};
 use crate::strings::{cmp_utf16, StringPool};
 use rustc_hash::{FxHashMap, FxHashSet};
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -67,6 +68,67 @@ const DEMOTION_MIN_DOCS: usize = 2000;
 pub struct IndexEntry {
     pub object: Value,
     pub indexed_tags: Vec<String>,
+}
+
+/// One write to the index. Hosts persist and replay it as-is: the JSON form
+/// (`{"op": "replace_page", ...}`) is the WAL record and the wire command.
+/// Deserialized by hand (see `mutation` below): serde's derive for an
+/// internally tagged enum costs about 8 KiB of gzipped Wasm.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Mutation {
+    ReplacePage {
+        page: String,
+        entries: Vec<IndexEntry>,
+    },
+    UpsertPageObjects {
+        page: String,
+        entries: Vec<IndexEntry>,
+    },
+    ClearPage {
+        page: String,
+    },
+    DeleteObject {
+        page: String,
+        tag: String,
+        r#ref: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MutationOp {
+    ReplacePage,
+    UpsertPageObjects,
+    ClearPage,
+    DeleteObject,
+}
+
+fn mutation(v: &Value) -> Parsed<Mutation> {
+    let o = object(v, "internally tagged enum Mutation")?;
+    let page = || leaf(o, "page");
+    Ok(match leaf(o, "op")? {
+        MutationOp::ReplacePage => Mutation::ReplacePage {
+            page: page()?,
+            entries: leaf(o, "entries")?,
+        },
+        MutationOp::UpsertPageObjects => Mutation::UpsertPageObjects {
+            page: page()?,
+            entries: leaf(o, "entries")?,
+        },
+        MutationOp::ClearPage => Mutation::ClearPage { page: page()? },
+        MutationOp::DeleteObject => Mutation::DeleteObject {
+            page: page()?,
+            tag: leaf(o, "tag")?,
+            r#ref: leaf(o, "ref")?,
+        },
+    })
+}
+
+impl<'de> Deserialize<'de> for Mutation {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        mutation(&Value::deserialize(d)?).map_err(de::Error::custom)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1452,6 +1514,32 @@ impl IndexEngine {
         for entry in entries {
             let _ = self.insert_entry(page, page_sym, entry, changed_tags);
         }
+    }
+
+    /// Applies `mutations` in order. The result carries the last generation and
+    /// the changed tags of every mutation, deduplicated in first-seen order.
+    pub fn apply(&mut self, mutations: &[Mutation]) -> MutationResult {
+        let mut result = MutationResult {
+            generation: self.generation,
+            changed_tags: Vec::new(),
+        };
+        for mutation in mutations {
+            let res = match mutation {
+                Mutation::ReplacePage { page, entries } => self.replace_page(page, entries),
+                Mutation::UpsertPageObjects { page, entries } => {
+                    self.upsert_page_objects(page, entries)
+                }
+                Mutation::ClearPage { page } => self.clear_page(page),
+                Mutation::DeleteObject { page, tag, r#ref } => self.delete_object(page, tag, r#ref),
+            };
+            result.generation = res.generation;
+            for tag in res.changed_tags {
+                if !result.changed_tags.contains(&tag) {
+                    result.changed_tags.push(tag);
+                }
+            }
+        }
+        result
     }
 
     pub fn replace_page(&mut self, page: &str, entries: &[IndexEntry]) -> MutationResult {

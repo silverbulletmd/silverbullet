@@ -25,7 +25,6 @@ import type { IndexEntry, IndexStats } from "./query_plan.ts";
 import { LocalWasmTransport } from "./wasm_transport.ts";
 
 const PAGE_COUNT = 25_000;
-const BATCH_SIZE = 500;
 const PROJECT_PAGE_COUNT = 1_000;
 
 const MAX_GZIPPED_WASM_BYTES = 200 * 1024;
@@ -365,13 +364,9 @@ await seedTransport.init();
 
 console.error("[bench] seeding 25,000 pages...");
 const buildStart = performance.now();
-for (let start = 0; start < PAGE_COUNT; start += BATCH_SIZE) {
-  const end = Math.min(start + BATCH_SIZE, PAGE_COUNT);
-  const batch: PageBatch[] = [];
-  for (let i = start; i < end; i++) {
-    batch.push(buildPageEntries(i));
-  }
-  await seedTransport.replacePagesBatch(batch);
+for (let i = 0; i < PAGE_COUNT; i++) {
+  const { page, entries } = buildPageEntries(i);
+  await seedTransport.upsertPageObjects(page, entries);
 }
 const seedElapsedMs = performance.now() - buildStart;
 console.error(

@@ -22,31 +22,21 @@
 //!   next Wasm call, since any subsequent call may overwrite or reallocate `LAST_RESULT`.
 //!
 //! ## JSON payload shapes
-//! - `replace_pages_batch`: `Array<{ page: string, entries: IndexEntry[] }>` -> `MutationResult`
-//! - `upsert_page_objects`: `{ page: string, entries: IndexEntry[] }` -> `MutationResult`
-//! - `clear_page`: raw UTF-8 `page` string -> `MutationResult`
-//! - `delete_object`: `{ page: string, tag: string, ref: string }` -> `MutationResult`
+//! - `apply`: `Mutation[]` -> `MutationResult`
 //! - `get_by_ref`: `{ page: string, tag: string, ref: string }` -> `DocLocator | null`
 //! - `execute_query`: `QueryPlan` -> `QueryResponse`
 //! - `get_stats`: (no input) -> `IndexStats`
 
 use serde::{Deserialize, Serialize};
-use silverbullet_index::{IndexEngine, IndexEntry, MutationResult, QueryPlan, SnapshotLoader};
+use silverbullet_index::{IndexEngine, Mutation, QueryPlan, SnapshotLoader};
 use std::alloc::{alloc as std_alloc, dealloc as std_dealloc, Layout};
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::ptr::NonNull;
 
 thread_local! {
     static ENGINE: RefCell<IndexEngine> = RefCell::new(IndexEngine::new());
     static LAST_RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static LOADER: RefCell<Option<SnapshotLoader>> = const { RefCell::new(None) };
-}
-
-#[derive(Deserialize)]
-struct PageEntriesInput {
-    page: String,
-    entries: Vec<IndexEntry>,
 }
 
 #[derive(Deserialize)]
@@ -66,12 +56,6 @@ unsafe fn read_bytes<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], &'stati
     }
     // SAFETY: Caller guarantees `[ptr, ptr + len)` is a valid readable slice in Wasm linear memory.
     Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
-}
-
-fn read_utf8<'a>(ptr: *const u8, len: usize) -> Result<&'a str, String> {
-    // SAFETY: Caller passes pointer/length allocated via `alloc` in linear memory.
-    let bytes = unsafe { read_bytes(ptr, len) }.map_err(str::to_owned)?;
-    std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8 input: {e}"))
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(ptr: *const u8, len: usize) -> Result<T, String> {
@@ -149,72 +133,12 @@ pub extern "C" fn reset() {
 /// # Safety
 /// `[ptr, ptr + len)` must be valid readable Wasm linear memory.
 #[no_mangle]
-pub unsafe extern "C" fn replace_pages_batch(ptr: *const u8, len: usize) -> i32 {
-    let items: Vec<PageEntriesInput> = match read_json(ptr, len) {
+pub unsafe extern "C" fn apply(ptr: *const u8, len: usize) -> i32 {
+    let mutations: Vec<Mutation> = match read_json(ptr, len) {
         Ok(v) => v,
         Err(e) => return set_last_error(&e),
     };
-    let result = ENGINE.with(|e| {
-        let mut engine = e.borrow_mut();
-        let mut generation = engine.generation();
-        let mut seen = HashSet::new();
-        let mut changed_tags = Vec::new();
-        for item in items {
-            let res = engine.replace_page(&item.page, &item.entries);
-            generation = res.generation;
-            for tag in res.changed_tags {
-                if seen.insert(tag.clone()) {
-                    changed_tags.push(tag);
-                }
-            }
-        }
-        MutationResult {
-            generation,
-            changed_tags,
-        }
-    });
-    write_last_json(&result)
-}
-
-/// # Safety
-/// `[ptr, ptr + len)` must be valid readable Wasm linear memory.
-#[no_mangle]
-pub unsafe extern "C" fn upsert_page_objects(ptr: *const u8, len: usize) -> i32 {
-    let input: PageEntriesInput = match read_json(ptr, len) {
-        Ok(v) => v,
-        Err(e) => return set_last_error(&e),
-    };
-    let result = ENGINE.with(|e| {
-        e.borrow_mut()
-            .upsert_page_objects(&input.page, &input.entries)
-    });
-    write_last_json(&result)
-}
-
-/// # Safety
-/// `[ptr, ptr + len)` must be valid readable Wasm linear memory.
-#[no_mangle]
-pub unsafe extern "C" fn clear_page(ptr: *const u8, len: usize) -> i32 {
-    let page = match read_utf8(ptr, len) {
-        Ok(s) => s,
-        Err(e) => return set_last_error(&e),
-    };
-    let result = ENGINE.with(|e| e.borrow_mut().clear_page(page));
-    write_last_json(&result)
-}
-
-/// # Safety
-/// `[ptr, ptr + len)` must be valid readable Wasm linear memory.
-#[no_mangle]
-pub unsafe extern "C" fn delete_object(ptr: *const u8, len: usize) -> i32 {
-    let input: RefInput = match read_json(ptr, len) {
-        Ok(v) => v,
-        Err(e) => return set_last_error(&e),
-    };
-    let result = ENGINE.with(|e| {
-        e.borrow_mut()
-            .delete_object(&input.page, &input.tag, &input.ref_str)
-    });
+    let result = ENGINE.with(|e| e.borrow_mut().apply(&mutations));
     write_last_json(&result)
 }
 

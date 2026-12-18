@@ -8,7 +8,7 @@ const WASM_PATH = resolve(
   "client_bundle/client/.client/silverbullet_index.wasm",
 );
 
-// The next 8 KiB above the measured size (171.6 KiB, wasm-opt -O3).
+// Headroom above the measured size (163.6 KiB, wasm-opt -O3).
 const MAX_GZIPPED_BYTES = 176 * 1024;
 
 type WasmExports = {
@@ -18,10 +18,7 @@ type WasmExports = {
   last_result_ptr: () => number;
   last_result_len: () => number;
   reset: () => void;
-  replace_pages_batch: (ptr: number, len: number) => number;
-  upsert_page_objects: (ptr: number, len: number) => number;
-  clear_page: (ptr: number, len: number) => number;
-  delete_object: (ptr: number, len: number) => number;
+  apply: (ptr: number, len: number) => number;
   get_by_ref: (ptr: number, len: number) => number;
   execute_query: (ptr: number, len: number) => number;
   section_count: () => number;
@@ -41,7 +38,6 @@ type WasmHelper = {
     fn: (ptr: number, len: number) => number,
     payload: unknown,
   ) => T;
-  callStr: <T>(fn: (ptr: number, len: number) => number, value: string) => T;
 };
 
 async function instantiateWasm(): Promise<{
@@ -96,11 +92,6 @@ async function instantiateWasm(): Promise<{
     payload: unknown,
   ): T => callBytes<T>(fn, encoder.encode(JSON.stringify(payload)));
 
-  const callStr = <T>(
-    fn: (ptr: number, len: number) => number,
-    value: string,
-  ): T => callBytes<T>(fn, encoder.encode(value));
-
   return {
     rawBytes,
     gzipBytes,
@@ -111,7 +102,6 @@ async function instantiateWasm(): Promise<{
       readLastText,
       readLastJson,
       callJson,
-      callStr,
     },
   };
 }
@@ -138,8 +128,9 @@ test("silverbullet_index.wasm exists, fits within 176 KiB gzipped, and round-tri
   const batchRes = wasm.callJson<{
     generation: number;
     changed_tags: string[];
-  }>(exports.replace_pages_batch, [
+  }>(exports.apply, [
     {
+      op: "replace_page",
       page: "Projects/Alpha",
       entries: [
         {
@@ -166,6 +157,7 @@ test("silverbullet_index.wasm exists, fits within 176 KiB gzipped, and round-tri
       ],
     },
     {
+      op: "replace_page",
       page: "Projects/Beta",
       entries: [
         {
@@ -189,22 +181,25 @@ test("silverbullet_index.wasm exists, fits within 176 KiB gzipped, and round-tri
   const upsertRes = wasm.callJson<{
     generation: number;
     changed_tags: string[];
-  }>(exports.upsert_page_objects, {
-    page: "Projects/Alpha",
-    entries: [
-      {
-        object: {
-          ref: "Projects/Alpha@25",
-          tag: "task",
-          page: "Projects/Alpha",
-          name: "Verify snapshot",
-          done: true,
-          priority: 1,
+  }>(exports.apply, [
+    {
+      op: "upsert_page_objects",
+      page: "Projects/Alpha",
+      entries: [
+        {
+          object: {
+            ref: "Projects/Alpha@25",
+            tag: "task",
+            page: "Projects/Alpha",
+            name: "Verify snapshot",
+            done: true,
+            priority: 1,
+          },
+          indexed_tags: ["task"],
         },
-        indexed_tags: ["task"],
-      },
-    ],
-  });
+      ],
+    },
+  ]);
   expect(upsertRes.generation).toBeGreaterThan(batchRes.generation);
   expect(upsertRes.changed_tags).toEqual(["task"]);
 
@@ -338,17 +333,20 @@ test("silverbullet_index.wasm exists, fits within 176 KiB gzipped, and round-tri
   const delRes = wasm.callJson<{
     generation: number;
     changed_tags: string[];
-  }>(exports.delete_object, {
-    page: "Projects/Alpha",
-    tag: "task",
-    ref: "Projects/Alpha@10",
-  });
+  }>(exports.apply, [
+    {
+      op: "delete_object",
+      page: "Projects/Alpha",
+      tag: "task",
+      ref: "Projects/Alpha@10",
+    },
+  ]);
   expect(delRes.changed_tags).toContain("task");
 
-  const clearRes = wasm.callStr<{
+  const clearRes = wasm.callJson<{
     generation: number;
     changed_tags: string[];
-  }>(exports.clear_page, "Projects/Beta");
+  }>(exports.apply, [{ op: "clear_page", page: "Projects/Beta" }]);
   expect(clearRes.changed_tags).toContain("page");
 
   exports.save_snapshot(0);

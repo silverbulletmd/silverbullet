@@ -58,10 +58,7 @@ type WasmExports = {
   last_result_ptr: () => number;
   last_result_len: () => number;
   reset: () => void;
-  replace_pages_batch: (ptr: number, len: number) => number;
-  upsert_page_objects: (ptr: number, len: number) => number;
-  clear_page: (ptr: number, len: number) => number;
-  delete_object: (ptr: number, len: number) => number;
+  apply: (ptr: number, len: number) => number;
   get_by_ref: (ptr: number, len: number) => number;
   execute_query: (ptr: number, len: number) => number;
   section_count: () => number;
@@ -80,7 +77,6 @@ type WasmInstanceWrapper = {
     fn: (ptr: number, len: number) => number,
     payload: unknown,
   ) => T;
-  callStr: <T>(fn: (ptr: number, len: number) => number, value: string) => T;
   loadSnapshot: (sections: Uint8Array[]) => void;
   saveSnapshot: (full: boolean) => { index: number; bytes: Uint8Array }[];
 };
@@ -429,11 +425,6 @@ function wrapWasmInstance(instance: WebAssembly.Instance): WasmInstanceWrapper {
     payload: unknown,
   ): T => callBytes<T>(fn, encoder.encode(wellFormedJson(payload)));
 
-  const callStr = <T>(
-    fn: (ptr: number, len: number) => number,
-    value: string,
-  ): T => callBytes<T>(fn, encoder.encode(value));
-
   const loadSnapshot = (sections: Uint8Array[]): void => {
     for (const section of sections) {
       const { ptr, len } = writeBytes(section);
@@ -472,7 +463,6 @@ function wrapWasmInstance(instance: WebAssembly.Instance): WasmInstanceWrapper {
     readLastText,
     readLastJson,
     callJson,
-    callStr,
     loadSnapshot,
     saveSnapshot,
   };
@@ -806,19 +796,17 @@ export class LocalWasmTransport implements IndexTransport {
   }
 
   /**
-   * Applies records this tab just committed at `firstGen..`. The engine was
-   * at `firstGen - 1`, so its generations must line up; if not, rebuild from
-   * the store, which already holds the records.
+   * Applies the record this tab just committed at `expected`. The engine was
+   * at `expected - 1`, so its generations must line up; if not, rebuild from
+   * the store, which already holds the record.
    */
   private async applyCommitted(
-    records: WalRecord[],
-    firstGen: number,
-    apply: () => MutationResult,
+    record: WalRecord,
+    expected: number,
   ): Promise<MutationResult> {
-    const expected = firstGen + records.length - 1;
     let res: MutationResult;
     try {
-      res = apply();
+      res = this.applyWalRecordToWasm(record);
     } catch (err) {
       if (!(err instanceof WebAssembly.RuntimeError)) throw err;
       await this.rebuildEngine(err);
@@ -993,203 +981,61 @@ export class LocalWasmTransport implements IndexTransport {
     return meta?.reindexInProgress === true;
   }
 
-  async replacePage(
+  replacePage(page: string, entries: IndexEntry[]): Promise<MutationResult> {
+    return this.mutate({ op: "replace_page", page, entries });
+  }
+
+  upsertPageObjects(
     page: string,
     entries: IndexEntry[],
   ): Promise<MutationResult> {
-    return this.enqueueWrite(async () => {
-      this.assertOpen();
-      const record: WalRecord = { op: "replace_page", page, entries };
-      const { firstGen } = await this.commitToStore((gen) =>
-        this.store.writePageMutation(
-          page,
-          "replace",
-          entries,
-          gen,
-          record,
-          this.epoch,
-        ),
-      );
-      const res = await this.applyCommitted([record], firstGen, () =>
-        this.applyWalRecordToWasm(record),
-      );
-
-      if (entries.length > 0) {
-        this.lru.set(page, entries);
-      } else {
-        this.lru.delete(page);
-      }
-
-      this.recordMutationEffects(firstGen - 1, res, record);
-      return res;
-    });
+    return this.mutate({ op: "upsert_page_objects", page, entries });
   }
 
-  async replacePagesBatch(
-    pages: { page: string; entries: IndexEntry[] }[],
+  clearPage(page: string): Promise<MutationResult> {
+    return this.mutate({ op: "clear_page", page });
+  }
+
+  deleteObject(
+    page: string,
+    tag: string,
+    ref: string,
   ): Promise<MutationResult> {
+    return this.mutate({ op: "delete_object", page, tag, ref });
+  }
+
+  /**
+   * Commits `record` to the store, applies it to the engine, mirrors the
+   * page's new payload into the LRU, then broadcasts and emits the change.
+   */
+  private mutate(record: WalRecord): Promise<MutationResult> {
     return this.enqueueWrite(async () => {
       this.assertOpen();
-      if (pages.length === 0) {
-        return { generation: this.currentGeneration, changed_tags: [] };
-      }
-      const records: WalRecord[] = pages.map((p) => ({
-        op: "replace_page",
-        page: p.page,
-        entries: p.entries,
-      }));
-      const { firstGen } = await this.commitToStore((gen) =>
-        this.store.writeBatchReplace(
-          pages.map((p, idx) => ({
-            page: p.page,
-            entries: p.entries,
-            walGen: gen + idx,
-          })),
-          this.epoch,
-        ),
+      const { firstGen, value: next } = await this.commitToStore((gen) =>
+        this.store.writePageMutation(record, gen, this.epoch),
       );
-      const res = await this.applyCommitted(records, firstGen, () => {
-        const wasm = this.requireWasm();
-        try {
-          return wasm.callJson<MutationResult>(
-            wasm.exports.replace_pages_batch,
-            pages,
-          );
-        } catch (err) {
-          if (!(err instanceof WasmInputError)) throw err;
-          // The engine applies nothing from a batch it refuses, so apply the
-          // pages one by one and let applyWalRecordToWasm drop the bad ones.
-          const changed = new Set<string>();
-          let generation = this.currentGeneration;
-          for (const record of records) {
-            const one = this.applyWalRecordToWasm(record);
-            generation = one.generation;
-            for (const t of one.changed_tags) changed.add(t);
-          }
-          return { generation, changed_tags: [...changed] };
-        }
-      });
-
-      for (const p of pages) {
-        if (p.entries.length > 0) {
-          this.lru.set(p.page, p.entries);
-        } else {
-          this.lru.delete(p.page);
-        }
+      const res = await this.applyCommitted(record, firstGen);
+      if (next?.length) {
+        this.lru.set(record.page, next);
+      } else {
+        this.lru.delete(record.page);
       }
-
-      // Broadcast each page step so peers track exact per-generation sequence.
-      let batchBytes = 0;
-      for (let i = 0; i < records.length; i++) {
-        const gen = firstGen + i;
-        batchBytes += estimateValueBytes(records[i]);
-        this.postBroadcast({
-          senderId: this.instanceId,
-          kind: "mutation",
-          epoch: this.epoch,
-          generation: gen,
-          prevGeneration: gen - 1,
-          record: records[i],
-        });
-      }
-
-      this.walPendingCount += pages.length;
-      this.walPendingBytes += batchBytes;
+      this.walPendingCount += 1;
+      this.walPendingBytes += estimateValueBytes(record);
       this.maybeScheduleCompaction();
+      this.postBroadcast({
+        senderId: this.instanceId,
+        kind: "mutation",
+        epoch: this.epoch,
+        generation: res.generation,
+        prevGeneration: firstGen - 1,
+        record,
+      });
       this.emitChanged({
         generation: res.generation,
         changedTags: res.changed_tags,
         remote: false,
       });
-      return res;
-    });
-  }
-
-  async upsertPageObjects(
-    page: string,
-    entries: IndexEntry[],
-  ): Promise<MutationResult> {
-    return this.enqueueWrite(async () => {
-      this.assertOpen();
-      const record: WalRecord = { op: "upsert_page_objects", page, entries };
-      const { firstGen, value: storedEntries } = await this.commitToStore(
-        (gen) =>
-          this.store.writePageMutation(
-            page,
-            "upsert",
-            entries,
-            gen,
-            record,
-            this.epoch,
-          ),
-      );
-      const res = await this.applyCommitted([record], firstGen, () =>
-        this.applyWalRecordToWasm(record),
-      );
-
-      if (storedEntries && storedEntries.length > 0) {
-        this.lru.set(page, storedEntries);
-      } else {
-        this.lru.delete(page);
-      }
-
-      this.recordMutationEffects(firstGen - 1, res, record);
-      return res;
-    });
-  }
-
-  async clearPage(page: string): Promise<MutationResult> {
-    return this.enqueueWrite(async () => {
-      this.assertOpen();
-      const record: WalRecord = { op: "clear_page", page };
-      const { firstGen } = await this.commitToStore((gen) =>
-        this.store.writePageMutation(
-          page,
-          "clear",
-          undefined,
-          gen,
-          record,
-          this.epoch,
-        ),
-      );
-      const res = await this.applyCommitted([record], firstGen, () =>
-        this.applyWalRecordToWasm(record),
-      );
-      this.lru.delete(page);
-
-      this.recordMutationEffects(firstGen - 1, res, record);
-      return res;
-    });
-  }
-
-  async deleteObject(
-    page: string,
-    tag: string,
-    ref: string,
-  ): Promise<MutationResult> {
-    return this.enqueueWrite(async () => {
-      this.assertOpen();
-      const record: WalRecord = { op: "delete_object", page, tag, ref };
-      const { firstGen, value: updated } = await this.commitToStore((gen) =>
-        this.store.writePageMutation(
-          page,
-          "delete",
-          { tag, ref },
-          gen,
-          record,
-          this.epoch,
-        ),
-      );
-      const res = await this.applyCommitted([record], firstGen, () =>
-        this.applyWalRecordToWasm(record),
-      );
-      if (updated && updated.length > 0) {
-        this.lru.set(page, updated);
-      } else {
-        this.lru.delete(page);
-      }
-
-      this.recordMutationEffects(firstGen - 1, res, record);
       return res;
     });
   }
@@ -1203,29 +1049,6 @@ export class LocalWasmTransport implements IndexTransport {
     ) {
       this.scheduleCompaction();
     }
-  }
-
-  private recordMutationEffects(
-    prevGeneration: number,
-    res: MutationResult,
-    record: WalRecord,
-  ): void {
-    this.walPendingCount += 1;
-    this.walPendingBytes += estimateValueBytes(record);
-    this.maybeScheduleCompaction();
-    this.postBroadcast({
-      senderId: this.instanceId,
-      kind: "mutation",
-      epoch: this.epoch,
-      generation: res.generation,
-      prevGeneration,
-      record,
-    });
-    this.emitChanged({
-      generation: res.generation,
-      changedTags: res.changed_tags,
-      remote: false,
-    });
   }
 
   private scheduleCompaction(): void {
@@ -1378,35 +1201,13 @@ export class LocalWasmTransport implements IndexTransport {
         `[index] The engine refused the ${record.op} record for page "${record.page}"; dropping the page from the index until it is indexed again:`,
         err.message,
       );
-      const wasm = this.requireWasm();
-      return wasm.callStr<MutationResult>(wasm.exports.clear_page, record.page);
+      return this.sendWalRecordToWasm({ op: "clear_page", page: record.page });
     }
   }
 
   private sendWalRecordToWasm(record: WalRecord): MutationResult {
     const wasm = this.requireWasm();
-    switch (record.op) {
-      case "replace_page":
-        return wasm.callJson<MutationResult>(wasm.exports.replace_pages_batch, [
-          { page: record.page, entries: record.entries },
-        ]);
-      case "upsert_page_objects":
-        return wasm.callJson<MutationResult>(wasm.exports.upsert_page_objects, {
-          page: record.page,
-          entries: record.entries,
-        });
-      case "clear_page":
-        return wasm.callStr<MutationResult>(
-          wasm.exports.clear_page,
-          record.page,
-        );
-      case "delete_object":
-        return wasm.callJson<MutationResult>(wasm.exports.delete_object, {
-          page: record.page,
-          tag: record.tag,
-          ref: record.ref,
-        });
-    }
+    return wasm.callJson<MutationResult>(wasm.exports.apply, [record]);
   }
 
   private applyWalRecordToLru(record: WalRecord): void {

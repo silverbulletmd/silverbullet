@@ -615,3 +615,76 @@ fn test_numeric_ref_pos_not_interned_and_csr_inline_vs_large() {
     assert!(engine.get_by_ref("Big", "task", "Big@110").is_none());
     assert_eq!(engine.page_doc_ids("Big").len(), 299);
 }
+
+#[test]
+fn test_apply_mixed_batch_equals_direct_calls() {
+    use silverbullet_index::{Mutation, MutationResult};
+    let task = |page: &str, pos: u32, done: bool| IndexEntry {
+        object: json!({ "tag": "task", "ref": format!("{page}@{pos}"), "page": page, "done": done }),
+        indexed_tags: vec!["task".into()],
+    };
+    let page = |name: &str| IndexEntry {
+        object: json!({ "tag": "page", "ref": name, "page": name, "name": name }),
+        indexed_tags: vec!["page".into()],
+    };
+    // The WAL record JSON the TS host persists and Pro's Node host sends.
+    let batch: Vec<Mutation> = serde_json::from_value(json!([
+        { "op": "replace_page", "page": "A", "entries": [
+            { "object": page("A").object, "indexed_tags": ["page"] },
+            { "object": task("A", 10, false).object, "indexed_tags": ["task"] },
+        ] },
+        { "op": "upsert_page_objects", "page": "B", "entries": [
+            { "object": page("B").object, "indexed_tags": ["page"] },
+            { "object": task("B", 5, true).object, "indexed_tags": ["task"] },
+        ] },
+        { "op": "delete_object", "page": "A", "tag": "task", "ref": "A@10" },
+        { "op": "clear_page", "page": "B" },
+        { "op": "upsert_page_objects", "page": "C", "entries": [
+            { "object": page("C").object, "indexed_tags": ["page"] },
+        ] },
+    ]))
+    .unwrap();
+
+    let mut direct = IndexEngine::new();
+    let results = [
+        direct.replace_page("A", &[page("A"), task("A", 10, false)]),
+        direct.upsert_page_objects("B", &[page("B"), task("B", 5, true)]),
+        direct.delete_object("A", "task", "A@10"),
+        direct.clear_page("B"),
+        direct.upsert_page_objects("C", &[page("C")]),
+    ];
+
+    let mut applied = IndexEngine::new();
+    let res = applied.apply(&batch);
+
+    // Last generation wins; changed tags deduplicated in first-seen order.
+    let mut changed_tags: Vec<String> = Vec::new();
+    for r in &results {
+        for t in &r.changed_tags {
+            if !changed_tags.contains(t) {
+                changed_tags.push(t.clone());
+            }
+        }
+    }
+    assert_eq!(
+        res,
+        MutationResult {
+            generation: results.last().unwrap().generation,
+            changed_tags,
+        }
+    );
+    assert_eq!(applied.stats(), direct.stats());
+    for (p, tag, r) in [
+        ("A", "page", "A"),
+        ("A", "task", "A@10"),
+        ("B", "page", "B"),
+        ("C", "page", "C"),
+    ] {
+        assert_eq!(applied.get_by_ref(p, tag, r), direct.get_by_ref(p, tag, r));
+    }
+
+    // A single mutation is exactly the direct call.
+    let mut one = IndexEngine::new();
+    let single = one.apply(&[Mutation::ClearPage { page: "X".into() }]);
+    assert_eq!(single, IndexEngine::new().clear_page("X"));
+}

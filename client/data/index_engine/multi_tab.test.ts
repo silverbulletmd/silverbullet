@@ -151,16 +151,10 @@ describe("LocalWasmTransport across tabs", () => {
       page,
       entries: [pageEntry(page)],
     });
-    await store.writePageMutation(
-      "A",
-      "replace",
-      [pageEntry("A")],
-      1,
-      rec("A"),
+    await store.writePageMutation(rec("A"), 1);
+    await expect(store.writePageMutation(rec("B"), 1)).rejects.toBeInstanceOf(
+      IndexWriteConflictError,
     );
-    await expect(
-      store.writePageMutation("B", "replace", [pageEntry("B")], 1, rec("B")),
-    ).rejects.toBeInstanceOf(IndexWriteConflictError);
     // Nothing from the rejected write landed.
     expect((await store.getPages(["B"])).size).toBe(0);
     expect((await store.getHead()).gen).toBe(1);

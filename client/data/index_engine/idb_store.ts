@@ -238,18 +238,10 @@ export type IndexStore = {
    * what serializes writers across tabs.
    */
   writePageMutation(
-    page: string,
-    mode: "replace" | "upsert" | "clear" | "delete",
-    entriesOrRef: IndexEntry[] | { tag: string; ref: string } | undefined,
+    record: WalRecord,
     walGen: number,
-    walRecord: WalRecord,
     epoch?: string,
   ): Promise<IndexEntry[] | undefined>;
-  /** As `writePageMutation`, for consecutive `walGen`s starting at head + 1. */
-  writeBatchReplace(
-    items: { page: string; entries: IndexEntry[]; walGen: number }[],
-    epoch?: string,
-  ): Promise<void>;
   readWalAfter(generation: number): Promise<WalEntry[]>;
   /**
    * Persists snapshot sections and prunes the WAL up to `snapshotGen`.
@@ -361,36 +353,35 @@ export function applyDeleteObjectToEntries(
   });
 }
 
+/** The page's payload after `record`, or `undefined` when none is left. */
 async function resolveNextPageEntries(
-  page: string,
-  mode: "replace" | "upsert" | "clear" | "delete",
-  entriesOrRef: IndexEntry[] | { tag: string; ref: string } | undefined,
+  record: WalRecord,
   getExisting: () => Promise<IndexEntry[]>,
 ): Promise<IndexEntry[] | undefined> {
-  if (mode === "replace") {
-    const entries = (entriesOrRef as IndexEntry[] | undefined) ?? [];
-    return entries.length > 0 ? entries : undefined;
+  let next: IndexEntry[];
+  switch (record.op) {
+    case "replace_page":
+      next = record.entries;
+      break;
+    case "clear_page":
+      return undefined;
+    case "upsert_page_objects":
+      next = mergeUpsertEntries(
+        await getExisting(),
+        record.entries,
+        record.page,
+      );
+      break;
+    case "delete_object":
+      next = applyDeleteObjectToEntries(
+        await getExisting(),
+        record.page,
+        record.tag,
+        record.ref,
+      );
+      break;
   }
-  if (mode === "clear") {
-    return undefined;
-  }
-  const existing = await getExisting();
-  if (mode === "upsert") {
-    const merged = mergeUpsertEntries(
-      existing,
-      (entriesOrRef as IndexEntry[] | undefined) ?? [],
-      page,
-    );
-    return merged.length > 0 ? merged : undefined;
-  }
-  const target = entriesOrRef as { tag: string; ref: string };
-  const updated = applyDeleteObjectToEntries(
-    existing,
-    page,
-    target.tag,
-    target.ref,
-  );
-  return updated.length > 0 ? updated : undefined;
+  return next.length > 0 ? next : undefined;
 }
 
 function isRecoverableIdbError(err: unknown): boolean {
@@ -985,17 +976,13 @@ export class IndexedDBStore implements IndexStore {
   }
 
   async writePageMutation(
-    page: string,
-    mode: "replace" | "upsert" | "clear" | "delete",
-    entriesOrRef: IndexEntry[] | { tag: string; ref: string } | undefined,
+    record: WalRecord,
     walGen: number,
-    walRecord: WalRecord,
     epoch?: string,
   ): Promise<IndexEntry[] | undefined> {
+    const page = record.page;
     const nextEntries = await resolveNextPageEntries(
-      page,
-      mode,
-      entriesOrRef,
+      record,
       async () => (await this.getPages([page])).get(page) ?? [],
     );
 
@@ -1006,7 +993,7 @@ export class IndexedDBStore implements IndexStore {
       this.encodePageKey(page),
       nextEntries !== undefined ? this.encodeValue(nextEntries) : undefined,
       heads?.length ? this.encodeValue(heads) : undefined,
-      this.encodeValue(slimWalRecord(walRecord)),
+      this.encodeValue(slimWalRecord(record)),
     ]);
 
     // The payload read above happened before this transaction, but the head
@@ -1042,69 +1029,6 @@ export class IndexedDBStore implements IndexStore {
     });
 
     return nextEntries;
-  }
-
-  async writeBatchReplace(
-    items: { page: string; entries: IndexEntry[]; walGen: number }[],
-    epoch?: string,
-  ): Promise<void> {
-    if (items.length === 0) return;
-    const firstGen = items[0].walGen;
-    const lastGen = items[items.length - 1].walGen;
-
-    const prepared = await Promise.all(
-      items.map(async ({ page, entries, walGen }) => {
-        const walRecord: StoredWalRecord = { op: "replace_page", page };
-        const heads = pageHeadEntries(entries);
-        const [encKey, encVal, encHeads, encWal] = await Promise.all([
-          this.encodePageKey(page),
-          entries.length > 0 ? this.encodeValue(entries) : undefined,
-          heads.length > 0 ? this.encodeValue(heads) : undefined,
-          this.encodeValue(walRecord),
-        ]);
-        return {
-          encKey,
-          encVal,
-          hasEntries: entries.length > 0,
-          encHeads,
-          walGen,
-          encWal,
-        };
-      }),
-    );
-
-    await this.withRecovery(async (db) => {
-      const tx = db.transaction(
-        [PAGES_STORE, HEADS_STORE, WAL_STORE, META_STORE],
-        "readwrite",
-      );
-      const pagesStore = tx.objectStore(PAGES_STORE);
-      const headsStore = tx.objectStore(HEADS_STORE);
-      const walStore = tx.objectStore(WAL_STORE);
-      const metaStore = tx.objectStore(META_STORE);
-      const head = toStoreHead(await metaStore.get(HEAD_KEY));
-      try {
-        checkHead(head, firstGen, epoch);
-      } catch (err) {
-        await tx.done;
-        throw err;
-      }
-      await Promise.all([
-        metaStore.put({ gen: lastGen, epoch: head.epoch }, HEAD_KEY),
-        ...prepared.map((p) =>
-          p.hasEntries
-            ? pagesStore.put(p.encVal, p.encKey)
-            : pagesStore.delete(p.encKey),
-        ),
-        ...prepared.map((p) =>
-          p.encHeads !== undefined
-            ? headsStore.put(p.encHeads, p.encKey)
-            : headsStore.delete(p.encKey),
-        ),
-        ...prepared.map((p) => walStore.put(p.encWal, p.walGen)),
-        tx.done,
-      ]);
-    });
   }
 
   async readWalAfter(generation: number): Promise<WalEntry[]> {
@@ -1408,18 +1332,14 @@ export class InMemoryPayloadStore implements IndexStore {
   }
 
   async writePageMutation(
-    page: string,
-    mode: "replace" | "upsert" | "clear" | "delete",
-    entriesOrRef: IndexEntry[] | { tag: string; ref: string } | undefined,
+    record: WalRecord,
     walGen: number,
-    walRecord: WalRecord,
     epoch?: string,
   ): Promise<IndexEntry[] | undefined> {
     checkHead(this.head, walGen, epoch);
+    const page = record.page;
     const resolved = await resolveNextPageEntries(
-      page,
-      mode,
-      entriesOrRef,
+      record,
       async () => this.pages.get(page) ?? [],
     );
     const nextEntries = resolved ? structuredClone(resolved) : undefined;
@@ -1429,27 +1349,9 @@ export class InMemoryPayloadStore implements IndexStore {
     } else {
       this.pages.delete(page);
     }
-    this.wal.set(walGen, structuredClone(walRecord));
+    this.wal.set(walGen, structuredClone(record));
     this.head = { gen: walGen, epoch: this.head.epoch };
     return nextEntries ? structuredClone(nextEntries) : undefined;
-  }
-
-  async writeBatchReplace(
-    items: { page: string; entries: IndexEntry[]; walGen: number }[],
-    epoch?: string,
-  ): Promise<void> {
-    if (items.length === 0) return;
-    checkHead(this.head, items[0].walGen, epoch);
-    for (const { page, entries, walGen } of items) {
-      await this.writePageMutation(
-        page,
-        "replace",
-        entries,
-        walGen,
-        { op: "replace_page", page, entries },
-        epoch,
-      );
-    }
   }
 
   async readWalAfter(generation: number): Promise<WalEntry[]> {

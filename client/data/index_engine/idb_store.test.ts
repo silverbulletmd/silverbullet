@@ -99,32 +99,35 @@ describe("IndexedDBStore", () => {
       indexed_tags: ["anchor"],
     };
 
-    await store.writePageMutation(page, "replace", [taskAt10], 1, {
-      op: "replace_page",
-      page,
-      entries: [taskAt10],
-    });
-    await store.writePageMutation(page, "upsert", [anchorAt10], 2, {
-      op: "upsert_page_objects",
-      page,
-      entries: [anchorAt10],
-    });
+    await store.writePageMutation(
+      {
+        op: "replace_page",
+        page,
+        entries: [taskAt10],
+      },
+      1,
+    );
+    await store.writePageMutation(
+      {
+        op: "upsert_page_objects",
+        page,
+        entries: [anchorAt10],
+      },
+      2,
+    );
 
     let pages = await store.getPages([page]);
     expect(pages.get(page)).toHaveLength(2);
 
     // Secondary-tag delete leaves the host task intact while unlinking "urgent".
     await store.writePageMutation(
-      page,
-      "delete",
-      { tag: "urgent", ref: `${page}@10` },
-      3,
       {
         op: "delete_object",
         page,
         tag: "urgent",
         ref: `${page}@10`,
       },
+      3,
     );
     pages = await store.getPages([page]);
     const entriesAfterSecDel = pages.get(page)!;
@@ -134,16 +137,13 @@ describe("IndexedDBStore", () => {
 
     // Root-tag delete removes only the anchor, leaving the colliding task at @10.
     await store.writePageMutation(
-      page,
-      "delete",
-      { tag: "anchor", ref: `${page}@10` },
-      4,
       {
         op: "delete_object",
         page,
         tag: "anchor",
         ref: `${page}@10`,
       },
+      4,
     );
     pages = await store.getPages([page]);
     expect(pages.get(page)).toHaveLength(1);
@@ -174,10 +174,14 @@ describe("IndexedDBStore", () => {
     for (const store of [idb, new InMemoryPayloadStore("heads")]) {
       const a = [makePageEntry("A"), makeTaskEntry("A", 5, "a task")];
       const b = [makePageEntry("B", { tags: ["x"] })];
-      await store.writeBatchReplace([
-        { page: "A", entries: a, walGen: 1 },
-        { page: "B", entries: b, walGen: 2 },
-      ]);
+      await store.writePageMutation(
+        { op: "replace_page", page: "A", entries: a },
+        1,
+      );
+      await store.writePageMutation(
+        { op: "replace_page", page: "B", entries: b },
+        2,
+      );
       let heads = await store.getPageHeads(["A", "B", "C"]);
       expect(heads.get("A")).toEqual([a[0]]);
       expect(heads.get("B")).toEqual(b);
@@ -185,33 +189,45 @@ describe("IndexedDBStore", () => {
 
       // An upsert of other objects keeps the head; a new page object replaces it
       const renamed = makePageEntry("A", { displayName: "Alpha" });
-      await store.writePageMutation("A", "upsert", [renamed], 3, {
-        op: "upsert_page_objects",
-        page: "A",
-        entries: [renamed],
-      });
+      await store.writePageMutation(
+        {
+          op: "upsert_page_objects",
+          page: "A",
+          entries: [renamed],
+        },
+        3,
+      );
       heads = await store.getPageHeads(["A"]);
       expect(heads.get("A")).toEqual([renamed]);
       expect((await store.getPages(["A"])).get("A")).toHaveLength(2);
 
       // No page object left, or no page: no head
-      await store.writePageMutation("A", "replace", [a[1]], 4, {
-        op: "replace_page",
-        page: "A",
-        entries: [a[1]],
-      });
-      await store.writePageMutation("B", "clear", undefined, 5, {
-        op: "clear_page",
-        page: "B",
-      });
+      await store.writePageMutation(
+        {
+          op: "replace_page",
+          page: "A",
+          entries: [a[1]],
+        },
+        4,
+      );
+      await store.writePageMutation(
+        {
+          op: "clear_page",
+          page: "B",
+        },
+        5,
+      );
       heads = await store.getPageHeads(["A", "B"]);
       expect(heads.size).toBe(0);
 
-      await store.writePageMutation("B", "replace", b, 6, {
-        op: "replace_page",
-        page: "B",
-        entries: b,
-      });
+      await store.writePageMutation(
+        {
+          op: "replace_page",
+          page: "B",
+          entries: b,
+        },
+        6,
+      );
       await store.clearAll();
       expect((await store.getPageHeads(["B"])).size).toBe(0);
     }
@@ -230,23 +246,33 @@ describe("IndexedDBStore", () => {
       object: { ref: `${p}@9`, tag: "anchor", page: p, name: "a" },
       indexed_tags: ["anchor"],
     };
-    await store.writePageMutation(p, "replace", [task], 1, {
-      op: "replace_page",
-      page: p,
-      entries: [task],
-    });
-    await store.writePageMutation(p, "upsert", [anchor], 2, {
-      op: "upsert_page_objects",
-      page: p,
-      entries: [anchor],
-    });
-    await store.writeBatchReplace([
-      { page: q, entries: [makePageEntry(q)], walGen: 3 },
-    ]);
-    await store.writePageMutation(q, "clear", undefined, 4, {
-      op: "clear_page",
-      page: q,
-    });
+    await store.writePageMutation(
+      {
+        op: "replace_page",
+        page: p,
+        entries: [task],
+      },
+      1,
+    );
+    await store.writePageMutation(
+      {
+        op: "upsert_page_objects",
+        page: p,
+        entries: [anchor],
+      },
+      2,
+    );
+    await store.writePageMutation(
+      { op: "replace_page", page: q, entries: [makePageEntry(q)] },
+      3,
+    );
+    await store.writePageMutation(
+      {
+        op: "clear_page",
+        page: q,
+      },
+      4,
+    );
 
     // On disk, replace/upsert records name the page but carry no entries.
     const raw = await openDB(dbName);
@@ -289,11 +315,14 @@ describe("IndexedDBStore", () => {
     const p = "Notes/Race";
     const v1 = makeTaskEntry(p, 1, "v1");
     const v2 = makeTaskEntry(p, 1, "v2");
-    await store.writePageMutation(p, "replace", [v1], 1, {
-      op: "replace_page",
-      page: p,
-      entries: [v1],
-    });
+    await store.writePageMutation(
+      {
+        op: "replace_page",
+        page: p,
+        entries: [v1],
+      },
+      1,
+    );
 
     // Another tab commits gen 2 between our WAL read and payload read.
     const proto = Object.getPrototypeOf(store);
@@ -303,11 +332,14 @@ describe("IndexedDBStore", () => {
       async function (this: unknown, ...args: unknown[]) {
         if (!raced) {
           raced = true;
-          await other.writePageMutation(p, "replace", [v2], 2, {
-            op: "replace_page",
-            page: p,
-            entries: [v2],
-          });
+          await other.writePageMutation(
+            {
+              op: "replace_page",
+              page: p,
+              entries: [v2],
+            },
+            2,
+          );
         }
         return original.apply(this, args);
       },
@@ -394,11 +426,14 @@ describe("IndexedDBStore", () => {
       makePageEntry(secretPage, { summary: secretTitle }),
       makeTaskEntry(secretPage, 42, secretNote),
     ];
-    await store.writePageMutation(secretPage, "replace", entries, 1, {
-      op: "replace_page",
-      page: secretPage,
-      entries,
-    });
+    await store.writePageMutation(
+      {
+        op: "replace_page",
+        page: secretPage,
+        entries,
+      },
+      1,
+    );
     await store.writeCompactedSnapshot(
       [
         {
@@ -411,11 +446,14 @@ describe("IndexedDBStore", () => {
       1,
       1,
     );
-    await store.writePageMutation(secretPage, "upsert", entries, 2, {
-      op: "upsert_page_objects",
-      page: secretPage,
-      entries,
-    });
+    await store.writePageMutation(
+      {
+        op: "upsert_page_objects",
+        page: secretPage,
+        entries,
+      },
+      2,
+    );
     await store.updateMeta((cur) => ({
       formatVersion: cur?.formatVersion ?? INDEX_STORE_FORMAT_VERSION,
       indexVersion: 16,
@@ -473,11 +511,14 @@ describe("IndexedDBStore", () => {
 
     const page = "Notes/MobileDraft";
     const entry = makePageEntry(page);
-    await store.writePageMutation(page, "replace", [entry], 1, {
-      op: "replace_page",
-      page,
-      entries: [entry],
-    });
+    await store.writePageMutation(
+      {
+        op: "replace_page",
+        page,
+        entries: [entry],
+      },
+      1,
+    );
 
     // 1. Simulate iOS closing the underlying IDBDatabase handle while backgrounded.
     const rawHandle = store.getRawDb();
@@ -504,15 +545,12 @@ describe("IndexedDBStore", () => {
       const nextPage = `Notes/${errName}`;
       const nextEntry = makePageEntry(nextPage);
       await store.writePageMutation(
-        nextPage,
-        "replace",
-        [nextEntry],
-        errName === "AbortError" ? 2 : 3,
         {
           op: "replace_page",
           page: nextPage,
           entries: [nextEntry],
         },
+        errName === "AbortError" ? 2 : 3,
       );
       const check = await store.getPages([nextPage]);
       expect(check.get(nextPage)).toHaveLength(1);
@@ -562,11 +600,14 @@ describe("IndexedDBStore", () => {
     await store.init();
 
     const entry = makePageEntry("Notes/Ephemeral");
-    await store.writePageMutation("Notes/Ephemeral", "replace", [entry], 1, {
-      op: "replace_page",
-      page: "Notes/Ephemeral",
-      entries: [entry],
-    });
+    await store.writePageMutation(
+      {
+        op: "replace_page",
+        page: "Notes/Ephemeral",
+        entries: [entry],
+      },
+      1,
+    );
 
     const pages = await store.getPages(["Notes/Ephemeral"]);
     expect(pages.get("Notes/Ephemeral")).toHaveLength(1);
@@ -585,11 +626,14 @@ describe("IndexedDBStore", () => {
 
     const page = "Notes/TxAbort";
     const entry = makePageEntry(page);
-    await store.writePageMutation(page, "replace", [entry], 1, {
-      op: "replace_page",
-      page,
-      entries: [entry],
-    });
+    await store.writePageMutation(
+      {
+        op: "replace_page",
+        page,
+        entries: [entry],
+      },
+      1,
+    );
     await store.setMeta({
       formatVersion: INDEX_STORE_FORMAT_VERSION,
       indexVersion: 16,

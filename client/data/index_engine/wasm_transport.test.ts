@@ -966,7 +966,9 @@ describe("LocalWasmTransport hydration from IndexedDB", () => {
         ],
       };
     });
-    await tabA.replacePagesBatch(pages);
+    for (const { page, entries } of pages) {
+      await tabA.upsertPageObjects(page, entries);
+    }
     await tabA.compact();
     await tabA.close();
     const storeB = new IndexedDBStore(dbName, { encryptionKey });
@@ -1123,9 +1125,7 @@ describe("LocalWasmTransport with strings and records the engine can't take", ()
     ]);
     await t.upsertPageObjects("C", [pageEntry("C")]);
     await t.clearPage("A");
-    await t.replacePagesBatch([
-      { page: "D", entries: [pageEntry("D", { x: `${half}${half}` })] },
-    ]);
+    await t.upsertPageObjects("D", [pageEntry("D", { x: `${half}${half}` })]);
     expect(t.generation()).toBe(5);
     expect(await pageNames(t)).toEqual(["B", "C", "D"]);
 
@@ -1165,10 +1165,8 @@ describe("LocalWasmTransport with strings and records the engine can't take", ()
       indexed_tags: [42],
     } as unknown as IndexEntry;
     await t.upsertPageObjects("Bad", [bad]);
-    await t.replacePagesBatch([
-      { page: "Bad2", entries: [bad] },
-      { page: "Fine", entries: [pageEntry("Fine")] },
-    ]);
+    await t.upsertPageObjects("Bad2", [bad]);
+    await t.upsertPageObjects("Fine", [pageEntry("Fine")]);
     expect(t.generation()).toBe(5);
     expect(await pageNames(t)).toEqual(["Fine", "Good"]);
 
