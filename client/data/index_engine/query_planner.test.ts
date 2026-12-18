@@ -3,7 +3,10 @@ import fieldPolicy from "../../../server-index/field_policy.json";
 import { Config } from "../../config.ts";
 import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import { parseExpressionString } from "../../space_lua/parse.ts";
-import type { LuaCollectionQuery } from "../../space_lua/query_collection.ts";
+import {
+  containsAggregate,
+  type LuaCollectionQuery,
+} from "../../space_lua/query_collection.ts";
 import {
   type LuaEnv,
   LuaNativeJSFunction,
@@ -1848,6 +1851,38 @@ describe("QueryPlanner review fixes", () => {
       { to: "Other", snippet: "See [[Other]]" },
       { to: "Target", snippet: "See [[Target]]" },
     ]);
+  });
+});
+
+describe("aggregate detection", () => {
+  test("the planner and the Lua run agree on what an aggregate is", () => {
+    const config = new Config();
+    // A filtered call of a function that is not an aggregate used to count
+    // as one in the planner only, which then planned a grouped query
+    const notAggregate = parseCollectionQuery(
+      `query[[from i = src select { n = notAnAggregate(i.points) filter(where i.points > 1) }]]`,
+    ).query;
+    const aggregate = parseCollectionQuery(
+      `query[[from i = src select { n = count(i.points) filter(where i.points > 1) }]]`,
+    ).query;
+    expect(containsAggregate(notAggregate.select!, config)).toBe(false);
+    expect(containsAggregate(aggregate.select!, config)).toBe(true);
+  });
+
+  test("a filtered call of a non-aggregate is not planned as grouped", async () => {
+    const { env, sf } = makeEnv();
+    const { query } = parseCollectionQuery(
+      `query[[from i = src select { n = notAnAggregate(i.points) filter(where i.points > 1) }]]`,
+    );
+    const { plan } = await planSingleQuery(
+      { kind: "tag", tag: "ticket" },
+      query,
+      env,
+      sf,
+      new Config(),
+    );
+    expect(plan.group_by).toBeUndefined();
+    expect(plan.aggregates).toBeUndefined();
   });
 });
 

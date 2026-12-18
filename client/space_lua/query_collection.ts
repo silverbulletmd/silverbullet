@@ -220,7 +220,15 @@ function rowWise(query: LuaCollectionQuery, config?: Config): boolean {
   );
 }
 
-function containsAggregate(expr: LuaExpression, config?: Config): boolean {
+/**
+ * Whether `expr` calls an aggregate: a known aggregate function, bare or with
+ * a `filter`. The planner and the Lua run both ask this, so a query is
+ * grouped in both or in neither.
+ */
+export function containsAggregate(
+  expr: LuaExpression,
+  config?: Config,
+): boolean {
   switch (expr.type) {
     case "FilteredCall": {
       const fc = (expr as LuaFilteredCallExpression).call;

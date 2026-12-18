@@ -3,14 +3,16 @@ import type {
   LuaExpression,
   LuaTableAccessExpression,
 } from "../../space_lua/ast.ts";
-import type { LuaCollectionQuery } from "../../space_lua/query_collection.ts";
+import {
+  containsAggregate,
+  type LuaCollectionQuery,
+} from "../../space_lua/query_collection.ts";
 import type { LuaEnv, LuaStackFrame } from "../../space_lua/runtime.ts";
 import { NO_TRACE, type PlanNoteReason, type PlanTrace } from "./plan_notes.ts";
 import {
   isBuiltinStringStartsWith,
   isBuiltinTableIncludes,
 } from "./planner_expr.ts";
-import { containsAggregateAst } from "./planner_grouped.ts";
 import {
   combinePredicates,
   compileSinglePredicate,
@@ -389,9 +391,8 @@ export async function planJoinQuery(
   const collation = config.get<QueryCollationConfig>("queryCollation", {});
   const isGrouped =
     Boolean(query.groupBy) ||
-    (query.select !== undefined &&
-      containsAggregateAst(query.select, config)) ||
-    (query.having !== undefined && containsAggregateAst(query.having, config));
+    (query.select !== undefined && containsAggregate(query.select, config)) ||
+    (query.having !== undefined && containsAggregate(query.having, config));
 
   let pushedOrderBy: OrderBySpec[] = [];
   let residualOrderBy = query.orderBy;

@@ -58,50 +58,6 @@ function hasBuiltinAggregateOverride(name: string, config: Config): boolean {
   return config.get(`aggregates.${name}`, null) !== null;
 }
 
-export function containsAggregateAst(
-  expr: LuaExpression,
-  config: Config,
-): boolean {
-  const e = unwrapParens(expr);
-  switch (e.type) {
-    case "FilteredCall":
-    case "AggregateCall":
-      return true;
-    case "FunctionCall": {
-      const fc = e as LuaFunctionCallExpression;
-      if (
-        !fc.name &&
-        fc.prefix.type === "Variable" &&
-        getAggregateSpec(fc.prefix.name, config)
-      ) {
-        return true;
-      }
-      return fc.args.some((a) => containsAggregateAst(a, config));
-    }
-    case "Binary": {
-      const bin = e as LuaBinaryExpression;
-      return (
-        containsAggregateAst(bin.left, config) ||
-        containsAggregateAst(bin.right, config)
-      );
-    }
-    case "Unary":
-      return containsAggregateAst((e as LuaUnaryExpression).argument, config);
-    case "TableConstructor":
-      return e.fields.some((f) => {
-        if (f.type === "PropField" || f.type === "ExpressionField") {
-          return containsAggregateAst(f.value, config);
-        }
-        return (
-          containsAggregateAst(f.key, config) ||
-          containsAggregateAst(f.value, config)
-        );
-      });
-    default:
-      return false;
-  }
-}
-
 type GroupEntryPlan = {
   rustField: string;
   luaName?: string;
