@@ -255,7 +255,11 @@ export class KvIndexTransport implements IndexTransport {
       keysToDelete.push([KV_INDEX_KEY, t, refKey, page]);
       keysToDelete.push([KV_PAGE_KEY, page, t, refKey]);
     }
-    return this.commit(tagsToRemove, () => this.ds.batchDelete(keysToDelete));
+    // A secondary tag's delete changes what root-tag sources naming it
+    // (`index.tasks("urgent")`) find, and those listen on the root tag.
+    const changed = new Set(tagsToRemove);
+    if (existing && typeof existing.tag === "string") changed.add(existing.tag);
+    return this.commit(changed, () => this.ds.batchDelete(keysToDelete));
   }
 
   async getByRef(

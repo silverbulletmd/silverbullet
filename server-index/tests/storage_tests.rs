@@ -225,8 +225,14 @@ fn test_explicit_indexed_tags_and_secondary_delete() {
     assert!(engine.get_by_ref("P", "book", "P").is_some());
 
     // Deleting secondary tag "book" unlinks only "book"; "page" stays alive.
+    // `index.pages("book")` (`book` and root tag `page`) listens on `page`
+    // only, and its answer changes: both tags are announced.
+    let book_pages = json!({ "kind": "single", "pred": { "kind": "and", "preds": [
+        { "kind": "tag", "tag": "book" }, { "kind": "root_tag", "tag": "page" } ] } });
+    assert_eq!(run(&engine, book_pages.clone())["docs"], json!(["P"]));
     let del_sec = engine.delete_object("P", "book", "P");
-    assert_eq!(del_sec.changed_tags, vec!["book"]);
+    assert_eq!(del_sec.changed_tags, vec!["book", "page"]);
+    assert_eq!(run(&engine, book_pages)["docs"], json!([]));
     assert_eq!(engine.stats().live_docs, 1);
     assert!(engine.get_by_ref("P", "book", "P").is_none());
     assert!(engine.get_tag_bitmap("book").is_none_or(|bm| bm.is_empty()));

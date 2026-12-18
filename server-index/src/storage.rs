@@ -952,13 +952,16 @@ impl IndexEngine {
                     });
                 }
                 for doc_id in matching_docs {
+                    let hdr = self.docs[doc_id as usize];
+                    let root_tag_sym = self.root_tag_syms[hdr.root_tag_id as usize];
                     if Self::remove_from_tag_map(&mut self.tag_index, tag_sym, doc_id) {
+                        // Queries over the root tag that also name this one
+                        // (`index.pages("book")`) listen on the root tag.
                         changed_tags.insert(tag_sym);
+                        changed_tags.insert(root_tag_sym);
                         self.sections.mark(SEC_TAGS_LIVEDOCS);
                     }
-                    let hdr = self.docs[doc_id as usize];
                     if hdr.tag_set_id != TAG_IS_ROOT {
-                        let root_tag_sym = self.root_tag_syms[hdr.root_tag_id as usize];
                         let cur_tags = &self.tag_sets[hdr.tag_set_id as usize];
                         if cur_tags.contains(&tag_sym) {
                             let remaining: Vec<u32> =

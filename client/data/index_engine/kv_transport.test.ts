@@ -62,6 +62,13 @@ describe("KvIndexTransport", () => {
     });
   });
 
+  // `index.tasks("t")` listens on `task` only, and its answer changes.
+  test("a secondary tag's delete announces the root tag too", async () => {
+    const transport = await makeTransport();
+    const res = await transport.deleteObject("A", "t", "A@1");
+    expect(res.changed_tags).toEqual(["t", "task"]);
+  });
+
   test("counts what a source predicate matches", async () => {
     const transport = await makeTransport();
     const resp = await transport.execute({

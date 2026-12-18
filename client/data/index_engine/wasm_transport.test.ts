@@ -679,12 +679,15 @@ describe("LocalWasmTransport", () => {
     expect(anchorObj?.tag).toBe("anchor");
     expect(anchorObj?.name).toBe("Anchor at 100");
 
-    // Delete secondary tag "urgent" on @200 -> item remains, urgent count drops to 0.
-    await transport.deleteObject(
+    // Delete secondary tag "urgent" on @200 -> item remains, urgent count
+    // drops to 0. Both tags are announced: a root-tag source that also names
+    // `urgent` (as `index.tasks("urgent")` does) listens on the root tag.
+    const secondary = await transport.deleteObject(
       "Projects/Alpha",
       "urgent",
       "Projects/Alpha@200",
     );
+    expect(secondary.changed_tags).toEqual(["item", "urgent"]);
     expect(await transport.countTag("urgent")).toBe(0);
     expect(await transport.countTag("item")).toBe(1);
     expect(
