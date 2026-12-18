@@ -185,6 +185,13 @@ export const PLANNER_QUERIES: PlannerQuery[] = [
   ].map((text) => ({ text, source: { kind: "tag", tag: "doc" } })),
   ...[
     `query[[from p = src where p.name:startsWith("Projects/")]]`,
+    `query[[from p = src where string.find(p.name, "^Projects/")]]`,
+    `query[[from p = src where p.name:match("^a%.b") ~= nil]]`,
+    `query[[from p = src where not string.find(p.name, "^Projects/")]]`,
+    `query[[from p = src where p.name:sub(1, 2) == "Ün"]]`,
+    `query[[from p = src where string.sub(p.name, 1, 8) == "Projects/"]]`,
+    `query[[from p = src where string.find(p.name, "^Proj.cts", 1, true)]]`,
+    `query[[from p = src where p.name:match("^")]]`,
     `query[[from p = src where p.body == "hello"]]`,
     `query[[from p = src where p.content == "hello"]]`,
     `query[[from p = src where p.pageDecoration.prefix == "x"]]`,

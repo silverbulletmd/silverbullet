@@ -1793,3 +1793,130 @@ describe("QueryPlanner review fixes", () => {
     ]);
   });
 });
+
+describe("anchored Lua patterns as prefix predicates", () => {
+  const prefix = (p: string) => ({ kind: "prefix", field: "name", prefix: p });
+  const notPrefix = (p: string) => ({ kind: "not", pred: prefix(p) });
+
+  async function planWhere(where: string, extras?: Record<string, any>) {
+    const { env, sf } = makeEnv(extras);
+    const { query } = parseCollectionQuery(
+      `query[[from p = src where ${where}]]`,
+    );
+    return planSingleQuery(
+      { kind: "root_tag", rootTag: "page" },
+      query,
+      env,
+      sf,
+      new Config(),
+    );
+  }
+
+  const pushed: [string, unknown][] = [
+    [`string.find(p.name, "^Projects/")`, prefix("Projects/")],
+    [`p.name:find("^Projects/")`, prefix("Projects/")],
+    [`string.match(p.name, "^Projects/")`, prefix("Projects/")],
+    [`p.name:match("^Projects/")`, prefix("Projects/")],
+    [`(string.find(p.name, "^Projects/"))`, prefix("Projects/")],
+    [`string.find(p.name, "^Projects/") ~= nil`, prefix("Projects/")],
+    [`nil ~= p.name:match("^Projects/")`, prefix("Projects/")],
+    [`string.find(p.name, "^Projects/") == nil`, notPrefix("Projects/")],
+    [`not string.find(p.name, "^Projects/")`, notPrefix("Projects/")],
+    [`not p.name:match("^Projects/")`, notPrefix("Projects/")],
+    [`string.sub(p.name, 1, 9) == "Projects/"`, prefix("Projects/")],
+    [`p.name:sub(1, 9) == "Projects/"`, prefix("Projects/")],
+    [`"Projects/" == p.name:sub(1, 9)`, prefix("Projects/")],
+    [`p.name:sub(1, 9) ~= "Projects/"`, notPrefix("Projects/")],
+    // `%` escapes magic characters
+    [
+      `string.find(p.name, "^a%.b%-c%%d%[e%]f%(g%)h%*i%+j%?k%^l%$")`,
+      prefix("a.b-c%d[e]f(g)h*i+j?k^l$"),
+    ],
+    // An empty literal
+    [`string.find(p.name, "^")`, prefix("")],
+    [`p.name:match("^") ~= nil`, prefix("")],
+    [`string.match(p.name, "^") == nil`, notPrefix("")],
+    [`string.sub(p.name, 1, 0) == ""`, prefix("")],
+    // Space Lua's `sub` counts UTF-16 code units
+    [`p.name:sub(1, 2) == "Ün"`, prefix("Ün")],
+    [`p.name:sub(1, 2) == "😀"`, prefix("😀")],
+    [`string.find(p.name, "^😀 Ün")`, prefix("😀 Ün")],
+  ];
+
+  test.each(pushed)("pushes %s", async (where, expected) => {
+    const { plan, residual } = await planWhere(where);
+    expect(plan.pred).toEqual({
+      kind: "and",
+      preds: [{ kind: "tag", tag: "page" }, expected],
+    });
+    expect(residual.where).toBeUndefined();
+  });
+
+  const residual: string[] = [
+    // Not anchored
+    `string.find(p.name, "Projects/")`,
+    // `init` makes it no prefix test; `plain` makes `^` literal
+    `string.find(p.name, "^Projects/", 1)`,
+    `string.find(p.name, "^Projects/", 1, true)`,
+    `p.name:find("^Projects/", 1, true)`,
+    `string.match(p.name, "^Projects/", 1)`,
+    // Magic characters
+    `string.find(p.name, "^Proj.cts")`,
+    `string.find(p.name, "^Projects$")`,
+    `string.find(p.name, "^Pro*")`,
+    `string.find(p.name, "^Pro-")`,
+    `string.find(p.name, "^a]")`,
+    `string.find(p.name, "^a^")`,
+    `string.find(p.name, "^%a")`,
+    `string.find(p.name, "^abc%")`,
+    `string.match(p.name, "^(Projects)")`,
+    `string.find(p.name, "^[P]")`,
+    // Mismatched or unusual `sub` bounds
+    `string.sub(p.name, 1, 8) == "Projects/"`,
+    `string.sub(p.name, 1, 10) == "Projects/"`,
+    `string.sub(p.name, 2, 10) == "rojects/"`,
+    `string.sub(p.name, 0, 9) == "Projects/"`,
+    `p.name:sub(1) == "Projects/"`,
+    `p.name:sub(1, 1) == "😀"`,
+    `p.name:sub(1, 3) == "Ün"`,
+    // `match` returns "", which `where` takes as false
+    `p.name:match("^")`,
+    `not string.match(p.name, "^")`,
+    // Other comparisons than a truthy test
+    `string.find(p.name, "^Projects/") == 1`,
+    `string.match(p.name, "^Projects/") == "Projects/"`,
+    `string.sub(p.name, 1, 9) < "Projects/"`,
+  ];
+
+  test.each(residual)("keeps %s in Lua", async (where) => {
+    const { plan, residual } = await planWhere(where);
+    expect(plan.pred).toEqual({ kind: "tag", tag: "page" });
+    expect(residual.where).toBeDefined();
+  });
+
+  test("a user-defined string table keeps the call in Lua", async () => {
+    const userString = new LuaTable({
+      find: new LuaNativeJSFunction(() => true),
+      match: new LuaNativeJSFunction(() => true),
+      sub: new LuaNativeJSFunction(() => "x"),
+    });
+    for (const where of [
+      `string.find(p.name, "^Projects/")`,
+      `p.name:match("^Projects/")`,
+      `string.sub(p.name, 1, 1) == "x"`,
+    ]) {
+      const { plan, residual } = await planWhere(where, { string: userString });
+      expect(plan.pred, where).toEqual({ kind: "tag", tag: "page" });
+      expect(residual.where, where).toBeDefined();
+    }
+  });
+
+  test("a residual conjunct before it keeps the prefix in Lua", async () => {
+    const { plan, residual } = await planWhere(
+      `guard(p) and string.find(p.name, "^Projects/")`,
+      { guard: new LuaNativeJSFunction(() => true) },
+    );
+    expect(plan.pred).toEqual({ kind: "tag", tag: "page" });
+    expect(residual.where).toBeDefined();
+  });
+});

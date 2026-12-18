@@ -10,6 +10,7 @@ import {
   LuaNativeJSFunction,
   LuaRuntimeError,
   LuaStackFrame,
+  jsToLuaValue,
   LuaTable,
   type LuaValue,
   luaKeys,
@@ -1243,5 +1244,135 @@ describe("Differential Parity Suite: KvIndexTransport vs LocalWasmTransport", ()
     await h.wasmIndex.clearFileIndex("Mixed.md");
     await h.expectSameUnordered(`query[[from index.pages()]]`);
     await h.expectSameUnordered(`query[[from index.tasks()]]`);
+  });
+
+  test("11. anchored Lua patterns pushed as prefixes match plain Lua", async () => {
+    // Labels per tag: all strings, then strings mixed with each kind of
+    // non-string a prefix test can meet.
+    const labels: Record<string, unknown[]> = {
+      strs: [
+        "Projects/Alpha",
+        "Projects",
+        "Proj",
+        "projects/lower",
+        "a.b-c%d",
+        "a.b-c%",
+        "axb-c%d",
+        "Ünïcode",
+        "Ün",
+        "Ün",
+        "😀 smile",
+        "",
+        "x^y",
+        "[br]acket",
+        "1.5 apples",
+      ],
+      nums: ["Projects/Alpha", "12", 12, 1.5, 7],
+      missing: ["Projects/Alpha", "Proj", undefined],
+      tables: ["Projects/Alpha", { a: 1 }],
+      bools: ["Projects/Alpha", true],
+    };
+    const plain: Record<string, unknown> = {};
+    const h = await createParityHarness({
+      envExtras: { plain: jsToLuaValue(plain) },
+    });
+    openHarnesses.push(h);
+    for (const [tag, values] of Object.entries(labels)) {
+      const objects = values.map((label, i) => {
+        const o: Record<string, unknown> = {
+          ref: `Things_${tag}@${i}`,
+          tag,
+          page: `Things_${tag}`,
+        };
+        if (label !== undefined) o.label = label;
+        return o as ObjectValue<any>;
+      });
+      await h.seedPage(`Things_${tag}`, objects);
+      plain[tag] = objects;
+    }
+    h.wasmEnv.setLocal("plain", jsToLuaValue(plain));
+    h.kvEnv.setLocal("plain", jsToLuaValue(plain));
+
+    // [pattern after `^`, the literal it matches]
+    const literals: [string, string][] = [
+      ["Projects", "Projects"],
+      ["Projects/", "Projects/"],
+      ["Proj", "Proj"],
+      ["a%.b%-c%%", "a.b-c%"],
+      ["", ""],
+      ["Ün", "Ün"],
+      ["😀", "😀"],
+      ["x%^", "x^"],
+      ["%[br%]", "[br]"],
+      ["1", "1"],
+      ["1%.5", "1.5"],
+      // Unescaped magic: stays in Lua, must still agree
+      ["a.b", "a.b"],
+    ];
+    const forms: ((pat: string, lit: string) => string)[] = [
+      (pat) => `string.find(p.label, "^${pat}")`,
+      (pat) => `p.label:find("^${pat}")`,
+      (pat) => `string.match(p.label, "^${pat}")`,
+      (pat) => `p.label:match("^${pat}")`,
+      (pat) => `string.find(p.label, "^${pat}") ~= nil`,
+      (pat) => `nil ~= p.label:match("^${pat}")`,
+      (pat) => `string.find(p.label, "^${pat}") == nil`,
+      (pat) => `not string.find(p.label, "^${pat}")`,
+      (pat) => `not p.label:match("^${pat}")`,
+      (_, lit) => `string.sub(p.label, 1, ${lit.length}) == "${lit}"`,
+      (_, lit) => `"${lit}" == p.label:sub(1, ${lit.length})`,
+      (_, lit) => `p.label:sub(1, ${lit.length}) ~= "${lit}"`,
+      // Mismatched lengths stay in Lua
+      (_, lit) => `string.sub(p.label, 1, ${lit.length + 1}) == "${lit}"`,
+      (_, lit) => `p.label:sub(1, ${Math.max(lit.length - 1, 0)}) == "${lit}"`,
+      // `init` and `plain` make no prefix test
+      (pat) => `string.find(p.label, "^${pat}", 1, true)`,
+      (pat) => `string.find(p.label, "^${pat}", 2)`,
+    ];
+
+    const outcome = async (env: LuaEnv, cfg: Config, expr: string) => {
+      setClientConfig(cfg);
+      try {
+        const val = await evalExpression(
+          parseExpressionString(expr),
+          env,
+          LuaStackFrame.createWithGlobalEnv(env),
+        );
+        return { rows: asSortedMultiset(toParityComparable(val)) };
+      } catch {
+        return { error: true };
+      }
+    };
+
+    const prevConfig = clientConfig();
+    try {
+      let errors = 0;
+      for (const tag of Object.keys(labels)) {
+        for (const [pat, lit] of literals) {
+          for (const form of forms) {
+            const where = form(pat, lit);
+            const lua = await outcome(
+              h.wasmEnv,
+              h.wasmConfig,
+              `query[[from p = plain.${tag} where ${where} select p.ref]]`,
+            );
+            const indexed = `query[[from p = index.tag("${tag}") where ${where} select p.ref]]`;
+            expect(
+              await outcome(h.wasmEnv, h.wasmConfig, indexed),
+              `wasm: ${indexed}`,
+            ).toEqual(lua);
+            expect(
+              await outcome(h.kvEnv, h.kvConfig, indexed),
+              `kv: ${indexed}`,
+            ).toEqual(lua);
+            if ("error" in lua) errors++;
+          }
+        }
+      }
+      // Non-strings and missing fields do throw in some forms.
+      expect(errors).toBeGreaterThan(0);
+    } finally {
+      if (prevConfig) setClientConfig(prevConfig);
+    }
   });
 });

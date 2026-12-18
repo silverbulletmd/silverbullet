@@ -30,6 +30,7 @@ import {
   type LuaValue,
   singleResult,
 } from "../../space_lua/runtime.ts";
+import { stringApi } from "../../space_lua/stdlib/string.ts";
 import type { PlanClause, PlanNoteReason, PlanTrace } from "./plan_notes.ts";
 import type {
   AggregateOp,
@@ -879,16 +880,187 @@ function tableSelectAsConstructor(
   return { type: "TableConstructor", fields, ctx: expr.ctx };
 }
 
-function isBuiltinStringStartsWith(env: LuaEnv): boolean {
+/** `string.<name>` in `env` is Space Lua's own. */
+function isBuiltinStringFn(env: LuaEnv, name: string): boolean {
   const str = env.get("string");
   if (str === undefined || str === null) return true;
   if (!(str instanceof LuaTable) || str.metatable) return false;
-  const fn = str.rawGet("startsWith");
+  const fn = str.rawGet(name);
+  const builtin = stringApi.rawGet(name);
   return (
     fn instanceof LuaBuiltinFunction &&
-    fn.info?.description ===
-      "Returns whether a string starts with a literal prefix."
+    builtin instanceof LuaBuiltinFunction &&
+    fn.info?.description === builtin.info?.description
   );
+}
+
+function isBuiltinStringStartsWith(env: LuaEnv): boolean {
+  return isBuiltinStringFn(env, "startsWith");
+}
+
+/** `string.<name>(s, ...)` or `s:<name>(...)`, its arguments subject first. */
+function stringLibCall(
+  expr: LuaExpression,
+): { name: string; args: LuaExpression[] } | null {
+  const e = unwrapParens(expr);
+  if (e.type !== "FunctionCall") return null;
+  const fc = e as LuaFunctionCallExpression;
+  if (fc.orderBy && fc.orderBy.length > 0) return null;
+  if (fc.name) return { name: fc.name, args: [fc.prefix, ...fc.args] };
+  const prefix = unwrapParens(fc.prefix);
+  if (prefix.type !== "PropertyAccess") return null;
+  const object = unwrapParens(prefix.object);
+  if (object.type !== "Variable" || object.name !== "string") return null;
+  return { name: prefix.property, args: fc.args };
+}
+
+const LUA_PATTERN_MAGIC = new Set("^$()%.[]*+-?");
+
+/**
+ * The literal an anchored Lua pattern tests as a prefix: `"^a%.b"` is `"a.b"`.
+ * Null when anything after the `^` is live magic: classes, sets, captures,
+ * quantifiers, a `$` anchor, or a `%` escaping anything but a magic character.
+ */
+export function anchoredPatternPrefix(pattern: string): string | null {
+  if (!pattern.startsWith("^")) return null;
+  let out = "";
+  for (let i = 1; i < pattern.length; i++) {
+    const c = pattern[i];
+    if (c === "%") {
+      const escaped = pattern[i + 1];
+      if (escaped === undefined || !LUA_PATTERN_MAGIC.has(escaped)) {
+        return null;
+      }
+      out += escaped;
+      i++;
+    } else if (LUA_PATTERN_MAGIC.has(c)) {
+      return null;
+    } else {
+      out += c;
+    }
+  }
+  return out;
+}
+
+/**
+ * `string.find(f, "^lit")` or `string.match(f, "^lit")`, either syntax, as a
+ * truthy test: the prefix `lit`. Only with exactly a subject and a pattern:
+ * `init` moves the anchor and `plain` makes `^` literal. The engine errors on
+ * a non-string field, where `string.find` would format a number instead; that
+ * bails out to Space Lua, which then decides the row as it always would.
+ *
+ * `string.match(f, "^")` returns `""`, which a `where` clause takes as false
+ * (it tests the value it ends on with JavaScript truthiness), so with an empty
+ * literal only the comparison with `nil` is a prefix test.
+ */
+async function compileAnchoredMatch(
+  call: { name: string; args: LuaExpression[] },
+  comparedWithNil: boolean,
+  objectVariable: string | undefined,
+  rowVars: ReadonlySet<string>,
+  policy: SourceFieldPolicy,
+  env: LuaEnv,
+  sf: LuaStackFrame,
+): Promise<CompiledPredicate | null> {
+  if (call.name !== "find" && call.name !== "match") return null;
+  if (call.args.length !== 2 || !isBuiltinStringFn(env, call.name)) {
+    return null;
+  }
+  // The pattern first: a call that is no prefix test says so, not its field.
+  const lit = await evalPushableLiteral(call.args[1], rowVars, env, sf);
+  const prefix =
+    lit.ok && typeof lit.value === "string"
+      ? anchoredPatternPrefix(lit.value)
+      : null;
+  if (
+    prefix === null ||
+    (prefix === "" && call.name === "match" && !comparedWithNil)
+  ) {
+    policy.trace?.why("function_call");
+    return null;
+  }
+  const field = extractPushableField(call.args[0], objectVariable, policy, env);
+  if (!field) return null;
+  return { pred: { kind: "prefix", field, prefix }, canThrow: true };
+}
+
+/**
+ * `string.sub(f, 1, n) == "lit"`, either syntax, where `n` is the literal's
+ * length in UTF-16 code units, which is what Space Lua's `sub` counts.
+ */
+async function compileSubPrefix(
+  call: { name: string; args: LuaExpression[] },
+  litExpr: LuaExpression,
+  objectVariable: string | undefined,
+  rowVars: ReadonlySet<string>,
+  policy: SourceFieldPolicy,
+  env: LuaEnv,
+  sf: LuaStackFrame,
+): Promise<CompiledPredicate | null> {
+  if (call.name !== "sub" || call.args.length !== 3) return null;
+  if (!isBuiltinStringFn(env, "sub")) return null;
+  // The bounds and literal first: a mismatch says so, not the field.
+  const lit = await evalPushableLiteral(litExpr, rowVars, env, sf);
+  const from = await evalPushableLiteral(call.args[1], rowVars, env, sf);
+  const to = await evalPushableLiteral(call.args[2], rowVars, env, sf);
+  if (
+    !lit.ok ||
+    typeof lit.value !== "string" ||
+    !from.ok ||
+    from.value !== 1 ||
+    !to.ok ||
+    to.value !== lit.value.length
+  ) {
+    policy.trace?.why("function_call");
+    return null;
+  }
+  const field = extractPushableField(call.args[0], objectVariable, policy, env);
+  if (!field) return null;
+  return { pred: { kind: "prefix", field, prefix: lit.value }, canThrow: true };
+}
+
+/**
+ * `call == other` as a prefix test: an anchored `find`/`match` compared with
+ * `nil` (no match), or `sub(f, 1, n)` compared with a string literal.
+ */
+async function compilePrefixEquality(
+  callExpr: LuaExpression,
+  other: LuaExpression,
+  objectVariable: string | undefined,
+  rowVars: ReadonlySet<string>,
+  policy: SourceFieldPolicy,
+  env: LuaEnv,
+  sf: LuaStackFrame,
+): Promise<CompiledPredicate | null> {
+  const call = stringLibCall(callExpr);
+  if (!call) return null;
+  if (unwrapParens(other).type === "Nil") {
+    const matched = await compileAnchoredMatch(
+      call,
+      true,
+      objectVariable,
+      rowVars,
+      policy,
+      env,
+      sf,
+    );
+    return matched && negatePredicate(matched);
+  }
+  return compileSubPrefix(
+    call,
+    other,
+    objectVariable,
+    rowVars,
+    policy,
+    env,
+    sf,
+  );
+}
+
+function negatePredicate(c: CompiledPredicate): CompiledPredicate {
+  return c.pred.kind === "not"
+    ? { pred: c.pred.pred, canThrow: c.canThrow }
+    : { pred: { kind: "not", pred: c.pred }, canThrow: c.canThrow };
 }
 
 function flattenAnd(
@@ -1039,6 +1211,29 @@ async function compileSinglePredicate(
       op === ">" ||
       op === ">="
     ) {
+      if (op === "==" || op === "~=") {
+        const eq =
+          (await compilePrefixEquality(
+            bin.left,
+            bin.right,
+            objectVariable,
+            rowVars,
+            policy,
+            env,
+            sf,
+          )) ??
+          (await compilePrefixEquality(
+            bin.right,
+            bin.left,
+            objectVariable,
+            rowVars,
+            policy,
+            env,
+            sf,
+          ));
+        if (eq) return op === "==" ? eq : negatePredicate(eq);
+      }
+
       let field = extractPushableField(bin.left, objectVariable, policy, env);
       let litExpr = bin.right;
       let effectiveOp = op;
@@ -1179,6 +1374,21 @@ async function compileSinglePredicate(
           }
         }
       }
+    }
+
+    // string.find(field, "^lit") or field:match("^lit"), and the like
+    const call = stringLibCall(fc);
+    if (call) {
+      const matched = await compileAnchoredMatch(
+        call,
+        false,
+        objectVariable,
+        rowVars,
+        policy,
+        env,
+        sf,
+      );
+      if (matched) return matched;
     }
 
     return null;

@@ -331,6 +331,17 @@ const AST_TOP20_DUE = parseExpressionString(`query[[
   limit 20
 ]]`);
 
+// An anchored Lua pattern with no magic is a prefix test.
+const AST_PREFIX_FIND = parseExpressionString(`query[[
+  from p = index.pages()
+  where string.find(p.name, "^Projects/Proj_00")
+]]`);
+
+const AST_PREFIX_STARTS_WITH = parseExpressionString(`query[[
+  from p = index.pages()
+  where p.name:startsWith("Projects/Proj_00")
+]]`);
+
 // --- Setup 25,000-page corpus and measure cold-start + cold-query targets ---
 
 const distWasmBytes = readFileSync(WASM_DIST_PATH);
@@ -485,6 +496,18 @@ const warmTransport = new LocalWasmTransport(store, {
 await warmTransport.init();
 const warmHarness = createObjectIndexHarness(warmTransport);
 
+// Pages 2..99 are `Projects/Proj_00NN`.
+expect(
+  await evalBenchQuery(AST_PREFIX_FIND, warmHarness.env, warmHarness.config),
+).toBe(98);
+expect(
+  await evalBenchQuery(
+    AST_PREFIX_STARTS_WITH,
+    warmHarness.env,
+    warmHarness.config,
+  ),
+).toBe(98);
+
 describe("25k-Page / 375k-Object Wasm Index Benchmarks", () => {
   bench(
     "cold boot from snapshot (25k pages / 375k docs)",
@@ -521,4 +544,26 @@ describe("25k-Page / 375k-Object Wasm Index Benchmarks", () => {
   bench("warm E2E: Top-20 due tasks (order by due limit 20)", async () => {
     await evalBenchQuery(AST_TOP20_DUE, warmHarness.env, warmHarness.config);
   });
+
+  bench(
+    'warm E2E: prefix via string.find(p.name, "^Projects/Proj_00")',
+    async () => {
+      await evalBenchQuery(
+        AST_PREFIX_FIND,
+        warmHarness.env,
+        warmHarness.config,
+      );
+    },
+  );
+
+  bench(
+    'warm E2E: prefix via p.name:startsWith("Projects/Proj_00")',
+    async () => {
+      await evalBenchQuery(
+        AST_PREFIX_STARTS_WITH,
+        warmHarness.env,
+        warmHarness.config,
+      );
+    },
+  );
 });

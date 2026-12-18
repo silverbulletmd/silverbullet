@@ -517,6 +517,28 @@ describe("explainQuery on the Wasm engine", () => {
     }
   });
 
+  test("an anchored Lua pattern shows as the prefix it pushes", async () => {
+    const h = await makeHarness("wasm");
+    for (const [text, where] of [
+      [
+        'query[[from p = index.pages() where string.find(p.name, "^Projects/") select p.name]]',
+        'string.startsWith(p.name, "Projects/")',
+      ],
+      [
+        'query[[from p = index.pages() where p.name:match("^a%.b") select p.name]]',
+        'string.startsWith(p.name, "a.b")',
+      ],
+      [
+        'query[[from p = index.pages() where p.name:sub(1, 3) ~= "Ün/" select p.name]]',
+        'not (string.startsWith(p.name, "Ün/"))',
+      ],
+    ]) {
+      const ex = await explain(h, text);
+      expect(ex.engine_part.where, text).toBe(where);
+      expect(ex.lua_part, text).toEqual({});
+    }
+  });
+
   test("a tagged task keeps name in Lua", async () => {
     const h = await makeHarness("wasm");
     await h.index.indexObjects("Plans", [
