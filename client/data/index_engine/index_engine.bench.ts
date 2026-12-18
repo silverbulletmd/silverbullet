@@ -61,8 +61,6 @@ const OWNERS = [
 ] as const;
 const TEAMS = ["core", "platform", "docs", "mobile", "infra"] as const;
 
-type PageBatch = { page: string; entries: IndexEntry[] };
-
 function pageNameFor(index: number): string {
   if (index === 0) return HUB_MENTIONS_PAGE;
   if (index === 1) return HUB_TASKS_PAGE;
@@ -95,7 +93,10 @@ function nonHubPageNameFor(index: number): string {
   return pageNameFor(mapped);
 }
 
-function buildPageEntries(index: number): PageBatch {
+function buildPageEntries(index: number): {
+  page: string;
+  entries: IndexEntry[];
+} {
   const page = pageNameFor(index);
   const isHub = index === 0 || index === 1;
   const isProject = !isHub && index < PROJECT_PAGE_COUNT;

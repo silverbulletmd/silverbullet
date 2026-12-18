@@ -188,11 +188,11 @@ pub enum QueryPlan {
 // same error messages, except that errors no longer carry a position and a
 // struct written as an array is no longer accepted.
 
-pub(crate) type Object = serde_json::Map<String, Value>;
+type Object = serde_json::Map<String, Value>;
 pub(crate) type Parsed<T> = Result<T, serde_json::Error>;
 
 /// Describes `v` for an "invalid type" error, as serde does.
-fn unexpected(v: &Value) -> de::Unexpected<'_> {
+pub(crate) fn unexpected(v: &Value) -> de::Unexpected<'_> {
     match v {
         Value::Null => de::Unexpected::Unit,
         Value::Bool(b) => de::Unexpected::Bool(*b),
@@ -207,17 +207,17 @@ fn unexpected(v: &Value) -> de::Unexpected<'_> {
     }
 }
 
-pub(crate) fn object<'a>(v: &'a Value, expected: &'static str) -> Parsed<&'a Object> {
+fn object<'a>(v: &'a Value, expected: &'static str) -> Parsed<&'a Object> {
     v.as_object()
         .ok_or_else(|| de::Error::invalid_type(unexpected(v), &expected))
 }
 
-pub(crate) fn required<'a>(o: &'a Object, name: &'static str) -> Parsed<&'a Value> {
+fn required<'a>(o: &'a Object, name: &'static str) -> Parsed<&'a Value> {
     o.get(name).ok_or_else(|| de::Error::missing_field(name))
 }
 
 /// A required field of a type serde reads.
-pub(crate) fn leaf<'a, T: Deserialize<'a>>(o: &'a Object, name: &'static str) -> Parsed<T> {
+fn leaf<'a, T: Deserialize<'a>>(o: &'a Object, name: &'static str) -> Parsed<T> {
     T::deserialize(required(o, name)?)
 }
 

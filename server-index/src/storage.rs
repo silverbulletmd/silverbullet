@@ -1,4 +1,4 @@
-use crate::plan::{leaf, object, Parsed};
+use crate::plan::{unexpected, Parsed};
 use crate::roaring::Roaring;
 use crate::snapshot::{SectionDesc, DOC_CHUNK_SIZE, SEC_META_POOL, SEC_TAGS_LIVEDOCS};
 use crate::strings::{cmp_utf16, StringPool};
@@ -104,30 +104,43 @@ enum MutationOp {
     DeleteObject,
 }
 
-fn mutation(v: &Value) -> Parsed<Mutation> {
-    let o = object(v, "internally tagged enum Mutation")?;
-    let page = || leaf(o, "page");
-    Ok(match leaf(o, "op")? {
+/// Moves each field out of `v`, so entries are never copied.
+fn mutation(v: Value) -> Parsed<Mutation> {
+    let mut o = match v {
+        Value::Object(o) => o,
+        other => {
+            return Err(de::Error::invalid_type(
+                unexpected(&other),
+                &"internally tagged enum Mutation",
+            ))
+        }
+    };
+    let mut take = |name: &'static str| -> Parsed<Value> {
+        o.remove(name).ok_or_else(|| de::Error::missing_field(name))
+    };
+    let op: MutationOp = serde_json::from_value(take("op")?)?;
+    let page: String = serde_json::from_value(take("page")?)?;
+    Ok(match op {
         MutationOp::ReplacePage => Mutation::ReplacePage {
-            page: page()?,
-            entries: leaf(o, "entries")?,
+            page,
+            entries: serde_json::from_value(take("entries")?)?,
         },
         MutationOp::UpsertPageObjects => Mutation::UpsertPageObjects {
-            page: page()?,
-            entries: leaf(o, "entries")?,
+            page,
+            entries: serde_json::from_value(take("entries")?)?,
         },
-        MutationOp::ClearPage => Mutation::ClearPage { page: page()? },
+        MutationOp::ClearPage => Mutation::ClearPage { page },
         MutationOp::DeleteObject => Mutation::DeleteObject {
-            page: page()?,
-            tag: leaf(o, "tag")?,
-            r#ref: leaf(o, "ref")?,
+            page,
+            tag: serde_json::from_value(take("tag")?)?,
+            r#ref: serde_json::from_value(take("ref")?)?,
         },
     })
 }
 
 impl<'de> Deserialize<'de> for Mutation {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        mutation(&Value::deserialize(d)?).map_err(de::Error::custom)
+        mutation(Value::deserialize(d)?).map_err(de::Error::custom)
     }
 }
 

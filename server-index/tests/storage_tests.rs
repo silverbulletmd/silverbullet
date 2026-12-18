@@ -688,3 +688,36 @@ fn test_apply_mixed_batch_equals_direct_calls() {
     let single = one.apply(&[Mutation::ClearPage { page: "X".into() }]);
     assert_eq!(single, IndexEngine::new().clear_page("X"));
 }
+
+#[test]
+fn test_mutation_decoder_refuses_malformed_input() {
+    use silverbullet_index::Mutation;
+    for (input, expected) in [
+        (
+            json!({ "op": "rename_page", "page": "A" }),
+            "unknown variant",
+        ),
+        (json!({ "op": "clear_page" }), "missing field `page`"),
+        (json!({ "page": "A" }), "missing field `op`"),
+        (
+            json!({ "op": "delete_object", "page": "A", "ref": "A" }),
+            "missing field `tag`",
+        ),
+        (
+            json!({ "op": "delete_object", "page": "A", "tag": "task" }),
+            "missing field `ref`",
+        ),
+        (
+            json!({ "op": "replace_page", "page": "A" }),
+            "missing field `entries`",
+        ),
+        (json!(["clear_page", "A"]), "invalid type"),
+        (json!("clear_page"), "invalid type"),
+    ] {
+        let err = serde_json::from_value::<Mutation>(input.clone()).unwrap_err();
+        assert!(
+            err.to_string().contains(expected),
+            "{input}: {err} does not mention {expected:?}"
+        );
+    }
+}
