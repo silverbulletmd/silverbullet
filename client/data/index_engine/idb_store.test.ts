@@ -167,6 +167,56 @@ describe("IndexedDBStore", () => {
     expect(cold.walTail.map((w) => w.generation)).toEqual([4]);
   });
 
+  test("keeps each page's page objects on their own, for both stores", async () => {
+    const idb = new IndexedDBStore(uniqueDbName("idb_heads"));
+    openStores.push(idb);
+    await idb.init();
+    for (const store of [idb, new InMemoryPayloadStore("heads")]) {
+      const a = [makePageEntry("A"), makeTaskEntry("A", 5, "a task")];
+      const b = [makePageEntry("B", { tags: ["x"] })];
+      await store.writeBatchReplace([
+        { page: "A", entries: a, walGen: 1 },
+        { page: "B", entries: b, walGen: 2 },
+      ]);
+      let heads = await store.getPageHeads(["A", "B", "C"]);
+      expect(heads.get("A")).toEqual([a[0]]);
+      expect(heads.get("B")).toEqual(b);
+      expect(heads.has("C")).toBe(false);
+
+      // An upsert of other objects keeps the head; a new page object replaces it
+      const renamed = makePageEntry("A", { displayName: "Alpha" });
+      await store.writePageMutation("A", "upsert", [renamed], 3, {
+        op: "upsert_page_objects",
+        page: "A",
+        entries: [renamed],
+      });
+      heads = await store.getPageHeads(["A"]);
+      expect(heads.get("A")).toEqual([renamed]);
+      expect((await store.getPages(["A"])).get("A")).toHaveLength(2);
+
+      // No page object left, or no page: no head
+      await store.writePageMutation("A", "replace", [a[1]], 4, {
+        op: "replace_page",
+        page: "A",
+        entries: [a[1]],
+      });
+      await store.writePageMutation("B", "clear", undefined, 5, {
+        op: "clear_page",
+        page: "B",
+      });
+      heads = await store.getPageHeads(["A", "B"]);
+      expect(heads.size).toBe(0);
+
+      await store.writePageMutation("B", "replace", b, 6, {
+        op: "replace_page",
+        page: "B",
+        entries: b,
+      });
+      await store.clearAll();
+      expect((await store.getPageHeads(["B"])).size).toBe(0);
+    }
+  });
+
   test("keeps page entries out of WAL records and replays them from the stored page", async () => {
     const dbName = uniqueDbName("idb_wal_slim");
     const store = new IndexedDBStore(dbName);
@@ -375,7 +425,7 @@ describe("IndexedDBStore", () => {
     }));
 
     // Inspect raw IndexedDB contents directly without any decryption key.
-    const rawDb = await openDB(dbName, 1);
+    const rawDb = await openDB(dbName, 2);
     try {
       for (const storeName of [
         "pages",

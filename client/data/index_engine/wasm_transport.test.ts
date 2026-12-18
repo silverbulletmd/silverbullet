@@ -257,7 +257,7 @@ describe("LocalWasmTransport", () => {
     expect(writeSpy).toHaveBeenCalledTimes(1);
     const [writtenSections] = writeSpy.mock.calls[0];
     // Total sections > written dirty sections (betaOnly and gammaOnly were untouched).
-    const rawDb = await openDB(dbName, 1);
+    const rawDb = await openDB(dbName, 2);
     try {
       const totalStoredSections = (await store.getMeta())?.sectionCount ?? 0;
       expect(writtenSections.length).toBeGreaterThan(0);
@@ -309,7 +309,7 @@ describe("LocalWasmTransport", () => {
     await tabA.close();
 
     // Verify raw IDB has no plaintext leakage.
-    const rawDb = await openDB(dbName, 1);
+    const rawDb = await openDB(dbName, 2);
     try {
       const decoder = new TextDecoder();
       for (const storeName of [
@@ -380,7 +380,7 @@ describe("LocalWasmTransport", () => {
     await tabA.close();
 
     // Corrupt the first section pack directly in IDB.
-    const rawDb = await openDB(dbName, 1);
+    const rawDb = await openDB(dbName, 2);
     try {
       await rawDb.put(
         "index_sections",
@@ -403,7 +403,7 @@ describe("LocalWasmTransport", () => {
     expect(tabB.generation()).toBe(0);
 
     // Corrupt sections & WAL must have been cleared.
-    const verifyDb = await openDB(dbName, 1);
+    const verifyDb = await openDB(dbName, 2);
     try {
       expect(await verifyDb.count("index_sections")).toBe(0);
       expect(await verifyDb.count("wal")).toBe(0);
@@ -724,7 +724,7 @@ describe("LocalWasmTransport", () => {
 
     // Wait for idle auto-compaction timer to prune WAL.
     await new Promise((r) => setTimeout(r, 60));
-    const rawDb = await openDB(dbName, 1);
+    const rawDb = await openDB(dbName, 2);
     try {
       expect(await rawDb.count("wal")).toBe(0);
       expect(await rawDb.count("index_sections")).toBeGreaterThanOrEqual(1);
@@ -759,7 +759,7 @@ describe("LocalWasmTransport", () => {
     await tabB.close();
 
     // Simulate incompatible formatVersion -> init() resets cleanly with isAvailable() === false.
-    const rawUpgrade = await openDB(dbName, 1);
+    const rawUpgrade = await openDB(dbName, 2);
     try {
       const curMeta = await rawUpgrade.get("meta", "meta");
       await rawUpgrade.put(
@@ -836,9 +836,12 @@ describe("LocalWasmTransport", () => {
     openTransports.push(tabA);
     await tabA.init();
 
-    await tabA.replacePage("Notes/RacePage", [
-      pageEntry("Notes/RacePage", { rev: 1 }),
-    ]);
+    // A task: page objects alone are read from the page heads (see below)
+    const raceTask = (rev: number): IndexEntry => {
+      const entry = taskEntry("Notes/RacePage", 1, "race");
+      return { ...entry, object: { ...entry.object, rev } };
+    };
+    await tabA.replacePage("Notes/RacePage", [raceTask(1)]);
     await tabA.compact();
     await tabA.close();
 
@@ -850,7 +853,7 @@ describe("LocalWasmTransport", () => {
 
     const q = await tabB.execute({
       kind: "single",
-      pred: { kind: "eq", field: "name", value: "Notes/RacePage" },
+      pred: { kind: "tag", tag: "task" },
     });
     expect(q.kind).toBe("locators");
     if (q.kind !== "locators") return;
@@ -876,9 +879,7 @@ describe("LocalWasmTransport", () => {
     await startedPromise;
 
     // Concurrent write updates Notes/RacePage to rev=2 and populates LRU with rev=2.
-    await tabB.replacePage("Notes/RacePage", [
-      pageEntry("Notes/RacePage", { rev: 2 }),
-    ]);
+    await tabB.replacePage("Notes/RacePage", [raceTask(2)]);
 
     // Release stale getPages read (rev=1); it must NOT overwrite LRU with rev=1.
     releaseGetPages();
@@ -887,8 +888,8 @@ describe("LocalWasmTransport", () => {
 
     const latest = await tabB.getByRef(
       "Notes/RacePage",
-      "page",
-      "Notes/RacePage",
+      "task",
+      "Notes/RacePage@1",
     );
     expect(latest?.rev).toBe(2);
   });
@@ -975,6 +976,36 @@ describe("LocalWasmTransport hydration from IndexedDB", () => {
     // A getAllKeys per batch of 256 pages and a getAll per 16 pages: 41.
     // One read per page would be 600 requests.
     expect(reads.total()).toBeLessThanOrEqual(41);
+  });
+
+  test("a page list reads only the page objects, and leaves the cache alone", async () => {
+    const key = await deriveCTRKeyFromPassword(
+      "heads-pass",
+      new Uint8Array(32).fill(3),
+    );
+    for (const transport of [
+      await seededTransport(300),
+      await seededTransport(300, key),
+    ]) {
+      const res = await transport.execute({
+        kind: "single",
+        pred: { kind: "tag", tag: "page" },
+      });
+      if (res.kind !== "locators") throw new Error(res.kind);
+      const getPages = vi.spyOn(IndexedDBStore.prototype as any, "getPages");
+      const hydrated = await transport.hydrateLocators(res.docs);
+      expect(hydrated.map((o) => o.ref)).toEqual(res.docs.map((l) => l.ref));
+      expect(hydrated[5]).toMatchObject({ tag: "page", num: 5 });
+      expect(getPages).not.toHaveBeenCalled();
+      expect(transport.cacheEntryCount()).toBe(0);
+      // A page cached in full answers from the cache; the rest from heads
+      await taskLocators(transport).then((d) =>
+        transport.hydrateLocators(d.slice(0, 2)),
+      );
+      const again = await transport.hydrateLocators(res.docs.slice(0, 3));
+      expect(again.map((o) => o.num)).toEqual([0, 1, 2]);
+      getPages.mockRestore();
+    }
   });
 
   test("sparse and encrypted hydrations return the same objects in order", async () => {

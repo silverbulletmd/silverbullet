@@ -1712,10 +1712,34 @@ export class LocalWasmTransport implements IndexTransport {
     };
 
     const missPages: string[] = [];
+    const headPages: string[] = [];
     for (const page of positions.keys()) {
       const cached = this.lru.get(page);
       if (cached) fill(page, cached.byKey);
+      else if (positions.get(page)!.every((i) => locators[i].tag === "page"))
+        headPages.push(page);
       else missPages.push(page);
+    }
+
+    // Only `page` objects wanted (a page list): read those alone, not the
+    // whole payloads, which would also churn the cache. A page whose head
+    // doesn't hold them all is read in full below.
+    headPages.sort();
+    for (let at = 0; at < headPages.length; at += HYDRATE_BATCH_PAGES) {
+      const batch = headPages.slice(at, at + HYDRATE_BATCH_PAGES);
+      const fetched = await this.store.getPageHeads(batch);
+      for (const page of batch) {
+        const byKey = buildEntryLookup(page, fetched.get(page) ?? []);
+        if (
+          positions
+            .get(page)!
+            .every((i) => lookupEntry(page, byKey, locators[i]))
+        ) {
+          fill(page, byKey);
+        } else {
+          missPages.push(page);
+        }
+      }
     }
 
     // Pages missing from the cache are read in batches, in key order, so

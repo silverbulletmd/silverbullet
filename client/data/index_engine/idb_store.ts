@@ -10,12 +10,16 @@ import { cleanRefKey, type IndexEntry } from "./query_plan.ts";
 
 // 3: snapshot sections are stored in packs of SECTIONS_PER_PACK.
 // 4: replace/upsert WAL records no longer carry entries (see slimWalRecord).
-export const INDEX_STORE_FORMAT_VERSION = 4;
+// 5: each page's `page` objects are also kept on their own (HEADS_STORE).
+export const INDEX_STORE_FORMAT_VERSION = 5;
 
 /** How often a WAL read is retried when other writers keep moving the head. */
 const WAL_READ_ATTEMPTS = 20;
 
 const PAGES_STORE = "pages";
+// Each page's `page` objects alone, written with its payload: a page list
+// reads these instead of every page's whole payload (a few % of the bytes)
+const HEADS_STORE = "page_heads";
 const SECTIONS_STORE = "index_sections";
 const WAL_STORE = "wal";
 const META_STORE = "meta";
@@ -153,7 +157,7 @@ function checkCompactionGuard(
   }
   return guard.expected.lineage;
 }
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 const ENCODE_OPTIONS = { ignoreUndefined: true } as const;
 
@@ -199,6 +203,11 @@ function slimWalRecord(record: WalRecord): StoredWalRecord {
   }
 }
 
+/** A page payload's `page` objects: what `getPageHeads` returns. */
+export function pageHeadEntries(entries: IndexEntry[]): IndexEntry[] {
+  return entries.filter((entry) => entry.object?.tag === "page");
+}
+
 export type ColdBootData = {
   meta: IndexStoreMeta | undefined;
   sections: Uint8Array[];
@@ -220,6 +229,8 @@ export type IndexStore = {
   ): Promise<IndexStoreMeta>;
   readColdBootData(): Promise<ColdBootData>;
   getPages(pages: string[]): Promise<Map<string, IndexEntry[]>>;
+  /** As `getPages`, but only each page's `page` objects (`pageHeadEntries`). */
+  getPageHeads(pages: string[]): Promise<Map<string, IndexEntry[]>>;
   /**
    * Writes the page payload and WAL record `walGen` atomically, but only if
    * the store head is exactly `walGen - 1` (and in `epoch`, when given);
@@ -569,6 +580,9 @@ export class IndexedDBStore implements IndexStore {
       upgrade: (db) => {
         if (!db.objectStoreNames.contains(PAGES_STORE)) {
           db.createObjectStore(PAGES_STORE);
+        }
+        if (!db.objectStoreNames.contains(HEADS_STORE)) {
+          db.createObjectStore(HEADS_STORE);
         }
         if (!db.objectStoreNames.contains(SECTIONS_STORE)) {
           db.createObjectStore(SECTIONS_STORE);
@@ -929,7 +943,18 @@ export class IndexedDBStore implements IndexStore {
     return result;
   }
 
-  async getPages(pages: string[]): Promise<Map<string, IndexEntry[]>> {
+  getPages(pages: string[]): Promise<Map<string, IndexEntry[]>> {
+    return this.readPageRecords(PAGES_STORE, pages);
+  }
+
+  getPageHeads(pages: string[]): Promise<Map<string, IndexEntry[]>> {
+    return this.readPageRecords(HEADS_STORE, pages);
+  }
+
+  private async readPageRecords(
+    storeName: typeof PAGES_STORE | typeof HEADS_STORE,
+    pages: string[],
+  ): Promise<Map<string, IndexEntry[]>> {
     const result = new Map<string, IndexEntry[]>();
     if (pages.length === 0) return result;
 
@@ -939,7 +964,7 @@ export class IndexedDBStore implements IndexStore {
     );
 
     const rawValues = await this.withRecovery(async (db) => {
-      const tx = db.transaction(PAGES_STORE, "readonly");
+      const tx = db.transaction(storeName, "readonly");
       const [vals] = await Promise.all([
         readRawPages(tx.store, encodedKeys),
         tx.done,
@@ -976,9 +1001,11 @@ export class IndexedDBStore implements IndexStore {
 
     // Prepare encrypted key/values before starting the IDB transaction so no
     // async WebCrypto calls await inside an open IDBTransaction (WebKit rule).
-    const [encPageKey, encPageVal, encWalVal] = await Promise.all([
+    const heads = nextEntries && pageHeadEntries(nextEntries);
+    const [encPageKey, encPageVal, encHeadsVal, encWalVal] = await Promise.all([
       this.encodePageKey(page),
       nextEntries !== undefined ? this.encodeValue(nextEntries) : undefined,
+      heads?.length ? this.encodeValue(heads) : undefined,
       this.encodeValue(slimWalRecord(walRecord)),
     ]);
 
@@ -987,10 +1014,11 @@ export class IndexedDBStore implements IndexStore {
     // still `walGen - 1` here, no other writer touched the page in between.
     await this.withRecovery(async (db) => {
       const tx = db.transaction(
-        [PAGES_STORE, WAL_STORE, META_STORE],
+        [PAGES_STORE, HEADS_STORE, WAL_STORE, META_STORE],
         "readwrite",
       );
       const pagesStore = tx.objectStore(PAGES_STORE);
+      const headsStore = tx.objectStore(HEADS_STORE);
       const walStore = tx.objectStore(WAL_STORE);
       const metaStore = tx.objectStore(META_STORE);
       const head = toStoreHead(await metaStore.get(HEAD_KEY));
@@ -1004,6 +1032,9 @@ export class IndexedDBStore implements IndexStore {
         nextEntries !== undefined
           ? pagesStore.put(encPageVal, encPageKey)
           : pagesStore.delete(encPageKey),
+        encHeadsVal !== undefined
+          ? headsStore.put(encHeadsVal, encPageKey)
+          : headsStore.delete(encPageKey),
         walStore.put(encWalVal, walGen),
         metaStore.put({ gen: walGen, epoch: head.epoch }, HEAD_KEY),
         tx.done,
@@ -1024,15 +1055,18 @@ export class IndexedDBStore implements IndexStore {
     const prepared = await Promise.all(
       items.map(async ({ page, entries, walGen }) => {
         const walRecord: StoredWalRecord = { op: "replace_page", page };
-        const [encKey, encVal, encWal] = await Promise.all([
+        const heads = pageHeadEntries(entries);
+        const [encKey, encVal, encHeads, encWal] = await Promise.all([
           this.encodePageKey(page),
           entries.length > 0 ? this.encodeValue(entries) : undefined,
+          heads.length > 0 ? this.encodeValue(heads) : undefined,
           this.encodeValue(walRecord),
         ]);
         return {
           encKey,
           encVal,
           hasEntries: entries.length > 0,
+          encHeads,
           walGen,
           encWal,
         };
@@ -1041,10 +1075,11 @@ export class IndexedDBStore implements IndexStore {
 
     await this.withRecovery(async (db) => {
       const tx = db.transaction(
-        [PAGES_STORE, WAL_STORE, META_STORE],
+        [PAGES_STORE, HEADS_STORE, WAL_STORE, META_STORE],
         "readwrite",
       );
       const pagesStore = tx.objectStore(PAGES_STORE);
+      const headsStore = tx.objectStore(HEADS_STORE);
       const walStore = tx.objectStore(WAL_STORE);
       const metaStore = tx.objectStore(META_STORE);
       const head = toStoreHead(await metaStore.get(HEAD_KEY));
@@ -1060,6 +1095,11 @@ export class IndexedDBStore implements IndexStore {
           p.hasEntries
             ? pagesStore.put(p.encVal, p.encKey)
             : pagesStore.delete(p.encKey),
+        ),
+        ...prepared.map((p) =>
+          p.encHeads !== undefined
+            ? headsStore.put(p.encHeads, p.encKey)
+            : headsStore.delete(p.encKey),
         ),
         ...prepared.map((p) => walStore.put(p.encWal, p.walGen)),
         tx.done,
@@ -1247,11 +1287,12 @@ export class IndexedDBStore implements IndexStore {
   async clearAll(): Promise<void> {
     await this.withRecovery(async (db) => {
       const tx = db.transaction(
-        [PAGES_STORE, SECTIONS_STORE, WAL_STORE, META_STORE],
+        [PAGES_STORE, HEADS_STORE, SECTIONS_STORE, WAL_STORE, META_STORE],
         "readwrite",
       );
       await Promise.all([
         tx.objectStore(PAGES_STORE).clear(),
+        tx.objectStore(HEADS_STORE).clear(),
         tx.objectStore(SECTIONS_STORE).clear(),
         tx.objectStore(WAL_STORE).clear(),
         tx.objectStore(META_STORE).clear(),
@@ -1353,6 +1394,15 @@ export class InMemoryPayloadStore implements IndexStore {
       if (entries !== undefined) {
         out.set(page, structuredClone(entries));
       }
+    }
+    return out;
+  }
+
+  async getPageHeads(pages: string[]): Promise<Map<string, IndexEntry[]>> {
+    const out = new Map<string, IndexEntry[]>();
+    for (const page of pages) {
+      const heads = pageHeadEntries(this.pages.get(page) ?? []);
+      if (heads.length > 0) out.set(page, structuredClone(heads));
     }
     return out;
   }
