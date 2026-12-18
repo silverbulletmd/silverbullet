@@ -104,6 +104,16 @@ export type IndexEntry<T = any> = {
   indexed_tags: string[];
 };
 
+/**
+ * One write to the index; the JSON form is the WAL record and the wire
+ * command (`Mutation` in the Rust engine).
+ */
+export type Mutation =
+  | { op: "replace_page"; page: string; entries: IndexEntry[] }
+  | { op: "upsert_page_objects"; page: string; entries: IndexEntry[] }
+  | { op: "clear_page"; page: string }
+  | { op: "delete_object"; page: string; tag: string; ref: string };
+
 export type MutationResult = {
   generation: number;
   changed_tags: string[];
@@ -150,7 +160,7 @@ export type QueryResponse =
 export type IndexChangeEvent = {
   generation: number;
   changedTags: string[];
-  remote?: boolean;
+  remote: boolean;
   /**
    * The engine's whole state was replaced (reload, wipe, rebuild):
    * `changedTags` is incomplete, so treat every tag as changed.
@@ -201,7 +211,6 @@ export type IndexTransport = {
   catchUp(): Promise<void>;
 };
 
-/** Normalize a ref relative to its owning page to match `IndexEngine::clean_key`. */
 /**
  * The index format generation every transport builds to. Bump it every time a
  * full reindex is needed.
@@ -240,6 +249,7 @@ export function wellFormedKeys<T extends Record<string, any>>(obj: T): T {
   return out ?? obj;
 }
 
+/** Normalize a ref relative to its owning page to match `IndexEngine::clean_key`. */
 export function cleanRefKey(ref: string, page: string): string {
   if (ref.startsWith(`${page}@`)) {
     return ref.substring(page.length + 1);

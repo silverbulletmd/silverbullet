@@ -14,7 +14,7 @@ import {
   INDEX_STORE_FORMAT_VERSION,
   type IndexStore,
   type IndexStoreMeta,
-  newStoreId,
+  newId,
   SnapshotConflictError,
   SnapshotCorruptError,
   type SnapshotInfo,
@@ -944,9 +944,7 @@ export class IndexedDBStore implements IndexStore {
         tx.objectStore(WAL_STORE).clear(),
         tx.objectStore(META_STORE).put(encodedMeta, META_KEY),
         tx.objectStore(META_STORE).put({ gen: 0, sectionCount: 0 }, SNAP_KEY),
-        tx
-          .objectStore(META_STORE)
-          .put({ gen: 0, epoch: newStoreId() }, HEAD_KEY),
+        tx.objectStore(META_STORE).put({ gen: 0, epoch: newId() }, HEAD_KEY),
         tx.done,
       ]);
     });
@@ -965,9 +963,7 @@ export class IndexedDBStore implements IndexStore {
         tx.objectStore(WAL_STORE).clear(),
         tx.objectStore(META_STORE).clear(),
         // Requests run in order: the fresh epoch lands after the clear.
-        tx
-          .objectStore(META_STORE)
-          .put({ gen: 0, epoch: newStoreId() }, HEAD_KEY),
+        tx.objectStore(META_STORE).put({ gen: 0, epoch: newId() }, HEAD_KEY),
         tx.done,
       ]);
     });

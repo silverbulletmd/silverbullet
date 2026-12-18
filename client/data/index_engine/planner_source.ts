@@ -565,6 +565,12 @@ export function fieldReason(
     : "not_a_field";
 }
 
+/** Whether `expr`, parentheses aside, is the variable `name`. */
+export function isVariableNamed(expr: LuaExpression, name: string): boolean {
+  const e = unwrapParens(expr);
+  return e.type === "Variable" && e.name === name;
+}
+
 export function unwrapParens(expr: LuaExpression): LuaExpression {
   let cur = expr;
   while (cur.type === "Parenthesized") {

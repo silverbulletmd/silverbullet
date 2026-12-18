@@ -106,7 +106,7 @@ function explain(
   h: Harness,
   text: string,
   bindings?: Record<string, any>,
-  engine: "wasm" | "kv" = h.index.engine(),
+  engine: "native" | "kv" = h.index.engine(),
 ) {
   return explainQuery(text, {
     engine,
@@ -123,9 +123,9 @@ const SIMPLE =
 describe("explainQuery on the Wasm engine", () => {
   test("a fully pushed single-source query", async () => {
     const h = await makeHarness("wasm");
-    expect(h.index.engine()).toBe("wasm");
+    expect(h.index.engine()).toBe("native");
     const ex = await explain(h, SIMPLE);
-    expect(ex.engine).toBe("wasm");
+    expect(ex.engine).toBe("native");
     expect(ex.kind).toBe("single");
     expect(ex.sources).toEqual([
       { name: "t", source: 'index.tag("task")', indexed: true },

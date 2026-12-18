@@ -33,6 +33,7 @@ import {
   type ResidualPlan,
   reshapesRows,
   type SourceFieldPolicy,
+  isVariableNamed,
   unwrapParens,
 } from "./planner_source.ts";
 import type {
@@ -138,8 +139,7 @@ function tryExtractJoinEdge(
       if (
         prefix.type === "PropertyAccess" &&
         prefix.property === "includes" &&
-        unwrapParens(prefix.object).type === "Variable" &&
-        (unwrapParens(prefix.object) as { name: string }).name === "table"
+        isVariableNamed(prefix.object, "table")
       ) {
         const arrRef = extractQualifiedSourceField(
           e.args[0],
@@ -186,8 +186,7 @@ function tryExtractJoinEdge(
         if (
           prefix.type === "PropertyAccess" &&
           prefix.property === "startsWith" &&
-          unwrapParens(prefix.object).type === "Variable" &&
-          (unwrapParens(prefix.object) as { name: string }).name === "string"
+          isVariableNamed(prefix.object, "string")
         ) {
           subjectExpr = e.args[0];
           prefixExpr = e.args[1];

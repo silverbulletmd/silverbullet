@@ -18,7 +18,6 @@ import { ObjectIndex } from "../object_index.ts";
 import { InMemoryPayloadStore } from "./memory_store.ts";
 import type { IndexEntry } from "./query_plan.ts";
 import { indexLuaTable } from "./test_engine.ts";
-import { seedPage } from "./test_seed.ts";
 import { LocalWasmTransport } from "./wasm_transport.ts";
 import type { IndexStats } from "./wasm_transport_config.ts";
 
@@ -372,7 +371,7 @@ async function measureColdQuery(
   );
   for (let i = 0; i < 50; i++) {
     const { page, entries } = buildPageEntries(3000 + i);
-    await seedPage(transport, page, entries);
+    await transport.upsertPageObjects(page, entries);
   }
   editedWasmMemoryBytes = transport.wasmMemoryBytes();
   await objectIndex.close();

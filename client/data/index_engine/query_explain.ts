@@ -57,7 +57,7 @@ import type {
 } from "./query_plan.ts";
 
 export type QueryExplanation = {
-  engine: "wasm" | "kv";
+  engine: "native" | "kv";
   /**
    * "lua" when nothing reaches the index engine; "unknown" when a source is
    * one the explainer doesn't evaluate, so it can't tell (both parts empty).
@@ -318,7 +318,7 @@ function joinEnginePart(
 export async function explainQuery(
   text: string,
   opts: {
-    engine: "wasm" | "kv";
+    engine: "native" | "kv";
     env: LuaEnv;
     sf: LuaStackFrame;
     config: Config;

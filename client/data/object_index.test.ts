@@ -19,7 +19,6 @@ import {
   isIndexQueryCollection,
 } from "./index_engine/planner_source.ts";
 import { createTestIndex, TEST_ENGINES } from "./index_engine/test_engine.ts";
-import { seedPage } from "./index_engine/test_seed.ts";
 import { LocalWasmTransport } from "./index_engine/wasm_transport.ts";
 import { MemoryKvPrimitives } from "./memory_kv_primitives.ts";
 import { DataStoreMQ } from "./mq.datastore.ts";
@@ -933,7 +932,7 @@ describe.each(TEST_ENGINES)("ObjectIndex on %s", (engine) => {
 
         // Write an object while reindex holds the lock; idle compaction fires after 5ms
         // with { ifAvailable: true } and must defer rather than compacting mid-reindex.
-        await seedPage(transport, "PageA", [
+        await transport.upsertPageObjects("PageA", [
           {
             object: { ref: "PageA", tag: "page", name: "PageA" },
             indexed_tags: ["page"],

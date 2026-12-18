@@ -6,7 +6,7 @@ import {
   INDEX_STORE_FORMAT_VERSION,
   type IndexStore,
   type IndexStoreMeta,
-  newStoreId,
+  newId,
   type SnapshotInfo,
   type StoreHead,
   type WalEntry,
@@ -168,7 +168,7 @@ export class InMemoryPayloadStore implements IndexStore {
     this.sections.clear();
     this.wal.clear();
     this.snap = { gen: 0, sectionCount: 0 };
-    this.head = { gen: 0, epoch: newStoreId() };
+    this.head = { gen: 0, epoch: newId() };
     this.meta = {
       formatVersion: INDEX_STORE_FORMAT_VERSION,
       indexVersion: undefined,
@@ -186,6 +186,6 @@ export class InMemoryPayloadStore implements IndexStore {
     this.wal.clear();
     this.meta = undefined;
     this.snap = { gen: 0, sectionCount: 0 };
-    this.head = { gen: 0, epoch: newStoreId() };
+    this.head = { gen: 0, epoch: newId() };
   }
 }

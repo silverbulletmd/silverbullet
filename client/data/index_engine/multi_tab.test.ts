@@ -16,7 +16,6 @@ import {
 } from "./index_store.ts";
 import type { IndexEntry } from "./query_plan.ts";
 import type { BroadcastChannelLike } from "./store_sync.ts";
-import { seedPage } from "./test_seed.ts";
 import { LocalWasmTransport } from "./wasm_transport.ts";
 
 let seq = 0;
@@ -170,8 +169,8 @@ describe("LocalWasmTransport across tabs", () => {
     b.ch!.hold();
 
     await Promise.all([
-      seedPage(a.t, "Alpha", [pageEntry("Alpha")]),
-      seedPage(b.t, "Beta", [pageEntry("Beta")]),
+      a.t.upsertPageObjects("Alpha", [pageEntry("Alpha")]),
+      b.t.upsertPageObjects("Beta", [pageEntry("Beta")]),
     ]);
     // Same page, different objects: the second upsert must not drop the first.
     await Promise.all([
@@ -201,17 +200,17 @@ describe("LocalWasmTransport across tabs", () => {
     const b = await tab(dbName, hub);
 
     for (let i = 0; i < 3; i++) {
-      await seedPage(a.t, `A${i}`, [pageEntry(`A${i}`, { i })]);
+      await a.t.upsertPageObjects(`A${i}`, [pageEntry(`A${i}`, { i })]);
     }
     await settle();
     expect((await a.t.compact()).compacted).toBe(true);
 
-    await seedPage(b.t, "B0", [pageEntry("B0")]);
+    await b.t.upsertPageObjects("B0", [pageEntry("B0")]);
     await settle();
     // B never loaded A's sections, so it must rewrite them all.
     expect((await b.t.compact()).compacted).toBe(true);
 
-    await seedPage(a.t, "A3", [pageEntry("A3")]);
+    await a.t.upsertPageObjects("A3", [pageEntry("A3")]);
     await a.t.clearPage("A0");
     await settle();
     // A's lineage is now foreign: it adopts B's layout, then writes incrementally.
@@ -233,11 +232,11 @@ describe("LocalWasmTransport across tabs", () => {
     const a = await tab(dbName, hub);
     const b = await tab(dbName, hub);
 
-    await seedPage(b.t, "Early", [pageEntry("Early")]);
+    await b.t.upsertPageObjects("Early", [pageEntry("Early")]);
     await settle();
     b.ch!.hold();
     for (let i = 0; i < 3; i++) {
-      await seedPage(a.t, `Late${i}`, [pageEntry(`Late${i}`)]);
+      await a.t.upsertPageObjects(`Late${i}`, [pageEntry(`Late${i}`)]);
     }
     expect((await a.t.compact()).snapshotGen).toBe(4);
 
@@ -254,15 +253,15 @@ describe("LocalWasmTransport across tabs", () => {
     const a = await tab(dbName, hub);
     const b = await tab(dbName, hub);
 
-    await seedPage(b.t, "Old", [pageEntry("Old")]);
+    await b.t.upsertPageObjects("Old", [pageEntry("Old")]);
     await settle();
     b.ch!.hold();
     await a.t.clearAll();
     // The counter climbs back to where B believes it is.
-    await seedPage(a.t, "New", [pageEntry("New")]);
+    await a.t.upsertPageObjects("New", [pageEntry("New")]);
     expect(a.t.generation()).toBe(b.t.generation());
 
-    await seedPage(b.t, "FromB", [pageEntry("FromB")]);
+    await b.t.upsertPageObjects("FromB", [pageEntry("FromB")]);
     expect(await pageNames(b.t)).toEqual(["FromB", "New"]);
     b.ch!.release();
     await settle();
@@ -274,11 +273,13 @@ describe("LocalWasmTransport across tabs", () => {
     vi.spyOn(store, "writePageMutation").mockRejectedValueOnce(
       new DOMException("quota", "QuotaExceededError"),
     );
-    await expect(seedPage(t, "Lost", [pageEntry("Lost")])).rejects.toThrow();
+    await expect(
+      t.upsertPageObjects("Lost", [pageEntry("Lost")]),
+    ).rejects.toThrow();
     expect(t.generation()).toBe(0);
     expect(await pageNames(t)).toEqual([]);
 
-    await seedPage(t, "Kept", [pageEntry("Kept")]);
+    await t.upsertPageObjects("Kept", [pageEntry("Kept")]);
     expect(t.generation()).toBe(1);
     expect(await pageNames(t)).toEqual(["Kept"]);
   });
@@ -314,7 +315,7 @@ describe("LocalWasmTransport across tabs", () => {
 
     // B is frozen in the background while A reindexes and compacts.
     b.ch!.hold();
-    await seedPage(a.t, "T", [
+    await a.t.upsertPageObjects("T", [
       pageEntry("T"),
       taskEntry("T", 1, "only in snapshot"),
     ]);
@@ -331,7 +332,7 @@ describe("LocalWasmTransport across tabs", () => {
     const hub = createHub();
     const a = await tab(dbName, hub);
     const b = await tab(dbName, hub);
-    await seedPage(a.t, "T", [taskEntry("T", 1, "gone soon")]);
+    await a.t.upsertPageObjects("T", [taskEntry("T", 1, "gone soon")]);
     await settle();
     expect(await taskNames(b.t)).toEqual(["gone soon"]);
     const widgets = watchTags(b.t, ["task"]);
@@ -349,7 +350,7 @@ describe("LocalWasmTransport across tabs", () => {
     const a = await tab(dbName, hub);
     const b = await tab(dbName, hub);
     b.ch!.hold();
-    await seedPage(a.t, "T", [taskEntry("T", 1, "unheard")]);
+    await a.t.upsertPageObjects("T", [taskEntry("T", 1, "unheard")]);
     const events: { fullReload?: boolean }[] = [];
     b.t.onChanged((e) => events.push(e));
     // The first attempt finds a foreign layout; B reloads it from the store.
@@ -365,7 +366,7 @@ describe("LocalWasmTransport across tabs", () => {
 
   test("a Wasm trap during a query rebuilds the engine from the store", async () => {
     const { t } = await tab(uniqueDbName("trap"));
-    await seedPage(t, "Survivor", [pageEntry("Survivor")]);
+    await t.upsertPageObjects("Survivor", [pageEntry("Survivor")]);
 
     const wasm = (t as unknown as { wasm: { callJson: unknown } }).wasm;
     wasm.callJson = () => {

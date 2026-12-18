@@ -19,6 +19,7 @@ import {
   NON_ARRAY_BUILTIN_FIELDS,
   NUMERIC_BUILTIN_FIELDS,
   type SourceFieldPolicy,
+  isVariableNamed,
   unwrapParens,
 } from "./planner_source.ts";
 import type { OrderBySpec, Predicate } from "./query_plan.ts";
@@ -396,8 +397,7 @@ export async function compileSinglePredicate(
       if (
         prefix.type === "PropertyAccess" &&
         prefix.property === "includes" &&
-        unwrapParens(prefix.object).type === "Variable" &&
-        (unwrapParens(prefix.object) as { name: string }).name === "table"
+        isVariableNamed(prefix.object, "table")
       ) {
         const field = extractPushableField(
           fc.args[0],
@@ -433,8 +433,7 @@ export async function compileSinglePredicate(
         if (
           prefix.type === "PropertyAccess" &&
           prefix.property === "startsWith" &&
-          unwrapParens(prefix.object).type === "Variable" &&
-          (unwrapParens(prefix.object) as { name: string }).name === "string"
+          isVariableNamed(prefix.object, "string")
         ) {
           subjectExpr = fc.args[0];
           prefixExpr = fc.args[1];

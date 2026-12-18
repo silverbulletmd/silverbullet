@@ -20,6 +20,7 @@ import {
   fieldReason,
   isPushableField,
   type SourceFieldPolicy,
+  isVariableNamed,
   unwrapParens,
 } from "./planner_source.ts";
 
@@ -257,8 +258,7 @@ export function tableSelectAsConstructor(
   if (
     prefix.type !== "PropertyAccess" ||
     prefix.property !== "select" ||
-    unwrapParens(prefix.object).type !== "Variable" ||
-    (unwrapParens(prefix.object) as { name: string }).name !== "table" ||
+    !isVariableNamed(prefix.object, "table") ||
     !isBuiltinTableSelect(env)
   ) {
     return null;

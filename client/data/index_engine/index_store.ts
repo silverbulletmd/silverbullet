@@ -1,4 +1,4 @@
-import type { IndexEntry } from "./query_plan.ts";
+import type { IndexEntry, Mutation } from "./query_plan.ts";
 
 // 3: snapshot sections are stored in packs of SECTIONS_PER_PACK.
 // 4: replace/upsert WAL records no longer carry entries (see slimWalRecord).
@@ -48,7 +48,8 @@ export class SnapshotConflictError extends Error {
   }
 }
 
-export function newStoreId(): string {
+/** A random id for a store lineage or a transport instance. */
+export function newId(): string {
   if (typeof globalThis.crypto?.randomUUID === "function") {
     return globalThis.crypto.randomUUID();
   }
@@ -101,11 +102,11 @@ export function checkCompactionGuard(
   snapshotGen: number,
   guard: CompactionGuard | undefined,
 ): string {
-  if (!guard) return snap.lineage ?? newStoreId();
+  if (!guard) return snap.lineage ?? newId();
   if (head.epoch !== guard.epoch || snap.gen > snapshotGen) {
     throw new SnapshotConflictError("stale");
   }
-  if (!guard.expected) return newStoreId();
+  if (!guard.expected) return newId();
   if (
     snap.lineage !== guard.expected.lineage ||
     snap.gen !== guard.expected.gen
@@ -123,11 +124,7 @@ export type IndexStoreMeta = {
   reindexInProgress: boolean;
 };
 
-export type WalRecord =
-  | { op: "replace_page"; page: string; entries: IndexEntry[] }
-  | { op: "upsert_page_objects"; page: string; entries: IndexEntry[] }
-  | { op: "clear_page"; page: string }
-  | { op: "delete_object"; page: string; tag: string; ref: string };
+export type WalRecord = Mutation;
 
 export type WalEntry = {
   generation: number;

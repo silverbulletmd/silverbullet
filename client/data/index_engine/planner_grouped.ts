@@ -26,6 +26,7 @@ import {
   NUMERIC_BUILTIN_FIELDS,
   reshapesRows,
   type SourceFieldPolicy,
+  isVariableNamed,
   unwrapParens,
 } from "./planner_source.ts";
 import type {
@@ -357,11 +358,7 @@ function resolveGroupRef(
     };
   }
 
-  if (
-    e.type === "TableAccess" &&
-    unwrapParens(e.object).type === "Variable" &&
-    (unwrapParens(e.object) as { name: string }).name === "key"
-  ) {
+  if (e.type === "TableAccess" && isVariableNamed(e.object, "key")) {
     const kExpr = unwrapParens(e.key);
     if (
       kExpr.type === "Number" &&
@@ -388,11 +385,7 @@ function resolveGroupRef(
     return null;
   }
 
-  if (
-    e.type === "PropertyAccess" &&
-    unwrapParens(e.object).type === "Variable" &&
-    (unwrapParens(e.object) as { name: string }).name === "key"
-  ) {
+  if (e.type === "PropertyAccess" && isVariableNamed(e.object, "key")) {
     const matched = groupPlan.find((g) => g.luaName === e.property);
     if (matched) {
       return {

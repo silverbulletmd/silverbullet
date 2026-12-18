@@ -234,10 +234,3 @@ export function wrapWasmInstance(
     saveSnapshot,
   };
 }
-
-export function createInstanceId(): string {
-  if (typeof globalThis.crypto?.randomUUID === "function") {
-    return globalThis.crypto.randomUUID();
-  }
-  return `tab-${Math.random().toString(36).slice(2)}-${Date.now()}`;
-}

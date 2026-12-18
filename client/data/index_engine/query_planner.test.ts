@@ -31,7 +31,6 @@ import {
   parseCollectionQuery,
   SHARED_QUERIES,
 } from "./test_queries.ts";
-import { seedPage } from "./test_seed.ts";
 import { LocalWasmTransport } from "./wasm_transport.ts";
 
 function pageEntry(page: string, extra?: Record<string, any>): IndexEntry {
@@ -345,7 +344,7 @@ describe("QueryPlanner", () => {
 
   test("test_short_circuit_and_error_preservation", async () => {
     const transport = await createTransport();
-    await seedPage(transport, "Inbox", [
+    await transport.upsertPageObjects("Inbox", [
       taskEntry("Inbox", "Inbox@1", { done: false, tags: ["flagged"] }), // due is missing (nil), rejected by guard
       taskEntry("Inbox", "Inbox@2", {
         done: false,
@@ -428,10 +427,10 @@ describe("QueryPlanner", () => {
 
   test("a raw-rows collection pushes every field past a tag metatable and returns plain rows", async () => {
     const transport = await createTransport();
-    await seedPage(transport, "Books/One", [
+    await transport.upsertPageObjects("Books/One", [
       pageEntry("Books/One", { tags: ["book"], rating: 5 }),
     ]);
-    await seedPage(transport, "Books/Two", [
+    await transport.upsertPageObjects("Books/Two", [
       pageEntry("Books/Two", { tags: ["book"], rating: 3 }),
     ]);
     const { env, sf } = makeEnv();
@@ -476,14 +475,14 @@ describe("QueryPlanner", () => {
 
   test("test_metatable_and_collation_guards", async () => {
     const transport = await createTransport();
-    await seedPage(transport, "Books/One", [
+    await transport.upsertPageObjects("Books/One", [
       pageEntry("Books/One", {
         tags: ["book"],
         rating: 5,
         status: "read",
       }),
     ]);
-    await seedPage(transport, "Books/Two", [
+    await transport.upsertPageObjects("Books/Two", [
       pageEntry("Books/Two", {
         tags: ["book"],
         rating: 3,
@@ -544,10 +543,10 @@ describe("QueryPlanner", () => {
 
     // 2. Collation guard: string order by stays residual when queryCollation.enabled is true
     {
-      await seedPage(transport, "alpha", [
+      await transport.upsertPageObjects("alpha", [
         pageEntry("alpha", { tags: ["note"] }),
       ]);
-      await seedPage(transport, "Beta", [
+      await transport.upsertPageObjects("Beta", [
         pageEntry("Beta", { tags: ["note"] }),
       ]);
 
@@ -607,12 +606,12 @@ describe("QueryPlanner", () => {
     const long150ByteStr = "s".repeat(150);
     const shortStr = "short";
 
-    await seedPage(transport, "Notes", [
+    await transport.upsertPageObjects("Notes", [
       pageEntry("Notes", { summary: long150ByteStr, tags: ["doc"] }),
       taskEntry("Notes", "Notes@1", { done: false, due: "2026-06-01" }),
       taskEntry("Notes", "Notes@2", { done: false }), // missing due (nil)
     ]);
-    await seedPage(transport, "Other", [
+    await transport.upsertPageObjects("Other", [
       pageEntry("Other", { summary: shortStr, tags: ["doc"] }),
     ]);
 
@@ -673,19 +672,19 @@ describe("QueryPlanner", () => {
 
   test("test_multi_source_index_join_in_eval", async () => {
     const transport = await createTransport();
-    await seedPage(transport, "Projects/Active", [
+    await transport.upsertPageObjects("Projects/Active", [
       pageEntry("Projects/Active", {
         tags: ["project"],
         status: "active",
       }),
     ]);
-    await seedPage(transport, "Projects/Paused", [
+    await transport.upsertPageObjects("Projects/Paused", [
       pageEntry("Projects/Paused", {
         tags: ["project"],
         status: "paused",
       }),
     ]);
-    await seedPage(transport, "Today", [
+    await transport.upsertPageObjects("Today", [
       taskEntry("Today", "Today@1", {
         done: false,
         ilinks: ["Projects/Active"],
@@ -928,7 +927,7 @@ describe("QueryPlanner edge cases", () => {
         }),
       );
     }
-    await seedPage(transport, "Bulk", batch);
+    await transport.upsertPageObjects("Bulk", batch);
 
     const hydratedCounts: number[] = [];
     const countingTransport: IndexTransport = {
@@ -998,7 +997,7 @@ describe("QueryPlanner edge cases", () => {
 
   test("test_group_by_aggregates_and_having", async () => {
     const transport = await createTransport();
-    await seedPage(transport, "Items", [
+    await transport.upsertPageObjects("Items", [
       pageEntry("Items", {
         tags: ["ticket"],
         kind: "bug",
@@ -1112,7 +1111,7 @@ describe("QueryPlanner edge cases", () => {
 
   test("test_virtual_collections_links_data_tag_records", async () => {
     const transport = await createTransport();
-    await seedPage(transport, "Source", [
+    await transport.upsertPageObjects("Source", [
       relationEntry("Source", "Source@1", {
         kind: "link",
         to: "TargetPage",
@@ -1201,21 +1200,21 @@ describe("QueryPlanner edge cases", () => {
     const long150A = "z".repeat(150);
     const long150B = "a".repeat(150);
 
-    await seedPage(transport, "ProjA", [
+    await transport.upsertPageObjects("ProjA", [
       pageEntry("ProjA", {
         tags: ["project"],
         status: "active",
         summary: long150A,
       }),
     ]);
-    await seedPage(transport, "ProjB", [
+    await transport.upsertPageObjects("ProjB", [
       pageEntry("ProjB", {
         tags: ["project"],
         status: "active",
         summary: long150B,
       }),
     ]);
-    await seedPage(transport, "Tasks", [
+    await transport.upsertPageObjects("Tasks", [
       taskEntry("Tasks", "Tasks@1", {
         done: false,
         due: "2026-04-01",
@@ -1495,7 +1494,7 @@ describe("QueryPlanner runtime behaviour", () => {
   test.each(RUNTIME_CASES)("$name", async (c) => {
     const transport = await createTransport();
     for (const [page, entries] of c.seed) {
-      await seedPage(transport, page, entries);
+      await transport.upsertPageObjects(page, entries);
     }
     const { env, sf } = makeEnv();
     const { query } = parseCollectionQuery(c.query);
@@ -1512,7 +1511,7 @@ describe("QueryPlanner runtime behaviour", () => {
 
   test("a multi-key group by with scalar `select key` keeps array indices and named keys", async () => {
     const transport = await createTransport();
-    await seedPage(transport, "Items", [
+    await transport.upsertPageObjects("Items", [
       taskEntry("Items", "Items@1", {
         tags: ["ticket"],
         kind: "bug",
@@ -1549,10 +1548,10 @@ describe("QueryPlanner runtime behaviour", () => {
     const FROM = "from t = index.tasks(), p = index.projects()";
     const setup = async () => {
       const transport = await createTransport();
-      await seedPage(transport, "Projects/Alpha", [
+      await transport.upsertPageObjects("Projects/Alpha", [
         pageEntry("Projects/Alpha", { tags: ["project"], prefix: "Al" }),
       ]);
-      await seedPage(transport, "Projects/Alpha/Work", [
+      await transport.upsertPageObjects("Projects/Alpha/Work", [
         taskEntry("Projects/Alpha/Work", "Projects/Alpha/Work@1", {
           title: "Alpha item",
           ilinks: ["Projects/Alpha"],

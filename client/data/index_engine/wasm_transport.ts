@@ -5,6 +5,7 @@ import {
   type IndexStore,
   type IndexStoreMeta,
   IndexWriteConflictError,
+  newId,
   SnapshotConflictError,
   SnapshotCorruptError,
   type StoreHead,
@@ -37,7 +38,6 @@ import {
 } from "./store_sync.ts";
 import { countTagByQuery, tagNamesByQuery } from "./tag_queries.ts";
 import {
-  createInstanceId,
   getDefaultCompiledModule,
   WasmInputError,
   type WasmInstanceWrapper,
@@ -64,7 +64,7 @@ export class LocalWasmTransport implements IndexTransport {
   private readonly walCompactionBytes: number;
   private readonly autoCompact: boolean;
   private readonly compactionIdleDelayMs: number;
-  private readonly instanceId = createInstanceId();
+  private readonly instanceId = newId();
 
   private listeners = new Set<(event: IndexChangeEvent) => void>();
   private channel?: BroadcastChannel | BroadcastChannelLike;

@@ -214,9 +214,9 @@ export class ObjectIndex {
     return this.transport;
   }
 
-  /** Which engine answers queries: the KV scan (fallback, tests) or Wasm. */
-  engine(): "wasm" | "kv" {
-    return this.transport.pushdown === false ? "kv" : "wasm";
+  /** Which engine answers queries: the KV scan (fallback, tests) or the native engine (Wasm in the browser, Rust on Pro). */
+  engine(): "native" | "kv" {
+    return this.transport.pushdown === false ? "kv" : "native";
   }
 
   async close(): Promise<void> {
@@ -527,7 +527,10 @@ export class ObjectIndex {
         // `clearIndex` above already dropped every file's entries, so tell the
         // indexer not to clear them again one file at a time.
         files.map(
-          (file): IndexQueueBody => ({ path: file.name, cleared: true }),
+          (file): IndexQueueBody => ({
+            path: file.name,
+            cleared: true,
+          }),
         ),
       );
       await this.mq.awaitEmptyQueue("indexQueue");

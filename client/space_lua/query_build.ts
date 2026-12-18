@@ -273,15 +273,11 @@ export async function runCrossJoin(
   env: LuaEnv,
   sf: LuaStackFrame,
 ): Promise<LuaValue> {
-  const first = values[0];
-  if (
-    typeof first === "object" &&
-    first !== null &&
-    typeof (first as LuaQueryCollection).crossJoin === "function"
-  ) {
+  const first = values[0] as Partial<LuaQueryCollection> | null | undefined;
+  if (typeof first === "object" && first !== null && first.crossJoin) {
     let rows: any[] | null;
     try {
-      rows = await (first as LuaQueryCollection).crossJoin!(
+      rows = await first.crossJoin(
         names.map((name, i) => ({ name, value: values[i] })),
         query,
         env,

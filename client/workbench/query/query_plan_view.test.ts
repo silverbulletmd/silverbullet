@@ -10,7 +10,7 @@ const TASKS = { name: "t", source: 'index.tag("task")', indexed: true };
 
 function explanation(e: Partial<QueryExplanation>): QueryExplanation {
   return {
-    engine: "wasm",
+    engine: "native",
     kind: "single",
     sources: [TASKS],
     engine_part: {},
