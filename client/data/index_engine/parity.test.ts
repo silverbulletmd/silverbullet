@@ -6,11 +6,11 @@ import { EventHook } from "../../plugos/hooks/event.ts";
 import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import { parseExpressionString } from "../../space_lua/parse.ts";
 import {
+  jsToLuaValue,
   LuaEnv,
   LuaNativeJSFunction,
   LuaRuntimeError,
   LuaStackFrame,
-  jsToLuaValue,
   LuaTable,
   type LuaValue,
   luaKeys,
@@ -23,7 +23,7 @@ import { DataStoreMQ } from "../mq.datastore.ts";
 import { ObjectIndex } from "../object_index.ts";
 import { InMemoryPayloadStore } from "./idb_store.ts";
 import { KvIndexTransport } from "./kv_transport.ts";
-import { isIndexQueryCollection } from "./query_planner.ts";
+import { isIndexQueryCollection } from "./planner_source.ts";
 import { LocalWasmTransport } from "./wasm_transport.ts";
 
 type ParityHarness = {

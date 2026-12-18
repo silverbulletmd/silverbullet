@@ -17,7 +17,7 @@ import { InMemoryPayloadStore } from "./index_engine/idb_store.ts";
 import {
   type IndexQueryCollection,
   isIndexQueryCollection,
-} from "./index_engine/query_planner.ts";
+} from "./index_engine/planner_source.ts";
 import { testIndexEngine, testTransport } from "./index_engine/test_engine.ts";
 import { seedPage } from "./index_engine/test_seed.ts";
 import { LocalWasmTransport } from "./index_engine/wasm_transport.ts";

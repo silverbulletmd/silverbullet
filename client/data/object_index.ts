@@ -32,6 +32,10 @@ import {
 import type { DataStore } from "./datastore.ts";
 import { executeHybridQuery } from "./index_engine/hybrid_executor.ts";
 import { KvIndexTransport } from "./index_engine/kv_transport.ts";
+import type {
+  IndexQueryCollection,
+  IndexSourceSpec,
+} from "./index_engine/planner_source.ts";
 import {
   cleanRefKey,
   DESIRED_INDEX_VERSION,
@@ -41,10 +45,6 @@ import {
   toWellFormed,
   wellFormedKeys,
 } from "./index_engine/query_plan.ts";
-import type {
-  IndexQueryCollection,
-  IndexSourceSpec,
-} from "./index_engine/query_planner.ts";
 import type { DataStoreMQ } from "./mq.datastore.ts";
 
 // The tag page decorations the index was last built with, so a change re-indexes only the pages with that tag

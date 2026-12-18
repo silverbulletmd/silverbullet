@@ -11,21 +11,21 @@ import type {
 import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import { parseExpressionString } from "../../space_lua/parse.ts";
 import { prettyPrintExpression } from "../../space_lua/pretty_print.ts";
+import {
+  buildQuery,
+  limitNumber,
+  queryFrom,
+} from "../../space_lua/query_build.ts";
 import type {
   LuaCollectionQuery,
   LuaGroupByEntry,
   LuaOrderBy,
 } from "../../space_lua/query_collection.ts";
 import {
-  buildQuery,
-  limitNumber,
-  queryFrom,
-} from "../../space_lua/query_build.ts";
-import {
   LuaEnv,
   LuaNativeJSFunction,
-  LuaTable,
   type LuaStackFrame,
+  LuaTable,
   type LuaValue,
 } from "../../space_lua/runtime.ts";
 import { prepareSingleSource, resolveJoinSources } from "./hybrid_executor.ts";
@@ -36,6 +36,15 @@ import {
   predicateToLua,
   withoutSourcePredicate,
 } from "./plan_print.ts";
+import { planJoinQuery } from "./planner_join.ts";
+import {
+  buildSourcePredicate,
+  getCollectionTransport,
+  type IndexQueryCollection,
+  type IndexSourceSpec,
+  isIndexQueryCollection,
+  type ResidualPlan,
+} from "./planner_source.ts";
 import type {
   IndexTransport,
   JoinEdge,
@@ -43,16 +52,7 @@ import type {
   QueryPlan,
   SingleQuery,
 } from "./query_plan.ts";
-import {
-  buildSourcePredicate,
-  getCollectionTransport,
-  type IndexQueryCollection,
-  type IndexSourceSpec,
-  isIndexQueryCollection,
-  planJoinQuery,
-  planSingleQuery,
-  type ResidualPlan,
-} from "./query_planner.ts";
+import { planSingleQuery } from "./query_planner.ts";
 
 export type QueryExplanation = {
   engine: "wasm" | "kv";

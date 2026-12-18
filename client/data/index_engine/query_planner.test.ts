@@ -12,8 +12,9 @@ import {
 import { SLIQ_NULL } from "../../space_lua/sliq_null.ts";
 import { executeHybridQuery } from "./hybrid_executor.ts";
 import { InMemoryPayloadStore } from "./idb_store.ts";
+import type { IndexQueryCollection } from "./planner_source.ts";
 import type { IndexEntry, IndexTransport, QueryPlan } from "./query_plan.ts";
-import { type IndexQueryCollection, planSingleQuery } from "./query_planner.ts";
+import { planSingleQuery } from "./query_planner.ts";
 import { makeEnv, parseCollectionQuery } from "./test_queries.ts";
 import { seedPage } from "./test_seed.ts";
 import { LocalWasmTransport } from "./wasm_transport.ts";

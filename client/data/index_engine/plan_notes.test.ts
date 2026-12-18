@@ -11,12 +11,12 @@ import {
   PlanTrace,
   REASON_MESSAGES,
 } from "./plan_notes.ts";
+import { planJoinQuery } from "./planner_join.ts";
 import {
   buildSourcePredicate,
   type IndexSourceSpec,
-  planJoinQuery,
-  planSingleQuery,
-} from "./query_planner.ts";
+} from "./planner_source.ts";
+import { planSingleQuery } from "./query_planner.ts";
 import {
   makeEnv,
   PLANNER_QUERIES,

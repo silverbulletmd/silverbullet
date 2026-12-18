@@ -2,6 +2,7 @@ import type { ObjectValue } from "@silverbulletmd/silverbullet/type/index";
 import { Config } from "../../config.ts";
 import { macrotaskYield, YIELD_EVERY_MS } from "../../space_lua/budget.ts";
 import { evalExpression } from "../../space_lua/compiler/compile.ts";
+import { setCrossJoinExecutor } from "../../space_lua/query_build.ts";
 import {
   applyQuery,
   distinctKey,
@@ -18,15 +19,8 @@ import {
   luaKeys,
   singleResult,
 } from "../../space_lua/runtime.ts";
-import { setCrossJoinExecutor } from "../../space_lua/query_build.ts";
 import { SLIQ_NULL } from "../../space_lua/sliq_null.ts";
-import {
-  cleanRefKey,
-  type DocLocator,
-  type IndexTransport,
-  type ProjectField,
-  type QueryResponse,
-} from "./query_plan.ts";
+import { planJoinQuery } from "./planner_join.ts";
 import {
   buildSourcePredicate,
   enrichIndexObject,
@@ -35,11 +29,17 @@ import {
   type IndexSourceSpec,
   isIndexQueryCollection,
   type MultiKeyProjectionInfo,
-  planJoinQuery,
   PROSE_ROOT_TAGS,
-  planSingleQuery,
   type ResidualPlan,
-} from "./query_planner.ts";
+} from "./planner_source.ts";
+import {
+  cleanRefKey,
+  type DocLocator,
+  type IndexTransport,
+  type ProjectField,
+  type QueryResponse,
+} from "./query_plan.ts";
+import { planSingleQuery } from "./query_planner.ts";
 
 const LOCATOR_CHUNK_SIZE = 500;
 
