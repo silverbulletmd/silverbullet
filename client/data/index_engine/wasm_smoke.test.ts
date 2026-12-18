@@ -8,7 +8,8 @@ const WASM_PATH = resolve(
   "client_bundle/client/.client/silverbullet_index.wasm",
 );
 
-const MAX_GZIPPED_BYTES = 200 * 1024;
+// The next 8 KiB above the measured size (171.6 KiB, wasm-opt -O3).
+const MAX_GZIPPED_BYTES = 176 * 1024;
 
 type WasmExports = {
   memory: WebAssembly.Memory;
@@ -121,7 +122,7 @@ async function instantiateWasm(): Promise<{
   };
 }
 
-test("silverbullet_index.wasm exists, fits within 200 KB gzipped, and round-trips mutations, queries, and snapshots", async () => {
+test("silverbullet_index.wasm exists, fits within 176 KiB gzipped, and round-trips mutations, queries, and snapshots", async () => {
   const { rawBytes, gzipBytes, wasm } = await instantiateWasm();
   expect(rawBytes.byteLength).toBeGreaterThan(0);
   expect(gzipBytes.byteLength).toBeLessThanOrEqual(MAX_GZIPPED_BYTES);
