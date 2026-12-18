@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use silverbullet_index::{
     AggregateOp, AggregateSelect, CompareOp, HavingPredicate, IndexEngine, IndexEntry, JoinEdge,
-    JoinMode, JoinQuery, JoinSource, OrderBySpec, Predicate, ProjectField, QueryPlan,
+    JoinMode, JoinQuery, JoinSource, OrderBySpec, Output, Predicate, ProjectField, QueryPlan,
     QueryResponse, RangeBound, SingleQuery,
 };
 use std::collections::HashSet;
@@ -16,16 +16,7 @@ fn entry(obj: Value, tags: &[&str]) -> IndexEntry {
 fn single_query(pred: Predicate) -> QueryPlan {
     QueryPlan::Single(SingleQuery {
         pred,
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: None,
-        count_only: false,
-        strict_errors: false,
+        ..Default::default()
     })
 }
 
@@ -295,16 +286,8 @@ fn test_strict_error_bailout_nil_and_type_mismatch() {
                 },
             ],
         },
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: None,
-        count_only: false,
         strict_errors: true,
+        ..Default::default()
     };
     match engine.execute_query(&QueryPlan::Single(plan.clone())) {
         QueryResponse::ErrorBailout { offending, .. } => {
@@ -489,15 +472,7 @@ fn test_overflow_routing_and_sort_bailout() {
             desc: false,
             nulls_first: None,
         }],
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: None,
-        count_only: false,
-        strict_errors: false,
+        ..Default::default()
     });
     match engine.execute_query(&sort_all) {
         QueryResponse::OverflowBailout { docs } => {
@@ -518,14 +493,7 @@ fn test_overflow_routing_and_sort_bailout() {
             nulls_first: None,
         }],
         limit: Some(3),
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: None,
-        count_only: false,
-        strict_errors: false,
+        ..Default::default()
     });
     let short_refs = locator_refs(engine.execute_query(&sort_short));
     assert_eq!(short_refs.len(), 3);
@@ -614,14 +582,7 @@ fn test_multikey_orderby_nulls_and_utf16() {
                 },
             ],
             limit: Some(5),
-            offset: 0,
-            distinct: false,
-            group_by: None,
-            aggregates: None,
-            having: None,
-            project: None,
-            count_only: false,
-            strict_errors: false,
+            ..Default::default()
         });
         locator_refs(engine.execute_query(&q))
     };
@@ -657,15 +618,7 @@ fn test_multikey_orderby_nulls_and_utf16() {
             desc: false,
             nulls_first: None,
         }],
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: None,
-        count_only: false,
-        strict_errors: false,
+        ..Default::default()
     })));
     assert_eq!(asc_default, vec!["D@3", "D@1", "D@2"]);
 
@@ -676,15 +629,7 @@ fn test_multikey_orderby_nulls_and_utf16() {
             desc: true,
             nulls_first: None,
         }],
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: None,
-        count_only: false,
-        strict_errors: false,
+        ..Default::default()
     })));
     assert_eq!(desc_default, vec!["D@2", "D@1", "D@3"]);
 }
@@ -721,50 +666,48 @@ fn test_groupby_aggregates_and_having() {
             desc: false,
             nulls_first: None,
         }],
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: Some(vec!["state".into()]),
-        aggregates: Some(vec![
-            AggregateSelect {
+        output: Output::Group {
+            by: vec!["state".into()],
+            aggregates: vec![
+                AggregateSelect {
+                    alias: "total_rows".into(),
+                    op: AggregateOp::Count,
+                    field: None,
+                },
+                AggregateSelect {
+                    alias: "with_pts".into(),
+                    op: AggregateOp::Count,
+                    field: Some("points".into()),
+                },
+                AggregateSelect {
+                    alias: "sum_pts".into(),
+                    op: AggregateOp::Sum,
+                    field: Some("points".into()),
+                },
+                AggregateSelect {
+                    alias: "min_due".into(),
+                    op: AggregateOp::Min,
+                    field: Some("due".into()),
+                },
+                AggregateSelect {
+                    alias: "max_due".into(),
+                    op: AggregateOp::Max,
+                    field: Some("due".into()),
+                },
+                AggregateSelect {
+                    alias: "avg_pts".into(),
+                    op: AggregateOp::Avg,
+                    field: Some("points".into()),
+                },
+            ],
+            having: vec![HavingPredicate {
                 alias: "total_rows".into(),
-                op: AggregateOp::Count,
-                field: None,
-            },
-            AggregateSelect {
-                alias: "with_pts".into(),
-                op: AggregateOp::Count,
-                field: Some("points".into()),
-            },
-            AggregateSelect {
-                alias: "sum_pts".into(),
-                op: AggregateOp::Sum,
-                field: Some("points".into()),
-            },
-            AggregateSelect {
-                alias: "min_due".into(),
-                op: AggregateOp::Min,
-                field: Some("due".into()),
-            },
-            AggregateSelect {
-                alias: "max_due".into(),
-                op: AggregateOp::Max,
-                field: Some("due".into()),
-            },
-            AggregateSelect {
-                alias: "avg_pts".into(),
-                op: AggregateOp::Avg,
-                field: Some("points".into()),
-            },
-        ]),
-        having: Some(vec![HavingPredicate {
-            alias: "total_rows".into(),
-            op: CompareOp::Gt,
-            value: json!(1),
-        }]),
-        project: None,
-        count_only: false,
-        strict_errors: false,
+                op: CompareOp::Gt,
+                value: json!(1),
+            }],
+            project: None,
+        },
+        ..Default::default()
     });
 
     match engine.execute_query(&grouped) {
@@ -786,27 +729,24 @@ fn test_groupby_aggregates_and_having() {
     // Implicit single-group aggregates: group_by = Some(vec![])
     let implicit = QueryPlan::Single(SingleQuery {
         pred: Predicate::Tag { tag: "task".into() },
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: Some(Vec::new()),
-        aggregates: Some(vec![
-            AggregateSelect {
-                alias: "n".into(),
-                op: AggregateOp::Count,
-                field: None,
-            },
-            AggregateSelect {
-                alias: "sum_pts".into(),
-                op: AggregateOp::Sum,
-                field: Some("points".into()),
-            },
-        ]),
-        having: None,
-        project: None,
-        count_only: false,
-        strict_errors: false,
+        output: Output::Group {
+            by: Vec::new(),
+            aggregates: vec![
+                AggregateSelect {
+                    alias: "n".into(),
+                    op: AggregateOp::Count,
+                    field: None,
+                },
+                AggregateSelect {
+                    alias: "sum_pts".into(),
+                    op: AggregateOp::Sum,
+                    field: Some("points".into()),
+                },
+            ],
+            having: Vec::new(),
+            project: None,
+        },
+        ..Default::default()
     });
     match engine.execute_query(&implicit) {
         QueryResponse::Groups { groups } => {
@@ -854,17 +794,12 @@ fn test_project_and_distinct() {
             nulls_first: None,
         }],
         limit: Some(2),
-        offset: 0,
         distinct: true,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: Some(vec![ProjectField {
+        output: Output::Project(vec![ProjectField {
             alias: "Status".into(),
             field: "status".into(),
         }]),
-        count_only: false,
-        strict_errors: false,
+        ..Default::default()
     });
 
     match engine.execute_query(&q) {
@@ -1318,16 +1253,8 @@ fn test_serde_wire_format_demoted_fields_and_count_only() {
             field: "bucket".into(),
             value: json!("even"),
         },
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: None,
-        count_only: true,
-        strict_errors: false,
+        output: Output::Count,
+        ..Default::default()
     });
     match engine.execute_query(&count_q) {
         QueryResponse::Count {
@@ -1399,16 +1326,8 @@ fn test_short_circuit_and_or_with_overflow_under_strict_errors() {
                 },
             ],
         },
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: None,
-        count_only: false,
         strict_errors: true,
+        ..Default::default()
     });
     match engine.execute_query(&and_q) {
         QueryResponse::Locators {
@@ -1451,16 +1370,8 @@ fn test_short_circuit_and_or_with_overflow_under_strict_errors() {
                 },
             ],
         },
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: None,
-        count_only: false,
         strict_errors: true,
+        ..Default::default()
     });
     match ov_only.execute_query(&or_ov) {
         QueryResponse::Locators {
@@ -1491,16 +1402,8 @@ fn test_short_circuit_and_or_with_overflow_under_strict_errors() {
                 Predicate::Tag { tag: "task".into() },
             ],
         },
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: None,
-        count_only: false,
         strict_errors: true,
+        ..Default::default()
     });
     // Narrow to Flow@2 + Flow@3 (Flow@1 would rightfully trigger ErrorBailout on Range since due is nil)
     let mut two_doc = IndexEngine::new();
@@ -1549,16 +1452,8 @@ fn test_short_circuit_and_or_with_overflow_under_strict_errors() {
                 },
             ],
         },
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: None,
-        count_only: false,
         strict_errors: true,
+        ..Default::default()
     });
     match two_doc.execute_query(&and_throw_left) {
         QueryResponse::Locators {
@@ -1584,16 +1479,8 @@ fn test_short_circuit_and_or_with_overflow_under_strict_errors() {
                 Predicate::Tag { tag: "task".into() },
             ],
         },
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: None,
-        count_only: false,
         strict_errors: true,
+        ..Default::default()
     });
     match ov_only.execute_query(&or_safe_left) {
         QueryResponse::Locators {
@@ -1643,36 +1530,34 @@ fn test_grouped_having_filters_before_select_aggregates() {
 
     let q = QueryPlan::Single(SingleQuery {
         pred: Predicate::Tag { tag: "task".into() },
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: Some(vec!["team".into()]),
-        aggregates: Some(vec![
-            AggregateSelect {
+        output: Output::Group {
+            by: vec!["team".into()],
+            aggregates: vec![
+                AggregateSelect {
+                    alias: "c".into(),
+                    op: AggregateOp::Count,
+                    field: None,
+                },
+                AggregateSelect {
+                    alias: "earliest".into(),
+                    op: AggregateOp::Min,
+                    field: Some("due".into()),
+                },
+                AggregateSelect {
+                    alias: "min_note".into(),
+                    op: AggregateOp::Min,
+                    field: Some("note".into()),
+                },
+            ],
+            having: vec![HavingPredicate {
                 alias: "c".into(),
-                op: AggregateOp::Count,
-                field: None,
-            },
-            AggregateSelect {
-                alias: "earliest".into(),
-                op: AggregateOp::Min,
-                field: Some("due".into()),
-            },
-            AggregateSelect {
-                alias: "min_note".into(),
-                op: AggregateOp::Min,
-                field: Some("note".into()),
-            },
-        ]),
-        having: Some(vec![HavingPredicate {
-            alias: "c".into(),
-            op: CompareOp::Gt,
-            value: json!(5),
-        }]),
-        project: None,
-        count_only: false,
+                op: CompareOp::Gt,
+                value: json!(5),
+            }],
+            project: None,
+        },
         strict_errors: true,
+        ..Default::default()
     });
 
     match engine.execute_query(&q) {
@@ -1727,28 +1612,26 @@ fn test_grouped_project_alias_order_by_and_unknown_field_bailout() {
                 nulls_first: None,
             },
         ],
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: Some(vec!["state".into()]),
-        aggregates: Some(vec![AggregateSelect {
-            alias: "n".into(),
-            op: AggregateOp::Count,
-            field: None,
-        }]),
-        having: None,
-        project: Some(vec![
-            ProjectField {
-                alias: "s".into(),
-                field: "key".into(),
-            },
-            ProjectField {
-                alias: "cnt".into(),
-                field: "n".into(),
-            },
-        ]),
-        count_only: false,
-        strict_errors: false,
+        output: Output::Group {
+            by: vec!["state".into()],
+            aggregates: vec![AggregateSelect {
+                alias: "n".into(),
+                op: AggregateOp::Count,
+                field: None,
+            }],
+            having: Vec::new(),
+            project: Some(vec![
+                ProjectField {
+                    alias: "s".into(),
+                    field: "key".into(),
+                },
+                ProjectField {
+                    alias: "cnt".into(),
+                    field: "n".into(),
+                },
+            ]),
+        },
+        ..Default::default()
     });
     match engine.execute_query(&q) {
         QueryResponse::Groups { groups } => {
@@ -1772,19 +1655,17 @@ fn test_grouped_project_alias_order_by_and_unknown_field_bailout() {
             desc: false,
             nulls_first: None,
         }],
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: Some(vec!["state".into()]),
-        aggregates: Some(vec![AggregateSelect {
-            alias: "n".into(),
-            op: AggregateOp::Count,
-            field: None,
-        }]),
-        having: None,
-        project: None,
-        count_only: false,
-        strict_errors: false,
+        output: Output::Group {
+            by: vec!["state".into()],
+            aggregates: vec![AggregateSelect {
+                alias: "n".into(),
+                op: AggregateOp::Count,
+                field: None,
+            }],
+            having: Vec::new(),
+            project: None,
+        },
+        ..Default::default()
     });
     match engine.execute_query(&bad_order) {
         QueryResponse::OverflowBailout { docs } => assert_eq!(docs.len(), 4),
@@ -1794,19 +1675,16 @@ fn test_grouped_project_alias_order_by_and_unknown_field_bailout() {
     // Unknown/ungrouped field in `project` -> OverflowBailout
     let bad_project = QueryPlan::Single(SingleQuery {
         pred: Predicate::Tag { tag: "task".into() },
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: Some(vec!["state".into()]),
-        aggregates: None,
-        having: None,
-        project: Some(vec![ProjectField {
-            alias: "pts".into(),
-            field: "points".into(),
-        }]),
-        count_only: false,
-        strict_errors: false,
+        output: Output::Group {
+            by: vec!["state".into()],
+            aggregates: Vec::new(),
+            having: Vec::new(),
+            project: Some(vec![ProjectField {
+                alias: "pts".into(),
+                field: "points".into(),
+            }]),
+        },
+        ..Default::default()
     });
     match engine.execute_query(&bad_project) {
         QueryResponse::OverflowBailout { docs } => assert_eq!(docs.len(), 4),
@@ -1816,20 +1694,17 @@ fn test_grouped_project_alias_order_by_and_unknown_field_bailout() {
     // Unknown/ungrouped field in `having` -> OverflowBailout
     let bad_having = QueryPlan::Single(SingleQuery {
         pred: Predicate::Tag { tag: "task".into() },
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: Some(vec!["state".into()]),
-        aggregates: None,
-        having: Some(vec![HavingPredicate {
-            alias: "points".into(),
-            op: CompareOp::Gt,
-            value: json!(3),
-        }]),
-        project: None,
-        count_only: false,
-        strict_errors: false,
+        output: Output::Group {
+            by: vec!["state".into()],
+            aggregates: Vec::new(),
+            having: vec![HavingPredicate {
+                alias: "points".into(),
+                op: CompareOp::Gt,
+                value: json!(3),
+            }],
+            project: None,
+        },
+        ..Default::default()
     });
     match engine.execute_query(&bad_having) {
         QueryResponse::OverflowBailout { docs } => assert_eq!(docs.len(), 4),
@@ -1887,16 +1762,8 @@ fn test_strict_dotted_parent_error_bailout_and_guarded_success() {
                 },
             ],
         },
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: None,
-        count_only: false,
         strict_errors: true,
+        ..Default::default()
     });
     assert!(matches!(
         engine.execute_query(&unguarded_eq),
@@ -1918,16 +1785,8 @@ fn test_strict_dotted_parent_error_bailout_and_guarded_success() {
                 },
             ],
         },
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: None,
-        count_only: false,
         strict_errors: true,
+        ..Default::default()
     });
     match engine.execute_query(&guarded_ne_null) {
         QueryResponse::ErrorBailout { offending, .. } => {
@@ -1951,19 +1810,12 @@ fn test_strict_dotted_parent_error_bailout_and_guarded_success() {
                 },
             ],
         },
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: Some(vec![ProjectField {
+        output: Output::Project(vec![ProjectField {
             alias: "owner".into(),
             field: "meta.owner".into(),
         }]),
-        count_only: false,
         strict_errors: true,
+        ..Default::default()
     });
     match engine.execute_query(&guarded_project) {
         QueryResponse::Projected { rows, .. } => {
@@ -1975,19 +1827,13 @@ fn test_strict_dotted_parent_error_bailout_and_guarded_success() {
     // 4. Unguarded project / order_by / group_by with NoMeta -> ErrorBailout
     let unguarded_project = QueryPlan::Single(SingleQuery {
         pred: Predicate::Tag { tag: "page".into() },
-        order_by: Vec::new(),
         limit: Some(1),
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: Some(vec![ProjectField {
+        output: Output::Project(vec![ProjectField {
             alias: "owner".into(),
             field: "meta.owner".into(),
         }]),
-        count_only: false,
         strict_errors: true,
+        ..Default::default()
     });
     assert!(matches!(
         engine.execute_query(&unguarded_project),
@@ -2001,15 +1847,8 @@ fn test_strict_dotted_parent_error_bailout_and_guarded_success() {
             desc: false,
             nulls_first: None,
         }],
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: None,
-        count_only: false,
         strict_errors: true,
+        ..Default::default()
     });
     assert!(matches!(
         engine.execute_query(&unguarded_order),
@@ -2018,20 +1857,18 @@ fn test_strict_dotted_parent_error_bailout_and_guarded_success() {
 
     let unguarded_group = QueryPlan::Single(SingleQuery {
         pred: Predicate::Tag { tag: "page".into() },
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: Some(vec!["meta.owner".into()]),
-        aggregates: Some(vec![AggregateSelect {
-            alias: "c".into(),
-            op: AggregateOp::Count,
-            field: None,
-        }]),
-        having: None,
-        project: None,
-        count_only: false,
+        output: Output::Group {
+            by: vec!["meta.owner".into()],
+            aggregates: vec![AggregateSelect {
+                alias: "c".into(),
+                op: AggregateOp::Count,
+                field: None,
+            }],
+            having: Vec::new(),
+            project: None,
+        },
         strict_errors: true,
+        ..Default::default()
     });
     assert!(matches!(
         engine.execute_query(&unguarded_group),
@@ -2197,16 +2034,8 @@ fn test_page_field_absent_and_weird_page_parity() {
                     },
                 ],
             },
-            order_by: Vec::new(),
-            limit: None,
-            offset: 0,
-            distinct: false,
-            group_by: None,
-            aggregates: None,
-            having: None,
-            project: None,
-            count_only: false,
             strict_errors: true,
+            ..Default::default()
         })),
         QueryResponse::ErrorBailout { .. }
     ));
@@ -2219,13 +2048,7 @@ fn test_page_field_absent_and_weird_page_parity() {
             desc: false,
             nulls_first: None,
         }],
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: Some(vec![
+        output: Output::Project(vec![
             ProjectField {
                 alias: "name".into(),
                 field: "name".into(),
@@ -2235,8 +2058,8 @@ fn test_page_field_absent_and_weird_page_parity() {
                 field: "page".into(),
             },
         ]),
-        count_only: false,
         strict_errors: true,
+        ..Default::default()
     })) {
         QueryResponse::Projected { rows, .. } => {
             assert_eq!(
@@ -2259,15 +2082,8 @@ fn test_page_field_absent_and_weird_page_parity() {
                 desc: false,
                 nulls_first: None,
             }],
-            limit: None,
-            offset: 0,
-            distinct: false,
-            group_by: None,
-            aggregates: None,
-            having: None,
-            project: None,
-            count_only: false,
             strict_errors: true,
+            ..Default::default()
         })),
         QueryResponse::OverflowBailout { .. }
     ));
@@ -2283,20 +2099,18 @@ fn test_page_field_absent_and_weird_page_parity() {
                 },
             ],
         },
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: Some(vec!["page".into()]),
-        aggregates: Some(vec![AggregateSelect {
-            alias: "cnt_page".into(),
-            op: AggregateOp::Count,
-            field: Some("page".into()),
-        }]),
-        having: None,
-        project: None,
-        count_only: false,
+        output: Output::Group {
+            by: vec!["page".into()],
+            aggregates: vec![AggregateSelect {
+                alias: "cnt_page".into(),
+                op: AggregateOp::Count,
+                field: Some("page".into()),
+            }],
+            having: Vec::new(),
+            project: None,
+        },
         strict_errors: true,
+        ..Default::default()
     })) {
         QueryResponse::OverflowBailout { .. } => {
             // `P2@20` / `P2@30` were in `Ne` overflow, so grouped query bails out as expected.
@@ -2314,15 +2128,8 @@ fn test_page_field_absent_and_weird_page_parity() {
             desc: false,
             nulls_first: Some(true),
         }],
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: None,
-        count_only: false,
         strict_errors: true,
+        ..Default::default()
     })) {
         QueryResponse::Locators { docs, .. } => {
             assert_eq!(docs.len(), 3);
@@ -2337,39 +2144,38 @@ fn test_page_field_absent_and_weird_page_parity() {
             desc: false,
             nulls_first: Some(true),
         }],
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: Some(vec!["page".into()]),
-        aggregates: Some(vec![
-            AggregateSelect {
-                alias: "cnt_all".into(),
-                op: AggregateOp::Count,
-                field: None,
-            },
-            AggregateSelect {
-                alias: "cnt_page".into(),
-                op: AggregateOp::Count,
-                field: Some("page".into()),
-            },
-        ]),
-        having: None,
-        project: Some(vec![
-            ProjectField {
-                alias: "pg".into(),
-                field: "page".into(),
-            },
-            ProjectField {
-                alias: "cnt_all".into(),
-                field: "cnt_all".into(),
-            },
-            ProjectField {
-                alias: "cnt_page".into(),
-                field: "cnt_page".into(),
-            },
-        ]),
-        count_only: false,
+        output: Output::Group {
+            by: vec!["page".into()],
+            aggregates: vec![
+                AggregateSelect {
+                    alias: "cnt_all".into(),
+                    op: AggregateOp::Count,
+                    field: None,
+                },
+                AggregateSelect {
+                    alias: "cnt_page".into(),
+                    op: AggregateOp::Count,
+                    field: Some("page".into()),
+                },
+            ],
+            having: Vec::new(),
+            project: Some(vec![
+                ProjectField {
+                    alias: "pg".into(),
+                    field: "page".into(),
+                },
+                ProjectField {
+                    alias: "cnt_all".into(),
+                    field: "cnt_all".into(),
+                },
+                ProjectField {
+                    alias: "cnt_page".into(),
+                    field: "cnt_page".into(),
+                },
+            ]),
+        },
         strict_errors: true,
+        ..Default::default()
     })) {
         QueryResponse::Groups { groups } => {
             assert_eq!(
@@ -2412,5 +2218,69 @@ fn test_page_field_absent_and_weird_page_parity() {
             assert_eq!(tuples[0][1].r#ref, "P1");
         }
         other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn test_prefix_join_placed_on_the_prefix_side_reads_the_placed_doc() {
+    let mut engine = IndexEngine::new();
+    // Doc 0 is not part of either source, so reading an unset tuple slot
+    // (doc 0) instead of the placed doc gives a different answer.
+    engine.replace_page(
+        "Z",
+        &[entry(
+            json!({ "tag": "other", "ref": "Z", "page": "Z", "name": "Z" }),
+            &["other"],
+        )],
+    );
+    engine.replace_page(
+        "B",
+        &[entry(
+            json!({ "tag": "page", "ref": "B", "page": "B", "name": "B" }),
+            &["page"],
+        )],
+    );
+    for p in ["B/x", "C/y", "Z/z"] {
+        engine.replace_page(
+            p,
+            &[entry(
+                json!({ "tag": "task", "ref": format!("{p}@1"), "page": p }),
+                &["task"],
+            )],
+        );
+    }
+    // The page source is smaller, so it is placed first and the task (full
+    // string) side is joined to it.
+    let plan = QueryPlan::Join(JoinQuery {
+        sources: vec![
+            JoinSource {
+                alias: "t".into(),
+                pred: Predicate::Tag { tag: "task".into() },
+            },
+            JoinSource {
+                alias: "p".into(),
+                pred: Predicate::Tag { tag: "page".into() },
+            },
+        ],
+        edges: vec![JoinEdge {
+            left_source: 0,
+            left_field: "page".into(),
+            right_source: 1,
+            right_field: "name".into(),
+            mode: JoinMode::LeftPrefixRight,
+        }],
+        order_by: Vec::new(),
+        limit: None,
+        offset: 0,
+    });
+    match engine.execute_query(&plan) {
+        QueryResponse::JoinPairs { tuples, .. } => {
+            let pairs: Vec<_> = tuples
+                .into_iter()
+                .map(|t| (t[0].r#ref.clone(), t[1].r#ref.clone()))
+                .collect();
+            assert_eq!(pairs, vec![("B/x@1".to_string(), "B".to_string())]);
+        }
+        other => panic!("expected JoinPairs, got {other:?}"),
     }
 }

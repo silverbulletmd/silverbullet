@@ -185,6 +185,16 @@ impl OrderedF64 {
         let mask = if (bits >> 63) != 0 { !0u64 } else { 1u64 << 63 };
         OrderedF64(bits ^ mask)
     }
+
+    /// Inverts `from_f64` (negative zero comes back as positive zero).
+    pub(crate) fn to_f64(self) -> f64 {
+        let mask = if (self.0 >> 63) != 0 {
+            1u64 << 63
+        } else {
+            !0u64
+        };
+        f64::from_bits(self.0 ^ mask)
+    }
 }
 
 pub fn clean_key<'a>(ref_str: &'a str, page: &str) -> &'a str {

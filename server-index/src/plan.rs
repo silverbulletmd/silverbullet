@@ -111,29 +111,128 @@ pub struct ProjectField {
     pub field: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// What a single query returns. On the wire these are independent fields
+/// (`count_only`, `group_by`, `aggregates`, `having`, `project`); they are
+/// read into one mode, in the order the engine always gave them precedence.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Output {
+    /// Matching doc locators, ordered and sliced.
+    #[default]
+    Locators,
+    /// Only the number of matches.
+    Count,
+    /// One row per match, holding the given fields.
+    Project(Vec<ProjectField>),
+    /// One row per group of equal `by` values; `by` empty is one implicit group.
+    Group {
+        by: Vec<String>,
+        aggregates: Vec<AggregateSelect>,
+        having: Vec<HavingPredicate>,
+        project: Option<Vec<ProjectField>>,
+    },
+}
+
+impl Output {
+    /// The mode of the wire fields: `count_only` wins over `group_by`, which
+    /// wins over `project`. `aggregates` and `having` without `group_by` are
+    /// ignored.
+    pub(crate) fn from_wire(
+        count_only: bool,
+        group_by: Option<Vec<String>>,
+        aggregates: Option<Vec<AggregateSelect>>,
+        having: Option<Vec<HavingPredicate>>,
+        project: Option<Vec<ProjectField>>,
+    ) -> Self {
+        if count_only {
+            Output::Count
+        } else if let Some(by) = group_by {
+            Output::Group {
+                by,
+                aggregates: aggregates.unwrap_or_default(),
+                having: having.unwrap_or_default(),
+                project,
+            }
+        } else if let Some(fields) = project {
+            Output::Project(fields)
+        } else {
+            Output::Locators
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SingleQuery {
     pub pred: Predicate,
-    #[serde(default)]
     pub order_by: Vec<OrderBySpec>,
-    #[serde(default)]
     pub limit: Option<usize>,
-    #[serde(default)]
     pub offset: usize,
-    #[serde(default)]
     pub distinct: bool,
-    #[serde(default)]
-    pub group_by: Option<Vec<String>>,
-    #[serde(default)]
-    pub aggregates: Option<Vec<AggregateSelect>>,
-    #[serde(default)]
-    pub having: Option<Vec<HavingPredicate>>,
-    #[serde(default)]
-    pub project: Option<Vec<ProjectField>>,
-    #[serde(default)]
-    pub count_only: bool,
-    #[serde(default)]
+    pub output: Output,
     pub strict_errors: bool,
+}
+
+impl Default for SingleQuery {
+    fn default() -> Self {
+        SingleQuery {
+            pred: Predicate::All,
+            order_by: Vec::new(),
+            limit: None,
+            offset: 0,
+            distinct: false,
+            output: Output::Locators,
+            strict_errors: false,
+        }
+    }
+}
+
+/// Writes a `SingleQuery` back in its wire shape.
+impl Serialize for SingleQuery {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            pred: &'a Predicate,
+            order_by: &'a [OrderBySpec],
+            limit: Option<usize>,
+            offset: usize,
+            distinct: bool,
+            group_by: Option<&'a [String]>,
+            aggregates: Option<&'a [AggregateSelect]>,
+            having: Option<&'a [HavingPredicate]>,
+            project: Option<&'a [ProjectField]>,
+            count_only: bool,
+            strict_errors: bool,
+        }
+        let mut wire = Wire {
+            pred: &self.pred,
+            order_by: &self.order_by,
+            limit: self.limit,
+            offset: self.offset,
+            distinct: self.distinct,
+            group_by: None,
+            aggregates: None,
+            having: None,
+            project: None,
+            count_only: false,
+            strict_errors: self.strict_errors,
+        };
+        match &self.output {
+            Output::Locators => {}
+            Output::Count => wire.count_only = true,
+            Output::Project(fields) => wire.project = Some(fields),
+            Output::Group {
+                by,
+                aggregates,
+                having,
+                project,
+            } => {
+                wire.group_by = Some(by);
+                wire.aggregates = Some(aggregates);
+                wire.having = Some(having);
+                wire.project = project.as_deref();
+            }
+        }
+        wire.serialize(s)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -394,11 +493,13 @@ fn query_plan(v: &Value) -> Parsed<QueryPlan> {
             limit: defaulted(o, "limit")?,
             offset: defaulted(o, "offset")?,
             distinct: defaulted(o, "distinct")?,
-            group_by: defaulted(o, "group_by")?,
-            aggregates: optional_list(o, "aggregates", aggregate)?,
-            having: optional_list(o, "having", having)?,
-            project: optional_list(o, "project", project)?,
-            count_only: defaulted(o, "count_only")?,
+            output: Output::from_wire(
+                defaulted(o, "count_only")?,
+                defaulted(o, "group_by")?,
+                optional_list(o, "aggregates", aggregate)?,
+                optional_list(o, "having", having)?,
+                optional_list(o, "project", project)?,
+            ),
             strict_errors: defaulted(o, "strict_errors")?,
         }),
         PlanKind::Join => QueryPlan::Join(JoinQuery {
@@ -516,22 +617,23 @@ mod tests {
             limit: Some(3),
             offset: 1,
             distinct: true,
-            group_by: Some(vec![f()]),
-            aggregates: Some(vec![AggregateSelect {
-                alias: "n".into(),
-                op: AggregateOp::Count,
-                field: None,
-            }]),
-            having: Some(vec![HavingPredicate {
-                alias: "n".into(),
-                op: CompareOp::Gt,
-                value: json!(1),
-            }]),
-            project: Some(vec![ProjectField {
-                alias: "a".into(),
-                field: f(),
-            }]),
-            count_only: true,
+            output: Output::Group {
+                by: vec![f()],
+                aggregates: vec![AggregateSelect {
+                    alias: "n".into(),
+                    op: AggregateOp::Count,
+                    field: None,
+                }],
+                having: vec![HavingPredicate {
+                    alias: "n".into(),
+                    op: CompareOp::Gt,
+                    value: json!(1),
+                }],
+                project: Some(vec![ProjectField {
+                    alias: "a".into(),
+                    field: f(),
+                }]),
+            },
             strict_errors: true,
         });
         let join = QueryPlan::Join(JoinQuery {
@@ -573,7 +675,7 @@ mod tests {
                 value: Value::Null
             }
         );
-        assert_eq!((q.limit, q.offset, q.count_only), (None, 0, false));
+        assert_eq!((q.limit, q.offset, q.output), (None, 0, Output::Locators));
 
         let err = |v: Value| {
             serde_json::from_value::<QueryPlan>(v)
@@ -743,11 +845,13 @@ mod tests {
                     limit: q.limit,
                     offset: q.offset,
                     distinct: q.distinct,
-                    group_by: q.group_by,
-                    aggregates: q.aggregates,
-                    having: q.having,
-                    project: q.project,
-                    count_only: q.count_only,
+                    output: Output::from_wire(
+                        q.count_only,
+                        q.group_by,
+                        q.aggregates,
+                        q.having,
+                        q.project,
+                    ),
                     strict_errors: q.strict_errors,
                 }),
                 SerdePlan::Join(q) => QueryPlan::Join(JoinQuery {

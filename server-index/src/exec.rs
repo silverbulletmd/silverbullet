@@ -1,6 +1,7 @@
 use crate::plan::{
     AggregateOp, AggregateSelect, CompareOp, HavingPredicate, JoinEdge, JoinMode, JoinQuery,
-    OrderBySpec, Predicate, ProjectField, QueryPlan, QueryResponse, RangeBound, SingleQuery,
+    JoinSource, OrderBySpec, Output, Predicate, ProjectField, QueryPlan, QueryResponse, RangeBound,
+    SingleQuery,
 };
 use crate::roaring::Roaring;
 use crate::storage::{
@@ -116,12 +117,26 @@ impl EvalResult {
     fn all_overflow(&self) -> Roaring {
         self.safe_overflow.or(&self.throwing_overflow)
     }
+
+    /// The negation within `universe`: docs that are neither confirmed nor
+    /// overflow become confirmed; overflow stays overflow.
+    fn complement_in(self, universe: &Roaring) -> Self {
+        let confirmed = universe
+            .and_not(&self.confirmed)
+            .and_not(&self.safe_overflow)
+            .and_not(&self.throwing_overflow);
+        EvalResult { confirmed, ..self }
+    }
 }
 
-struct ErrorBailoutData {
-    offending: DocLocator,
-    reason: String,
+/// Why a query stops early: the host re-runs it over these docs in Lua, or
+/// raises the error the Lua evaluator would raise on this doc.
+enum Bail {
+    Overflow(Roaring),
+    Error(DocLocator, String),
 }
+
+type Exec<T> = Result<T, Bail>;
 
 enum RangeBoundKind<'a> {
     Str(&'a str, bool),
@@ -579,24 +594,23 @@ fn compare_scalar_vals(
     }
 }
 
-fn compare_json_vals(a: &Value, b: &Value, nulls_first: bool, desc: bool) -> Result<Ordering, ()> {
+/// `None` when the two values have no Lua order.
+fn compare_json_vals(a: &Value, b: &Value, nulls_first: bool, desc: bool) -> Option<Ordering> {
     let a_null = a.is_null();
     let b_null = b.is_null();
     if a_null || b_null {
-        return Ok(compare_nulls(a_null, b_null, nulls_first));
+        return Some(compare_nulls(a_null, b_null, nulls_first));
     }
 
     let base = match (a, b) {
         (Value::Number(na), Value::Number(nb)) => {
-            let fa = na.as_f64().ok_or(())?;
-            let fb = nb.as_f64().ok_or(())?;
-            OrderedF64::from_f64(fa).cmp(&OrderedF64::from_f64(fb))
+            OrderedF64::from_f64(na.as_f64()?).cmp(&OrderedF64::from_f64(nb.as_f64()?))
         }
         (Value::String(sa), Value::String(sb)) => cmp_utf16(sa, sb),
         (Value::Bool(ba), Value::Bool(bb)) => ba.cmp(bb),
-        _ => return Err(()),
+        _ => return None,
     };
-    Ok(if desc { base.reverse() } else { base })
+    Some(if desc { base.reverse() } else { base })
 }
 
 fn lua_eq_json(a: &Value, b: &Value) -> bool {
@@ -770,10 +784,16 @@ fn collect_num_range_into(
 
 impl IndexEngine {
     pub fn execute_query(&mut self, plan: &QueryPlan) -> QueryResponse {
-        match plan {
+        let res = match plan {
             QueryPlan::Single(sq) => self.execute_single(sq),
             QueryPlan::Join(jq) => self.execute_join(jq),
-        }
+        };
+        res.unwrap_or_else(|bail| match bail {
+            Bail::Overflow(docs) => QueryResponse::OverflowBailout {
+                docs: self.locators_from_bitmap(&docs),
+            },
+            Bail::Error(offending, reason) => QueryResponse::ErrorBailout { offending, reason },
+        })
     }
 
     fn resolve_field(&self, name: &str) -> FieldRef {
@@ -982,7 +1002,7 @@ impl IndexEngine {
         pred: &Predicate,
         universe: &Roaring,
         strict_errors: bool,
-    ) -> Result<EvalResult, ErrorBailoutData> {
+    ) -> Exec<EvalResult> {
         let mode = if strict_errors {
             StrictMode::Bailout
         } else {
@@ -1052,17 +1072,15 @@ impl IndexEngine {
         }
     }
 
-    fn bailout_if_invalid_dotted_parents(
-        &self,
-        field: &str,
-        cands: &Roaring,
-    ) -> Option<QueryResponse> {
-        let (bad, reason) = self.invalid_dotted_parents(field, cands)?;
-        let bad_id = first_doc_id(&bad)?;
-        Some(QueryResponse::ErrorBailout {
-            offending: self.doc_locator(bad_id),
-            reason,
-        })
+    /// Strict mode: the error Lua raises when it indexes a nil or non-table
+    /// parent of the dotted `field` on one of `cands`.
+    fn check_dotted_parents(&self, field: &str, cands: &Roaring) -> Exec<()> {
+        if let Some((bad, reason)) = self.invalid_dotted_parents(field, cands) {
+            if let Some(bad_id) = first_doc_id(&bad) {
+                return Err(Bail::Error(self.doc_locator(bad_id), reason));
+            }
+        }
+        Ok(())
     }
 
     fn eval_field_pred(
@@ -1070,8 +1088,8 @@ impl IndexEngine {
         field: &str,
         universe: &Roaring,
         mode: StrictMode,
-        eval_fn: impl FnOnce(&mut Self, &Roaring) -> Result<EvalResult, ErrorBailoutData>,
-    ) -> Result<EvalResult, ErrorBailoutData> {
+        eval_fn: impl FnOnce(&mut Self, &Roaring) -> Exec<EvalResult>,
+    ) -> Exec<EvalResult> {
         let (clean_universe, page_ov) = if field.starts_with("page.") {
             let ov = universe.and(&self.fields[self.f_page as usize].overflow_docs);
             if ov.is_empty() {
@@ -1091,10 +1109,7 @@ impl IndexEngine {
                     StrictMode::Ignore => unreachable!(),
                     StrictMode::Bailout => {
                         if let Some(offending_id) = first_doc_id(&bad) {
-                            return Err(ErrorBailoutData {
-                                offending: self.doc_locator(offending_id),
-                                reason,
-                            });
+                            return Err(Bail::Error(self.doc_locator(offending_id), reason));
                         }
                         eval_fn(self, &clean_universe)?
                     }
@@ -1127,7 +1142,7 @@ impl IndexEngine {
         pred: &Predicate,
         universe: &Roaring,
         mode: StrictMode,
-    ) -> Result<EvalResult, ErrorBailoutData> {
+    ) -> Exec<EvalResult> {
         if universe.is_empty() {
             return Ok(EvalResult::empty());
         }
@@ -1162,16 +1177,7 @@ impl IndexEngine {
             }
             Predicate::Ne { field, value } => {
                 self.eval_field_pred(field, universe, mode, |engine, u| {
-                    let eq = engine.eval_eq(field, value, u);
-                    let confirmed = u
-                        .and_not(&eq.confirmed)
-                        .and_not(&eq.safe_overflow)
-                        .and_not(&eq.throwing_overflow);
-                    Ok(EvalResult {
-                        confirmed,
-                        safe_overflow: eq.safe_overflow,
-                        throwing_overflow: eq.throwing_overflow,
-                    })
+                    Ok(engine.eval_eq(field, value, u).complement_in(u))
                 })
             }
             Predicate::Includes { field, value } => {
@@ -1191,18 +1197,9 @@ impl IndexEngine {
             }
             Predicate::And { preds } => self.eval_and(preds, universe, mode),
             Predicate::Or { preds } => self.eval_or(preds, universe, mode),
-            Predicate::Not { pred } => {
-                let inner = self.eval_pred_with_mode(pred, universe, mode)?;
-                let confirmed = universe
-                    .and_not(&inner.confirmed)
-                    .and_not(&inner.safe_overflow)
-                    .and_not(&inner.throwing_overflow);
-                Ok(EvalResult {
-                    confirmed,
-                    safe_overflow: inner.safe_overflow,
-                    throwing_overflow: inner.throwing_overflow,
-                })
-            }
+            Predicate::Not { pred } => Ok(self
+                .eval_pred_with_mode(pred, universe, mode)?
+                .complement_in(universe)),
         }
     }
 
@@ -1450,15 +1447,12 @@ impl IndexEngine {
         offending: Roaring,
         mode: StrictMode,
         reason: String,
-    ) -> Result<EvalResult, ErrorBailoutData> {
+    ) -> Exec<EvalResult> {
         match mode {
             StrictMode::Ignore => Ok(EvalResult::safe(confirmed, field_overflow)),
             StrictMode::Bailout => {
                 if let Some(bad) = first_doc_id(&offending) {
-                    return Err(ErrorBailoutData {
-                        offending: self.doc_locator(bad),
-                        reason,
-                    });
+                    return Err(Bail::Error(self.doc_locator(bad), reason));
                 }
                 Ok(EvalResult {
                     confirmed,
@@ -1484,7 +1478,7 @@ impl IndexEngine {
         prefix: &str,
         universe: &Roaring,
         mode: StrictMode,
-    ) -> Result<EvalResult, ErrorBailoutData> {
+    ) -> Exec<EvalResult> {
         let fref = self.resolve_field(field);
         if matches!(fref, FieldRef::Ref) {
             return Ok(EvalResult::safe(
@@ -1530,7 +1524,7 @@ impl IndexEngine {
         max: &Option<RangeBound>,
         universe: &Roaring,
         mode: StrictMode,
-    ) -> Result<EvalResult, ErrorBailoutData> {
+    ) -> Exec<EvalResult> {
         let range = classify_range(min, max);
         let fref = self.resolve_field(field);
 
@@ -1628,7 +1622,7 @@ impl IndexEngine {
         max: Option<(f64, bool)>,
         universe: &Roaring,
         mode: StrictMode,
-    ) -> Result<EvalResult, ErrorBailoutData> {
+    ) -> Exec<EvalResult> {
         let Some(fi) = self.field_index_for_ref(fref) else {
             return self.split_strict_result(
                 Roaring::new(),
@@ -1747,7 +1741,7 @@ impl IndexEngine {
         preds: &[Predicate],
         universe: &Roaring,
         mode: StrictMode,
-    ) -> Result<EvalResult, ErrorBailoutData> {
+    ) -> Exec<EvalResult> {
         let mut confirmed: Cow<'_, Roaring> = Cow::Borrowed(universe);
         let mut safe_overflow = Roaring::new();
         let mut throwing_overflow = Roaring::new();
@@ -1819,7 +1813,7 @@ impl IndexEngine {
         preds: &[Predicate],
         universe: &Roaring,
         mode: StrictMode,
-    ) -> Result<EvalResult, ErrorBailoutData> {
+    ) -> Exec<EvalResult> {
         let mut confirmed = Roaring::new();
         let mut safe_overflow = Roaring::new();
         let mut throwing_overflow = Roaring::new();
@@ -1867,80 +1861,67 @@ impl IndexEngine {
         })
     }
 
-    fn execute_single(&mut self, query: &SingleQuery) -> QueryResponse {
+    fn execute_single(&mut self, query: &SingleQuery) -> Exec<QueryResponse> {
         let universe = self.live_docs.clone();
-        let eval = match self.eval_pred(&query.pred, &universe, query.strict_errors) {
-            Ok(res) => res,
-            Err(bail) => {
-                return QueryResponse::ErrorBailout {
-                    offending: bail.offending,
-                    reason: bail.reason,
-                };
-            }
-        };
-
+        let eval = self.eval_pred(&query.pred, &universe, query.strict_errors)?;
         let overflow = eval.all_overflow();
 
-        if query.count_only {
-            return QueryResponse::Count {
-                count: eval.confirmed.len(),
-                overflow_candidates: self.locators_from_bitmap(&overflow),
-            };
+        match &query.output {
+            Output::Locators => {}
+            Output::Count => {
+                return Ok(QueryResponse::Count {
+                    count: eval.confirmed.len(),
+                    overflow_candidates: self.locators_from_bitmap(&overflow),
+                });
+            }
+            Output::Project(fields) => return self.execute_projected(query, &eval, fields),
+            Output::Group {
+                by,
+                aggregates,
+                having,
+                project,
+            } => {
+                return self.execute_grouped(
+                    query,
+                    &eval,
+                    by,
+                    aggregates,
+                    having,
+                    project.as_deref(),
+                );
+            }
         }
 
-        if let Some(group_fields) = &query.group_by {
-            return self.execute_grouped(query, &eval, group_fields);
-        }
-
-        if let Some(project_fields) = &query.project {
-            return self.execute_projected(query, &eval, project_fields);
-        }
-
+        let total_matched = eval.confirmed.len();
         if !query.order_by.is_empty() {
             if query.strict_errors {
                 for spec in &query.order_by {
-                    if let Some(bail) =
-                        self.bailout_if_invalid_dotted_parents(&spec.field, &eval.confirmed)
-                    {
-                        return bail;
-                    }
+                    self.check_dotted_parents(&spec.field, &eval.confirmed)?;
                 }
             }
             if !overflow.is_empty() {
-                let all = eval.confirmed.or(&overflow);
-                return QueryResponse::OverflowBailout {
-                    docs: self.locators_from_bitmap(&all),
-                };
+                return Err(Bail::Overflow(eval.confirmed.or(&overflow)));
             }
-            let total_matched = eval.confirmed.len();
-            match self.order_and_limit(&eval.confirmed, &query.order_by, query.limit, query.offset)
-            {
-                Ok(ids) => QueryResponse::Locators {
-                    total_matched,
-                    docs: self.locators_from_ids(&ids),
-                    overflow_candidates: Vec::new(),
-                },
-                Err(()) => QueryResponse::OverflowBailout {
-                    docs: self.locators_from_bitmap(&eval.confirmed),
-                },
-            }
+            let ids =
+                self.order_and_limit(&eval.confirmed, &query.order_by, query.limit, query.offset)?;
+            Ok(QueryResponse::Locators {
+                total_matched,
+                docs: self.locators_from_ids(&ids),
+                overflow_candidates: Vec::new(),
+            })
         } else {
-            let total_matched = eval.confirmed.len();
             if !overflow.is_empty()
                 && query.offset > 0
                 && (total_matched as usize) < query.offset.saturating_add(query.limit.unwrap_or(1))
             {
-                let all = eval.confirmed.or(&overflow);
-                return QueryResponse::OverflowBailout {
-                    docs: self.locators_from_bitmap(&all),
-                };
+                return Err(Bail::Overflow(eval.confirmed.or(&overflow)));
             }
             let ids = take_bitmap_slice(&eval.confirmed, query.offset, query.limit);
-            QueryResponse::Locators {
+            Ok(QueryResponse::Locators {
                 total_matched,
                 docs: self.locators_from_ids(&ids),
                 overflow_candidates: self.locators_from_bitmap(&overflow),
-            }
+            })
         }
     }
 
@@ -1949,21 +1930,13 @@ impl IndexEngine {
         query: &SingleQuery,
         eval: &EvalResult,
         project_fields: &[ProjectField],
-    ) -> QueryResponse {
+    ) -> Exec<QueryResponse> {
         if query.strict_errors {
             for spec in &query.order_by {
-                if let Some(bail) =
-                    self.bailout_if_invalid_dotted_parents(&spec.field, &eval.confirmed)
-                {
-                    return bail;
-                }
+                self.check_dotted_parents(&spec.field, &eval.confirmed)?;
             }
             for pf in project_fields {
-                if let Some(bail) =
-                    self.bailout_if_invalid_dotted_parents(&pf.field, &eval.confirmed)
-                {
-                    return bail;
-                }
+                self.check_dotted_parents(&pf.field, &eval.confirmed)?;
             }
         }
         let overflow = eval.all_overflow();
@@ -1977,10 +1950,7 @@ impl IndexEngine {
                     .field_index_for_ref(fref)
                     .is_some_and(|fi| eval.confirmed.intersects(&fi.overflow_docs));
             if has_ov {
-                let all = eval.confirmed.or(&overflow);
-                return QueryResponse::OverflowBailout {
-                    docs: self.locators_from_bitmap(&all),
-                };
+                return Err(Bail::Overflow(eval.confirmed.or(&overflow)));
             }
         }
 
@@ -1992,23 +1962,13 @@ impl IndexEngine {
                     .limit
                     .is_some_and(|l| (eval.confirmed.len() as usize) < l))
         {
-            let all = eval.confirmed.or(&overflow);
-            return QueryResponse::OverflowBailout {
-                docs: self.locators_from_bitmap(&all),
-            };
+            return Err(Bail::Overflow(eval.confirmed.or(&overflow)));
         }
 
         let doc_ids = if !query.order_by.is_empty() {
             let sort_limit = if query.distinct { None } else { query.limit };
             let sort_offset = if query.distinct { 0 } else { query.offset };
-            match self.order_and_limit(&eval.confirmed, &query.order_by, sort_limit, sort_offset) {
-                Ok(ids) => ids,
-                Err(()) => {
-                    return QueryResponse::OverflowBailout {
-                        docs: self.locators_from_bitmap(&eval.confirmed),
-                    };
-                }
-            }
+            self.order_and_limit(&eval.confirmed, &query.order_by, sort_limit, sort_offset)?
         } else if query.distinct {
             eval.confirmed.to_vec()
         } else {
@@ -2032,11 +1992,11 @@ impl IndexEngine {
             (eval.confirmed.len(), rows)
         };
 
-        QueryResponse::Projected {
+        Ok(QueryResponse::Projected {
             total_matched,
             rows,
             overflow_candidates: self.locators_from_bitmap(&overflow),
-        }
+        })
     }
 
     fn execute_grouped(
@@ -2044,34 +2004,25 @@ impl IndexEngine {
         query: &SingleQuery,
         eval: &EvalResult,
         group_fields: &[String],
-    ) -> QueryResponse {
+        aggs: &[AggregateSelect],
+        having: &[HavingPredicate],
+        project: Option<&[ProjectField]>,
+    ) -> Exec<QueryResponse> {
         let overflow = eval.all_overflow();
         if !overflow.is_empty() {
-            let all = eval.confirmed.or(&overflow);
-            return QueryResponse::OverflowBailout {
-                docs: self.locators_from_bitmap(&all),
-            };
+            return Err(Bail::Overflow(eval.confirmed.or(&overflow)));
         }
         if eval.confirmed.is_empty() {
-            return QueryResponse::Groups { groups: Vec::new() };
+            return Ok(QueryResponse::Groups { groups: Vec::new() });
         }
-
-        let aggs = query.aggregates.as_deref().unwrap_or(&[]);
+        let bail = || Bail::Overflow(eval.confirmed.clone());
 
         if query.strict_errors {
             for gf in group_fields {
-                if let Some(bail) = self.bailout_if_invalid_dotted_parents(gf, &eval.confirmed) {
-                    return bail;
-                }
+                self.check_dotted_parents(gf, &eval.confirmed)?;
             }
-            for agg in aggs {
-                if let Some(field) = &agg.field {
-                    if let Some(bail) =
-                        self.bailout_if_invalid_dotted_parents(field, &eval.confirmed)
-                    {
-                        return bail;
-                    }
-                }
+            for field in aggs.iter().filter_map(|agg| agg.field.as_deref()) {
+                self.check_dotted_parents(field, &eval.confirmed)?;
             }
         }
 
@@ -2082,9 +2033,7 @@ impl IndexEngine {
                     .confirmed
                     .intersects(&self.fields[self.f_page as usize].overflow_docs)
             {
-                return QueryResponse::OverflowBailout {
-                    docs: self.locators_from_bitmap(&eval.confirmed),
-                };
+                return Err(bail());
             }
             let fref = self.resolve_field(gf);
             if let Some(fi) = self.field_index_for_ref(fref) {
@@ -2097,13 +2046,13 @@ impl IndexEngine {
                 if eval.confirmed.intersects(&fi.overflow_docs)
                     || eval.confirmed.intersects(&non_scalar)
                 {
-                    return QueryResponse::OverflowBailout {
-                        docs: self.locators_from_bitmap(&eval.confirmed),
-                    };
+                    return Err(bail());
                 }
             }
         }
 
+        // Plan-shape checks: the planner should not send these shapes, but if
+        // it does, Lua evaluates them.
         let mut known_group_fields: FxHashSet<&str> = FxHashSet::default();
         known_group_fields.insert("key");
         for gf in group_fields {
@@ -2114,17 +2063,13 @@ impl IndexEngine {
         }
 
         let mut having_agg_set = vec![false; aggs.len()];
-        if let Some(having) = &query.having {
-            for h in having {
-                if !known_group_fields.contains(h.alias.as_str()) {
-                    return QueryResponse::OverflowBailout {
-                        docs: self.locators_from_bitmap(&eval.confirmed),
-                    };
-                }
-                for (idx, agg) in aggs.iter().enumerate() {
-                    if agg.alias == h.alias {
-                        having_agg_set[idx] = true;
-                    }
+        for h in having {
+            if !known_group_fields.contains(h.alias.as_str()) {
+                return Err(bail());
+            }
+            for (idx, agg) in aggs.iter().enumerate() {
+                if agg.alias == h.alias {
+                    having_agg_set[idx] = true;
                 }
             }
         }
@@ -2169,81 +2114,62 @@ impl IndexEngine {
         });
 
         // Evaluate only `having`-referenced aggregates before filtering groups by `having`.
-        if let Err(bail_resp) = self.eval_group_aggregates(
+        self.eval_group_aggregates(
             &mut groups,
             aggs,
             &having_agg_indices,
             &agg_frefs,
             &eval.confirmed,
             query.strict_errors,
-        ) {
-            return bail_resp;
-        }
+        )?;
 
-        if let Some(having) = &query.having {
+        if !having.is_empty() {
             let mut kept = Vec::with_capacity(groups.len());
             for g in groups {
                 let map = build_group_map(group_fields, aggs, &g);
-                match self.eval_having(having, &map, g.doc_ids[0], query.strict_errors) {
-                    Ok(true) => kept.push(g),
-                    Ok(false) => {}
-                    Err(bail) => {
-                        return QueryResponse::ErrorBailout {
-                            offending: bail.offending,
-                            reason: bail.reason,
-                        };
-                    }
+                if self.eval_having(having, &map, g.doc_ids[0], query.strict_errors)? {
+                    kept.push(g);
                 }
             }
             groups = kept;
         }
 
         if groups.is_empty() {
-            return QueryResponse::Groups { groups: Vec::new() };
+            return Ok(QueryResponse::Groups { groups: Vec::new() });
         }
 
-        if let Some(proj) = &query.project {
-            for pf in proj {
-                if !known_group_fields.contains(pf.field.as_str()) {
-                    return QueryResponse::OverflowBailout {
-                        docs: self.locators_from_bitmap(&eval.confirmed),
-                    };
-                }
-            }
+        let proj_fields = project.unwrap_or_default();
+        if proj_fields
+            .iter()
+            .any(|pf| !known_group_fields.contains(pf.field.as_str()))
+        {
+            return Err(bail());
         }
-        let mut projected_aliases: FxHashSet<&str> = FxHashSet::default();
-        if let Some(proj) = &query.project {
-            for pf in proj {
-                projected_aliases.insert(pf.alias.as_str());
-            }
-        }
+        let projected_aliases: FxHashSet<&str> =
+            proj_fields.iter().map(|pf| pf.alias.as_str()).collect();
         for spec in &query.order_by {
             if !projected_aliases.contains(spec.field.as_str())
                 && !known_group_fields.contains(spec.field.as_str())
             {
-                return QueryResponse::OverflowBailout {
-                    docs: self.locators_from_bitmap(&eval.confirmed),
-                };
+                return Err(bail());
             }
         }
 
         // Evaluate remaining select/order_by aggregates only on surviving groups.
-        if let Err(bail_resp) = self.eval_group_aggregates(
+        self.eval_group_aggregates(
             &mut groups,
             aggs,
             &select_agg_indices,
             &agg_frefs,
             &eval.confirmed,
             query.strict_errors,
-        ) {
-            return bail_resp;
-        }
+        )?;
 
         // Space Lua grouped clause order: having -> select (project) -> order_by -> distinct -> slice.
         let mut rows: Vec<GroupedRow> = Vec::with_capacity(groups.len());
         for g in &groups {
             let group_map = build_group_map(group_fields, aggs, g);
-            let proj_map = query.project.as_ref().map(|proj| {
+            let proj_map = project.map(|proj| {
                 let mut pm = Map::with_capacity(proj.len());
                 for pf in proj {
                     pm.insert(
@@ -2269,21 +2195,12 @@ impl IndexEngine {
                         Value::Number(_) => 1,
                         Value::String(_) => 2,
                         Value::Bool(_) => 3,
-                        Value::Array(_) | Value::Object(_) => {
-                            return QueryResponse::OverflowBailout {
-                                docs: self.locators_from_bitmap(&eval.confirmed),
-                            };
-                        }
+                        Value::Array(_) | Value::Object(_) => return Err(bail()),
                     };
-                    if let Some(prev) = kind {
-                        if prev != k {
-                            return QueryResponse::OverflowBailout {
-                                docs: self.locators_from_bitmap(&eval.confirmed),
-                            };
-                        }
-                    } else {
-                        kind = Some(k);
+                    if kind.is_some_and(|prev| prev != k) {
+                        return Err(bail());
                     }
+                    kind = Some(k);
                 }
             }
 
@@ -2292,7 +2209,7 @@ impl IndexEngine {
                     let va = lookup_grouped_val(a, &spec.field);
                     let vb = lookup_grouped_val(b, &spec.field);
                     let nulls_first = spec.nulls_first.unwrap_or(spec.desc);
-                    if let Ok(ord) = compare_json_vals(va, vb, nulls_first, spec.desc) {
+                    if let Some(ord) = compare_json_vals(va, vb, nulls_first, spec.desc) {
                         if ord != Ordering::Equal {
                             return ord;
                         }
@@ -2311,9 +2228,9 @@ impl IndexEngine {
             out_values = dedup_values(out_values);
         }
 
-        QueryResponse::Groups {
+        Ok(QueryResponse::Groups {
             groups: slice_vec(out_values, query.offset, query.limit),
-        }
+        })
     }
 
     fn eval_group_aggregates(
@@ -2324,38 +2241,29 @@ impl IndexEngine {
         agg_frefs: &[Option<FieldRef>],
         pre_group_matched: &Roaring,
         strict_errors: bool,
-    ) -> Result<(), QueryResponse> {
+    ) -> Exec<()> {
         if indices.is_empty() {
             return Ok(());
         }
+        let bail = || Bail::Overflow(pre_group_matched.clone());
+        let any_doc_in = |bm: &Roaring| {
+            !bm.is_empty()
+                && groups
+                    .iter()
+                    .any(|g| g.doc_ids.iter().any(|&id| bm.contains(id)))
+        };
         for &idx in indices {
             if aggs[idx]
                 .field
                 .as_deref()
                 .is_some_and(|f| f.starts_with("page."))
+                && any_doc_in(&self.fields[self.f_page as usize].overflow_docs)
             {
-                let page_ov = &self.fields[self.f_page as usize].overflow_docs;
-                if !page_ov.is_empty()
-                    && groups
-                        .iter()
-                        .any(|g| g.doc_ids.iter().any(|&id| page_ov.contains(id)))
-                {
-                    return Err(QueryResponse::OverflowBailout {
-                        docs: self.locators_from_bitmap(pre_group_matched),
-                    });
-                }
+                return Err(bail());
             }
-            if let Some(fref) = agg_frefs[idx] {
-                if let Some(fi) = self.field_index_for_ref(fref) {
-                    if !fi.overflow_docs.is_empty()
-                        && groups
-                            .iter()
-                            .any(|g| g.doc_ids.iter().any(|&id| fi.overflow_docs.contains(id)))
-                    {
-                        return Err(QueryResponse::OverflowBailout {
-                            docs: self.locators_from_bitmap(pre_group_matched),
-                        });
-                    }
+            if let Some(fi) = agg_frefs[idx].and_then(|fref| self.field_index_for_ref(fref)) {
+                if any_doc_in(&fi.overflow_docs) {
+                    return Err(bail());
                 }
             }
         }
@@ -2370,14 +2278,12 @@ impl IndexEngine {
                     let fref = agg_frefs[idx].unwrap_or(FieldRef::Missing);
                     if let Err(kind) = accums[slot].push(self, doc_id, fref) {
                         if kind == "type_mismatch" && strict_errors {
-                            return Err(QueryResponse::ErrorBailout {
-                                offending: self.doc_locator(doc_id),
-                                reason: "incompatible types in min/max aggregate".into(),
-                            });
+                            return Err(Bail::Error(
+                                self.doc_locator(doc_id),
+                                "incompatible types in min/max aggregate".into(),
+                            ));
                         }
-                        return Err(QueryResponse::OverflowBailout {
-                            docs: self.locators_from_bitmap(pre_group_matched),
-                        });
+                        return Err(bail());
                     }
                 }
             }
@@ -2394,49 +2300,38 @@ impl IndexEngine {
         row: &Map<String, Value>,
         rep_doc: u32,
         strict_errors: bool,
-    ) -> Result<bool, ErrorBailoutData> {
+    ) -> Exec<bool> {
         for h in having {
             let lhs = row.get(&h.alias).unwrap_or(&Value::Null);
             let pass = match h.op {
                 CompareOp::Eq => lua_eq_json(lhs, &h.value),
                 CompareOp::Ne => !lua_eq_json(lhs, &h.value),
                 CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
-                    match (lhs, &h.value) {
+                    let ord = match (lhs, &h.value) {
                         (Value::Number(na), Value::Number(nb)) => {
                             let (Some(fa), Some(fb)) = (na.as_f64(), nb.as_f64()) else {
                                 return Ok(false);
                             };
-                            let ord = OrderedF64::from_f64(fa).cmp(&OrderedF64::from_f64(fb));
-                            match h.op {
-                                CompareOp::Lt => ord == Ordering::Less,
-                                CompareOp::Le => ord != Ordering::Greater,
-                                CompareOp::Gt => ord == Ordering::Greater,
-                                CompareOp::Ge => ord != Ordering::Less,
-                                _ => unreachable!(),
-                            }
+                            Some(OrderedF64::from_f64(fa).cmp(&OrderedF64::from_f64(fb)))
                         }
-                        (Value::String(sa), Value::String(sb)) => {
-                            let ord = cmp_utf16(sa, sb);
-                            match h.op {
-                                CompareOp::Lt => ord == Ordering::Less,
-                                CompareOp::Le => ord != Ordering::Greater,
-                                CompareOp::Gt => ord == Ordering::Greater,
-                                CompareOp::Ge => ord != Ordering::Less,
-                                _ => unreachable!(),
-                            }
+                        (Value::String(sa), Value::String(sb)) => Some(cmp_utf16(sa, sb)),
+                        _ => None,
+                    };
+                    match ord {
+                        Some(ord) => match h.op {
+                            CompareOp::Lt => ord == Ordering::Less,
+                            CompareOp::Le => ord != Ordering::Greater,
+                            CompareOp::Gt => ord == Ordering::Greater,
+                            CompareOp::Ge => ord != Ordering::Less,
+                            CompareOp::Eq | CompareOp::Ne => unreachable!(),
+                        },
+                        None if strict_errors => {
+                            return Err(Bail::Error(
+                                self.doc_locator(rep_doc),
+                                format!("incompatible comparison in having on '{}'", h.alias),
+                            ));
                         }
-                        _ => {
-                            if strict_errors {
-                                return Err(ErrorBailoutData {
-                                    offending: self.doc_locator(rep_doc),
-                                    reason: format!(
-                                        "incompatible comparison in having on '{}'",
-                                        h.alias
-                                    ),
-                                });
-                            }
-                            false
-                        }
+                        None => false,
                     }
                 }
             };
@@ -2447,30 +2342,32 @@ impl IndexEngine {
         Ok(true)
     }
 
-    fn classify_sort_mode(&self, matched: &Roaring, field: &str) -> Result<SortMode, ()> {
+    /// `None` when `field` can't be sorted on in the index: it overflows,
+    /// holds tables, or mixes value types across `matched`.
+    fn classify_sort_mode(&self, matched: &Roaring, field: &str) -> Option<SortMode> {
         if field.starts_with("page.")
             && matched.intersects(&self.fields[self.f_page as usize].overflow_docs)
         {
-            return Err(());
+            return None;
         }
         let fref = self.resolve_field(field);
         match fref {
             FieldRef::Page => {
                 if matched.intersects(&self.fields[self.f_page as usize].overflow_docs) {
-                    return Err(());
+                    return None;
                 }
                 if matched.and_not(&self.page_field_absent).is_empty() {
-                    Ok(SortMode::AllNull)
+                    Some(SortMode::AllNull)
                 } else {
-                    Ok(SortMode::String)
+                    Some(SortMode::String)
                 }
             }
-            FieldRef::Tag | FieldRef::Ref => Ok(SortMode::String),
-            FieldRef::Missing => Ok(SortMode::AllNull),
+            FieldRef::Tag | FieldRef::Ref => Some(SortMode::String),
+            FieldRef::Missing => Some(SortMode::AllNull),
             FieldRef::Col(fid) => {
                 let fi = &self.fields[fid as usize];
                 if matched.intersects(&fi.overflow_docs) {
-                    return Err(());
+                    return None;
                 }
                 let non_scalar = fi
                     .exists
@@ -2479,24 +2376,24 @@ impl IndexEngine {
                     .and_not(&fi.bool_docs)
                     .and_not(&fi.overflow_docs);
                 if matched.intersects(&non_scalar) {
-                    return Err(());
+                    return None;
                 }
                 let has_str = matched.intersects(&fi.str_docs);
                 let has_num = matched.intersects(&fi.num_docs);
                 let has_bool = matched.intersects(&fi.bool_docs);
                 let kinds = u8::from(has_str) + u8::from(has_num) + u8::from(has_bool);
                 if kinds > 1 {
-                    return Err(());
+                    return None;
                 }
-                if has_str {
-                    Ok(SortMode::String)
+                Some(if has_str {
+                    SortMode::String
                 } else if has_num {
-                    Ok(SortMode::Number)
+                    SortMode::Number
                 } else if has_bool {
-                    Ok(SortMode::Bool)
+                    SortMode::Bool
                 } else {
-                    Ok(SortMode::AllNull)
-                }
+                    SortMode::AllNull
+                })
             }
         }
     }
@@ -2507,14 +2404,16 @@ impl IndexEngine {
         order_by: &[OrderBySpec],
         limit: Option<usize>,
         offset: usize,
-    ) -> Result<Vec<u32>, ()> {
+    ) -> Exec<Vec<u32>> {
         if matched.is_empty() {
             return Ok(Vec::new());
         }
 
         let mut primary_mode = SortMode::AllNull;
         for (i, spec) in order_by.iter().enumerate() {
-            let mode = self.classify_sort_mode(matched, &spec.field)?;
+            let mode = self
+                .classify_sort_mode(matched, &spec.field)
+                .ok_or_else(|| Bail::Overflow(matched.clone()))?;
             if i == 0 {
                 primary_mode = mode;
             }
@@ -2699,45 +2598,32 @@ impl IndexEngine {
         Some(slice_vec(collected, offset, Some(need - offset)))
     }
 
-    fn execute_join(&mut self, query: &JoinQuery) -> QueryResponse {
-        let n = query.sources.len();
-        if n == 0 {
-            return QueryResponse::JoinPairs {
+    fn execute_join(&mut self, query: &JoinQuery) -> Exec<QueryResponse> {
+        let no_pairs = || {
+            Ok(QueryResponse::JoinPairs {
                 total_matched: 0,
                 tuples: Vec::new(),
                 overflow_candidates: Vec::new(),
-            };
-        }
-        for edge in &query.edges {
-            if edge.left_source >= n || edge.right_source >= n {
-                return QueryResponse::JoinPairs {
-                    total_matched: 0,
-                    tuples: Vec::new(),
-                    overflow_candidates: Vec::new(),
-                };
-            }
+            })
+        };
+        let n = query.sources.len();
+        if n == 0
+            || query
+                .edges
+                .iter()
+                .any(|edge| edge.left_source >= n || edge.right_source >= n)
+        {
+            return no_pairs();
         }
 
         let mut source_all = Vec::with_capacity(n);
         let mut source_pred_ov = Vec::with_capacity(n);
         for src in &query.sources {
-            let res = match self.eval_pred(&src.pred, &self.live_docs.clone(), false) {
-                Ok(r) => r,
-                Err(bail) => {
-                    return QueryResponse::ErrorBailout {
-                        offending: bail.offending,
-                        reason: bail.reason,
-                    };
-                }
-            };
+            let res = self.eval_pred(&src.pred, &self.live_docs.clone(), false)?;
             let res_ov = res.all_overflow();
             let all = res.confirmed.or(&res_ov);
             if all.is_empty() {
-                return QueryResponse::JoinPairs {
-                    total_matched: 0,
-                    tuples: Vec::new(),
-                    overflow_candidates: Vec::new(),
-                };
+                return no_pairs();
             }
             source_all.push(all);
             source_pred_ov.push(res_ov);
@@ -2771,11 +2657,7 @@ impl IndexEngine {
                 source_all[s] = filtered;
                 source_pred_ov[s] = new_ov.and(&source_all[s]);
                 if source_all[s].is_empty() {
-                    return QueryResponse::JoinPairs {
-                        total_matched: 0,
-                        tuples: Vec::new(),
-                        overflow_candidates: Vec::new(),
-                    };
+                    return no_pairs();
                 }
             }
         }
@@ -2890,25 +2772,18 @@ impl IndexEngine {
             }
         }
 
-        if (!query.order_by.is_empty() && !overflow_rows.is_empty())
+        // Not a `Bail`: these docs go back in tuple order, not doc-id order.
+        let overflow_bailout = (!query.order_by.is_empty() && !overflow_rows.is_empty())
             || (query.offset > 0
                 && !overflow_rows.is_empty()
                 && confirmed_rows.len() < query.offset.saturating_add(query.limit.unwrap_or(1)))
-        {
-            return QueryResponse::OverflowBailout {
+            || (!query.order_by.is_empty()
+                && !confirmed_rows.is_empty()
+                && !self.sort_join_rows(&mut confirmed_rows, &query.sources, &query.order_by));
+        if overflow_bailout {
+            return Ok(QueryResponse::OverflowBailout {
                 docs: self.collect_unique_join_locators(&confirmed_rows, &overflow_rows, n),
-            };
-        }
-
-        if !query.order_by.is_empty()
-            && !confirmed_rows.is_empty()
-            && self
-                .sort_join_rows(&mut confirmed_rows, &query.sources, &query.order_by)
-                .is_err()
-        {
-            return QueryResponse::OverflowBailout {
-                docs: self.collect_unique_join_locators(&confirmed_rows, &overflow_rows, n),
-            };
+            });
         }
 
         let total_matched = confirmed_rows.len() as u32;
@@ -2923,11 +2798,11 @@ impl IndexEngine {
             .map(|r| (0..n).map(|i| self.doc_locator(r.docs.get(i))).collect())
             .collect();
 
-        QueryResponse::JoinPairs {
+        Ok(QueryResponse::JoinPairs {
             total_matched,
             tuples,
             overflow_candidates,
-        }
+        })
     }
 
     fn pick_primary_edge(edges: &[&JoinEdge]) -> usize {
@@ -3028,6 +2903,8 @@ impl IndexEngine {
         false
     }
 
+    /// Joins the `next_s` source onto `rows` along `edge`, which connects it
+    /// to a source already placed.
     fn join_step(
         &mut self,
         rows: &[JoinRow],
@@ -3036,527 +2913,38 @@ impl IndexEngine {
         next_all: &Roaring,
         next_pred_ov: &Roaring,
     ) -> Vec<JoinRow> {
-        let (placed_s, placed_field, next_field, effective_mode) = if edge.right_source == next_s {
-            (
-                edge.left_source,
-                edge.left_field.as_str(),
-                edge.right_field.as_str(),
-                edge.mode,
-            )
-        } else {
-            let flipped = match edge.mode {
-                JoinMode::Eq => JoinMode::Eq,
-                JoinMode::LeftIncludesRight => JoinMode::RightIncludesLeft,
-                JoinMode::RightIncludesLeft => JoinMode::LeftIncludesRight,
-                JoinMode::LeftPrefixRight => {
-                    return self.join_prefix_from_full_side(
-                        rows,
-                        edge.left_source,
-                        &edge.left_field,
-                        next_s,
-                        &edge.right_field,
-                        next_all,
-                        next_pred_ov,
-                    );
-                }
-            };
-            (
-                edge.right_source,
-                edge.right_field.as_str(),
-                edge.left_field.as_str(),
-                flipped,
-            )
+        let left = JoinSide {
+            src: edge.left_source,
+            fref: self.resolve_field(&edge.left_field),
         };
-
-        match effective_mode {
-            JoinMode::Eq => self.join_eq_step(
-                rows,
-                placed_s,
-                placed_field,
-                next_s,
-                next_field,
-                next_all,
-                next_pred_ov,
-            ),
-            JoinMode::LeftIncludesRight => self.join_includes_step(
-                rows,
-                placed_s,
-                placed_field,
-                next_s,
-                next_field,
-                next_all,
-                next_pred_ov,
-                true,
-            ),
-            JoinMode::RightIncludesLeft => self.join_includes_step(
-                rows,
-                placed_s,
-                placed_field,
-                next_s,
-                next_field,
-                next_all,
-                next_pred_ov,
-                false,
-            ),
-            JoinMode::LeftPrefixRight => self.join_prefix_from_prefix_side(
-                rows,
-                placed_s,
-                placed_field,
-                next_s,
-                next_field,
-                next_all,
-                next_pred_ov,
-            ),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn join_eq_step(
-        &self,
-        rows: &[JoinRow],
-        placed_s: usize,
-        placed_field: &str,
-        next_s: usize,
-        next_field: &str,
-        next_all: &Roaring,
-        next_pred_ov: &Roaring,
-    ) -> Vec<JoinRow> {
-        let p_fref = self.resolve_field(placed_field);
-        let n_fref = self.resolve_field(next_field);
-
-        let p_ov_bm = self
-            .field_index_for_ref(p_fref)
-            .map(|fi| fi.overflow_docs.clone())
-            .unwrap_or_default();
-        let n_ov_bm = self
-            .field_index_for_ref(n_fref)
-            .map(|fi| next_all.and(&fi.overflow_docs))
-            .unwrap_or_default();
-
-        let next_normal = next_all.and_not(&n_ov_bm);
-        let mut out = Vec::new();
-        let mut normal_rows = Vec::with_capacity(rows.len());
-
-        // Conservative overflow emissions for docs overflowing on either join field.
-        let next_all_vec = if rows.iter().any(|r| p_ov_bm.contains(r.docs.get(placed_s))) {
-            Some(next_all.to_vec())
-        } else {
-            None
+        let right = JoinSide {
+            src: edge.right_source,
+            fref: self.resolve_field(&edge.right_field),
         };
-        let n_ov_vec = if !n_ov_bm.is_empty() {
-            Some(n_ov_bm.to_vec())
+        let next_is_right = edge.right_source == next_s;
+        let (placed, next) = if next_is_right {
+            (left, right)
         } else {
-            None
+            (right, left)
         };
-
-        for (idx, row) in rows.iter().enumerate() {
-            let dp = row.docs.get(placed_s);
-            if p_ov_bm.contains(dp) {
-                if let Some(ref all_n) = next_all_vec {
-                    for &dn in all_n {
-                        let mut nr = row.clone();
-                        nr.docs.set(next_s, dn);
-                        nr.overflow = true;
-                        out.push(nr);
-                    }
-                }
-            } else {
-                if let Some(ref ov_n) = n_ov_vec {
-                    for &dn in ov_n {
-                        let mut nr = row.clone();
-                        nr.docs.set(next_s, dn);
-                        nr.overflow = true;
-                        out.push(nr);
-                    }
-                }
-                normal_rows.push(idx);
-            }
-        }
-
-        if normal_rows.is_empty() || next_normal.is_empty() {
-            return out;
-        }
-
-        let n_indexed = self
-            .field_index_for_ref(n_fref)
-            .is_some_and(|fi| !fi.is_demoted_forward_only() && !matches!(n_fref, FieldRef::Ref));
-        let p_indexed = self
-            .field_index_for_ref(p_fref)
-            .is_some_and(|fi| !fi.is_demoted_forward_only() && !matches!(p_fref, FieldRef::Ref));
-
-        let use_hash = !n_indexed && !p_indexed
-            || (normal_rows.len() > HASH_JOIN_THRESHOLD
-                && next_normal.len() as usize > HASH_JOIN_THRESHOLD);
-
-        if !use_hash && normal_rows.len() <= next_normal.len() as usize && n_indexed {
-            let n_fi = self.field_index_for_ref(n_fref).unwrap();
-            let mut next_str_mask = next_normal.and(&n_fi.str_docs);
-            if matches!(n_fref, FieldRef::Page) {
-                next_str_mask = next_str_mask.and_not(&self.page_field_absent);
-            }
-            let mut cache: FxHashMap<JoinKey, Vec<u32>> = FxHashMap::default();
-            for &r_idx in &normal_rows {
-                let row = &rows[r_idx];
-                let dp = row.docs.get(placed_s);
-                let Some(key) = self.doc_join_key(dp, p_fref) else {
-                    continue;
-                };
-                let matches = cache.entry(key).or_insert_with_key(|k| {
-                    let bm = match k {
-                        JoinKey::Sym(sym) => n_fi
-                            .get_str_posting(*sym)
-                            .map(|p| p.and_roaring(&next_str_mask))
-                            .unwrap_or_default(),
-                        JoinKey::OwnedStr(s) => self
-                            .pool
-                            .lookup(s)
-                            .and_then(|sym| n_fi.get_str_posting(sym))
-                            .map(|p| p.and_roaring(&next_str_mask))
-                            .unwrap_or_default(),
-                        JoinKey::Num(bits) => {
-                            let f = f64::from_bits(
-                                *bits
-                                    ^ if (*bits >> 63) != 0 {
-                                        1u64 << 63
-                                    } else {
-                                        !0u64
-                                    },
-                            );
-                            n_fi.get_num_bitmap(f)
-                                .map(|b| b.and(&next_normal))
-                                .unwrap_or_default()
-                        }
-                        JoinKey::Bool(b) => {
-                            let src_bm = if *b {
-                                &n_fi.bool_true
-                            } else {
-                                &n_fi.bool_false
-                            };
-                            src_bm.and(&next_normal)
-                        }
-                    };
-                    bm.to_vec()
-                });
-                for &dn in matches.iter() {
-                    let mut nr = row.clone();
-                    nr.docs.set(next_s, dn);
-                    nr.overflow |= next_pred_ov.contains(dn);
-                    out.push(nr);
-                }
-            }
-            return out;
-        }
-
-        // Hash join (interned-u32 SymId fast path when possible, general JoinKey otherwise):
-        // build on the smaller side and probe from the larger side.
-        let normalize_key = |k: JoinKey| -> JoinKey {
-            match k {
-                JoinKey::OwnedStr(s) => match self.pool.lookup(&s) {
-                    Some(sym) => JoinKey::Sym(sym),
-                    None => JoinKey::OwnedStr(s),
-                },
-                other => other,
-            }
+        let step = JoinStep {
+            rows,
+            placed,
+            next,
+            next_all,
+            next_pred_ov,
         };
-
-        if next_normal.len() as usize <= normal_rows.len() {
-            let mut map: FxHashMap<JoinKey, Vec<u32>> =
-                FxHashMap::with_capacity_and_hasher(next_normal.len() as usize, Default::default());
-            next_normal.for_each(|dn| {
-                if let Some(k) = self.doc_join_key(dn, n_fref) {
-                    map.entry(normalize_key(k)).or_default().push(dn);
-                }
-                true
-            });
-            for &r_idx in &normal_rows {
-                let row = &rows[r_idx];
-                let dp = row.docs.get(placed_s);
-                if let Some(k) = self.doc_join_key(dp, p_fref) {
-                    if let Some(matches) = map.get(&normalize_key(k)) {
-                        for &dn in matches {
-                            let mut nr = row.clone();
-                            nr.docs.set(next_s, dn);
-                            nr.overflow |= next_pred_ov.contains(dn);
-                            out.push(nr);
-                        }
-                    }
-                }
+        match (edge.mode, next_is_right) {
+            (JoinMode::Eq, _) => step.eq(self),
+            (JoinMode::LeftIncludesRight, true) | (JoinMode::RightIncludesLeft, false) => {
+                step.includes(self, true)
             }
-        } else {
-            let mut map: FxHashMap<JoinKey, Vec<usize>> =
-                FxHashMap::with_capacity_and_hasher(normal_rows.len(), Default::default());
-            for &r_idx in &normal_rows {
-                let dp = rows[r_idx].docs.get(placed_s);
-                if let Some(k) = self.doc_join_key(dp, p_fref) {
-                    map.entry(normalize_key(k)).or_default().push(r_idx);
-                }
+            (JoinMode::LeftIncludesRight, false) | (JoinMode::RightIncludesLeft, true) => {
+                step.includes(self, false)
             }
-            next_normal.for_each(|dn| {
-                if let Some(k) = self.doc_join_key(dn, n_fref) {
-                    if let Some(l_indices) = map.get(&normalize_key(k)) {
-                        let dn_ov = next_pred_ov.contains(dn);
-                        for &r_idx in l_indices {
-                            let mut nr = rows[r_idx].clone();
-                            nr.docs.set(next_s, dn);
-                            nr.overflow |= dn_ov;
-                            out.push(nr);
-                        }
-                    }
-                }
-                true
-            });
+            (JoinMode::LeftPrefixRight, true) => step.prefix_onto_full(self),
+            (JoinMode::LeftPrefixRight, false) => step.full_onto_prefix(self),
         }
-
-        out
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn join_includes_step(
-        &self,
-        rows: &[JoinRow],
-        placed_s: usize,
-        placed_field: &str,
-        next_s: usize,
-        next_field: &str,
-        next_all: &Roaring,
-        next_pred_ov: &Roaring,
-        placed_is_arr: bool,
-    ) -> Vec<JoinRow> {
-        let p_fref = self.resolve_field(placed_field);
-        let n_fref = self.resolve_field(next_field);
-        let (arr_fref, val_fref) = if placed_is_arr {
-            (p_fref, n_fref)
-        } else {
-            (n_fref, p_fref)
-        };
-        let FieldRef::Col(arr_fid) = arr_fref else {
-            return Vec::new();
-        };
-        let arr_fi = &self.fields[arr_fid as usize];
-        let val_ov_bm = self
-            .field_index_for_ref(val_fref)
-            .map(|fi| fi.overflow_docs.clone())
-            .unwrap_or_default();
-
-        let mut out = Vec::new();
-        let mut syms_buf = Vec::new();
-
-        if placed_is_arr {
-            // `placed` holds arrays, `next` holds scalar values.
-            let next_all_vec = if rows
-                .iter()
-                .any(|r| arr_fi.overflow_docs.contains(r.docs.get(placed_s)))
-            {
-                Some(next_all.to_vec())
-            } else {
-                None
-            };
-            let n_ov_next = next_all.and(&val_ov_bm);
-            let n_ov_vec = if !n_ov_next.is_empty() {
-                Some(n_ov_next.to_vec())
-            } else {
-                None
-            };
-            let mut next_str_cands = match self.field_index_for_ref(val_fref) {
-                Some(vfi) => next_all.and(&vfi.str_docs),
-                None if matches!(val_fref, FieldRef::Ref) => next_all.clone(),
-                None => Roaring::new(),
-            };
-            if matches!(val_fref, FieldRef::Page) {
-                next_str_cands = next_str_cands.and_not(&self.page_field_absent);
-            }
-
-            let v_indexed = self.field_index_for_ref(val_fref).is_some_and(|fi| {
-                !fi.is_demoted_forward_only() && !matches!(val_fref, FieldRef::Ref)
-            });
-
-            let val_map: Option<FxHashMap<u32, Vec<u32>>> =
-                if !v_indexed && !next_str_cands.is_empty() {
-                    let mut m: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-                    next_str_cands.for_each(|dn| {
-                        if let Some(s) = self.doc_scalar(dn, val_fref).as_str() {
-                            if let Some(sym) = self.pool.lookup(s) {
-                                m.entry(sym).or_default().push(dn);
-                            }
-                        }
-                        true
-                    });
-                    Some(m)
-                } else {
-                    None
-                };
-
-            for row in rows {
-                let dp = row.docs.get(placed_s);
-                if arr_fi.overflow_docs.contains(dp) {
-                    if let Some(ref all_n) = next_all_vec {
-                        for &dn in all_n {
-                            let mut nr = row.clone();
-                            nr.docs.set(next_s, dn);
-                            nr.overflow = true;
-                            out.push(nr);
-                        }
-                    }
-                    continue;
-                }
-                if !arr_fi.exists.contains(dp)
-                    || arr_fi.str_docs.contains(dp)
-                    || arr_fi.num_docs.contains(dp)
-                    || arr_fi.bool_docs.contains(dp)
-                {
-                    continue;
-                }
-                self.doc_arr_syms(dp, arr_fid, &mut syms_buf);
-                if syms_buf.is_empty() {
-                    continue;
-                }
-                if let Some(ref ov_n) = n_ov_vec {
-                    for &dn in ov_n {
-                        let mut nr = row.clone();
-                        nr.docs.set(next_s, dn);
-                        nr.overflow = true;
-                        out.push(nr);
-                    }
-                }
-                if v_indexed {
-                    let vfi = self.field_index_for_ref(val_fref).unwrap();
-                    let mut matched_n = Roaring::new();
-                    for &sym in &syms_buf {
-                        if let Some(posting) = vfi.get_str_posting(sym) {
-                            posting.and_roaring_into(&next_str_cands, &mut matched_n);
-                        }
-                    }
-                    matched_n.for_each(|dn| {
-                        let mut nr = row.clone();
-                        nr.docs.set(next_s, dn);
-                        nr.overflow |= next_pred_ov.contains(dn);
-                        out.push(nr);
-                        true
-                    });
-                } else if let Some(ref vm) = val_map {
-                    let mut seen_n = Roaring::new();
-                    for &sym in &syms_buf {
-                        if let Some(dns) = vm.get(&sym) {
-                            for &dn in dns {
-                                if seen_n.insert(dn) {
-                                    let mut nr = row.clone();
-                                    nr.docs.set(next_s, dn);
-                                    nr.overflow |= next_pred_ov.contains(dn);
-                                    out.push(nr);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            // `placed` holds scalar values, `next` holds arrays.
-            let n_arr_ov = next_all.and(&arr_fi.overflow_docs);
-            let n_arr_ov_vec = if !n_arr_ov.is_empty() {
-                Some(n_arr_ov.to_vec())
-            } else {
-                None
-            };
-            let n_non_empty_arr = next_all
-                .and(&arr_fi.exists)
-                .and_not(&arr_fi.str_docs)
-                .and_not(&arr_fi.num_docs)
-                .and_not(&arr_fi.bool_docs)
-                .and_not(&arr_fi.overflow_docs);
-
-            let arr_map: Option<FxHashMap<u32, Vec<u32>>> =
-                if arr_fi.is_demoted_forward_only() && !n_non_empty_arr.is_empty() {
-                    let mut m: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-                    n_non_empty_arr.for_each(|dn| {
-                        self.doc_arr_syms(dn, arr_fid, &mut syms_buf);
-                        for &sym in &syms_buf {
-                            m.entry(sym).or_default().push(dn);
-                        }
-                        true
-                    });
-                    Some(m)
-                } else {
-                    None
-                };
-
-            let next_all_vec = if rows
-                .iter()
-                .any(|r| val_ov_bm.contains(r.docs.get(placed_s)))
-            {
-                Some(
-                    next_all
-                        .and(&arr_fi.exists)
-                        .and_not(&arr_fi.str_docs)
-                        .and_not(&arr_fi.num_docs)
-                        .and_not(&arr_fi.bool_docs)
-                        .to_vec(),
-                )
-            } else {
-                None
-            };
-
-            let mut cache: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-            for row in rows {
-                let dp = row.docs.get(placed_s);
-                if val_ov_bm.contains(dp) {
-                    if let Some(ref all_arr_n) = next_all_vec {
-                        for &dn in all_arr_n {
-                            // Empty arrays don't contain anything, overflow or non-empty arrays might.
-                            if arr_fi.overflow_docs.contains(dn)
-                                || self.has_any_arr_elems(dn, arr_fid)
-                            {
-                                let mut nr = row.clone();
-                                nr.docs.set(next_s, dn);
-                                nr.overflow = true;
-                                out.push(nr);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if let Some(ref ov_n) = n_arr_ov_vec {
-                    for &dn in ov_n {
-                        let mut nr = row.clone();
-                        nr.docs.set(next_s, dn);
-                        nr.overflow = true;
-                        out.push(nr);
-                    }
-                }
-                let sym_opt = match self.doc_scalar(dp, val_fref) {
-                    ScalarVal::Str(s) => self.pool.lookup(s),
-                    ScalarVal::OwnedStr(s) => self.pool.lookup(&s),
-                    _ => None,
-                };
-                let Some(sym) = sym_opt else {
-                    continue;
-                };
-                if let Some(ref am) = arr_map {
-                    if let Some(dns) = am.get(&sym) {
-                        for &dn in dns {
-                            let mut nr = row.clone();
-                            nr.docs.set(next_s, dn);
-                            nr.overflow |= next_pred_ov.contains(dn);
-                            out.push(nr);
-                        }
-                    }
-                } else {
-                    let dns = cache.entry(sym).or_insert_with(|| {
-                        arr_fi
-                            .get_str_posting(sym)
-                            .map(|p| p.and_roaring(&n_non_empty_arr).to_vec())
-                            .unwrap_or_default()
-                    });
-                    for &dn in dns.iter() {
-                        let mut nr = row.clone();
-                        nr.docs.set(next_s, dn);
-                        nr.overflow |= next_pred_ov.contains(dn);
-                        out.push(nr);
-                    }
-                }
-            }
-        }
-
-        out
     }
 
     fn has_any_arr_elems(&self, doc_id: u32, fid: u16) -> bool {
@@ -3571,202 +2959,31 @@ impl IndexEngine {
         false
     }
 
-    /// `placed` is the full-string side (`left`), `next` is the prefix side (`right`).
-    #[allow(clippy::too_many_arguments)]
-    fn join_prefix_from_prefix_side(
-        &self,
-        rows: &[JoinRow],
-        placed_s: usize,
-        placed_field: &str,
-        next_s: usize,
-        next_field: &str,
-        next_all: &Roaring,
-        next_pred_ov: &Roaring,
-    ) -> Vec<JoinRow> {
-        let l_fref = self.resolve_field(placed_field);
-        let r_fref = self.resolve_field(next_field);
-        let l_ov_bm = self
-            .field_index_for_ref(l_fref)
-            .map(|fi| fi.overflow_docs.clone())
-            .unwrap_or_default();
-        let r_ov_bm = self
-            .field_index_for_ref(r_fref)
-            .map(|fi| next_all.and(&fi.overflow_docs))
-            .unwrap_or_default();
-        let mut r_str_cands = match self.field_index_for_ref(r_fref) {
-            Some(rfi) => next_all.and(&rfi.str_docs),
-            None if matches!(r_fref, FieldRef::Ref) => next_all.clone(),
-            None => Roaring::new(),
-        };
-        if matches!(r_fref, FieldRef::Page) {
-            r_str_cands = r_str_cands.and_not(&self.page_field_absent);
-        }
-
-        let mut right_items: Vec<(u32, String)> = Vec::new();
-        r_str_cands.for_each(|dn| {
-            if let Some(s) = self.doc_scalar(dn, r_fref).as_str() {
-                right_items.push((dn, s.to_string()));
-            }
-            true
-        });
-
-        let mut out = Vec::new();
-        let next_all_vec = if rows.iter().any(|r| l_ov_bm.contains(r.docs.get(placed_s))) {
-            Some(next_all.to_vec())
-        } else {
-            None
-        };
-        let r_ov_vec = if !r_ov_bm.is_empty() {
-            Some(r_ov_bm.to_vec())
-        } else {
-            None
-        };
-
-        for row in rows {
-            let dl = row.docs.get(placed_s);
-            if l_ov_bm.contains(dl) {
-                if let Some(ref all_n) = next_all_vec {
-                    for &dn in all_n {
-                        let mut nr = row.clone();
-                        nr.docs.set(next_s, dn);
-                        nr.overflow = true;
-                        out.push(nr);
-                    }
-                }
-                continue;
-            }
-            let Some(ls) = self.doc_scalar(dl, l_fref).as_str().map(str::to_string) else {
-                continue;
-            };
-            if let Some(ref ov_n) = r_ov_vec {
-                for &dn in ov_n {
-                    let mut nr = row.clone();
-                    nr.docs.set(next_s, dn);
-                    nr.overflow = true;
-                    out.push(nr);
-                }
-            }
-            for (dn, rs) in &right_items {
-                if ls.starts_with(rs) {
-                    let mut nr = row.clone();
-                    nr.docs.set(next_s, *dn);
-                    nr.overflow |= next_pred_ov.contains(*dn);
-                    out.push(nr);
-                }
-            }
-        }
-        out
-    }
-
-    /// `placed` is the prefix side (`right`), `next` is the full-string side (`left`).
-    #[allow(clippy::too_many_arguments)]
-    fn join_prefix_from_full_side(
-        &mut self,
-        rows: &[JoinRow],
-        left_s: usize,
-        left_field: &str,
-        right_s: usize,
-        right_field: &str,
-        left_all: &Roaring,
-        left_pred_ov: &Roaring,
-    ) -> Vec<JoinRow> {
-        let l_fref = self.resolve_field(left_field);
-        let r_fref = self.resolve_field(right_field);
-        let l_ov_bm = self
-            .field_index_for_ref(l_fref)
-            .map(|fi| left_all.and(&fi.overflow_docs))
-            .unwrap_or_default();
-        let r_ov_bm = self
-            .field_index_for_ref(r_fref)
-            .map(|fi| fi.overflow_docs.clone())
-            .unwrap_or_default();
-
-        let mut left_str_cands = match self.field_index_for_ref(l_fref) {
-            Some(lfi) => left_all.and(&lfi.str_docs),
-            None if matches!(l_fref, FieldRef::Ref) => left_all.clone(),
-            None => Roaring::new(),
-        };
-        if matches!(l_fref, FieldRef::Page) {
-            left_str_cands = left_str_cands.and_not(&self.page_field_absent);
-        }
-
-        let mut out = Vec::new();
-        let left_all_vec = if rows.iter().any(|r| r_ov_bm.contains(r.docs.get(right_s))) {
-            Some(left_all.to_vec())
-        } else {
-            None
-        };
-        let l_ov_vec = if !l_ov_bm.is_empty() {
-            Some(l_ov_bm.to_vec())
-        } else {
-            None
-        };
-
-        let mut prefix_cache: FxHashMap<String, Vec<u32>> = FxHashMap::default();
-        for row in rows {
-            let dr = row.docs.get(right_s);
-            if r_ov_bm.contains(dr) {
-                if let Some(ref all_l) = left_all_vec {
-                    for &dl in all_l {
-                        let mut nr = row.clone();
-                        nr.docs.set(left_s, dl);
-                        nr.overflow = true;
-                        out.push(nr);
-                    }
-                }
-                continue;
-            }
-            let Some(rs) = self.doc_scalar(dr, r_fref).as_str().map(str::to_string) else {
-                continue;
-            };
-            if let Some(ref ov_l) = l_ov_vec {
-                for &dl in ov_l {
-                    let mut nr = row.clone();
-                    nr.docs.set(left_s, dl);
-                    nr.overflow = true;
-                    out.push(nr);
-                }
-            }
-            if !prefix_cache.contains_key(&rs) {
-                let bm = self.match_str_prefix(l_fref, &left_str_cands, &rs);
-                prefix_cache.insert(rs.clone(), bm.to_vec());
-            }
-            for &dl in &prefix_cache[&rs] {
-                let mut nr = row.clone();
-                nr.docs.set(left_s, dl);
-                nr.overflow |= left_pred_ov.contains(dl);
-                out.push(nr);
-            }
-        }
-
-        out
-    }
-
     fn sort_join_rows(
         &self,
         rows: &mut [JoinRow],
-        sources: &[crate::plan::JoinSource],
+        sources: &[JoinSource],
         order_by: &[OrderBySpec],
-    ) -> Result<(), ()> {
+    ) -> bool {
         let mut resolved: Vec<(usize, FieldRef, bool, bool)> = Vec::with_capacity(order_by.len());
         for spec in order_by {
-            let (src_idx, field) = sources
-                .iter()
-                .enumerate()
-                .find_map(|(i, s)| {
-                    spec.field
-                        .strip_prefix(&s.alias)
-                        .and_then(|rest| rest.strip_prefix('.'))
-                        .map(|f| (i, f))
-                })
-                .ok_or(())?;
+            let Some((src_idx, field)) = sources.iter().enumerate().find_map(|(i, s)| {
+                spec.field
+                    .strip_prefix(&s.alias)
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    .map(|f| (i, f))
+            }) else {
+                return false;
+            };
             let fref = self.resolve_field(field);
             if self.field_index_for_ref(fref).is_some() {
                 let mut src_bm = Roaring::new();
                 for r in rows.iter() {
                     src_bm.insert(r.docs.get(src_idx));
                 }
-                self.classify_sort_mode(&src_bm, field)?;
+                if self.classify_sort_mode(&src_bm, field).is_none() {
+                    return false;
+                }
             }
             resolved.push((
                 src_idx,
@@ -3787,7 +3004,7 @@ impl IndexEngine {
             }
             Ordering::Equal
         });
-        Ok(())
+        true
     }
 
     fn collect_unique_join_locators(
@@ -3880,4 +3097,479 @@ fn take_bitmap_slice(bm: &Roaring, offset: usize, limit: Option<usize>) -> Vec<u
         out.len() < cap
     });
     out
+}
+
+/// A source and the field one join edge reads from it.
+#[derive(Clone, Copy)]
+struct JoinSide {
+    src: usize,
+    fref: FieldRef,
+}
+
+/// One join edge applied to the rows built so far: each row, which already
+/// holds a `placed` doc, is extended with every `next` doc the edge matches.
+/// A doc whose join field overflows matches every doc on the other side, as an
+/// overflow row.
+struct JoinStep<'a> {
+    rows: &'a [JoinRow],
+    placed: JoinSide,
+    next: JoinSide,
+    /// The `next` source's docs (confirmed and overflow).
+    next_all: &'a Roaring,
+    /// The `next` source's docs that only might match its predicate.
+    next_pred_ov: &'a Roaring,
+}
+
+impl JoinStep<'_> {
+    fn placed_doc(&self, row: &JoinRow) -> u32 {
+        row.docs.get(self.placed.src)
+    }
+
+    /// Pushes `row` extended with `dn`, marked overflow if it or `overflow` is.
+    fn emit(&self, out: &mut Vec<JoinRow>, row: &JoinRow, dn: u32, overflow: bool) {
+        let mut nr = row.clone();
+        nr.docs.set(self.next.src, dn);
+        nr.overflow |= overflow;
+        out.push(nr);
+    }
+
+    /// Pushes `row` extended with a `dn` the edge matched.
+    fn emit_match(&self, out: &mut Vec<JoinRow>, row: &JoinRow, dn: u32) {
+        self.emit(out, row, dn, self.next_pred_ov.contains(dn));
+    }
+
+    fn emit_all_overflow(&self, out: &mut Vec<JoinRow>, row: &JoinRow, dns: Option<&[u32]>) {
+        for &dn in dns.into_iter().flatten() {
+            self.emit(out, row, dn, true);
+        }
+    }
+
+    /// The docs of `bm` as a list, or `None` when it is empty.
+    fn non_empty_vec(bm: &Roaring) -> Option<Vec<u32>> {
+        (!bm.is_empty()).then(|| bm.to_vec())
+    }
+
+    /// `next_all` as a list, if any row's placed doc is in `ov`.
+    fn next_all_if_any_placed_in(&self, ov: &Roaring) -> Option<Vec<u32>> {
+        self.rows
+            .iter()
+            .any(|r| ov.contains(self.placed_doc(r)))
+            .then(|| self.next_all.to_vec())
+    }
+
+    /// The docs of `all` whose `fref` value is a string.
+    fn str_cands(engine: &IndexEngine, fref: FieldRef, all: &Roaring) -> Roaring {
+        let cands = match engine.field_index_for_ref(fref) {
+            Some(fi) => all.and(&fi.str_docs),
+            None if matches!(fref, FieldRef::Ref) => all.clone(),
+            None => Roaring::new(),
+        };
+        if matches!(fref, FieldRef::Page) {
+            cands.and_not(&engine.page_field_absent)
+        } else {
+            cands
+        }
+    }
+
+    /// Equality: an index lookup per placed key when `next` is indexed and
+    /// the side with fewer docs, otherwise a hash join.
+    fn eq(&self, engine: &IndexEngine) -> Vec<JoinRow> {
+        let (rows, p_fref, n_fref) = (self.rows, self.placed.fref, self.next.fref);
+        let p_ov_bm = engine
+            .field_index_for_ref(p_fref)
+            .map(|fi| fi.overflow_docs.clone())
+            .unwrap_or_default();
+        let n_ov_bm = engine
+            .field_index_for_ref(n_fref)
+            .map(|fi| self.next_all.and(&fi.overflow_docs))
+            .unwrap_or_default();
+
+        let next_normal = self.next_all.and_not(&n_ov_bm);
+        let mut out = Vec::new();
+        let mut normal_rows = Vec::with_capacity(rows.len());
+
+        // Conservative overflow emissions for docs overflowing on either join field.
+        let next_all_vec = self.next_all_if_any_placed_in(&p_ov_bm);
+        let n_ov_vec = Self::non_empty_vec(&n_ov_bm);
+
+        for (idx, row) in rows.iter().enumerate() {
+            if p_ov_bm.contains(self.placed_doc(row)) {
+                self.emit_all_overflow(&mut out, row, next_all_vec.as_deref());
+            } else {
+                self.emit_all_overflow(&mut out, row, n_ov_vec.as_deref());
+                normal_rows.push(idx);
+            }
+        }
+
+        if normal_rows.is_empty() || next_normal.is_empty() {
+            return out;
+        }
+
+        let indexed = |fref: FieldRef| {
+            engine
+                .field_index_for_ref(fref)
+                .is_some_and(|fi| !fi.is_demoted_forward_only() && !matches!(fref, FieldRef::Ref))
+        };
+        let n_indexed = indexed(n_fref);
+        let p_indexed = indexed(p_fref);
+
+        let use_hash = !n_indexed && !p_indexed
+            || (normal_rows.len() > HASH_JOIN_THRESHOLD
+                && next_normal.len() as usize > HASH_JOIN_THRESHOLD);
+
+        if !use_hash && normal_rows.len() <= next_normal.len() as usize && n_indexed {
+            let n_fi = engine.field_index_for_ref(n_fref).unwrap();
+            let mut next_str_mask = next_normal.and(&n_fi.str_docs);
+            if matches!(n_fref, FieldRef::Page) {
+                next_str_mask = next_str_mask.and_not(&engine.page_field_absent);
+            }
+            let mut cache: FxHashMap<JoinKey, Vec<u32>> = FxHashMap::default();
+            for &r_idx in &normal_rows {
+                let row = &rows[r_idx];
+                let Some(key) = engine.doc_join_key(self.placed_doc(row), p_fref) else {
+                    continue;
+                };
+                let matches = cache.entry(key).or_insert_with_key(|k| {
+                    let bm = match k {
+                        JoinKey::Sym(sym) => n_fi
+                            .get_str_posting(*sym)
+                            .map(|p| p.and_roaring(&next_str_mask))
+                            .unwrap_or_default(),
+                        JoinKey::OwnedStr(s) => engine
+                            .pool
+                            .lookup(s)
+                            .and_then(|sym| n_fi.get_str_posting(sym))
+                            .map(|p| p.and_roaring(&next_str_mask))
+                            .unwrap_or_default(),
+                        JoinKey::Num(bits) => n_fi
+                            .get_num_bitmap(OrderedF64(*bits).to_f64())
+                            .map(|b| b.and(&next_normal))
+                            .unwrap_or_default(),
+                        JoinKey::Bool(b) => {
+                            let src_bm = if *b {
+                                &n_fi.bool_true
+                            } else {
+                                &n_fi.bool_false
+                            };
+                            src_bm.and(&next_normal)
+                        }
+                    };
+                    bm.to_vec()
+                });
+                for &dn in matches.iter() {
+                    self.emit_match(&mut out, row, dn);
+                }
+            }
+            return out;
+        }
+
+        // Hash join (interned-u32 SymId fast path when possible, general JoinKey otherwise):
+        // build on the smaller side and probe from the larger side.
+        let normalize_key = |k: JoinKey| -> JoinKey {
+            match k {
+                JoinKey::OwnedStr(s) => match engine.pool.lookup(&s) {
+                    Some(sym) => JoinKey::Sym(sym),
+                    None => JoinKey::OwnedStr(s),
+                },
+                other => other,
+            }
+        };
+
+        if next_normal.len() as usize <= normal_rows.len() {
+            let mut map: FxHashMap<JoinKey, Vec<u32>> =
+                FxHashMap::with_capacity_and_hasher(next_normal.len() as usize, Default::default());
+            next_normal.for_each(|dn| {
+                if let Some(k) = engine.doc_join_key(dn, n_fref) {
+                    map.entry(normalize_key(k)).or_default().push(dn);
+                }
+                true
+            });
+            for &r_idx in &normal_rows {
+                let row = &rows[r_idx];
+                if let Some(k) = engine.doc_join_key(self.placed_doc(row), p_fref) {
+                    if let Some(matches) = map.get(&normalize_key(k)) {
+                        for &dn in matches {
+                            self.emit_match(&mut out, row, dn);
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut map: FxHashMap<JoinKey, Vec<usize>> =
+                FxHashMap::with_capacity_and_hasher(normal_rows.len(), Default::default());
+            for &r_idx in &normal_rows {
+                if let Some(k) = engine.doc_join_key(self.placed_doc(&rows[r_idx]), p_fref) {
+                    map.entry(normalize_key(k)).or_default().push(r_idx);
+                }
+            }
+            next_normal.for_each(|dn| {
+                if let Some(k) = engine.doc_join_key(dn, n_fref) {
+                    if let Some(l_indices) = map.get(&normalize_key(k)) {
+                        let dn_ov = self.next_pred_ov.contains(dn);
+                        for &r_idx in l_indices {
+                            self.emit(&mut out, &rows[r_idx], dn, dn_ov);
+                        }
+                    }
+                }
+                true
+            });
+        }
+
+        out
+    }
+
+    /// Array containment: one side's array field holds the other side's
+    /// string value. `placed_is_arr` says which side holds the arrays.
+    fn includes(&self, engine: &IndexEngine, placed_is_arr: bool) -> Vec<JoinRow> {
+        let (arr_fref, val_fref) = if placed_is_arr {
+            (self.placed.fref, self.next.fref)
+        } else {
+            (self.next.fref, self.placed.fref)
+        };
+        let FieldRef::Col(arr_fid) = arr_fref else {
+            return Vec::new();
+        };
+        let arr_fi = &engine.fields[arr_fid as usize];
+        let val_ov_bm = engine
+            .field_index_for_ref(val_fref)
+            .map(|fi| fi.overflow_docs.clone())
+            .unwrap_or_default();
+
+        let mut out = Vec::new();
+        let mut syms_buf = Vec::new();
+
+        if placed_is_arr {
+            // `placed` holds arrays, `next` holds scalar values.
+            let next_all_vec = self.next_all_if_any_placed_in(&arr_fi.overflow_docs);
+            let n_ov_vec = Self::non_empty_vec(&self.next_all.and(&val_ov_bm));
+            let next_str_cands = Self::str_cands(engine, val_fref, self.next_all);
+
+            let v_indexed = engine.field_index_for_ref(val_fref).is_some_and(|fi| {
+                !fi.is_demoted_forward_only() && !matches!(val_fref, FieldRef::Ref)
+            });
+
+            let val_map: Option<FxHashMap<u32, Vec<u32>>> =
+                if !v_indexed && !next_str_cands.is_empty() {
+                    let mut m: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+                    next_str_cands.for_each(|dn| {
+                        if let Some(s) = engine.doc_scalar(dn, val_fref).as_str() {
+                            if let Some(sym) = engine.pool.lookup(s) {
+                                m.entry(sym).or_default().push(dn);
+                            }
+                        }
+                        true
+                    });
+                    Some(m)
+                } else {
+                    None
+                };
+
+            for row in self.rows {
+                let dp = self.placed_doc(row);
+                if arr_fi.overflow_docs.contains(dp) {
+                    self.emit_all_overflow(&mut out, row, next_all_vec.as_deref());
+                    continue;
+                }
+                if !arr_fi.exists.contains(dp)
+                    || arr_fi.str_docs.contains(dp)
+                    || arr_fi.num_docs.contains(dp)
+                    || arr_fi.bool_docs.contains(dp)
+                {
+                    continue;
+                }
+                engine.doc_arr_syms(dp, arr_fid, &mut syms_buf);
+                if syms_buf.is_empty() {
+                    continue;
+                }
+                self.emit_all_overflow(&mut out, row, n_ov_vec.as_deref());
+                if v_indexed {
+                    let vfi = engine.field_index_for_ref(val_fref).unwrap();
+                    let mut matched_n = Roaring::new();
+                    for &sym in &syms_buf {
+                        if let Some(posting) = vfi.get_str_posting(sym) {
+                            posting.and_roaring_into(&next_str_cands, &mut matched_n);
+                        }
+                    }
+                    matched_n.for_each(|dn| {
+                        self.emit_match(&mut out, row, dn);
+                        true
+                    });
+                } else if let Some(ref vm) = val_map {
+                    let mut seen_n = Roaring::new();
+                    for &sym in &syms_buf {
+                        for &dn in vm.get(&sym).into_iter().flatten() {
+                            if seen_n.insert(dn) {
+                                self.emit_match(&mut out, row, dn);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // `placed` holds scalar values, `next` holds arrays.
+            let n_arr_ov_vec = Self::non_empty_vec(&self.next_all.and(&arr_fi.overflow_docs));
+            let n_non_empty_arr = self
+                .next_all
+                .and(&arr_fi.exists)
+                .and_not(&arr_fi.str_docs)
+                .and_not(&arr_fi.num_docs)
+                .and_not(&arr_fi.bool_docs)
+                .and_not(&arr_fi.overflow_docs);
+
+            let arr_map: Option<FxHashMap<u32, Vec<u32>>> =
+                if arr_fi.is_demoted_forward_only() && !n_non_empty_arr.is_empty() {
+                    let mut m: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+                    n_non_empty_arr.for_each(|dn| {
+                        engine.doc_arr_syms(dn, arr_fid, &mut syms_buf);
+                        for &sym in &syms_buf {
+                            m.entry(sym).or_default().push(dn);
+                        }
+                        true
+                    });
+                    Some(m)
+                } else {
+                    None
+                };
+
+            let next_all_vec = self
+                .rows
+                .iter()
+                .any(|r| val_ov_bm.contains(self.placed_doc(r)))
+                .then(|| {
+                    self.next_all
+                        .and(&arr_fi.exists)
+                        .and_not(&arr_fi.str_docs)
+                        .and_not(&arr_fi.num_docs)
+                        .and_not(&arr_fi.bool_docs)
+                        .to_vec()
+                });
+
+            let mut cache: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+            for row in self.rows {
+                let dp = self.placed_doc(row);
+                if val_ov_bm.contains(dp) {
+                    for &dn in next_all_vec.iter().flatten() {
+                        // Empty arrays don't contain anything, overflow or non-empty arrays might.
+                        if arr_fi.overflow_docs.contains(dn)
+                            || engine.has_any_arr_elems(dn, arr_fid)
+                        {
+                            self.emit(&mut out, row, dn, true);
+                        }
+                    }
+                    continue;
+                }
+                self.emit_all_overflow(&mut out, row, n_arr_ov_vec.as_deref());
+                let sym_opt = match engine.doc_scalar(dp, val_fref) {
+                    ScalarVal::Str(s) => engine.pool.lookup(s),
+                    ScalarVal::OwnedStr(s) => engine.pool.lookup(&s),
+                    _ => None,
+                };
+                let Some(sym) = sym_opt else {
+                    continue;
+                };
+                let dns = match &arr_map {
+                    Some(am) => am.get(&sym).map_or(&[][..], Vec::as_slice),
+                    None => cache
+                        .entry(sym)
+                        .or_insert_with(|| {
+                            arr_fi
+                                .get_str_posting(sym)
+                                .map(|p| p.and_roaring(&n_non_empty_arr).to_vec())
+                                .unwrap_or_default()
+                        })
+                        .as_slice(),
+                };
+                for &dn in dns {
+                    self.emit_match(&mut out, row, dn);
+                }
+            }
+        }
+
+        out
+    }
+
+    /// `startsWith(left, right)` with the full string (`left`) placed: scans
+    /// the prefix (`right`) docs for each row.
+    fn prefix_onto_full(&self, engine: &IndexEngine) -> Vec<JoinRow> {
+        let (l_fref, r_fref) = (self.placed.fref, self.next.fref);
+        let l_ov_bm = engine
+            .field_index_for_ref(l_fref)
+            .map(|fi| fi.overflow_docs.clone())
+            .unwrap_or_default();
+        let r_ov_bm = engine
+            .field_index_for_ref(r_fref)
+            .map(|fi| self.next_all.and(&fi.overflow_docs))
+            .unwrap_or_default();
+
+        let mut right_items: Vec<(u32, String)> = Vec::new();
+        Self::str_cands(engine, r_fref, self.next_all).for_each(|dn| {
+            if let Some(s) = engine.doc_scalar(dn, r_fref).as_str() {
+                right_items.push((dn, s.to_string()));
+            }
+            true
+        });
+
+        let mut out = Vec::new();
+        let next_all_vec = self.next_all_if_any_placed_in(&l_ov_bm);
+        let r_ov_vec = Self::non_empty_vec(&r_ov_bm);
+
+        for row in self.rows {
+            let dl = self.placed_doc(row);
+            if l_ov_bm.contains(dl) {
+                self.emit_all_overflow(&mut out, row, next_all_vec.as_deref());
+                continue;
+            }
+            let Some(ls) = engine.doc_scalar(dl, l_fref).as_str().map(str::to_string) else {
+                continue;
+            };
+            self.emit_all_overflow(&mut out, row, r_ov_vec.as_deref());
+            for (dn, rs) in &right_items {
+                if ls.starts_with(rs) {
+                    self.emit_match(&mut out, row, *dn);
+                }
+            }
+        }
+        out
+    }
+
+    /// `startsWith(left, right)` with the prefix (`right`) placed: a prefix
+    /// lookup in the full-string (`left`) docs for each row.
+    fn full_onto_prefix(&self, engine: &mut IndexEngine) -> Vec<JoinRow> {
+        let (l_fref, r_fref) = (self.next.fref, self.placed.fref);
+        let l_ov_bm = engine
+            .field_index_for_ref(l_fref)
+            .map(|fi| self.next_all.and(&fi.overflow_docs))
+            .unwrap_or_default();
+        let r_ov_bm = engine
+            .field_index_for_ref(r_fref)
+            .map(|fi| fi.overflow_docs.clone())
+            .unwrap_or_default();
+        let left_str_cands = Self::str_cands(engine, l_fref, self.next_all);
+
+        let mut out = Vec::new();
+        let left_all_vec = self.next_all_if_any_placed_in(&r_ov_bm);
+        let l_ov_vec = Self::non_empty_vec(&l_ov_bm);
+
+        let mut prefix_cache: FxHashMap<String, Vec<u32>> = FxHashMap::default();
+        for row in self.rows {
+            let dr = self.placed_doc(row);
+            if r_ov_bm.contains(dr) {
+                self.emit_all_overflow(&mut out, row, left_all_vec.as_deref());
+                continue;
+            }
+            let Some(rs) = engine.doc_scalar(dr, r_fref).as_str().map(str::to_string) else {
+                continue;
+            };
+            self.emit_all_overflow(&mut out, row, l_ov_vec.as_deref());
+            if !prefix_cache.contains_key(&rs) {
+                let bm = engine.match_str_prefix(l_fref, &left_str_cands, &rs);
+                prefix_cache.insert(rs.clone(), bm.to_vec());
+            }
+            for &dl in &prefix_cache[&rs] {
+                self.emit_match(&mut out, row, dl);
+            }
+        }
+
+        out
+    }
 }

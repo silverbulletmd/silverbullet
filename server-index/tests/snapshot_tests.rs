@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use silverbullet_index::{
     AggregateOp, AggregateSelect, CompareOp, HavingPredicate, IndexEngine, IndexEntry, JoinEdge,
-    JoinMode, JoinQuery, JoinSource, OrderBySpec, Predicate, ProjectField, QueryPlan,
+    JoinMode, JoinQuery, JoinSource, OrderBySpec, Output, Predicate, ProjectField, QueryPlan,
     QueryResponse, RangeBound, Roaring, SingleQuery, SnapshotError,
 };
 use std::collections::HashSet;
@@ -16,16 +16,7 @@ fn entry(obj: Value, tags: &[&str]) -> IndexEntry {
 fn single_query(pred: Predicate) -> QueryPlan {
     QueryPlan::Single(SingleQuery {
         pred,
-        order_by: Vec::new(),
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: None,
-        count_only: false,
-        strict_errors: false,
+        ..Default::default()
     })
 }
 
@@ -228,28 +219,14 @@ fn test_sectioned_snapshot_roundtrip_and_query_equivalence() {
             ],
             limit: Some(25),
             offset: 10,
-            distinct: false,
-            group_by: None,
-            aggregates: None,
-            having: None,
-            project: None,
-            count_only: false,
-            strict_errors: false,
+            ..Default::default()
         }),
         QueryPlan::Single(SingleQuery {
             pred: Predicate::Tag {
                 tag: "active".into(),
             },
-            order_by: Vec::new(),
-            limit: None,
-            offset: 0,
-            distinct: false,
-            group_by: None,
-            aggregates: None,
-            having: None,
-            project: None,
-            count_only: true,
-            strict_errors: false,
+            output: Output::Count,
+            ..Default::default()
         }),
         // 2. Projection + distinct
         QueryPlan::Single(SingleQuery {
@@ -266,13 +243,8 @@ fn test_sectioned_snapshot_roundtrip_and_query_equivalence() {
                     nulls_first: None,
                 },
             ],
-            limit: None,
-            offset: 0,
             distinct: true,
-            group_by: None,
-            aggregates: None,
-            having: None,
-            project: Some(vec![
+            output: Output::Project(vec![
                 ProjectField {
                     alias: "status".into(),
                     field: "status".into(),
@@ -282,8 +254,7 @@ fn test_sectioned_snapshot_roundtrip_and_query_equivalence() {
                     field: "meta.author".into(),
                 },
             ]),
-            count_only: false,
-            strict_errors: false,
+            ..Default::default()
         }),
         // 3. Aggregates + GroupBy + Having
         QueryPlan::Single(SingleQuery {
@@ -293,45 +264,43 @@ fn test_sectioned_snapshot_roundtrip_and_query_equivalence() {
                 desc: false,
                 nulls_first: None,
             }],
-            limit: None,
-            offset: 0,
-            distinct: false,
-            group_by: Some(vec!["status".into()]),
-            aggregates: Some(vec![
-                AggregateSelect {
+            output: Output::Group {
+                by: vec!["status".into()],
+                aggregates: vec![
+                    AggregateSelect {
+                        alias: "cnt".into(),
+                        op: AggregateOp::Count,
+                        field: None,
+                    },
+                    AggregateSelect {
+                        alias: "sum_pri".into(),
+                        op: AggregateOp::Sum,
+                        field: Some("priority".into()),
+                    },
+                    AggregateSelect {
+                        alias: "avg_score".into(),
+                        op: AggregateOp::Avg,
+                        field: Some("score".into()),
+                    },
+                    AggregateSelect {
+                        alias: "min_pri".into(),
+                        op: AggregateOp::Min,
+                        field: Some("priority".into()),
+                    },
+                    AggregateSelect {
+                        alias: "max_pri".into(),
+                        op: AggregateOp::Max,
+                        field: Some("priority".into()),
+                    },
+                ],
+                having: vec![HavingPredicate {
                     alias: "cnt".into(),
-                    op: AggregateOp::Count,
-                    field: None,
-                },
-                AggregateSelect {
-                    alias: "sum_pri".into(),
-                    op: AggregateOp::Sum,
-                    field: Some("priority".into()),
-                },
-                AggregateSelect {
-                    alias: "avg_score".into(),
-                    op: AggregateOp::Avg,
-                    field: Some("score".into()),
-                },
-                AggregateSelect {
-                    alias: "min_pri".into(),
-                    op: AggregateOp::Min,
-                    field: Some("priority".into()),
-                },
-                AggregateSelect {
-                    alias: "max_pri".into(),
-                    op: AggregateOp::Max,
-                    field: Some("priority".into()),
-                },
-            ]),
-            having: Some(vec![HavingPredicate {
-                alias: "cnt".into(),
-                op: CompareOp::Gt,
-                value: json!(100),
-            }]),
-            project: None,
-            count_only: false,
-            strict_errors: false,
+                    op: CompareOp::Gt,
+                    value: json!(100),
+                }],
+                project: None,
+            },
+            ..Default::default()
         }),
         // 4. Join query (array-containment + equi-join)
         QueryPlan::Join(JoinQuery {
@@ -632,13 +601,7 @@ fn test_forward_column_compaction() {
             desc: false,
             nulls_first: None,
         }],
-        limit: None,
-        offset: 0,
-        distinct: false,
-        group_by: None,
-        aggregates: None,
-        having: None,
-        project: Some(vec![
+        output: Output::Project(vec![
             ProjectField {
                 alias: "name".into(),
                 field: "name".into(),
@@ -656,8 +619,7 @@ fn test_forward_column_compaction() {
                 field: "ilinks".into(),
             },
         ]),
-        count_only: false,
-        strict_errors: false,
+        ..Default::default()
     });
     let expected_proj = engine.execute_query(&proj_plan);
 

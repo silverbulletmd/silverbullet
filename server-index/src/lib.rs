@@ -7,7 +7,7 @@ pub mod strings;
 
 pub use plan::{
     AggregateOp, AggregateSelect, CompareOp, HavingPredicate, JoinEdge, JoinMode, JoinQuery,
-    JoinSource, OrderBySpec, Predicate, ProjectField, QueryPlan, QueryResponse, RangeBound,
+    JoinSource, OrderBySpec, Output, Predicate, ProjectField, QueryPlan, QueryResponse, RangeBound,
     SingleQuery,
 };
 pub use roaring::Roaring;
