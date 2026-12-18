@@ -1,3 +1,9 @@
+//! A minimal roaring bitmap, kept over the `roaring` crate for Wasm size and for
+//! a wire format `read_into_slice_or_roaring` decodes straight into flat slices.
+//! Measured once (roaring 0.10.12 with `default-features = false`, wasm-release
+//! plus `wasm-opt -O3`, gzipped), on a module running these operations: 11.9 vs
+//! 13.7 KiB; with (de)serialization, which needs the crate's `std`: 12.8 vs 21.2 KiB.
+
 use crate::reader::{corrupt, Reader};
 use crate::snapshot::SnapshotError;
 use std::mem;
