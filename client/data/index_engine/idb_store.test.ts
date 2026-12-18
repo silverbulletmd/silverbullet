@@ -3,11 +3,11 @@ import { deriveCTRKeyFromPassword } from "@silverbulletmd/silverbullet/lib/crypt
 import { openDB } from "idb";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
-  INDEX_STORE_FORMAT_VERSION,
   IndexedDBStore,
   readRawPages,
   SECTIONS_PER_PACK,
 } from "./idb_store.ts";
+import { INDEX_STORE_FORMAT_VERSION } from "./index_store.ts";
 import { InMemoryPayloadStore } from "./memory_store.ts";
 import type { IndexEntry } from "./query_plan.ts";
 

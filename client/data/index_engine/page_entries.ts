@@ -1,4 +1,4 @@
-import type { WalRecord } from "./idb_store.ts";
+import type { WalRecord } from "./index_store.ts";
 import { cleanRefKey, type IndexEntry } from "./query_plan.ts";
 
 /** A page payload's `page` objects: what `getPageHeads` returns. */

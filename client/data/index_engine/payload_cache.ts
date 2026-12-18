@@ -1,4 +1,4 @@
-import type { WalRecord } from "./idb_store.ts";
+import type { WalRecord } from "./index_store.ts";
 import {
   applyDeleteObjectToEntries,
   mergeUpsertEntries,

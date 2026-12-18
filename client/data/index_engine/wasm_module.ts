@@ -1,4 +1,4 @@
-import { SnapshotCorruptError } from "./idb_store.ts";
+import { SnapshotCorruptError } from "./index_store.ts";
 import { toWellFormed } from "./query_plan.ts";
 import type { BroadcastChannelLike } from "./store_sync.ts";
 

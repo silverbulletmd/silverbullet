@@ -12,7 +12,7 @@ import {
   type WalEntry,
   type WalRecord,
   withSnapshotInfo,
-} from "./idb_store.ts";
+} from "./index_store.ts";
 import { pageHeadEntries, resolveNextPageEntries } from "./page_entries.ts";
 import type { IndexEntry } from "./query_plan.ts";
 

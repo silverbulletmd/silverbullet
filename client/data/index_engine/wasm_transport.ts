@@ -9,7 +9,7 @@ import {
   type StoreHead,
   type WalEntry,
   type WalRecord,
-} from "./idb_store.ts";
+} from "./index_store.ts";
 import {
   defaultLruMaxBytes,
   estimateValueBytes,

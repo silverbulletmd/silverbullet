@@ -8,12 +8,12 @@ import { DataStore } from "../datastore.ts";
 import { MemoryKvPrimitives } from "../memory_kv_primitives.ts";
 import { DataStoreMQ } from "../mq.datastore.ts";
 import { ObjectIndex } from "../object_index.ts";
+import { IndexedDBStore } from "./idb_store.ts";
 import {
-  IndexedDBStore,
   IndexWriteConflictError,
   SnapshotConflictError,
   type WalRecord,
-} from "./idb_store.ts";
+} from "./index_store.ts";
 import type { IndexEntry } from "./query_plan.ts";
 import type { BroadcastChannelLike } from "./store_sync.ts";
 import { seedPage } from "./test_seed.ts";
