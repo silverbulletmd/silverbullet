@@ -20,15 +20,15 @@ Done on this branch:
 - Performance work:
   - Columns grow by 1/8 with headroom instead of doubling.
   - The Wasm module is built with `opt-level = "s"` (`wasm-opt -Os`) instead of `"z"`; decoding is about 2.3× faster for ~23 KB more gzipped (197 KB vs 174 KB).
-  - The build then always runs `wasm-opt -O3` from the pinned `binaryen` devDependency (a missing one fails the build), and query plans are read by hand from a JSON value instead of through serde's derives: 172 KB gzipped, gated at 176 KiB in `wasm_smoke.test.ts`.
-  - `hydrateLocators` reads uncached pages 256 at a time in key order, each batch with a `getAll` per run of up to 16 wanted keys (`readRawPages`) rather than a `get` per page, and caches the pages it reads without cloning them again. Fewer requests alone didn't help: in Chromium one `getAll` over 2,000 pages is slower than a `get` per page; the 16-record runs and the skipped clone took hydrating every task of the generated space from about 160 to 89 ms.
+  - The build then always runs `wasm-opt -O3` from the pinned `binaryen` devDependency (a missing one fails the build), and query plans are read by hand from a JSON value instead of through serde's derives: about 165.7 KB gzipped, gated at 176 KiB in `wasm_smoke.test.ts`.
+  - `hydrateLocators` reads uncached pages 256 at a time in key order, each batch with a `getAll` per run of up to 16 wanted keys (the range reads in `idb_store.ts`) rather than a `get` per page, and caches the pages it reads without cloning them again. Fewer requests alone didn't help: in Chromium one `getAll` over 2,000 pages is slower than a `get` per page; the 16-record runs and the skipped clone took hydrating every task of the generated space from about 160 to 89 ms.
   - The module compiles while the snapshot is read from IndexedDB.
-  - WAL records for page replacements store only `{op, page}`; the entries are read from `pages` at the same head (retrying if another tab moved it). Store format version is 4.
+  - WAL records for page writes (`replace_page` and `upsert_page_objects`) store only `{op, page}`; the entries are read from `pages` at the same head (retrying if another tab moved it). Store format version is 5.
 - Anchored Lua patterns push down as prefix filters: `string.find(f, "^lit")`, `f:match("^lit")` and `string.sub(f, 1, #lit) == lit` run as `{kind = "prefix"}` when the pattern is a plain literal; anything else, `plain`/`init` arguments and non-string fields stay in Lua.
-- `where` and `having` follow Lua truthiness on every path (engine, KV, plain Lua): only `nil` and `false` drop a row.
+- `where` and `having` follow Lua truthiness (only `nil` and `false` drop a row) in the engine and in plain Lua. The KV fallback is scan-only: it evaluates source predicates, and the Lua residual evaluates `where` and `having`.
 - Strings reach the engine well-formed: `wellFormedJson` swaps lone UTF-16 surrogates (which Lua strings can hold, and the engine's JSON parser refuses) for U+FFFD in values and keys. Values stay as written in the store, but an object's key fields (`page`, `tag`, `ref` and the tags it is indexed under) are made well-formed by `ObjectIndex` before any transport sees them (`wellFormedKeys`), so the engine, IndexedDB, the payload cache, hydration and the KV fallback all key it by the same string. Should the engine still refuse a record the store has committed, its page is dropped from the engine in that record's generation, identically on replay and in every tab, instead of blocking later writes.
 
-Gates at the last commit: `make check` clean; `npx vitest run` 6,405 passed, 9 skipped; `cargo test -p silverbullet-index` 35 passed; clippy `-D warnings` clean on native and wasm32; the Wasm build is 171.6 KB gzipped (gate 176 KiB); `e2e/flows/workbench.test.ts` passes on chromium.
+Gates at the last commit: `make check` clean; `npx vitest run` and `cargo test -p silverbullet-index` pass; clippy is clean on the workspace; the Wasm build is about 165.7 KB gzipped (gate 176 KiB).
 
 ## Explaining queries
 
@@ -75,7 +75,7 @@ In the iOS Simulator use `http://127.0.0.1:3311`, not `localhost`.
 ## Known issues
 
 - `reportError` throws "Cannot read properties of undefined (reading 'flashNotification')" when an error is reported before the UI exists. Not yet checked on `main`.
-- `workbench_configuration.test.ts` is flaky (see above).
+- `workbench_configuration.test.ts` is flaky.
 - Query widgets that render during a full reindex were once seen to show "No results" and stay that way when indexing finished, after moving the test space. Not reproduced since, on this branch or on `main` (e86924060), in Chromium with and without the service worker: on a fresh client with a generated 5,502-page space opened on its `Test Queries` page, with a manual reindex followed by opening a page of widgets, and with a reindex run from another tab. In each case the widgets fill in once indexing ends. A related cross-tab cause is fixed: a tab that fell behind another tab's reindex (backgrounded past a compaction, or after a clear or epoch change) reloads its engine from IndexedDB, and used to announce only the WAL tail's tags, so most widgets were never refreshed. A reload is now a `fullReload` event, and `ObjectIndex` treats it as every tag changed.
 
 ## Next steps
