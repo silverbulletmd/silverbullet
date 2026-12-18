@@ -26,7 +26,11 @@ import type {
 import { isIndexQueryCollection } from "./planner_source.ts";
 import type { IndexEntry, IndexTransport, QueryPlan } from "./query_plan.ts";
 import { planSingleQuery as planPrepared } from "./query_planner.ts";
-import { makeEnv, parseCollectionQuery } from "./test_queries.ts";
+import {
+  makeEnv,
+  parseCollectionQuery,
+  SHARED_QUERIES,
+} from "./test_queries.ts";
 import { seedPage } from "./test_seed.ts";
 import { LocalWasmTransport } from "./wasm_transport.ts";
 
@@ -1401,8 +1405,7 @@ const RUNTIME_CASES: RuntimeCase[] = [
     name: "a metatable's virtual `.page` and `.tags` are what a where sees",
     seed: BOOKS,
     source: { kind: "tag", tag: "book" },
-    query:
-      'query[[from b = src where b.ref == "Books/One@0" and b.tag == "book" and b.page == "virtual-page" and table.includes(b.tags, "virtual-tag") select { ref = b.ref, pg = b.page }]]',
+    query: SHARED_QUERIES.bookFields("src"),
     config: BOOK_METATABLE,
     expected: [{ ref: "Books/One@0", pg: "virtual-page" }],
   },
@@ -1410,15 +1413,14 @@ const RUNTIME_CASES: RuntimeCase[] = [
     name: "`.page == nil` finds the page object that omits `.page`",
     seed: BOOKS,
     source: PAGE_ROOT,
-    query: "query[[from p = src where p.page == nil select { name = p.name }]]",
+    query: SHARED_QUERIES.pageNil("src"),
     expected: [{ name: "Books/One" }],
   },
   {
     name: "`.page == <name>` finds nothing when `.page` is absent",
     seed: BOOKS,
     source: PAGE_ROOT,
-    query:
-      'query[[from p = src where p.page == "Books/One" select { name = p.name }]]',
+    query: SHARED_QUERIES.pageEq("src"),
     expected: [],
   },
   {
@@ -1442,7 +1444,7 @@ const RUNTIME_CASES: RuntimeCase[] = [
       ],
     ],
     source: { kind: "links" },
-    query: "query[[from l = src limit 1 select { to = l.toPage }]]",
+    query: SHARED_QUERIES.linksLimit("src"),
     expected: [{ to: "ValidTarget" }],
   },
   {
@@ -1451,8 +1453,7 @@ const RUNTIME_CASES: RuntimeCase[] = [
     name: "a grouped `order by i.kind` shadowed by a select alias sorts by the group key",
     seed: [["Tasks", GRP_TASKS]],
     source: { kind: "tag", tag: "grp" },
-    query:
-      "query[[from i = src group by i.kind select { kind = count(), pts = sum(i.pts) } order by i.kind asc]]",
+    query: SHARED_QUERIES.groupByKindShadowed("src"),
     expected: [
       { kind: 3, pts: 30 },
       { kind: 1, pts: 5 },
@@ -1463,8 +1464,7 @@ const RUNTIME_CASES: RuntimeCase[] = [
     name: "a multi-key `order by key.kind` shadowed by a select alias sorts by the group key",
     seed: [["Tasks", GRP_TASKS]],
     source: { kind: "tag", tag: "grp" },
-    query:
-      "query[[from i = src group by i.kind, i.status select { kind = count(), s = key.status } order by key.kind desc]]",
+    query: SHARED_QUERIES.groupMultiKeyShadowed("src"),
     // Reverse alphabetical on key.kind: "feat" (2), "chore" (1), "bug" (3)
     expected: [
       { kind: 2, s: "s3" },
@@ -1476,16 +1476,14 @@ const RUNTIME_CASES: RuntimeCase[] = [
     name: "relation `snippet` and `range` hydrate from the payload",
     seed: NOTES,
     source: { kind: "relations" },
-    query:
-      'query[[from r = src where r.to == "Target" and r.snippet == "See [[Target]]" select { to = r.to, snippet = r.snippet, range = r.range }]]',
+    query: SHARED_QUERIES.relationFields("src"),
     expected: [{ to: "Target", snippet: "See [[Target]]", range: [10, 22] }],
   },
   {
     name: "relations sort by `pageLastModified`",
     seed: NOTES,
     source: { kind: "relations" },
-    query:
-      "query[[from r = src order by r.pageLastModified desc select { to = r.to, snippet = r.snippet }]]",
+    query: SHARED_QUERIES.relationSort("src"),
     expected: [
       { to: "Other", snippet: "See [[Other]]" },
       { to: "Target", snippet: "See [[Target]]" },

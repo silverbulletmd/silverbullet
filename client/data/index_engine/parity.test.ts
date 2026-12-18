@@ -95,14 +95,18 @@ type Harness = {
   seedPage: (page: string, objects: ObjectValue<any>[]) => Promise<void>;
   /** The result of `luaExpr` on the engine, normalised. */
   run: (luaExpr: string) => Promise<any>;
-  /** The result of `luaExpr` over the seeded objects, normalised. */
+  /**
+   * The result of `luaExpr` over the seeded objects, normalised. The oracle
+   * knows only `seedPage`: it is valid until the test deletes or clears
+   * through `index` (those tests assert explicit rows instead).
+   */
   oracle: (luaExpr: string) => Promise<any>;
   /** Rows or an error, for queries that may throw. */
   outcome: (
     luaExpr: string,
     on: "engine" | "oracle",
   ) => Promise<{ rows: string[] } | { error: true }>;
-  /** Engine and oracle agree up to order; returns the rows. */
+  /** Engine and oracle agree up to order; returns the rows. Only before any delete or clear. */
   expectSameUnordered: (luaExpr: string) => Promise<any[]>;
   expectSameOrdered: (luaExpr: string) => Promise<any[]>;
   expectBothThrow: (luaExpr: string) => Promise<void>;
@@ -591,8 +595,12 @@ describe.each(TEST_ENGINES)(
     test("colliding (page, ref) objects, getObjectByRef, and root vs secondary deleteObject", async () => {
       const h = await createHarness(engine);
       await seedRichCorpus(h);
-      const refs = async (expr: string) =>
-        ((await h.run(expr)) as any[]).map((r) => r.ref).sort();
+      const taskRows = async (source: string) =>
+        (
+          (await h.run(
+            `query[[from t = ${source} order by t.ref select { ref = t.ref, name = t.name }]]`,
+          )) as any[]
+        ).sort((a, b) => (a.ref < b.ref ? -1 : 1));
       // Point lookups across colliding @10 and @20 refs + virtual "link"
       for (const [page, tag, ref] of [
         ["Projects/Alpha", "task", "Projects/Alpha@10"],
@@ -627,13 +635,13 @@ describe.each(TEST_ENGINES)(
         "urgent",
         "Projects/Alpha@10",
       );
-      expect(await refs(`query[[from index.tasks("urgent")]]`)).toEqual([
-        "Projects/Alpha/Sub@5",
+      expect(await taskRows(`index.tasks("urgent")`)).toEqual([
+        { ref: "Projects/Alpha/Sub@5", name: "Write tests" },
       ]);
-      expect(await refs(`query[[from index.tasks()]]`)).toEqual([
-        "Projects/Alpha/Sub@5",
-        "Projects/Alpha@10",
-        "Projects/Beta@10",
+      expect(await taskRows(`index.tasks()`)).toEqual([
+        { ref: "Projects/Alpha/Sub@5", name: "Write tests" },
+        { ref: "Projects/Alpha@10", name: "Ship index engine" },
+        { ref: "Projects/Beta@10", name: "Benchmarks" },
       ]);
       // Root-tag delete on colliding anchor @10 leaves task @10 intact
       await h.index.deleteObject(
@@ -663,10 +671,10 @@ describe.each(TEST_ENGINES)(
         "task",
         "Projects/Alpha/Sub@5",
       );
-      expect(await refs(`query[[from index.tag("urgent")]]`)).toEqual([]);
-      expect(await refs(`query[[from index.tasks()]]`)).toEqual([
-        "Projects/Alpha@10",
-        "Projects/Beta@10",
+      expect(await taskRows(`index.tag("urgent")`)).toEqual([]);
+      expect(await taskRows(`index.tasks()`)).toEqual([
+        { ref: "Projects/Alpha@10", name: "Ship index engine" },
+        { ref: "Projects/Beta@10", name: "Benchmarks" },
       ]);
     });
 
@@ -1096,7 +1104,6 @@ describe.each(TEST_ENGINES)(
       const manyItems = Array.from({ length: 70 }, (_, i) => `item-${i}`);
       const refs = async (expr: string) =>
         ((await h.run(expr)) as any[]).map((r) => r.ref).sort();
-      const names = async (expr: string) => (await h.run(expr)) as string[];
       await h.seedPage("Mixed", [
         // Root tag "page" passes, secondary "strictTag" fails mustValidate -> indexed ONLY under "page" & "project"
         {
@@ -1140,19 +1147,22 @@ describe.each(TEST_ENGINES)(
         "Second",
       ]);
       // The transform's own output: the rewritten object and the spawned one
-      expect(await refs(`query[[from index.tag("derived")]]`)).toEqual([
-        "Mixed@10",
-      ]);
       expect(
-        await names(
-          `query[[from d = index.tag("derived") select d.transformed]]`,
+        await h.run(
+          `query[[from d = index.tag("derived") select { ref = d.ref, name = d.name, transformed = d.transformed }]]`,
         ),
-      ).toEqual([true]);
-      expect(await refs(`query[[from index.tag("note")]]`)).toEqual([
-        "Mixed@10",
-      ]);
-      expect(await refs(`query[[from index.tag("spawned")]]`)).toEqual([
-        "Mixed@10@spawn",
+      ).toEqual([{ ref: "Mixed@10", name: "Base", transformed: true }]);
+      expect(
+        await h.run(
+          `query[[from d = index.tag("note") select { ref = d.ref, name = d.name }]]`,
+        ),
+      ).toEqual([{ ref: "Mixed@10", name: "Base" }]);
+      expect(
+        await h.run(
+          `query[[from d = index.tag("spawned") select { ref = d.ref, page = d.page, fromRef = d.fromRef }]]`,
+        ),
+      ).toEqual([
+        { ref: "Mixed@10@spawn", page: "Mixed", fromRef: "Mixed@10" },
       ]);
       // Page decoration
       const mixed = await h.index.getObjectByRef("Mixed", "page", "Mixed");
@@ -1187,10 +1197,18 @@ describe.each(TEST_ENGINES)(
           done: false,
         },
       ]);
-      expect(await refs(`query[[from index.tasks()]]`)).toEqual(["Mixed@5"]);
+      expect(
+        await h.run(
+          `query[[from t = index.tasks() select { ref = t.ref, name = t.name, done = t.done }]]`,
+        ),
+      ).toEqual([{ ref: "Mixed@5", name: "Added task", done: false }]);
       await h.index.clearFileIndex("Mixed.md");
-      expect(await refs(`query[[from index.pages()]]`)).toEqual(["Second"]);
-      expect(await refs(`query[[from index.tasks()]]`)).toEqual([]);
+      expect(
+        await h.run(
+          `query[[from p = index.pages() select { ref = p.ref, name = p.name }]]`,
+        ),
+      ).toEqual([{ ref: "Second", name: "Second" }]);
+      expect(await h.run(`query[[from index.tasks()]]`)).toEqual([]);
     });
 
     /** Seeds a tag of `Things` objects whose `label` takes each of `values`. */

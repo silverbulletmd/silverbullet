@@ -243,3 +243,26 @@ export function plannerQueryEnv() {
     myCmp: fn((a: any, b: any) => a < b),
   });
 }
+
+/**
+ * Queries whose planning (`plan_notes.test.ts`) and rows (`query_planner.test.ts`)
+ * are both pinned; each takes the `from` source expression.
+ */
+export const SHARED_QUERIES = {
+  bookFields: (src: string) =>
+    `query[[from b = ${src} where b.ref == "Books/One@0" and b.tag == "book" and b.page == "virtual-page" and table.includes(b.tags, "virtual-tag") select { ref = b.ref, pg = b.page }]]`,
+  pageNil: (src: string) =>
+    `query[[from p = ${src} where p.page == nil select { name = p.name }]]`,
+  pageEq: (src: string) =>
+    `query[[from p = ${src} where p.page == "Books/One" select { name = p.name }]]`,
+  linksLimit: (src: string) =>
+    `query[[from l = ${src} limit 1 select { to = l.toPage }]]`,
+  groupByKindShadowed: (src: string) =>
+    `query[[from i = ${src} group by i.kind select { kind = count(), pts = sum(i.pts) } order by i.kind asc]]`,
+  groupMultiKeyShadowed: (src: string) =>
+    `query[[from i = ${src} group by i.kind, i.status select { kind = count(), s = key.status } order by key.kind desc]]`,
+  relationFields: (src: string) =>
+    `query[[from r = ${src} where r.to == "Target" and r.snippet == "See [[Target]]" select { to = r.to, snippet = r.snippet, range = r.range }]]`,
+  relationSort: (src: string) =>
+    `query[[from r = ${src} order by r.pageLastModified desc select { to = r.to, snippet = r.snippet }]]`,
+};

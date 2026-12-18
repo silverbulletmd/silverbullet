@@ -20,6 +20,7 @@ import {
   PLANNER_QUERIES,
   parseCollectionQuery,
   plannerQueryEnv,
+  SHARED_QUERIES,
 } from "./test_queries.ts";
 
 const TASK: IndexSourceSpec = { kind: "tag", tag: "task" };
@@ -357,9 +358,9 @@ const JOIN_NULL_REASONS: Record<string, PlanNoteReason> = {
 async function plan(
   text: string,
   source: IndexSourceSpec,
+  pushdown: boolean,
   configName?: ConfigName,
   trace?: PlanTrace,
-  pushdown = true,
 ) {
   const { env, sf } = makeEnv({ lim: new LuaTable(), cmp: new LuaTable() });
   const { query } = parseCollectionQuery(text);
@@ -373,8 +374,8 @@ async function plan(
 async function planJoin(
   text: string,
   sources: JoinSources,
+  pushdown: boolean,
   trace?: PlanTrace,
-  pushdown = true,
 ) {
   const { env, sf } = makeEnv({ cmp: new LuaTable() });
   const { query } = parseCollectionQuery(text);
@@ -390,7 +391,7 @@ async function planJoin(
 describe("plan notes", () => {
   test.each(CASES)("%s", async (text, source, expected, configName) => {
     const trace = new PlanTrace();
-    await plan(text, source, configName, trace);
+    await plan(text, source, true, configName, trace);
     expect(
       trace.notes.map(({ clause, reason }) => ({ clause, reason })),
     ).toEqual(expected);
@@ -404,6 +405,7 @@ describe("plan notes", () => {
     await plan(
       'query[[from t = index.tag "task" where t.done == false and string.find(t.name, "x")]]',
       TASK,
+      true,
       undefined,
       trace,
     );
@@ -419,8 +421,14 @@ describe("plan notes", () => {
 
   test("planning with a trace gives the same plan", async () => {
     for (const [text, source, , configName] of CASES) {
-      const without = await plan(text, source, configName);
-      const withTrace = await plan(text, source, configName, new PlanTrace());
+      const without = await plan(text, source, true, configName);
+      const withTrace = await plan(
+        text,
+        source,
+        true,
+        configName,
+        new PlanTrace(),
+      );
       expect(withTrace, text).toEqual(without);
     }
   });
@@ -464,7 +472,7 @@ describe("plan notes", () => {
     ];
     for (const [text, source, , configName] of CASES) {
       const trace = new PlanTrace();
-      const { residual } = await plan(text, source, configName, trace);
+      const { residual } = await plan(text, source, true, configName, trace);
       for (const [key, clause] of clauses) {
         const value = residual[key];
         const present = Array.isArray(value)
@@ -482,7 +490,7 @@ describe("plan notes", () => {
 
   test.each(JOIN_CASES)("join: %s", async (text, sources, expected) => {
     const trace = new PlanTrace();
-    const planned = await planJoin(text, sources, trace);
+    const planned = await planJoin(text, sources, true, trace);
     const notes = trace.notes.map(({ clause, reason }) => ({ clause, reason }));
     if (expected === null) {
       expect(planned).toBeNull();
@@ -504,8 +512,8 @@ describe("plan notes", () => {
 
   test("planning a join with a trace gives the same plan", async () => {
     for (const [text, sources] of JOIN_CASES) {
-      const without = await planJoin(text, sources);
-      const withTrace = await planJoin(text, sources, new PlanTrace());
+      const without = await planJoin(text, sources, true);
+      const withTrace = await planJoin(text, sources, true, new PlanTrace());
       expect(withTrace, text).toEqual(without);
     }
   });
@@ -523,7 +531,7 @@ describe("plan notes", () => {
     for (const [text, sources, expected] of JOIN_CASES) {
       if (expected === null) continue;
       const trace = new PlanTrace();
-      const planned = await planJoin(text, sources, trace);
+      const planned = await planJoin(text, sources, true, trace);
       const residual = planned!.residual as Record<string, unknown>;
       for (const [key, clause] of clauses) {
         const value = residual[key];
@@ -576,9 +584,6 @@ type Shape = {
   residual?: Record<string, unknown>;
 };
 
-const BOOK_FIELDS_QUERY =
-  'query[[from b = index.tag "book" where b.ref == "Books/One@0" and b.tag == "book" and b.page == "virtual-page" and table.includes(b.tags, "virtual-tag") select { ref = b.ref, pg = b.page }]]';
-
 const PAGE_SOURCE: IndexSourceSpec = { kind: "root_tag", rootTag: "page" };
 const GRP: IndexSourceSpec = { kind: "tag", tag: "grp" };
 
@@ -586,7 +591,7 @@ const SHAPE_CASES: [string, IndexSourceSpec, string, Shape, ConfigName?][] = [
   [
     "with a metatable, `.page` and `.tags` stay in Lua while `.ref` and `.tag` push",
     { kind: "tag", tag: "book" },
-    BOOK_FIELDS_QUERY,
+    SHARED_QUERIES.bookFields('index.tag "book"'),
     {
       pushed: {
         pred: {
@@ -605,7 +610,7 @@ const SHAPE_CASES: [string, IndexSourceSpec, string, Shape, ConfigName?][] = [
   [
     "without a metatable, `.page == nil` pushes as an absent field",
     PAGE_SOURCE,
-    "query[[from p = index.pages() where p.page == nil select { name = p.name }]]",
+    SHARED_QUERIES.pageNil("index.pages()"),
     {
       pushed: {
         pred: {
@@ -624,31 +629,31 @@ const SHAPE_CASES: [string, IndexSourceSpec, string, Shape, ConfigName?][] = [
   [
     "without a metatable, `.page == <name>` pushes too",
     PAGE_SOURCE,
-    'query[[from p = index.pages() where p.page == "Books/One" select { name = p.name }]]',
+    SHARED_QUERIES.pageEq("index.pages()"),
     { pushed: {}, residualUnset: ["where"], residual: { isEmpty: true } },
   ],
   [
     "`links` keeps limit and offset in Lua, so pre-limit filtering drops no valid rows",
     LINKS,
-    "query[[from l = index.links() limit 1]]",
+    SHARED_QUERIES.linksLimit("index.links()"),
     { pushed: { limit: undefined }, residual: { limit: 1 } },
   ],
   [
     "a grouped `order by i.kind` shadowed by a `select` alias keeps the group in Lua",
     GRP,
-    'query[[from i = index.tag "grp" group by i.kind select { kind = count(), pts = sum(i.pts) } order by i.kind asc]]',
+    SHARED_QUERIES.groupByKindShadowed('index.tag "grp"'),
     { pushed: { group_by: undefined }, residualSet: ["groupBy"] },
   ],
   [
     "a multi-key `order by key.kind` shadowed by a `select` alias keeps the group in Lua",
     GRP,
-    'query[[from i = index.tag "grp" group by i.kind, i.status select { kind = count(), s = key.status } order by key.kind desc]]',
+    SHARED_QUERIES.groupMultiKeyShadowed('index.tag "grp"'),
     { pushed: { group_by: undefined } },
   ],
   [
     "`snippet` and `range` stay in Lua on relations while `to` pushes",
     RELATIONS,
-    'query[[from r = index.relations() where r.to == "Target" and r.snippet == "See [[Target]]" select { to = r.to, snippet = r.snippet, range = r.range }]]',
+    SHARED_QUERIES.relationFields("index.relations()"),
     {
       pushed: {
         pred: {
@@ -663,7 +668,7 @@ const SHAPE_CASES: [string, IndexSourceSpec, string, Shape, ConfigName?][] = [
   [
     "`pageLastModified` on relations pushes for sorting",
     RELATIONS,
-    "query[[from r = index.relations() order by r.pageLastModified desc select { to = r.to, snippet = r.snippet }]]",
+    SHARED_QUERIES.relationSort("index.relations()"),
     {
       pushed: {
         order_by: [
@@ -679,11 +684,17 @@ const SHAPE_CASES: [string, IndexSourceSpec, string, Shape, ConfigName?][] = [
 // transport that pushes nothing down" tests pin.
 const PUSHDOWN_ENGINES = TEST_ENGINES.filter((e) => ENGINE_CAPS[e].pushdown);
 
-describe.each(PUSHDOWN_ENGINES)("pushed plan shapes on %s", () => {
+describe.each(PUSHDOWN_ENGINES)("pushed plan shapes on %s", (engine) => {
+  const pushdown = ENGINE_CAPS[engine].pushdown;
   test.each(SHAPE_CASES)(
     "%s",
     async (_name, source, text, shape, configName) => {
-      const { plan: pushed, residual } = await plan(text, source, configName);
+      const { plan: pushed, residual } = await plan(
+        text,
+        source,
+        pushdown,
+        configName,
+      );
       for (const [key, value] of Object.entries(shape.pushed)) {
         expect(pushed[key as keyof SingleQuery], key).toEqual(value);
       }
@@ -735,7 +746,7 @@ describe.each(PUSHDOWN_ENGINES)("pushed plan shapes on %s", () => {
       ],
     ],
   ] as [string, string, JoinEdge[]][])("join: %s", async (_n, from, edges) => {
-    const planned = await planJoin(`query[[${from}]]`, TASK_PROJECT);
+    const planned = await planJoin(`query[[${from}]]`, TASK_PROJECT, pushdown);
     expect(planned!.plan.edges).toEqual(edges);
   });
 
@@ -744,6 +755,7 @@ describe.each(PUSHDOWN_ENGINES)("pushed plan shapes on %s", () => {
     const planned = await planJoin(
       `query[[${FROM_TP} where string.startsWith(t.title, p.prefix)]]`,
       TASK_PROJECT,
+      pushdown,
       trace,
     );
     expect(planned).toBeNull();
@@ -757,9 +769,9 @@ describe("a transport that pushes nothing down", () => {
     const planned = await plan(
       'query[[from t = index.tag "task" where t.done == false order by t.due select t.name limit 5 offset 1]]',
       source,
+      false,
       undefined,
       trace,
-      false,
     );
     expect(planned.plan).toEqual({ pred: buildSourcePredicate(source) });
     const { query } = parseCollectionQuery(
@@ -784,8 +796,6 @@ describe("a transport that pushes nothing down", () => {
     const { plan: p, residual } = await plan(
       'query[[from t = index.tag "task" group by t.page having count() > 1 select { page = key, n = count() }]]',
       source,
-      undefined,
-      undefined,
       false,
     );
     expect(p).toEqual({ pred: { kind: "tag", tag: "task" } });
@@ -802,8 +812,8 @@ describe("a transport that pushes nothing down", () => {
         { name: "a", source: TASK },
         { name: "b", source: PROJECT },
       ],
-      trace,
       false,
+      trace,
     );
     expect(planned).toBeNull();
     expect(trace.notes.map((n) => n.reason)).toEqual(["kv_engine", "kv_join"]);

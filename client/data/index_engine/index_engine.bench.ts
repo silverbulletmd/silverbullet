@@ -9,12 +9,7 @@ import { Config } from "../../config.ts";
 import { EventHook } from "../../plugos/hooks/event.ts";
 import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import { parseExpressionString } from "../../space_lua/parse.ts";
-import {
-  LuaEnv,
-  LuaNativeJSFunction,
-  LuaStackFrame,
-  LuaTable,
-} from "../../space_lua/runtime.ts";
+import { LuaEnv, LuaStackFrame, LuaTable } from "../../space_lua/runtime.ts";
 import { luaBuildStandardEnv } from "../../space_lua/stdlib.ts";
 import { DataStore } from "../datastore.ts";
 import { MemoryKvPrimitives } from "../memory_kv_primitives.ts";
@@ -22,6 +17,7 @@ import { DataStoreMQ } from "../mq.datastore.ts";
 import { ObjectIndex } from "../object_index.ts";
 import { InMemoryPayloadStore } from "./memory_store.ts";
 import type { IndexEntry } from "./query_plan.ts";
+import { indexLuaTable } from "./test_engine.ts";
 import { seedPage } from "./test_seed.ts";
 import { LocalWasmTransport } from "./wasm_transport.ts";
 import type { IndexStats } from "./wasm_transport_config.ts";
@@ -224,48 +220,6 @@ function buildPageEntries(index: number): {
   return { page, entries };
 }
 
-function buildIndexLuaTable(objectIndex: ObjectIndex): LuaTable {
-  return new LuaTable({
-    tag: new LuaNativeJSFunction((tagName: string) =>
-      objectIndex.objectsWithTag(tagName),
-    ),
-    objects: new LuaNativeJSFunction((tagName: string) =>
-      objectIndex.objectsWithTag(tagName),
-    ),
-    pages: new LuaNativeJSFunction((tagName?: string) =>
-      objectIndex.rootTaggedObjects("page", tagName),
-    ),
-    contentPages: new LuaNativeJSFunction((tagName?: string) =>
-      objectIndex.contentPages(tagName),
-    ),
-    libraryPages: new LuaNativeJSFunction((tagName?: string) =>
-      objectIndex.libraryPages(tagName),
-    ),
-    subPages: new LuaNativeJSFunction((pageName: string) =>
-      objectIndex.subPages(pageName),
-    ),
-    tasks: new LuaNativeJSFunction((tagName?: string) =>
-      objectIndex.rootTaggedObjects("task", tagName),
-    ),
-    headers: new LuaNativeJSFunction((tagName?: string) =>
-      objectIndex.rootTaggedObjects("header", tagName),
-    ),
-    items: new LuaNativeJSFunction((tagName?: string) =>
-      objectIndex.rootTaggedObjects("item", tagName),
-    ),
-    paragraphs: new LuaNativeJSFunction((tagName?: string) =>
-      objectIndex.rootTaggedObjects("paragraph", tagName),
-    ),
-    relations: new LuaNativeJSFunction((kind?: string) =>
-      objectIndex.relations(kind),
-    ),
-    links: new LuaNativeJSFunction(() => objectIndex.linkObjects()),
-    data: new LuaNativeJSFunction((tagName?: string) =>
-      objectIndex.dataObjects(tagName),
-    ),
-  });
-}
-
 function createObjectIndexHarness(transport: LocalWasmTransport): {
   objectIndex: ObjectIndex;
   env: LuaEnv;
@@ -278,7 +232,7 @@ function createObjectIndexHarness(transport: LocalWasmTransport): {
   const objectIndex = new ObjectIndex(ds, config, eventHook, mq, transport);
   const std = luaBuildStandardEnv();
   const env = new LuaEnv(std);
-  env.setLocal("index", buildIndexLuaTable(objectIndex));
+  env.setLocal("index", indexLuaTable(objectIndex));
   return { objectIndex, env, config };
 }
 
