@@ -77,6 +77,11 @@ return query[[from p = index.pages() where p.name == "Inbox" select p.name]]
 
 Ensures the complete object index is available and current.
 
+## index.explainQuery
+`index.explainQuery(queryText, bindings?)`
+
+Explains how a `query[[...]]` would be planned, without running it: which parts the index engine runs (`engine_part`) and which run in Space Lua (`lua_part`), with a reason in `notes` for each part kept in Lua. `bindings` gives values for names the query refers to. Besides `index.<name>(...)` sources, it evaluates `limit`/`offset` and comparison values that don't depend on the object (as in `where t.due < today()`), as a run does, so those functions are called. For a source other than `index.<name>(...)` (such as `tags.task`), `kind` is `unknown`: write the source as an index call to see its plan. A query can still fall back to Lua at run time when the data holds values the engine can't compare.
+
 ## index.extractFrontmatter
 `index.extractFrontmatter(text, options?)`
 

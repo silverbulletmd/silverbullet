@@ -22,7 +22,7 @@ Tags from [[Tag/data|data blocks]] carry a small `data` label. Drag the list's r
 The Objects view has three parts:
 
 * **The query editor**: one row per part of the query, named after the keyword it writes.
-* **The results**: rendered the way the query renders on a page (or as Lua values). It shows the first 200 rows of a large result.
+* **The results**: rendered the way the query renders on a page (or as Lua values). It shows the first 200 rows of a large result. **Plan** shows instead which parts of the query the index engine runs and which run in Space Lua, with the reason for each part left to Lua ([[API/index|index.explainQuery]]).
 * **The query bar** at the bottom.
 
 ## Building a query
