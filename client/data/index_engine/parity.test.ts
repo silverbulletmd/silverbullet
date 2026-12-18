@@ -1432,4 +1432,80 @@ describe("Differential Parity Suite: KvIndexTransport vs LocalWasmTransport", ()
       ),
     ).toEqual([]);
   });
+
+  test('13. a bare match(f, "^") over numbers and missing fields agrees with plain Lua', async () => {
+    const labels: Record<string, unknown[]> = {
+      bareNums: [12, 0, 1.5],
+      bareMissing: [undefined, undefined],
+      bareMixed: ["", "x", 7, undefined],
+    };
+    const plain: Record<string, unknown> = {};
+    const h = await createParityHarness();
+    openHarnesses.push(h);
+    for (const [tag, values] of Object.entries(labels)) {
+      const objects = values.map((label, i) => {
+        const o: Record<string, unknown> = {
+          ref: `Bare_${tag}@${i}`,
+          tag,
+          page: `Bare_${tag}`,
+        };
+        if (label !== undefined) o.label = label;
+        return o as ObjectValue<any>;
+      });
+      await h.seedPage(`Bare_${tag}`, objects);
+      plain[tag] = objects;
+    }
+    h.wasmEnv.setLocal("plain", jsToLuaValue(plain));
+    h.kvEnv.setLocal("plain", jsToLuaValue(plain));
+
+    const outcome = async (env: LuaEnv, cfg: Config, expr: string) => {
+      setClientConfig(cfg);
+      try {
+        const val = await evalExpression(
+          parseExpressionString(expr),
+          env,
+          LuaStackFrame.createWithGlobalEnv(env),
+        );
+        return { rows: asSortedMultiset(toParityComparable(val)) };
+      } catch {
+        return { error: true };
+      }
+    };
+    const wheres = [
+      `string.match(p.label, "^")`,
+      `not string.match(p.label, "^")`,
+      `p.label:match("^")`,
+      `string.find(p.label, "^")`,
+      `string.match(p.label, "^") == ""`,
+    ];
+    const prevConfig = clientConfig();
+    try {
+      const seen = { rows: 0, errors: 0 };
+      for (const tag of Object.keys(labels)) {
+        for (const where of wheres) {
+          const lua = await outcome(
+            h.wasmEnv,
+            h.wasmConfig,
+            `query[[from p = plain.${tag} where ${where} select p.ref]]`,
+          );
+          const indexed = `query[[from p = index.tag("${tag}") where ${where} select p.ref]]`;
+          expect(
+            await outcome(h.wasmEnv, h.wasmConfig, indexed),
+            `wasm: ${indexed}`,
+          ).toEqual(lua);
+          expect(
+            await outcome(h.kvEnv, h.kvConfig, indexed),
+            `kv: ${indexed}`,
+          ).toEqual(lua);
+          if ("error" in lua) seen.errors++;
+          else seen.rows++;
+        }
+      }
+      // Both outcomes occur: numbers match as strings, nil throws.
+      expect(seen.rows).toBeGreaterThan(0);
+      expect(seen.errors).toBeGreaterThan(0);
+    } finally {
+      if (prevConfig) setClientConfig(prevConfig);
+    }
+  });
 });
