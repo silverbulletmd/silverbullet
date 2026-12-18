@@ -126,6 +126,8 @@ const MAX_WRITE_ATTEMPTS = 8;
 const MAX_COMPACTION_ATTEMPTS = 3;
 const DESKTOP_LRU_BYTES = 16 * 1024 * 1024;
 const MOBILE_LRU_BYTES = 8 * 1024 * 1024;
+/** Pages read from the store per batch when hydrating locators. */
+const HYDRATE_BATCH_PAGES = 256;
 
 let cachedDefaultModulePromise: Promise<WebAssembly.Module> | undefined;
 
@@ -1585,49 +1587,50 @@ export class LocalWasmTransport implements IndexTransport {
     this.assertOpen();
     if (locators.length === 0) return [];
 
-    // Keep a call-local map so large batches still resolve even if entries
-    // exceed the configured LRU byte budget and get evicted immediately.
-    const resolved = new Map<string, Map<string, IndexEntry>>();
+    // Positions of each page's locators, so objects land in input order.
+    const positions = new Map<string, number[]>();
+    locators.forEach((loc, i) => {
+      const at = positions.get(loc.page);
+      if (at) at.push(i);
+      else positions.set(loc.page, [i]);
+    });
+    const hydrated: (ObjectValue | undefined)[] = new Array(locators.length);
+    const fill = (page: string, byKey: Map<string, IndexEntry>) => {
+      for (const i of positions.get(page)!) {
+        const entry = lookupEntry(page, byKey, locators[i]);
+        if (entry) hydrated[i] = structuredClone(entry.object);
+      }
+    };
+
     const missPages: string[] = [];
-    const seenPages = new Set<string>();
-
-    for (const loc of locators) {
-      if (seenPages.has(loc.page)) continue;
-      seenPages.add(loc.page);
-      const cached = this.lru.get(loc.page);
-      if (cached) {
-        resolved.set(loc.page, cached.byKey);
-      } else {
-        missPages.push(loc.page);
-      }
+    for (const page of positions.keys()) {
+      const cached = this.lru.get(page);
+      if (cached) fill(page, cached.byKey);
+      else missPages.push(page);
     }
 
-    if (missPages.length > 0) {
+    // Pages missing from the cache are read in batches, in key order, so
+    // each batch is a few range reads (see readRawPages) and only one
+    // batch's payloads beyond the cache are held at a time.
+    missPages.sort();
+    for (let at = 0; at < missPages.length; at += HYDRATE_BATCH_PAGES) {
+      const batch = missPages.slice(at, at + HYDRATE_BATCH_PAGES);
       const genBefore = this.currentGeneration;
-      const fetched = await this.store.getPages(missPages);
-      for (const page of missPages) {
+      const fetched = await this.store.getPages(batch);
+      for (const page of batch) {
         const entries = fetched.get(page);
-        if (entries) {
-          if (!this.closed && this.currentGeneration === genBefore) {
-            const cached = this.lru.set(page, entries);
-            resolved.set(page, cached.byKey);
-          } else {
-            resolved.set(page, buildEntryLookup(page, entries));
-          }
-        }
+        if (!entries) continue;
+        // A write during the read may have cached a newer payload; this
+        // stale one still answers this call but doesn't replace it.
+        fill(
+          page,
+          !this.closed && this.currentGeneration === genBefore
+            ? this.lru.set(page, entries).byKey
+            : buildEntryLookup(page, entries),
+        );
       }
     }
-
-    const hydrated: ObjectValue[] = [];
-    for (const loc of locators) {
-      const byKey = resolved.get(loc.page);
-      if (!byKey) continue;
-      const entry = lookupEntry(loc.page, byKey, loc);
-      if (entry) {
-        hydrated.push(structuredClone(entry.object));
-      }
-    }
-    return hydrated;
+    return hydrated.filter((obj) => obj !== undefined);
   }
 
   async clearAll(): Promise<void> {

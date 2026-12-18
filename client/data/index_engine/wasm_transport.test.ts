@@ -892,3 +892,114 @@ describe("LocalWasmTransport", () => {
     expect(latest?.rev).toBe(2);
   });
 });
+
+describe("LocalWasmTransport hydration from IndexedDB", () => {
+  const openTransports: LocalWasmTransport[] = [];
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    for (const t of openTransports.splice(0)) {
+      await t.close();
+    }
+  });
+
+  /** Counts the read requests made against every IndexedDB object store. */
+  function countIdbReads(): { total: () => number } {
+    const proto = globalThis.IDBObjectStore.prototype as any;
+    const spies = [
+      "get",
+      "getAll",
+      "getAllKeys",
+      "getKey",
+      "count",
+      "openCursor",
+    ]
+      .filter((m) => typeof proto[m] === "function")
+      .map((m) => vi.spyOn(proto, m));
+    return {
+      total: () => spies.reduce((n, s) => n + s.mock.calls.length, 0),
+    };
+  }
+
+  /** A space of `pageCount` pages, two tasks each, written and reopened cold. */
+  async function seededTransport(
+    pageCount: number,
+    encryptionKey?: CryptoKey,
+  ): Promise<LocalWasmTransport> {
+    const dbName = uniqueDbName("hydrate_batch");
+    const storeA = new IndexedDBStore(dbName, { encryptionKey });
+    const tabA = new LocalWasmTransport(storeA, { autoCompact: false });
+    await tabA.init();
+    const pages = Array.from({ length: pageCount }, (_, i) => {
+      const page = `Notes/P${String(i).padStart(4, "0")}`;
+      return {
+        page,
+        entries: [
+          pageEntry(page, { num: i }),
+          taskEntry(page, 1, `${page} first`),
+          taskEntry(page, 2, `${page} second`, { done: i % 2 === 0 }),
+        ],
+      };
+    });
+    await tabA.replacePagesBatch(pages);
+    await tabA.compact();
+    await tabA.close();
+    const storeB = new IndexedDBStore(dbName, { encryptionKey });
+    const tabB = new LocalWasmTransport(storeB, { autoCompact: false });
+    openTransports.push(tabB);
+    await tabB.init();
+    return tabB;
+  }
+
+  async function taskLocators(transport: LocalWasmTransport) {
+    const res = await transport.execute({
+      kind: "single",
+      pred: { kind: "tag", tag: "task" },
+    });
+    if (res.kind !== "locators") throw new Error(res.kind);
+    return res.docs;
+  }
+
+  test("a many-page hydration reads pages in a few requests, in locator order", async () => {
+    const transport = await seededTransport(600);
+    const docs = await taskLocators(transport);
+    expect(docs).toHaveLength(1200);
+    // Interleave pages and repeat a locator: the result follows the input.
+    const locators = [...docs.slice(600), ...docs.slice(0, 600), docs[7]];
+
+    const reads = countIdbReads();
+    const hydrated = await transport.hydrateLocators(locators);
+    expect(hydrated.map((o) => o.ref)).toEqual(locators.map((l) => l.ref));
+    expect(hydrated[0]).toMatchObject({ tag: "task", page: locators[0].page });
+    // One read per page would be 600 requests.
+    expect(reads.total()).toBeLessThanOrEqual(12);
+  });
+
+  test("sparse and encrypted hydrations return the same objects in order", async () => {
+    const key = await deriveCTRKeyFromPassword(
+      "hydrate-pass",
+      new Uint8Array(32).fill(7),
+    );
+    for (const transport of [
+      await seededTransport(300),
+      await seededTransport(300, key),
+    ]) {
+      const docs = await taskLocators(transport);
+      // Every 9th locator, backwards: pages far apart in key order.
+      const locators = docs.filter((_, i) => i % 9 === 0).reverse();
+      // Unknown pages and refs are skipped, as before.
+      const withMissing = [
+        { ...locators[0], page: "Nope", ref: "Nope@1" },
+        ...locators,
+        { ...locators[1], ref: `${locators[1].page}@99` },
+      ];
+      const hydrated = await transport.hydrateLocators(withMissing);
+      expect(hydrated.map((o) => o.ref)).toEqual(locators.map((l) => l.ref));
+      expect(hydrated.map((o) => o.name)).toEqual(
+        locators.map((l) =>
+          l.ref.endsWith("@1") ? `${l.page} first` : `${l.page} second`,
+        ),
+      );
+    }
+  });
+});
