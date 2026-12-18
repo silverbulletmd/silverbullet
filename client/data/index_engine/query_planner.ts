@@ -2044,6 +2044,11 @@ function tryPlanSelectFields(
   return null;
 }
 
+/** Whether the source's transport reads only the source (`pushdown: false`). */
+function readsSourceOnly(source: IndexSourceSpec): boolean {
+  return source.transport?.pushdown === false;
+}
+
 export async function planSingleQuery(
   source: IndexSourceSpec,
   query: LuaCollectionQuery,
@@ -2053,6 +2058,33 @@ export async function planSingleQuery(
   resolvedDataRootTags?: string[],
   trace?: PlanTrace,
 ): Promise<{ plan: SingleQuery; residual: ResidualPlan }> {
+  if (readsSourceOnly(source)) {
+    trace?.warn("from", "kv_engine");
+    const { where, orderBy, groupBy, having, select, limit, offset } = query;
+    const distinct = query.distinct ?? false;
+    return {
+      plan: { pred: buildSourcePredicate(source, resolvedDataRootTags) },
+      residual: {
+        where,
+        orderBy,
+        groupBy,
+        having,
+        select,
+        limit,
+        offset,
+        distinct,
+        isEmpty:
+          !where &&
+          !orderBy?.length &&
+          !groupBy &&
+          !having &&
+          !select &&
+          limit === undefined &&
+          offset === undefined &&
+          !distinct,
+      },
+    };
+  }
   const policy = buildFieldPolicy(source, config, trace);
   const collation = config.get<QueryCollationConfig>("queryCollation", {});
   const rowVars = new Set<string>(
@@ -2566,6 +2598,11 @@ export async function planJoinQuery(
   config: Config = new Config(),
   trace?: PlanTrace,
 ): Promise<PlannedJoin | null> {
+  if (sources.some((s) => readsSourceOnly(s.source))) {
+    trace?.warn("from", "kv_engine");
+    trace?.warn("join", "kv_join");
+    return null;
+  }
   if (sources.length < 2) {
     trace?.warn("join", "no_join_edge");
     return null;

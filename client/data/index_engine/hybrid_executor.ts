@@ -42,6 +42,7 @@ import {
 
 const LOCATOR_CHUNK_SIZE = 500;
 
+/** `data` plus every root tag declared by a tag record with parent "data". */
 async function resolveDataRootTags(
   transport: IndexTransport,
 ): Promise<string[]> {
@@ -55,35 +56,17 @@ async function resolveDataRootTags(
         { kind: "eq", field: "parent", value: "data" },
       ],
     },
-    project: [{ alias: "name", field: "name" }],
-    distinct: true,
   });
-
+  const locators =
+    resp.kind === "locators"
+      ? [...resp.docs, ...resp.overflow_candidates]
+      : resp.kind === "overflow_bailout"
+        ? resp.docs
+        : [];
   const tags = new Set<string>(["data"]);
-  if (resp.kind === "projected") {
-    for (const row of resp.rows) {
-      if (typeof row.name === "string" && row.name) {
-        tags.add(row.name);
-      }
-    }
-    if (resp.overflow_candidates.length > 0) {
-      const extra = await transport.hydrateLocators(resp.overflow_candidates);
-      for (const obj of extra) {
-        if (
-          obj?.parent === "data" &&
-          typeof obj.name === "string" &&
-          obj.name
-        ) {
-          tags.add(obj.name);
-        }
-      }
-    }
-  } else if (resp.kind === "overflow_bailout") {
-    const docs = await transport.hydrateLocators(resp.docs);
-    for (const obj of docs) {
-      if (obj?.parent === "data" && typeof obj.name === "string" && obj.name) {
-        tags.add(obj.name);
-      }
+  for (const obj of await transport.hydrateLocators(locators)) {
+    if (obj?.parent === "data" && typeof obj.name === "string" && obj.name) {
+      tags.add(obj.name);
     }
   }
   return [...tags];
@@ -602,7 +585,13 @@ async function withProseStored(
   transport: IndexTransport,
   source: IndexSourceSpec,
 ): Promise<IndexSourceSpec> {
-  if (source.kind !== "tag" || source.proseStored !== undefined) return source;
+  if (
+    source.kind !== "tag" ||
+    source.proseStored !== undefined ||
+    transport.pushdown === false
+  ) {
+    return source;
+  }
   return {
     ...source,
     proseStored: await tagHoldsNoProseRows(transport, source.tag),
@@ -610,15 +599,16 @@ async function withProseStored(
 }
 
 /**
- * The source as the planner sees it: with its enricher, and for `index.data()`
- * the data root tags read from the index.
+ * The source as the planner sees it: with its transport (whose `pushdown` it
+ * reads) and enricher, and for `index.data()` the data root tags read from
+ * the index.
  */
 export async function prepareSingleSource(
   transport: IndexTransport,
   source: IndexSourceSpec,
   enricher?: IndexEnricher,
 ): Promise<{ source: IndexSourceSpec; resolvedDataRootTags?: string[] }> {
-  source = await withProseStored(transport, source);
+  source = await withProseStored(transport, { ...source, transport });
   const resolvedDataRootTags =
     source.kind === "data" && !source.tag && !source.rootTags
       ? await resolveDataRootTags(transport)
@@ -860,7 +850,7 @@ export async function resolveJoinSources(
   return Promise.all(
     sources.map(async (s) => ({
       ...s,
-      source: await withProseStored(transport, s.source),
+      source: await withProseStored(transport, { ...s.source, transport }),
       resolvedDataRootTags:
         s.source.kind === "data" && !s.source.tag && !s.source.rootTags
           ? sharedRootTags

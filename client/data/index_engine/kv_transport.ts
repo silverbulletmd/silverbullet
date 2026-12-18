@@ -2,23 +2,17 @@ import type { KV, KvKey } from "@silverbulletmd/silverbullet/type/datastore";
 import type { ObjectValue } from "@silverbulletmd/silverbullet/type/index";
 import type { DataStore } from "../datastore.ts";
 import {
-  type AggregateOp,
   cleanRefKey,
   DESIRED_INDEX_VERSION,
   type DocLocator,
   type ExecuteOptions,
-  type HavingPredicate,
   type IndexChangeEvent,
   type IndexEntry,
   type IndexTransport,
-  type JoinEdge,
-  type JoinQuery,
   type MutationResult,
-  type OrderBySpec,
   type Predicate,
   type QueryPlan,
   type QueryResponse,
-  type SingleQuery,
   toWellFormed,
 } from "./query_plan.ts";
 
@@ -32,122 +26,76 @@ type KvCandidate = {
   page: string;
   rootTag: string;
   ref: string;
-  refKey: string;
   object: ObjectValue;
-  indexedTags?: Set<string>;
+  indexedTags: Set<string>;
 };
 
-class StrictPredicateBailout extends Error {
-  constructor(
-    readonly offending: DocLocator,
-    readonly reason: string,
-  ) {
-    super(reason);
-  }
+function unsupported(what: string): Error {
+  return new Error(
+    `KvIndexTransport evaluates source predicates only (pushdown: false), not ${what}`,
+  );
 }
 
-function hasInvalidDottedParent(
-  obj: Record<string, any>,
-  field: string,
-): boolean {
-  if (!field.includes(".")) return false;
-  const parts = field.split(".");
-  let cur: any = obj;
-  for (let i = 0; i < parts.length - 1; i++) {
-    cur = cur[parts[i]];
-    if (cur === null || cur === undefined || typeof cur !== "object") {
-      return true;
-    }
-  }
-  return false;
+function luaEq(a: unknown, b: unknown): boolean {
+  return (a ?? null) === (b ?? null);
 }
 
-function getFieldValue(
-  obj: Record<string, any>,
-  page: string,
-  field: string,
-): unknown {
-  if (field === "page") return obj.page ?? page;
-  if (field === "tag") return obj.tag;
-  if (field === "ref") return obj.ref ?? page;
-  if (!field.includes(".")) return obj[field];
-  const parts = field.split(".");
-  let cur: any = obj;
-  for (const part of parts) {
-    if (cur === null || cur === undefined || typeof cur !== "object") {
-      return undefined;
-    }
-    cur = cur[part];
+/** The tag to scan for `pred`, when it requires one. */
+function scanTagOf(pred: Predicate): string | undefined {
+  if (pred.kind === "tag" || pred.kind === "root_tag") {
+    return toWellFormed(pred.tag);
   }
-  return cur;
-}
-
-function luaEqValue(a: unknown, b: unknown): boolean {
-  const an = a === undefined ? null : a;
-  const bn = b === undefined ? null : b;
-  if (an === 0 && bn === 0) return true;
-  return an === bn;
-}
-
-function compareUtf16(a: string, b: string): number {
-  if (a === b) return 0;
-  return a < b ? -1 : 1;
-}
-
-function compareScalarForSort(
-  a: unknown,
-  b: unknown,
-  nullsFirst: boolean,
-  desc: boolean,
-): number {
-  const aNull = a === null || a === undefined;
-  const bNull = b === null || b === undefined;
-  if (aNull || bNull) {
-    if (aNull && bNull) return 0;
-    if (aNull) return nullsFirst ? -1 : 1;
-    return nullsFirst ? 1 : -1;
+  if (pred.kind !== "and") return undefined;
+  for (const kind of ["tag", "root_tag"] as const) {
+    const p = pred.preds.find((p) => p.kind === kind);
+    if (p) return scanTagOf(p);
   }
-  if (typeof a === "number" && typeof b === "number") {
-    if (a === b) return 0;
-    return desc ? (a > b ? -1 : 1) : a < b ? -1 : 1;
-  }
-  if (typeof a === "string" && typeof b === "string") {
-    const cmp = compareUtf16(a, b);
-    return desc ? -cmp : cmp;
-  }
-  if (typeof a === "boolean" && typeof b === "boolean") {
-    const cmp = Number(a) - Number(b);
-    return desc ? -cmp : cmp;
-  }
-  const cmp = String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0;
-  return desc ? -cmp : cmp;
-}
-
-function extractScanTag(pred: Predicate): string | undefined {
-  if (pred.kind === "tag") return toWellFormed(pred.tag);
-  if (pred.kind === "root_tag") return toWellFormed(pred.tag);
-  if (pred.kind === "and") {
-    for (const p of pred.preds) {
-      if (p.kind === "tag") return toWellFormed(p.tag);
-    }
-    for (const p of pred.preds) {
-      if (p.kind === "root_tag") return toWellFormed(p.tag);
-    }
-    for (const p of pred.preds) {
-      const nested = extractScanTag(p);
-      if (nested) return nested;
-    }
+  for (const p of pred.preds) {
+    const nested = scanTagOf(p);
+    if (nested) return nested;
   }
   return undefined;
 }
 
-function hasTagOnCandidate(cand: KvCandidate, tag: string): boolean {
-  if (cand.indexedTags?.has(tag)) return true;
-  if (cand.object.tag === tag) return true;
-  return (
-    Array.isArray(cand.object.tags) &&
-    cand.object.tags.some((t: unknown) => t === tag)
-  );
+/**
+ * Whether `cand` meets `pred`, which must be one `buildSourcePredicate`
+ * emits: the planner keeps every other clause in Lua for this transport.
+ */
+function matchesSource(pred: Predicate, cand: KvCandidate): boolean {
+  switch (pred.kind) {
+    case "all":
+      return true;
+    case "tag": {
+      const tag = toWellFormed(pred.tag);
+      return (
+        cand.indexedTags.has(tag) ||
+        cand.object.tag === tag ||
+        (Array.isArray(cand.object.tags) && cand.object.tags.includes(tag))
+      );
+    }
+    case "root_tag":
+      return cand.rootTag === toWellFormed(pred.tag);
+    case "eq":
+      return luaEq(cand.object[pred.field], pred.value);
+    case "ne":
+      return !luaEq(cand.object[pred.field], pred.value);
+    case "includes": {
+      const val = cand.object[pred.field];
+      return Array.isArray(val) && val.some((v) => luaEq(v, pred.value));
+    }
+    case "prefix": {
+      const val = cand.object[pred.field];
+      return typeof val === "string" && val.startsWith(pred.prefix);
+    }
+    case "and":
+      return pred.preds.every((p) => matchesSource(p, cand));
+    case "or":
+      return pred.preds.some((p) => matchesSource(p, cand));
+    case "not":
+      return !matchesSource(pred.pred, cand);
+    default:
+      throw unsupported(`a '${pred.kind}' predicate`);
+  }
 }
 
 function toLocator(cand: KvCandidate): DocLocator {
@@ -159,281 +107,14 @@ function toLocator(cand: KvCandidate): DocLocator {
   };
 }
 
-function sliceItems<T>(items: T[], offset: number, limit?: number | null): T[] {
-  const start = Math.max(0, offset);
-  if (limit === null || limit === undefined) {
-    return items.slice(start);
-  }
-  return items.slice(start, start + Math.max(0, limit));
-}
-
-function assertValidDottedParent(cand: KvCandidate, field: string): void {
-  if (hasInvalidDottedParent(cand.object, field)) {
-    throw new StrictPredicateBailout(
-      toLocator(cand),
-      `attempt to index nil or non-table parent in '${field}'`,
-    );
-  }
-}
-
-function evalPredicateOnCandidate(
-  pred: Predicate,
-  cand: KvCandidate,
-  strictErrors: boolean,
-): boolean {
-  switch (pred.kind) {
-    case "all":
-      return true;
-    case "tag":
-      return hasTagOnCandidate(cand, toWellFormed(pred.tag));
-    case "root_tag":
-      return cand.rootTag === toWellFormed(pred.tag);
-    case "eq":
-      if (strictErrors) assertValidDottedParent(cand, pred.field);
-      return luaEqValue(
-        getFieldValue(cand.object, cand.page, pred.field),
-        pred.value,
-      );
-    case "ne":
-      if (strictErrors) assertValidDottedParent(cand, pred.field);
-      return !luaEqValue(
-        getFieldValue(cand.object, cand.page, pred.field),
-        pred.value,
-      );
-    case "includes": {
-      if (strictErrors) assertValidDottedParent(cand, pred.field);
-      const val = getFieldValue(cand.object, cand.page, pred.field);
-      return (
-        Array.isArray(val) && val.some((item) => luaEqValue(item, pred.value))
-      );
-    }
-    case "truthy": {
-      if (strictErrors) assertValidDottedParent(cand, pred.field);
-      const val = getFieldValue(cand.object, cand.page, pred.field);
-      return val !== null && val !== undefined && val !== false;
-    }
-    case "falsy": {
-      if (strictErrors) assertValidDottedParent(cand, pred.field);
-      const val = getFieldValue(cand.object, cand.page, pred.field);
-      return val === null || val === undefined || val === false;
-    }
-    case "prefix": {
-      if (strictErrors) assertValidDottedParent(cand, pred.field);
-      const val = getFieldValue(cand.object, cand.page, pred.field);
-      if (typeof val !== "string") {
-        if (strictErrors) {
-          throw new StrictPredicateBailout(
-            toLocator(cand),
-            `prefix comparison on field '${pred.field}' expected string`,
-          );
-        }
-        return false;
-      }
-      return val.startsWith(pred.prefix);
-    }
-    case "range": {
-      if (strictErrors) assertValidDottedParent(cand, pred.field);
-      const val = getFieldValue(cand.object, cand.page, pred.field);
-      const boundVal = pred.min?.value ?? pred.max?.value;
-      if (typeof boundVal === "number") {
-        if (typeof val !== "number") {
-          if (strictErrors) {
-            throw new StrictPredicateBailout(
-              toLocator(cand),
-              `range comparison on field '${pred.field}' expected number`,
-            );
-          }
-          return false;
-        }
-        if (pred.min) {
-          const min = Number(pred.min.value);
-          if (pred.min.inclusive !== false ? val < min : val <= min) {
-            return false;
-          }
-        }
-        if (pred.max) {
-          const max = Number(pred.max.value);
-          if (pred.max.inclusive !== false ? val > max : val >= max) {
-            return false;
-          }
-        }
-        return true;
-      }
-      if (typeof boundVal === "string") {
-        if (typeof val !== "string") {
-          if (strictErrors) {
-            throw new StrictPredicateBailout(
-              toLocator(cand),
-              `range comparison on field '${pred.field}' expected string`,
-            );
-          }
-          return false;
-        }
-        if (pred.min) {
-          const cmp = compareUtf16(val, String(pred.min.value));
-          if (pred.min.inclusive !== false ? cmp < 0 : cmp <= 0) {
-            return false;
-          }
-        }
-        if (pred.max) {
-          const cmp = compareUtf16(val, String(pred.max.value));
-          if (pred.max.inclusive !== false ? cmp > 0 : cmp >= 0) {
-            return false;
-          }
-        }
-        return true;
-      }
-      return false;
-    }
-    case "and":
-      for (const p of pred.preds) {
-        if (!evalPredicateOnCandidate(p, cand, strictErrors)) return false;
-      }
-      return true;
-    case "or":
-      for (const p of pred.preds) {
-        if (evalPredicateOnCandidate(p, cand, strictErrors)) return true;
-      }
-      return false;
-    case "not":
-      return !evalPredicateOnCandidate(pred.pred, cand, strictErrors);
-  }
-}
-
-function computeAggregateValue(
-  op: AggregateOp,
-  field: string | null | undefined,
-  docs: KvCandidate[],
-): unknown {
-  if (op === "count") {
-    if (!field) return docs.length;
-    let count = 0;
-    for (const d of docs) {
-      const v = getFieldValue(d.object, d.page, field);
-      if (v !== null && v !== undefined) count++;
-    }
-    return count;
-  }
-  if (!field) return null;
-
-  if (op === "sum" || op === "avg") {
-    let sum = 0;
-    let count = 0;
-    for (const d of docs) {
-      const v = getFieldValue(d.object, d.page, field);
-      if (typeof v === "number") {
-        sum += v;
-        count++;
-      }
-    }
-    if (op === "sum") return count > 0 ? sum : null;
-    return count > 0 ? sum / count : null;
-  }
-
-  let best: unknown = null;
-  for (const d of docs) {
-    const v = getFieldValue(d.object, d.page, field);
-    if (v === null || v === undefined) continue;
-    if (best === null) {
-      best = v;
-      continue;
-    }
-    if (typeof best === "number" && typeof v === "number") {
-      best = op === "min" ? (v < best ? v : best) : v > best ? v : best;
-    } else if (typeof best === "string" && typeof v === "string") {
-      const cmp = compareUtf16(v, best);
-      best = op === "min" ? (cmp < 0 ? v : best) : cmp > 0 ? v : best;
-    } else {
-      throw new StrictPredicateBailout(
-        toLocator(d),
-        `incompatible types in ${op} aggregate`,
-      );
-    }
-  }
-  return best;
-}
-
-function evalHavingClause(
-  having: HavingPredicate[],
-  row: Record<string, any>,
-  rep: KvCandidate,
-  strictErrors: boolean,
-): boolean {
-  for (const h of having) {
-    const lhs = row[h.alias] ?? null;
-    if (h.op === "eq") {
-      if (!luaEqValue(lhs, h.value)) return false;
-      continue;
-    }
-    if (h.op === "ne") {
-      if (luaEqValue(lhs, h.value)) return false;
-      continue;
-    }
-    let ord: number;
-    if (typeof lhs === "number" && typeof h.value === "number") {
-      ord = lhs < h.value ? -1 : lhs > h.value ? 1 : 0;
-    } else if (typeof lhs === "string" && typeof h.value === "string") {
-      ord = compareUtf16(lhs, h.value);
-    } else {
-      if (strictErrors) {
-        throw new StrictPredicateBailout(
-          toLocator(rep),
-          `incompatible comparison in having on '${h.alias}'`,
-        );
-      }
-      return false;
-    }
-    const ok =
-      h.op === "lt"
-        ? ord < 0
-        : h.op === "le"
-          ? ord <= 0
-          : h.op === "gt"
-            ? ord > 0
-            : ord >= 0;
-    if (!ok) return false;
-  }
-  return true;
-}
-
-function checkJoinEdge(
-  edge: JoinEdge,
-  left: KvCandidate,
-  right: KvCandidate,
-): boolean {
-  const lv = getFieldValue(left.object, left.page, edge.left_field);
-  const rv = getFieldValue(right.object, right.page, edge.right_field);
-  switch (edge.mode) {
-    case "eq":
-      return (
-        lv !== null &&
-        lv !== undefined &&
-        rv !== null &&
-        rv !== undefined &&
-        luaEqValue(lv, rv)
-      );
-    case "left_includes_right":
-      return (
-        Array.isArray(lv) &&
-        rv !== null &&
-        rv !== undefined &&
-        lv.some((el) => luaEqValue(el, rv))
-      );
-    case "right_includes_left":
-      return (
-        Array.isArray(rv) &&
-        lv !== null &&
-        lv !== undefined &&
-        rv.some((el) => luaEqValue(el, lv))
-      );
-    case "left_prefix_right":
-      return (
-        typeof lv === "string" && typeof rv === "string" && lv.startsWith(rv)
-      );
-  }
-}
-
+/**
+ * The fallback index when the Wasm engine can't start, and what tests run by
+ * default: objects in the `DataStore`, under `[idx, tag, ref, page]`. Its
+ * `execute` only reads the objects a source predicate selects; the planner
+ * leaves every other clause to Lua (`pushdown: false`).
+ */
 export class KvIndexTransport implements IndexTransport {
+  readonly pushdown = false;
   private listeners = new Set<(event: IndexChangeEvent) => void>();
   private currentGeneration = 0;
 
@@ -681,34 +362,10 @@ export class KvIndexTransport implements IndexTransport {
   }
 
   private async collectCandidates(pred: Predicate): Promise<KvCandidate[]> {
-    const scanTag = extractScanTag(pred);
-    if (scanTag) {
-      const out: KvCandidate[] = [];
-      let docId = 0;
-      for await (const { key, value } of this.ds.query({
-        prefix: [KV_INDEX_KEY, scanTag],
-      })) {
-        if (!value || typeof value !== "object") continue;
-        const page = String(key[key.length - 1]);
-        const refKey = String(key[2]);
-        const rootTag = String(value.tag ?? scanTag);
-        out.push({
-          docId: docId++,
-          page,
-          rootTag,
-          ref: String(value.ref ?? refKey),
-          refKey,
-          object: value,
-          indexedTags: new Set([scanTag]),
-        });
-      }
-      return out;
-    }
-
+    const scanTag = scanTagOf(pred);
     const byCanonical = new Map<string, KvCandidate>();
-    let docId = 0;
     for await (const { key, value } of this.ds.query({
-      prefix: [KV_INDEX_KEY],
+      prefix: scanTag ? [KV_INDEX_KEY, scanTag] : [KV_INDEX_KEY],
     })) {
       if (!value || typeof value !== "object") continue;
       const idxTag = String(key[1]);
@@ -716,386 +373,57 @@ export class KvIndexTransport implements IndexTransport {
       const page = String(key[key.length - 1]);
       const rootTag = String(value.tag ?? idxTag);
       const canon = `${page}\0${rootTag}\0${refKey}`;
-      let existing = byCanonical.get(canon);
-      if (!existing) {
-        existing = {
-          docId: docId++,
-          page,
-          rootTag,
-          ref: String(value.ref ?? refKey),
-          refKey,
-          object: value,
-          indexedTags: new Set([idxTag]),
-        };
-        byCanonical.set(canon, existing);
-      } else {
-        existing.indexedTags!.add(idxTag);
+      const existing = byCanonical.get(canon);
+      if (existing) {
+        existing.indexedTags.add(idxTag);
+        continue;
       }
+      byCanonical.set(canon, {
+        docId: byCanonical.size,
+        page,
+        rootTag,
+        ref: String(value.ref ?? refKey),
+        object: value,
+        indexedTags: new Set([idxTag]),
+      });
     }
     return [...byCanonical.values()];
   }
 
-  private async executeSingle(query: SingleQuery): Promise<QueryResponse> {
-    if (query.count_only && query.pred.kind === "tag") {
+  async execute(
+    plan: QueryPlan,
+    _opts?: ExecuteOptions,
+  ): Promise<QueryResponse> {
+    if (plan.kind !== "single") throw unsupported("a join");
+    if (plan.group_by || plan.aggregates || plan.having?.length) {
+      throw unsupported("grouping");
+    }
+    if (plan.order_by?.length) throw unsupported("sorting");
+    if (plan.project || plan.distinct) throw unsupported("select");
+
+    if (plan.count_only && plan.pred.kind === "tag") {
       return {
         kind: "count",
-        count: await this.countTag(query.pred.tag),
+        count: await this.countTag(plan.pred.tag),
         overflow_candidates: [],
       };
     }
-
-    const strictErrors = query.strict_errors ?? false;
-    const candidates = await this.collectCandidates(query.pred);
-    const matched: KvCandidate[] = [];
-
-    try {
-      for (const cand of candidates) {
-        if (evalPredicateOnCandidate(query.pred, cand, strictErrors)) {
-          matched.push(cand);
-        }
-      }
-    } catch (err) {
-      if (err instanceof StrictPredicateBailout) {
-        return {
-          kind: "error_bailout",
-          offending: err.offending,
-          reason: err.reason,
-        };
-      }
-      throw err;
+    const matched = (await this.collectCandidates(plan.pred)).filter((cand) =>
+      matchesSource(plan.pred, cand),
+    );
+    if (plan.count_only) {
+      return { kind: "count", count: matched.length, overflow_candidates: [] };
     }
-
-    if (query.count_only) {
-      return {
-        kind: "count",
-        count: matched.length,
-        overflow_candidates: [],
-      };
-    }
-
-    if (query.group_by) {
-      return this.executeGrouped(query, matched, strictErrors);
-    }
-
-    if (strictErrors) {
-      try {
-        if (query.order_by) {
-          for (const spec of query.order_by) {
-            for (const cand of matched) {
-              assertValidDottedParent(cand, spec.field);
-            }
-          }
-        }
-        if (query.project) {
-          for (const pf of query.project) {
-            for (const cand of matched) {
-              assertValidDottedParent(cand, pf.field);
-            }
-          }
-        }
-      } catch (err) {
-        if (err instanceof StrictPredicateBailout) {
-          return {
-            kind: "error_bailout",
-            offending: err.offending,
-            reason: err.reason,
-          };
-        }
-        throw err;
-      }
-    }
-
-    if (query.order_by && query.order_by.length > 0) {
-      matched.sort((a, b) => {
-        for (const spec of query.order_by!) {
-          const nullsFirst = spec.nulls_first ?? Boolean(spec.desc);
-          const va = getFieldValue(a.object, a.page, spec.field);
-          const vb = getFieldValue(b.object, b.page, spec.field);
-          const cmp = compareScalarForSort(
-            va,
-            vb,
-            nullsFirst,
-            Boolean(spec.desc),
-          );
-          if (cmp !== 0) return cmp;
-        }
-        return 0;
-      });
-    }
-
-    if (query.project) {
-      let rows = matched.map((cand) => {
-        const row: Record<string, any> = {};
-        for (const pf of query.project!) {
-          const val = getFieldValue(cand.object, cand.page, pf.field);
-          row[pf.alias] = val === undefined ? null : val;
-        }
-        return row;
-      });
-      if (query.distinct) {
-        const seen = new Set<string>();
-        rows = rows.filter((r) => {
-          const k = JSON.stringify(r);
-          if (seen.has(k)) return false;
-          seen.add(k);
-          return true;
-        });
-      }
-      const totalMatched = rows.length;
-      return {
-        kind: "projected",
-        total_matched: totalMatched,
-        rows: sliceItems(rows, query.offset ?? 0, query.limit),
-        overflow_candidates: [],
-      };
-    }
-
-    const totalMatched = matched.length;
-    const sliced = sliceItems(matched, query.offset ?? 0, query.limit);
+    const start = Math.max(0, plan.offset ?? 0);
+    const end =
+      plan.limit === null || plan.limit === undefined
+        ? undefined
+        : start + Math.max(0, plan.limit);
     return {
       kind: "locators",
-      total_matched: totalMatched,
-      docs: sliced.map(toLocator),
+      total_matched: matched.length,
+      docs: matched.slice(start, end).map(toLocator),
       overflow_candidates: [],
     };
-  }
-
-  private executeGrouped(
-    query: SingleQuery,
-    matched: KvCandidate[],
-    strictErrors: boolean,
-  ): QueryResponse {
-    if (matched.length === 0) {
-      return { kind: "groups", groups: [] };
-    }
-    const groupFields = query.group_by ?? [];
-    const aggs = query.aggregates ?? [];
-    if (strictErrors) {
-      try {
-        for (const gf of groupFields) {
-          for (const cand of matched) {
-            assertValidDottedParent(cand, gf);
-          }
-        }
-        for (const agg of aggs) {
-          if (agg.field) {
-            for (const cand of matched) {
-              assertValidDottedParent(cand, agg.field);
-            }
-          }
-        }
-      } catch (err) {
-        if (err instanceof StrictPredicateBailout) {
-          return {
-            kind: "error_bailout",
-            offending: err.offending,
-            reason: err.reason,
-          };
-        }
-        throw err;
-      }
-    }
-    const groups = new Map<
-      string,
-      { keyParts: unknown[]; docs: KvCandidate[] }
-    >();
-
-    for (const cand of matched) {
-      const keyParts = groupFields.map((gf) => {
-        const v = getFieldValue(cand.object, cand.page, gf);
-        return v === undefined ? null : v;
-      });
-      const mapKey = JSON.stringify(keyParts);
-      let g = groups.get(mapKey);
-      if (!g) {
-        g = { keyParts, docs: [] };
-        groups.set(mapKey, g);
-      }
-      g.docs.push(cand);
-    }
-
-    let rows: { row: Record<string, any>; rep: KvCandidate }[] = [];
-    try {
-      for (const { keyParts, docs } of groups.values()) {
-        const row: Record<string, any> = {};
-        if (groupFields.length === 0) {
-          row.key = null;
-        } else if (groupFields.length === 1) {
-          row.key = keyParts[0];
-          row[groupFields[0]] = keyParts[0];
-        } else {
-          const keyObj: Record<string, any> = {};
-          for (let i = 0; i < groupFields.length; i++) {
-            keyObj[groupFields[i]] = keyParts[i];
-            row[groupFields[i]] = keyParts[i];
-          }
-          row.key = keyObj;
-        }
-        for (const agg of aggs) {
-          row[agg.alias] = computeAggregateValue(agg.op, agg.field, docs);
-        }
-        if (query.having && query.having.length > 0) {
-          if (!evalHavingClause(query.having, row, docs[0], strictErrors)) {
-            continue;
-          }
-        }
-        rows.push({ row, rep: docs[0] });
-      }
-    } catch (err) {
-      if (err instanceof StrictPredicateBailout) {
-        return {
-          kind: "error_bailout",
-          offending: err.offending,
-          reason: err.reason,
-        };
-      }
-      throw err;
-    }
-
-    if (query.project) {
-      rows = rows.map(({ row, rep }) => {
-        const proj: Record<string, any> = {};
-        for (const pf of query.project!) {
-          proj[pf.alias] = row[pf.field] ?? null;
-        }
-        return { row: proj, rep };
-      });
-    }
-
-    if (query.order_by && query.order_by.length > 0) {
-      rows.sort((a, b) => {
-        for (const spec of query.order_by!) {
-          const nullsFirst = spec.nulls_first ?? Boolean(spec.desc);
-          const cmp = compareScalarForSort(
-            a.row[spec.field],
-            b.row[spec.field],
-            nullsFirst,
-            Boolean(spec.desc),
-          );
-          if (cmp !== 0) return cmp;
-        }
-        return 0;
-      });
-    }
-
-    let out = rows.map((r) => r.row);
-    if (query.distinct) {
-      const seen = new Set<string>();
-      out = out.filter((r) => {
-        const k = JSON.stringify(r);
-        if (seen.has(k)) return false;
-        seen.add(k);
-        return true;
-      });
-    }
-
-    return {
-      kind: "groups",
-      groups: sliceItems(out, query.offset ?? 0, query.limit),
-    };
-  }
-
-  private async executeJoin(query: JoinQuery): Promise<QueryResponse> {
-    const n = query.sources.length;
-    if (n === 0) {
-      return {
-        kind: "join_pairs",
-        total_matched: 0,
-        tuples: [],
-        overflow_candidates: [],
-      };
-    }
-
-    const sourceDocs: KvCandidate[][] = [];
-    for (const src of query.sources) {
-      const candidates = await this.collectCandidates(src.pred);
-      const filtered = candidates.filter((c) =>
-        evalPredicateOnCandidate(src.pred, c, false),
-      );
-      if (filtered.length === 0) {
-        return {
-          kind: "join_pairs",
-          total_matched: 0,
-          tuples: [],
-          overflow_candidates: [],
-        };
-      }
-      sourceDocs.push(filtered);
-    }
-
-    let tuples: KvCandidate[][] = sourceDocs[0].map((c) => [c]);
-    for (let srcIdx = 1; srcIdx < n; srcIdx++) {
-      const activeEdges = query.edges.filter(
-        (e) =>
-          (e.left_source === srcIdx && e.right_source <= srcIdx) ||
-          (e.right_source === srcIdx && e.left_source <= srcIdx),
-      );
-      const nextTuples: KvCandidate[][] = [];
-      for (const prefix of tuples) {
-        for (const cand of sourceDocs[srcIdx]) {
-          const full = [...prefix, cand];
-          const passes = activeEdges.every((e) =>
-            checkJoinEdge(e, full[e.left_source], full[e.right_source]),
-          );
-          if (passes) nextTuples.push(full);
-        }
-      }
-      tuples = nextTuples;
-    }
-
-    const selfEdges = query.edges.filter(
-      (e) => e.left_source === 0 && e.right_source === 0,
-    );
-    if (selfEdges.length > 0) {
-      tuples = tuples.filter((t) =>
-        selfEdges.every((e) => checkJoinEdge(e, t[0], t[0])),
-      );
-    }
-
-    if (query.order_by && query.order_by.length > 0) {
-      const sourceIndex = new Map<string, number>();
-      query.sources.forEach((s, i) => sourceIndex.set(s.alias, i));
-      const resolveTupleVal = (
-        tuple: KvCandidate[],
-        fieldSpec: OrderBySpec,
-      ): unknown => {
-        const dot = fieldSpec.field.indexOf(".");
-        if (dot <= 0) return null;
-        const alias = fieldSpec.field.slice(0, dot);
-        const field = fieldSpec.field.slice(dot + 1);
-        const idx = sourceIndex.get(alias);
-        if (idx === undefined) return null;
-        return getFieldValue(tuple[idx].object, tuple[idx].page, field);
-      };
-      tuples.sort((a, b) => {
-        for (const spec of query.order_by!) {
-          const nullsFirst = spec.nulls_first ?? Boolean(spec.desc);
-          const cmp = compareScalarForSort(
-            resolveTupleVal(a, spec),
-            resolveTupleVal(b, spec),
-            nullsFirst,
-            Boolean(spec.desc),
-          );
-          if (cmp !== 0) return cmp;
-        }
-        return 0;
-      });
-    }
-
-    const totalMatched = tuples.length;
-    const sliced = sliceItems(tuples, query.offset ?? 0, query.limit);
-    return {
-      kind: "join_pairs",
-      total_matched: totalMatched,
-      tuples: sliced.map((t) => t.map(toLocator)),
-      overflow_candidates: [],
-    };
-  }
-
-  execute(plan: QueryPlan, _opts?: ExecuteOptions): Promise<QueryResponse> {
-    if (plan.kind === "single") {
-      return this.executeSingle(plan);
-    }
-    return this.executeJoin(plan);
   }
 }

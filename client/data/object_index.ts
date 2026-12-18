@@ -215,7 +215,7 @@ export class ObjectIndex {
 
   /** Which engine answers queries: the KV scan (fallback, tests) or Wasm. */
   engine(): "wasm" | "kv" {
-    return this.transport instanceof KvIndexTransport ? "kv" : "wasm";
+    return this.transport.pushdown === false ? "kv" : "wasm";
   }
 
   async close(): Promise<void> {

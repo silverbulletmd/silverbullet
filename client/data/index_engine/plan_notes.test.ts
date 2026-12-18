@@ -1,7 +1,10 @@
 import { describe, expect, test } from "vitest";
 import { Config } from "../../config.ts";
 import { LuaTable } from "../../space_lua/runtime.ts";
+import { DataStore } from "../datastore.ts";
+import { MemoryKvPrimitives } from "../memory_kv_primitives.ts";
 import { InMemoryPayloadStore } from "./idb_store.ts";
+import { KvIndexTransport } from "./kv_transport.ts";
 import {
   type PlanClause,
   type PlanNoteReason,
@@ -9,6 +12,7 @@ import {
   REASON_MESSAGES,
 } from "./plan_notes.ts";
 import {
+  buildSourcePredicate,
   type IndexSourceSpec,
   planJoinQuery,
   planSingleQuery,
@@ -555,5 +559,66 @@ describe("plan notes", () => {
       "select_shape",
       "after_lua_select",
     ]);
+  });
+});
+
+describe("a transport that pushes nothing down", () => {
+  const kv = new KvIndexTransport(new DataStore(new MemoryKvPrimitives()));
+
+  test("reads only the source and keeps every clause in Lua", async () => {
+    const source: IndexSourceSpec = {
+      kind: "content_pages",
+      tag: "t",
+      transport: kv,
+    };
+    const trace = new PlanTrace();
+    const planned = await plan(
+      'query[[from t = index.tag "task" where t.done == false order by t.due select t.name limit 5 offset 1]]',
+      source,
+      undefined,
+      trace,
+    );
+    expect(planned.plan).toEqual({ pred: buildSourcePredicate(source) });
+    const { query } = parseCollectionQuery(
+      'query[[from t = index.tag "task" where t.done == false order by t.due select t.name limit 5 offset 1]]',
+    );
+    expect(planned.residual).toEqual({
+      where: query.where,
+      orderBy: query.orderBy,
+      select: query.select,
+      limit: 5,
+      offset: 1,
+      distinct: query.distinct,
+      isEmpty: false,
+    });
+    expect(
+      trace.notes.map(({ clause, reason }) => ({ clause, reason })),
+    ).toEqual([{ clause: "from", reason: "kv_engine" }]);
+  });
+
+  test("groups in Lua", async () => {
+    const source: IndexSourceSpec = { kind: "tag", tag: "task", transport: kv };
+    const { plan: p, residual } = await plan(
+      'query[[from t = index.tag "task" group by t.page having count() > 1 select { page = key, n = count() }]]',
+      source,
+    );
+    expect(p).toEqual({ pred: { kind: "tag", tag: "task" } });
+    expect(residual.groupBy).toBeDefined();
+    expect(residual.having).toBeDefined();
+    expect(residual.select).toBeDefined();
+  });
+
+  test("leaves a join to Lua", async () => {
+    const trace = new PlanTrace();
+    const planned = await planJoin(
+      'query[[from a = index.tag "task", b = index.tag "project" where a.page == b.name]]',
+      [
+        { name: "a", source: { kind: "tag", tag: "task", transport: kv } },
+        { name: "b", source: { kind: "tag", tag: "project", transport: kv } },
+      ],
+      trace,
+    );
+    expect(planned).toBeNull();
+    expect(trace.notes.map((n) => n.reason)).toEqual(["kv_engine", "kv_join"]);
   });
 });
