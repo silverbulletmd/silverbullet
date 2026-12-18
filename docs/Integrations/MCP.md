@@ -9,13 +9,18 @@ SilverBullet can act as an [MCP](https://modelcontextprotocol.io) (Model Context
 MCP is available on SilverBullet Server and in [[Features/Desktop]]. The endpoint is `/.mcp` on your server, for example `https://notes.example.com/.mcp`. On a server it is off by default: an admin turns it on under **Settings → APIs** in the [[Dashboard]].
 
 # Tools
-Every client sees the same tools on every space:
+The HTTP endpoint offers these tools:
 
 * `help`: the first call. Lists the spaces you can use, whether each has a runtime, each space's description, and the skills available. A space's description (set in its General settings) is where you tell an assistant what the space is for, so it picks the right one. Tools take a space by its name or its id, the id is needed only when two of your spaces share a name.
 * `read`, `write` and `edit`: read pages (a part of one, several at once, or rendered with queries evaluated and lint problems listed), write whole pages, or make targeted edits. Writing a page with Space Lua or Space Style reloads it and reports any load errors.
 * `search`: full-text (and, where enabled, semantic) [[Features/Search]] over a space.
 * `lua`: run [[Reference/Space Lua]] in the live space, with the result and console output. Needs the [[Integrations/Runtime API]].
 * `screenshot`: render a page or part of it. Needs the [[Integrations/Runtime API]].
+
+# Local read-only connection
+Run `silverbullet mcp-stdio [FOLDER]` to expose a single local space to an MCP client over standard input and output. `FOLDER` defaults to the current directory. Configure the client to launch `silverbullet` with `mcp-stdio` and, optionally, the folder as arguments; no HTTP server or sign-in is needed.
+
+This connection offers only `help`, `read`, and full-text `search`. It cannot change the space, run Lua, render pages, or take screenshots. Search is indexed in memory, and the folder is normally watched for changes. The client can read the exposed space, so only use it with assistants you trust.
 
 # Skills
 Skills are pages tagged `meta/skill` in their frontmatter (the ones bundled with SilverBullet, in installed libraries, and your own), plus library pages tagged `meta/library` outside `Library/Std`. `help` lists them with their descriptions (for a library without one, its first sentence), and an agent loads one by reading the page, similar to how an AI agent handles skills natively.

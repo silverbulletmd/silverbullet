@@ -4055,6 +4055,7 @@ dependencies = [
 name = "silverbullet"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "axum",
  "clap",
  "getrandom 0.4.3",

@@ -525,7 +525,7 @@ fn env_off(key: &str) -> bool {
 
 /// The embedded `Library/Std` pages, the skills `help` lists for a space
 /// whose runtime cannot answer.
-fn bundled_std_pages() -> Vec<(String, Vec<u8>)> {
+pub(crate) fn bundled_std_pages() -> Vec<(String, Vec<u8>)> {
     let base = EmbeddedSpace::<BaseFsAssets>::new();
     base.fetch_file_list()
         .unwrap_or_default()

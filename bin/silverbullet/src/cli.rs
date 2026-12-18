@@ -93,33 +93,41 @@ enum Command {
         #[arg(short = 'p', long)]
         port: Option<u16>,
     },
+    /// Expose one folder as a read-only MCP server over standard input and output
+    McpStdio {
+        /// The space folder (default: the current directory)
+        folder: Option<String>,
+    },
 }
 
 /// Parses the command line and runs `product`.
 pub fn main(product: Product) -> std::process::ExitCode {
     // Before any runtime or thread starts.
     silverbullet_server_search::semantic::inference::limit_candle_threads();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            // Chromiumoxide warns on unrecognized CDP events even when commands
-            // succeed, and tantivy logs every index commit and merge at info.
-            // Suppress that noise unless RUST_LOG overrides the filter.
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,chromiumoxide=error,tantivy=warn".into()),
-        )
-        .init();
-    // Debug builds: offer the e2e harness's tiny model when it wrote one.
-    #[cfg(debug_assertions)]
-    silverbullet_server_search::semantic::e2e::install();
-
     let cli = match parse(&product, std::env::args_os()) {
         Ok(cli) => cli,
         Err(e) => e.exit(),
     };
+    // Chromiumoxide warns on unrecognized CDP events even when commands
+    // succeed, and tantivy logs every index commit and merge at info.
+    // Suppress that noise unless RUST_LOG overrides the filter.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "info,chromiumoxide=error,tantivy=warn".into());
+    if matches!(cli.command, Some(Command::McpStdio { .. })) {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+    // Debug builds: offer the e2e harness's tiny model when it wrote one.
+    #[cfg(debug_assertions)]
+    silverbullet_server_search::semantic::e2e::install();
 
     // Upgrade uses reqwest::blocking, which panics inside a Tokio runtime.
-    // Publish is a server, so it runs inside the runtime below.
-    let publish = match cli.command {
+    // Publish and MCP are servers, so they run inside the runtime below.
+    let command = match cli.command {
         Some(Command::Publish {
             folder,
             hostname,
@@ -140,7 +148,21 @@ pub fn main(product: Product) -> std::process::ExitCode {
                 );
                 return std::process::ExitCode::FAILURE;
             }
-            Some((folder, hostname.or(cli.hostname.clone()), port.or(cli.port)))
+            Some(Command::Publish {
+                folder,
+                hostname: hostname.or(cli.hostname.clone()),
+                port: port.or(cli.port),
+            })
+        }
+        Some(Command::McpStdio { folder }) => {
+            if cli.folder.is_some() || cli.single {
+                eprintln!(
+                    "Error: use `{} mcp-stdio [FOLDER]` without server options",
+                    product.name
+                );
+                return std::process::ExitCode::FAILURE;
+            }
+            Some(Command::McpStdio { folder })
         }
         Some(command) => return run_subcommand(&product, command),
         None => None,
@@ -158,8 +180,14 @@ pub fn main(product: Product) -> std::process::ExitCode {
     };
 
     runtime.block_on(async {
-        let result = match publish {
-            Some((folder, hostname, port)) => server::run_publish(hostname, port, folder).await,
+        let result = match command {
+            Some(Command::Publish {
+                folder,
+                hostname,
+                port,
+            }) => server::run_publish(hostname, port, folder).await,
+            Some(Command::McpStdio { folder }) => crate::mcp_stdio::run(folder).await,
+            Some(_) => unreachable!("other subcommands run outside the Tokio runtime"),
             None => {
                 server::run(
                     cli.hostname,
@@ -175,7 +203,7 @@ pub fn main(product: Product) -> std::process::ExitCode {
         match result {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(e) => {
-                // The tracing subscriber writes to stdout; fatal CLI errors also need stderr.
+                // Fatal CLI errors also need stderr in the other modes.
                 tracing::error!("{e}");
                 eprintln!("Error: {e}");
                 std::process::ExitCode::FAILURE
@@ -200,6 +228,7 @@ fn run_subcommand(product: &Product, command: Command) -> std::process::ExitCode
             space_folder,
         } => return run_setup_subcommand(folder, admin, space, at, space_folder),
         Command::Publish { .. } => unreachable!("publish runs inside the Tokio runtime"),
+        Command::McpStdio { .. } => unreachable!("mcp-stdio runs inside the Tokio runtime"),
         Command::Upgrade => STABLE_URL_PREFIX,
         Command::UpgradeEdge => EDGE_URL_PREFIX,
     };

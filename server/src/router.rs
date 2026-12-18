@@ -37,6 +37,23 @@ where
     }
 }
 
+/// Reads a local space's assistant help without granting access to other routes.
+pub async fn local_help(router: Router) -> Response {
+    use tower::ServiceExt;
+
+    let request = Request::builder()
+        .uri("/.help")
+        .header(axum::http::header::HOST, "localhost")
+        .header(axum::http::header::ACCEPT, "application/json")
+        .extension(crate::auth::authorizer::Forwarded::internal_read())
+        .body(axum::body::Body::empty())
+        .expect("a fixed help request is valid");
+    match router.oneshot(request).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    }
+}
+
 /// Publishing current content does not publish its history; history reads
 /// require Write, while sync metadata is available to authenticated readers.
 pub(crate) fn required_level(method: &Method, path: &str) -> AccessLevel {

@@ -10,6 +10,7 @@ pub mod cli;
 pub mod config;
 pub mod embed;
 mod legacy_env;
+mod mcp_stdio;
 pub mod multi;
 pub(crate) mod publish;
 pub mod server;
