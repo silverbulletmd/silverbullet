@@ -1,7 +1,11 @@
 // Test helper: builds an ObjectIndex over the KV scan or the Wasm engine, so
 // one suite can run against both with `describe.each(TEST_ENGINES)`.
+import type { ClientCore } from "../../client_core.ts";
 import { Config } from "../../config.ts";
 import { EventHook } from "../../plugos/hooks/event.ts";
+import { indexSyscalls } from "../../plugos/syscalls/index.ts";
+import type { SyscallDefinition } from "../../plugos/system.ts";
+import { LuaNativeJSFunction, LuaTable } from "../../space_lua/runtime.ts";
 import { DataStore } from "../datastore.ts";
 import { MemoryKvPrimitives } from "../memory_kv_primitives.ts";
 import { DataStoreMQ } from "../mq.datastore.ts";
@@ -71,4 +75,30 @@ export async function createTestIndex(
     await testTransport(engine, ds),
   );
   return { index, ds, eventHook, mq, config };
+}
+
+/**
+ * `index.<name>` as a space exposes it: the collection-factory syscalls of
+ * `indexSyscalls`, bound to `objectIndex`.
+ */
+export function indexLuaTable(objectIndex: ObjectIndex): LuaTable {
+  const table = new LuaTable();
+  const syscalls = indexSyscalls(objectIndex, {} as ClientCore) as Record<
+    string,
+    SyscallDefinition
+  >;
+  for (const [key, def] of Object.entries(syscalls)) {
+    if (!def.collectionFactory) continue;
+    const name = key.replace(/^index\./, "");
+    void table.rawSet(
+      name,
+      new LuaNativeJSFunction({
+        kind: "syscall",
+        name: `index.${name}`,
+        collectionFactory: true,
+        callback: (...args: any[]) => def.callback({} as any, ...args),
+      }),
+    );
+  }
+  return table;
 }
