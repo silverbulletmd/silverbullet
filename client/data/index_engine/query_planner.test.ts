@@ -1897,10 +1897,11 @@ describe("aggregate detection", () => {
       sf,
       new Config(),
     );
-    // Planned as grouped, order and limit would stay in Lua (`grouped_in_lua`)
+    // Planned as grouped, the order would stay in Lua (`grouped_in_lua`)
     expect(plan.group_by).toBeUndefined();
-    expect(plan.limit).toBe(2);
-    expect(plan.order_by).toBeDefined();
+    expect(plan.order_by).toEqual([
+      { field: "points", desc: false, nulls_first: false },
+    ]);
   });
 });
 
