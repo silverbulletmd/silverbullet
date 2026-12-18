@@ -23,3 +23,18 @@ pub mod setup;
 pub mod setup_api;
 pub mod users;
 pub mod validate;
+
+fn egress_policy() -> std::sync::Arc<silverbullet_server_common::egress::EgressPolicy> {
+    use silverbullet_server_common::egress::EgressPolicy;
+
+    #[cfg(not(test))]
+    {
+        EgressPolicy::process()
+    }
+    #[cfg(test)]
+    {
+        // Parallel tests boot independent servers, each replacing the entire allow list.
+        thread_local!(static POLICY: std::sync::Arc<EgressPolicy> = Default::default());
+        POLICY.with(std::sync::Arc::clone)
+    }
+}
