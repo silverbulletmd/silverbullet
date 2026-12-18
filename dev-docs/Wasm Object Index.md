@@ -21,7 +21,7 @@ Done on this branch:
   - Columns grow by 1/8 with headroom instead of doubling.
   - The Wasm module is built with `opt-level = "s"` (`wasm-opt -Os`) instead of `"z"`; decoding is about 2.3× faster for ~23 KB more gzipped (197 KB vs 174 KB).
   - The build then always runs `wasm-opt -O3` from the pinned `binaryen` devDependency (a missing one fails the build), and query plans are read by hand from a JSON value instead of through serde's derives: 172 KB gzipped, gated at 176 KiB in `wasm_smoke.test.ts`.
-  - `hydrateLocators` reads uncached pages 256 at a time in key order, each batch with a `getAll` per run of wanted keys (`readRawPages`) rather than a `get` per page.
+  - `hydrateLocators` reads uncached pages 256 at a time in key order, each batch with a `getAll` per run of up to 16 wanted keys (`readRawPages`) rather than a `get` per page, and caches the pages it reads without cloning them again. Fewer requests alone didn't help: in Chromium one `getAll` over 2,000 pages is slower than a `get` per page; the 16-record runs and the skipped clone took hydrating every task of the generated space from about 160 to 89 ms.
   - The module compiles while the snapshot is read from IndexedDB.
   - WAL records for page replacements store only `{op, page}`; the entries are read from `pages` at the same head (retrying if another tab moved it). Store format version is 4.
 
