@@ -772,7 +772,7 @@ fn try_build_parts(
         anonymous_writable,
         access_policy: access_policy.clone(),
         login,
-        egress: silverbullet_server_common::egress::EgressPolicy::process(),
+        egress: crate::multi::egress_policy(),
         shell: ShellConfig {
             enabled: shell_enabled,
             whitelist: config.shell.whitelist.clone(),

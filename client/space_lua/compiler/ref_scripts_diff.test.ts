@@ -21,6 +21,8 @@ const dir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 /** Why a statement may fail under Lua 5.4 */
 const PLATFORM = "platform: macOS printf prints NaN as 'nan' (glibc: '-nan')";
 const EXTENSION = "Space Lua extension, not in Lua 5.4";
+const UTF16 =
+  "divergence: Space Lua strings are UTF-16 code units; Lua 5.4 strings are bytes";
 const GOTO_AT_COMPILE =
   "divergence: Lua rejects an invalid goto when compiling the chunk; Space Lua raises when the function runs";
 
@@ -97,6 +99,10 @@ const KNOWN: Record<string, Record<string, string>> = {
       "divergence: Space Lua's !%z is +0000; C strftime gives the local offset",
     'assertEquals(os.date("!%Y-%m-%d %H:%M", 1760000000123 / 1000), "2025-10-09 08:53")':
       "extension: Space Lua's os.date accepts a fractional time",
+  },
+  "stdlib/pattern_test.lua": {
+    'assertEqual(string.find("héllo wörld", "%s"), 6)': UTF16,
+    'assertEqual(string.match("héllo wörld", "w(.)rld"), "ö")': UTF16,
   },
   "stdlib/string_test.lua": {
     'local parts = string.split("a,b,c", ",")': EXTENSION,

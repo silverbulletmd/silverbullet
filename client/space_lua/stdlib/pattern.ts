@@ -40,8 +40,9 @@ type Capture = {
 };
 
 export type MatchState = {
+  // The subject is read with `src.charCodeAt`, not copied: `find` and `match`
+  // are called in loops over long strings with a moving `init`
   src: string;
-  s: Uint16Array;
   slen: number;
   p: Uint16Array;
   plen: number;
@@ -171,7 +172,7 @@ function singleMatch(
   ep: number,
 ): boolean {
   if (si >= ms.slen) return false;
-  const c = ms.s[si];
+  const c = ms.src.charCodeAt(si);
   const pch = ms.p[pi];
   if (pch === CH_DOT) return true;
   if (pch === CH_ESC) {
@@ -187,7 +188,7 @@ function matchBalance(ms: MatchState, si: number, pi: number): number {
   if (pi >= ms.plen - 1) {
     throw new Error("malformed pattern (missing arguments to '%b')");
   }
-  if (si >= ms.slen || ms.s[si] !== ms.p[pi]) {
+  if (si >= ms.slen || ms.src.charCodeAt(si) !== ms.p[pi]) {
     return -1;
   }
   const b = ms.p[pi];
@@ -195,7 +196,7 @@ function matchBalance(ms: MatchState, si: number, pi: number): number {
   let cont = 1;
   si++;
   while (si < ms.slen) {
-    const sc = ms.s[si];
+    const sc = ms.src.charCodeAt(si);
     if (sc === e) {
       if (--cont === 0) return si + 1;
     } else if (sc === b) {
@@ -278,7 +279,9 @@ function matchCapture(ms: MatchState, si: number, l: number): number {
   const len = cap.len;
   if (ms.slen - si < len) return -1;
   for (let k = 0; k < len; k++) {
-    if (ms.s[cap.init + k] !== ms.s[si + k]) return -1;
+    if (ms.src.charCodeAt(cap.init + k) !== ms.src.charCodeAt(si + k)) {
+      return -1;
+    }
   }
   return si + len;
 }
@@ -330,8 +333,8 @@ function match(ms: MatchState, si: number, pi: number): number {
           throw new Error("missing '[' after '%f' in pattern");
         }
         const ep = classEnd(ms.p, ms.plen, pi);
-        const previous = si === 0 ? 0 : ms.s[si - 1];
-        const current = si < ms.slen ? ms.s[si] : 0;
+        const previous = si === 0 ? 0 : ms.src.charCodeAt(si - 1);
+        const current = si < ms.slen ? ms.src.charCodeAt(si) : 0;
         if (
           !matchBracketClass(previous, ms.p, pi, ep - 1) &&
           matchBracketClass(current, ms.p, pi, ep - 1)
@@ -404,7 +407,6 @@ function match(ms: MatchState, si: number, pi: number): number {
 }
 
 function createMatchState(s: string, p: string): MatchState {
-  const sb = toCodeUnits(s);
   const pb = toCodeUnits(p);
   const capture: Capture[] = new Array(MAX_CAPTURES);
   for (let i = 0; i < MAX_CAPTURES; i++) {
@@ -412,8 +414,7 @@ function createMatchState(s: string, p: string): MatchState {
   }
   return {
     src: s,
-    s: sb,
-    slen: sb.length,
+    slen: s.length,
     p: pb,
     plen: pb.length,
     level: 0,

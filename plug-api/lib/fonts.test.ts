@@ -209,6 +209,44 @@ test("a font value is a font, a CSS stack, an unknown name, or unsafe", () => {
   });
 });
 
+test("a bare generic family is used as written, not treated as a key", () => {
+  // Browsers resolve these themselves, so a bare one can never be a
+  // `fonts.available` key to wait for (#2397).
+  for (const generic of [
+    "serif",
+    "sans-serif",
+    "cursive",
+    "fantasy",
+    "monospace",
+    "system-ui",
+    "ui-serif",
+    "ui-sans-serif",
+    "ui-monospace",
+    "ui-rounded",
+    "math",
+    "fangsong",
+    "SANS-SERIF",
+  ]) {
+    expect(parseFontValue(generic, available), generic).toEqual({
+      type: "stack",
+      stack: generic,
+    });
+  }
+  // An installed library keeps its key, generic-looking or not.
+  const monospace = { ...available, monospace: available["jetbrains-mono"] };
+  expect(parseFontValue("monospace", monospace)).toEqual({
+    type: "font",
+    entry: available["jetbrains-mono"],
+  });
+});
+
+test("a bare generic family resolves instead of falling back to the default", () => {
+  expect(resolveFamily(["sans-serif"], available)).toBe("sans-serif");
+  expect(resolveFamily(["uninstalled-font", "monospace"], available)).toBe(
+    "monospace",
+  );
+});
+
 test("a fallback font's own files load when the slot falls back to it", () => {
   const lora: FontEntry = {
     name: "Lora",

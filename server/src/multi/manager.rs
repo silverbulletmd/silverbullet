@@ -211,8 +211,7 @@ impl MultiManager {
             server_config.runtime_idle_timeout.saturating_mul(60),
             std::sync::atomic::Ordering::SeqCst,
         );
-        silverbullet_server_common::egress::EgressPolicy::process()
-            .set_allow_hosts(&server_config.proxy.allow_hosts);
+        crate::multi::egress_policy().set_allow_hosts(&server_config.proxy.allow_hosts);
         // Before any instance opens its index (see `search_policy::boot`).
         let deps = InstanceDeps {
             search: search_policy::boot(deps.search, &server_config, &config, sweep_search),
@@ -403,8 +402,7 @@ impl MultiManager {
             config.runtime_idle_timeout * 60,
             std::sync::atomic::Ordering::SeqCst,
         );
-        silverbullet_server_common::egress::EgressPolicy::process()
-            .set_allow_hosts(&config.proxy.allow_hosts);
+        crate::multi::egress_policy().set_allow_hosts(&config.proxy.allow_hosts);
         if !config.runtime_api {
             for instance in inner.instances.values() {
                 if let Some(runtime) = &instance.runtime {

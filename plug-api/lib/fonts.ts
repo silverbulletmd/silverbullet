@@ -124,9 +124,18 @@ export type FontValue =
   | { type: "unsafe" };
 
 /**
+ * The CSS generic family keywords. They are reserved family names every
+ * browser resolves on its own, so a bare one is usable as written and can
+ * never be a `fonts.available` key waiting to be installed.
+ */
+const GENERIC_FAMILY =
+  /^(serif|sans-serif|cursive|fantasy|monospace|system-ui|ui-serif|ui-sans-serif|ui-monospace|ui-rounded|math|fangsong)$/i;
+
+/**
  * A key wins over a stack. A bare word is a key, never a family name: a
  * single family without a fallback is far more likely an uninstalled font
- * library's key than a font the system has.
+ * library's key than a font the system has — except a generic family, which
+ * the browser itself provides (#2397).
  */
 export function parseFontValue(
   value: string,
@@ -136,6 +145,7 @@ export function parseFontValue(
   if (entry) return { type: "font", entry };
   if (!isSafeFontValue(value)) return { type: "unsafe" };
   if (/[\s,'"]/.test(value)) return { type: "stack", stack: value };
+  if (GENERIC_FAMILY.test(value)) return { type: "stack", stack: value };
   return { type: "unknown" };
 }
 

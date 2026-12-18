@@ -394,7 +394,7 @@ async fn proxy_allow_hosts_persist_apply_live_and_reject_bad_entries() {
     let dir = tempfile::tempdir().unwrap();
     let (router, manager, users) = admin_router(&dir);
     let cookie = session_cookie(&users, "admin");
-    let policy = silverbullet_server_common::egress::EgressPolicy::process();
+    let policy = crate::multi::egress_policy();
     assert!(manager.proxy_allow_hosts().is_empty());
 
     let response = authed(
@@ -447,7 +447,7 @@ async fn proxy_allow_hosts_persist_apply_live_and_reject_bad_entries() {
 }
 
 fn policy_allows_loopback() -> bool {
-    silverbullet_server_common::egress::EgressPolicy::process()
+    crate::multi::egress_policy()
         .check("x.test", "127.0.0.1".parse().unwrap())
         .is_ok()
 }

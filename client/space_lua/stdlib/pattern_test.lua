@@ -159,6 +159,9 @@ assertEqual(string.match("hello world", "(%a+) %1"), nil)
 local ch = string.match("aabcc", "(.)%1")
 assertEqual(ch, "a")
 
+-- A back-reference longer than what's left of the string
+assertEqual(string.match("abcab", "(abc)%1"), nil)
+
 -- 9. Balanced match %bxy
 
 assertEqual(string.match("(hello (world))", "%b()"), "(hello (world))")
@@ -184,6 +187,14 @@ assertEqual(#words, 3)
 assertEqual(words[1], "one")
 assertEqual(words[2], "two")
 assertEqual(words[3], "three")
+
+-- Transition at string end: past the last character counts as \0
+assertEqual(string.match("hello", "%a+%f[%A]"), "hello")
+assertEqual(string.match("one two", "%a+%f[%z]"), "two")
+
+-- Non-ASCII text: positions count characters (UTF-16 code units)
+assertEqual(string.find("héllo wörld", "%s"), 6)
+assertEqual(string.match("héllo wörld", "w(.)rld"), "ö")
 
 -- 11. string.find
 
