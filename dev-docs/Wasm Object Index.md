@@ -1,6 +1,6 @@
 # Wasm Object Index: status and next steps
 
-Status as of 2026-12-15, branch `wasm-object-index`. Architecture is described in `ARCHITECTURE.md` of the app repo ("browser object index"); this page records where the work stands, what was measured, and what is left.
+Status as of 2026-12-18, branch `index-only`. Architecture is described in `ARCHITECTURE.md` of the app repo ("browser object index"); this page records where the work stands, what was measured, and what is left.
 
 ## Where it stands
 
@@ -24,8 +24,11 @@ Done on this branch:
   - `hydrateLocators` reads uncached pages 256 at a time in key order, each batch with a `getAll` per run of up to 16 wanted keys (`readRawPages`) rather than a `get` per page, and caches the pages it reads without cloning them again. Fewer requests alone didn't help: in Chromium one `getAll` over 2,000 pages is slower than a `get` per page; the 16-record runs and the skipped clone took hydrating every task of the generated space from about 160 to 89 ms.
   - The module compiles while the snapshot is read from IndexedDB.
   - WAL records for page replacements store only `{op, page}`; the entries are read from `pages` at the same head (retrying if another tab moved it). Store format version is 4.
+- Anchored Lua patterns push down as prefix filters: `string.find(f, "^lit")`, `f:match("^lit")` and `string.sub(f, 1, #lit) == lit` run as `{kind = "prefix"}` when the pattern is a plain literal; anything else, `plain`/`init` arguments and non-string fields stay in Lua.
+- `where` and `having` follow Lua truthiness on every path (engine, KV, plain Lua): only `nil` and `false` drop a row.
+- Strings reach the engine well-formed: `wellFormedJson` swaps lone UTF-16 surrogates (which Lua strings can hold, and the engine's JSON parser refuses) for U+FFFD in values and keys. Should the engine still refuse a record the store has committed, its page is dropped from the engine in that record's generation, identically on replay and in every tab, instead of blocking later writes.
 
-Gates at the last commit: `make fmt`, `make check` clean; `npx vitest run` 6,312 passed, 9 skipped; cargo 3,030 passed; `e2e/flows/workbench.test.ts` passes on chromium and webkit.
+Gates at the last commit: `make check` clean; `npx vitest run` 6,405 passed, 9 skipped; `cargo test -p silverbullet-index` 35 passed; clippy `-D warnings` clean on native and wasm32; the Wasm build is 171.6 KB gzipped (gate 176 KiB); `e2e/flows/workbench.test.ts` passes on chromium.
 
 ## Explaining queries
 
@@ -73,7 +76,7 @@ In the iOS Simulator use `http://127.0.0.1:3311`, not `localhost`.
 
 - `reportError` throws "Cannot read properties of undefined (reading 'flashNotification')" when an error is reported before the UI exists. Not yet checked on `main`.
 - `workbench_configuration.test.ts` is flaky (see above).
-- Query widgets that render during a full reindex show "No results" and stay that way when indexing finishes; a reload shows the results. Seen after moving the test space (which forces a reindex); not yet checked against the KV engine or `main`.
+- Query widgets that render during a full reindex were once seen to show "No results" and stay that way when indexing finished, after moving the test space. Not reproduced since, on this branch or on `main` (e86924060), in Chromium with and without the service worker: on a fresh client with a generated 5,502-page space opened on its `Test Queries` page, with a manual reindex followed by opening a page of widgets, and with a reindex run from another tab. In each case the widgets fill in once indexing ends.
 
 ## Next steps
 
@@ -85,4 +88,4 @@ Roughly in order:
 4. **Memory:** measure steady-state memory against the ~25–35 MB target at 25k pages and cut where it's over.
 5. **Merge into Core `main`**, then commit the app repo's doc updates (`ARCHITECTURE.md`, `AGENTS.md`, `SERVER_INVARIANTS.md`).
 6. **Rebase the Lua compiler branch** onto this one once merged.
-7. **Milestone 2: Pro's Node runtime runs the native engine in its Rust host.** Pro's host runs `silverbullet-index` natively, one engine per space, and its Node workers reach it through an `IndexTransport` over the host pipe (`HostIndexTransport`), so `ObjectIndex` keeps its validation, transforms and tag decorations. Pro keeps the index in the space's `store.redb`: the engine's snapshot sections, and each page's objects in `index_pages`. The Rust host reads the matching objects from `index_pages` and streams them to the workers as rows in bounded batches. Pro's KV index and its memoized scans are gone. What remains for Core is retiring `KvIndexTransport` and `TagScanCache` once tests no longer need them. (The earlier ideas of a native engine in Desktop's backend, `/.index/query` and `/.index/snapshot`, and an HTTP transport for thin clients are dropped.)
+7. **Milestone 2: Pro's Node runtime runs the native engine in its Rust host.** Pro's host runs `silverbullet-index` natively, one engine per space, and its Node workers reach it through an `IndexTransport` over the host pipe (`HostIndexTransport`), so `ObjectIndex` keeps its validation, transforms and tag decorations. Pro keeps the index in the space's `store.redb`: the engine's snapshot sections, and one record per object in `index_objects`, keyed by (page, tag, ref). The Rust host reads the matching objects from `index_objects` and streams them to the workers as rows in bounded batches. Pro's KV index and its memoized scans are gone. In Core, `KvIndexTransport` (with its `TagScanCache`) stays: it is the browser's fallback when the Wasm engine can't start, and what tests run by default. (The earlier ideas of a native engine in Desktop's backend, `/.index/query` and `/.index/snapshot`, and an HTTP transport for thin clients are dropped.)
