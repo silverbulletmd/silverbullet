@@ -9,6 +9,7 @@ import type {
 } from "@silverbulletmd/silverbullet/type/index";
 import { relationToLink } from "../../plugs/index/link.ts";
 import type { Config } from "../config.ts";
+import { withWebLock } from "../lib/web_lock.ts";
 import type { EventHook } from "../plugos/hooks/event.ts";
 import { validateObject } from "../plugos/syscalls/jsonschema.ts";
 import type { Space } from "../space.ts";
@@ -541,25 +542,7 @@ export class ObjectIndex {
    * Cross-window mutual exclusion for global reindex work.
    */
   private async withLock<T>(fn: () => Promise<T>): Promise<T> {
-    const locks =
-      typeof navigator !== "undefined" ? (navigator as any)?.locks : undefined;
-    if (!locks?.request) {
-      return fn();
-    }
-    const lockName = this.transport.getReindexLockName();
-    try {
-      return await locks.request(lockName, fn);
-    } catch (err) {
-      // Plain HTTP LAN contexts may reject navigator.locks with SecurityError.
-      if (
-        err &&
-        typeof err === "object" &&
-        (err as { name?: unknown }).name === "SecurityError"
-      ) {
-        return fn();
-      }
-      throw err;
-    }
+    return (await withWebLock(this.transport.getReindexLockName(), fn)) as T;
   }
 
   public hasFullIndexCompleted(): Promise<boolean> {

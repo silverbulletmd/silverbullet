@@ -1,4 +1,5 @@
 import type { ObjectValue } from "@silverbulletmd/silverbullet/type/index";
+import { withWebLock } from "../../lib/web_lock.ts";
 import {
   INDEX_STORE_FORMAT_VERSION,
   type IndexStore,
@@ -477,45 +478,7 @@ export class LocalWasmTransport implements IndexTransport {
     ifAvailable: boolean,
     fn: () => Promise<T | undefined>,
   ): Promise<T | undefined> {
-    const locks =
-      typeof navigator !== "undefined"
-        ? (
-            navigator as {
-              locks?: {
-                request?: (
-                  name: string,
-                  options: { ifAvailable?: boolean },
-                  cb: (lock: unknown) => Promise<T | undefined>,
-                ) => Promise<T | undefined>;
-              };
-            }
-          ).locks
-        : undefined;
-    if (!locks?.request) {
-      return fn();
-    }
-    try {
-      return await locks.request(
-        this.getReindexLockName(),
-        { ifAvailable },
-        async (lock) => {
-          if (ifAvailable && !lock) {
-            return undefined;
-          }
-          return fn();
-        },
-      );
-    } catch (err) {
-      // Plain HTTP LAN contexts may reject navigator.locks with SecurityError.
-      if (
-        err &&
-        typeof err === "object" &&
-        (err as { name?: unknown }).name === "SecurityError"
-      ) {
-        return fn();
-      }
-      throw err;
-    }
+    return withWebLock(this.getReindexLockName(), fn, { ifAvailable });
   }
 
   async isAvailable(): Promise<boolean> {
