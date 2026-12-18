@@ -7,7 +7,7 @@ import {
   exportKey,
   hashSHA256,
 } from "@silverbulletmd/silverbullet/lib/crypto";
-import { type IDBPDatabase, openDB } from "idb";
+import { type IDBPDatabase, type IDBPObjectStore, openDB } from "idb";
 import { cleanRefKey, type IndexEntry } from "./query_plan.ts";
 
 // 3: snapshot sections are stored in packs of SECTIONS_PER_PACK.
@@ -27,6 +27,19 @@ const META_KEY = "meta";
 // awaiting WebCrypto, which would auto-commit the transaction.
 const HEAD_KEY = "head";
 const SNAP_KEY = "snap";
+
+// Page payloads are read with one `getAll` per run of wanted keys that sit
+// next to each other in key order, instead of one `get` per page (see
+// readRawPages).
+/** Below this many pages, a read is one `get` per page. */
+const RANGE_READ_MIN_PAGES = 16;
+/**
+ * A range read needs the span's keys first; when the span holds more than
+ * this many keys per wanted page, the pages are read one `get` each.
+ */
+const RANGE_READ_MAX_KEYS_PER_PAGE = 4;
+/** Unwanted records one `getAll` may read past before the run splits. */
+const RANGE_READ_MAX_GAP = 2;
 
 /**
  * The store's write position, shared by every tab. `gen` is the generation of
@@ -395,6 +408,73 @@ function toUint8Array(raw: unknown): Uint8Array {
     return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
   }
   throw new SnapshotCorruptError("Unexpected non-binary payload in store");
+}
+
+type PagesReadStore = Pick<
+  IDBPObjectStore<unknown, string[], string, "readonly" | "readwrite">,
+  "get" | "getAll" | "getAllKeys"
+>;
+
+/**
+ * The raw payloads stored under `keys`, in the order of `keys` (undefined
+ * where there is none), read in one transaction with as few requests as
+ * possible. Wanted keys are sorted into key order (IndexedDB orders string
+ * keys by code unit, as `Array.prototype.sort` does), the keys in their span
+ * are read, and each run of wanted keys, with at most RANGE_READ_MAX_GAP
+ * unwanted ones inside, becomes one `getAll`. A sparse span, or a short
+ * list, is read one `get` per key instead.
+ */
+export async function readRawPages(
+  store: PagesReadStore,
+  keys: string[],
+): Promise<unknown[]> {
+  const getEach = (ks: string[]) => Promise.all(ks.map((k) => store.get(k)));
+  if (keys.length < RANGE_READ_MIN_PAGES) return getEach(keys);
+
+  const sorted = [...new Set(keys)].sort();
+  const wanted = new Set(sorted);
+  const maxSpanKeys = sorted.length * RANGE_READ_MAX_KEYS_PER_PAGE;
+  const spanKeys = (await store.getAllKeys(
+    IDBKeyRange.bound(sorted[0], sorted[sorted.length - 1]),
+    maxSpanKeys + 1,
+  )) as string[];
+  if (spanKeys.length > maxSpanKeys) return getEach(keys);
+
+  // Runs as [first, last] indexes into spanKeys, both wanted.
+  const runs: [number, number][] = [];
+  let first = -1;
+  let last = -1;
+  for (let i = 0; i < spanKeys.length; i++) {
+    if (wanted.has(spanKeys[i])) {
+      if (first < 0) first = i;
+      last = i;
+    } else if (first >= 0 && i - last > RANGE_READ_MAX_GAP) {
+      runs.push([first, last]);
+      first = -1;
+    }
+  }
+  if (first >= 0) runs.push([first, last]);
+
+  const byKey = new Map<string, unknown>();
+  await Promise.all(
+    runs.map(async ([from, to]) => {
+      const values = await store.getAll(
+        IDBKeyRange.bound(spanKeys[from], spanKeys[to]),
+      );
+      // A readonly transaction sees no writes, so a run holds exactly the
+      // keys read above; anything else is read key by key.
+      if (values.length !== to - from + 1) {
+        const runKeys = spanKeys.slice(from, to + 1);
+        const each = await getEach(runKeys);
+        runKeys.forEach((k, i) => byKey.set(k, each[i]));
+        return;
+      }
+      for (let i = from; i <= to; i++) {
+        if (wanted.has(spanKeys[i])) byKey.set(spanKeys[i], values[i - from]);
+      }
+    }),
+  );
+  return keys.map((k) => byKey.get(k));
 }
 
 export class IndexedDBStore implements IndexStore {
@@ -828,7 +908,7 @@ export class IndexedDBStore implements IndexStore {
       const pagesStore = tx.objectStore(PAGES_STORE);
       const [headVal, vals] = await Promise.all([
         tx.objectStore(META_STORE).get(HEAD_KEY),
-        Promise.all(encodedKeys.map((k) => pagesStore.get(k))),
+        readRawPages(pagesStore, encodedKeys),
         tx.done,
       ]);
       return { rawHead: headVal, rawValues: vals };
@@ -865,7 +945,7 @@ export class IndexedDBStore implements IndexStore {
     const rawValues = await this.withRecovery(async (db) => {
       const tx = db.transaction(PAGES_STORE, "readonly");
       const [vals] = await Promise.all([
-        Promise.all(encodedKeys.map((k) => tx.store.get(k))),
+        readRawPages(tx.store, encodedKeys),
         tx.done,
       ]);
       return vals;

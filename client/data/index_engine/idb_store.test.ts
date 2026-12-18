@@ -6,6 +6,7 @@ import {
   INDEX_STORE_FORMAT_VERSION,
   IndexedDBStore,
   InMemoryPayloadStore,
+  readRawPages,
   SECTIONS_PER_PACK,
 } from "./idb_store.ts";
 import type { IndexEntry } from "./query_plan.ts";
@@ -587,5 +588,76 @@ describe("IndexedDBStore", () => {
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
+  });
+});
+
+describe("readRawPages", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function storeWith(keys: string[]) {
+    const db = await openDB(uniqueDbName("raw_pages"), 1, {
+      upgrade(db) {
+        db.createObjectStore("pages");
+      },
+    });
+    const tx = db.transaction("pages", "readwrite");
+    for (const k of keys) await tx.store.put(`v:${k}`, k);
+    await tx.done;
+    return db;
+  }
+
+  test("reads runs of keys with one getAll each, bridging small gaps", async () => {
+    const all = Array.from(
+      { length: 100 },
+      (_, i) => `k${String(i).padStart(3, "0")}`,
+    );
+    const db = await storeWith(all);
+    // Runs 0-19 and 22-39 (a gap of 2 is bridged), then 43-59 (a gap of 3
+    // splits), asked for out of order and with a key that isn't stored.
+    const wanted = [
+      ...all.slice(43, 60),
+      "k0505",
+      ...all.slice(0, 20),
+      ...all.slice(22, 40),
+    ];
+    const proto = globalThis.IDBObjectStore.prototype as any;
+    const getAll = vi.spyOn(proto, "getAll");
+    const get = vi.spyOn(proto, "get");
+    const getAllKeys = vi.spyOn(proto, "getAllKeys");
+    const tx = db.transaction("pages", "readonly");
+    const values = await readRawPages(tx.store, wanted);
+    expect(values).toEqual(
+      wanted.map((k) => (k === "k0505" ? undefined : `v:${k}`)),
+    );
+    expect(getAllKeys).toHaveBeenCalledTimes(1);
+    expect(getAll).toHaveBeenCalledTimes(2);
+    expect(get).not.toHaveBeenCalled();
+    db.close();
+  });
+
+  test("reads short lists and sparse spans one get per key", async () => {
+    const all = Array.from(
+      { length: 200 },
+      (_, i) => `k${String(i).padStart(3, "0")}`,
+    );
+    const db = await storeWith(all);
+    const proto = globalThis.IDBObjectStore.prototype as any;
+    const getAll = vi.spyOn(proto, "getAll");
+    const get = vi.spyOn(proto, "get");
+    for (const wanted of [
+      all.slice(0, 5),
+      all.filter((_, i) => i % 5 === 0), // 5 keys in the span per wanted key
+    ]) {
+      get.mockClear();
+      const tx = db.transaction("pages", "readonly");
+      expect(await readRawPages(tx.store, wanted)).toEqual(
+        wanted.map((k) => `v:${k}`),
+      );
+      expect(get).toHaveBeenCalledTimes(wanted.length);
+    }
+    expect(getAll).not.toHaveBeenCalled();
+    db.close();
   });
 });
