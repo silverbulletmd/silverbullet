@@ -1,40 +1,8 @@
 import { SnapshotCorruptError } from "./index_store.ts";
 import { toWellFormed } from "./query_plan.ts";
-import type { BroadcastChannelLike } from "./store_sync.ts";
 
 // The build's service worker cache name (build/build_client.ts)
 declare const __SB_CACHE_NAME__: string | undefined;
-
-/** What the engine reports about itself (`getStats`). */
-export type IndexStats = {
-  generation: number;
-  pages: number;
-  live_docs: number;
-  total_slots: number;
-  unique_strings: number;
-  fields: number;
-  bitmap_bytes: number;
-  forward_bytes: number;
-  string_bytes: number;
-  scalar_slots: number;
-  arr_slots: number;
-  dead_scalar_slots: number;
-  dead_arr_slots: number;
-  tag_sets: number;
-  delta_strings: number;
-};
-
-export type LocalWasmTransportOptions = {
-  maxCacheBytes?: number;
-  desiredIndexVersion?: number;
-  walCompactionThreshold?: number;
-  walCompactionBytes?: number;
-  autoCompact?: boolean;
-  compactionIdleDelayMs?: number;
-  wasmBytes?: Uint8Array | ArrayBuffer;
-  wasmLoader?: () => Promise<Uint8Array | ArrayBuffer>;
-  createBroadcastChannel?: (name: string) => BroadcastChannelLike;
-};
 
 type WasmExports = {
   memory: WebAssembly.Memory;

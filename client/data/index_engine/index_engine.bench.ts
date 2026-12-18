@@ -23,8 +23,8 @@ import { ObjectIndex } from "../object_index.ts";
 import { InMemoryPayloadStore } from "./memory_store.ts";
 import type { IndexEntry } from "./query_plan.ts";
 import { seedPage } from "./test_seed.ts";
-import type { IndexStats } from "./wasm_module.ts";
 import { LocalWasmTransport } from "./wasm_transport.ts";
+import type { IndexStats } from "./wasm_transport_config.ts";
 
 const PAGE_COUNT = 25_000;
 const PROJECT_PAGE_COUNT = 1_000;

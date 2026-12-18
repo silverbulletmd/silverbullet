@@ -15,6 +15,7 @@ import {
   estimateValueBytes,
   PayloadLruCache,
 } from "./payload_cache.ts";
+import { hydrateLocators } from "./payload_hydrate.ts";
 import {
   DESIRED_INDEX_VERSION,
   type DocLocator,
@@ -28,43 +29,34 @@ import {
 import {
   type BroadcastChannelLike,
   handleBroadcastMessage,
-  hydrateLocators,
   type IndexBroadcastMessage,
   reloadSnapshotFromStore,
+  type StoreSyncHost,
   syncFromStore,
 } from "./store_sync.ts";
 import {
   createInstanceId,
   getDefaultCompiledModule,
-  type IndexStats,
-  type LocalWasmTransportOptions,
   WasmInputError,
   type WasmInstanceWrapper,
   wrapWasmInstance,
 } from "./wasm_module.ts";
 
-export type CompactionResult = {
-  compacted: boolean;
-  sectionsWritten: number[];
-  snapshotGen: number;
-};
-
-const DEFAULT_WAL_COMPACTION_THRESHOLD = 200;
-
-const DEFAULT_WAL_COMPACTION_BYTES = 1024 * 1024;
-
-const DEFAULT_IDLE_COMPACTION_DELAY_MS = 100;
-
-/** Store-head conflicts a single write retries before giving up. */
-const MAX_WRITE_ATTEMPTS = 8;
-
-/** Lineage conflicts a single compaction retries before giving up. */
-const MAX_COMPACTION_ATTEMPTS = 3;
+import {
+  type CompactionResult,
+  DEFAULT_IDLE_COMPACTION_DELAY_MS,
+  DEFAULT_WAL_COMPACTION_BYTES,
+  DEFAULT_WAL_COMPACTION_THRESHOLD,
+  type IndexStats,
+  type LocalWasmTransportOptions,
+  MAX_COMPACTION_ATTEMPTS,
+  MAX_WRITE_ATTEMPTS,
+} from "./wasm_transport_config.ts";
 
 export class LocalWasmTransport implements IndexTransport {
   readonly pushdown = true;
   private wasm?: WasmInstanceWrapper;
-  lru: PayloadLruCache;
+  private lru: PayloadLruCache;
   private readonly desiredIndexVersion: number;
   private readonly walCompactionThreshold: number;
   private readonly walCompactionBytes: number;
@@ -75,11 +67,19 @@ export class LocalWasmTransport implements IndexTransport {
   private listeners = new Set<(event: IndexChangeEvent) => void>();
   private channel?: BroadcastChannel | BroadcastChannelLike;
   private writeQueue: Promise<void> = Promise.resolve();
-  closed = false;
+  private closed = false;
 
-  currentGeneration = 0;
-  /** The store epoch this engine's state belongs to (see `StoreHead`). */
-  epoch = "";
+  /**
+   * Generation bookkeeping shared with the cross-tab sync (`StoreSyncHost`).
+   * `epoch` is the store epoch this engine's state belongs to (see `StoreHead`).
+   */
+  private readonly sync = {
+    epoch: "",
+    generation: 0,
+    walPendingCount: 0,
+    walPendingBytes: 0,
+  };
+  private readonly syncHost: StoreSyncHost;
   /** Layout id of the persisted sections this engine loaded or last wrote. */
   private lineage?: string;
   /** Set once the engine trapped and could not be rebuilt from the store. */
@@ -91,14 +91,12 @@ export class LocalWasmTransport implements IndexTransport {
    * a failed write the store misses those sections: rewrite them all.
    */
   private fullSaveNeeded = false;
-  walPendingCount = 0;
-  walPendingBytes = 0;
   private compactionTimer?: ReturnType<typeof setTimeout>;
   private compactionScheduled = false;
   private activeCompaction?: Promise<CompactionResult | undefined>;
 
   constructor(
-    readonly store: IndexStore,
+    private readonly store: IndexStore,
     private readonly options: LocalWasmTransportOptions = {},
   ) {
     this.lru = new PayloadLruCache(
@@ -113,6 +111,17 @@ export class LocalWasmTransport implements IndexTransport {
     this.autoCompact = options.autoCompact ?? true;
     this.compactionIdleDelayMs =
       options.compactionIdleDelayMs ?? DEFAULT_IDLE_COMPACTION_DELAY_MS;
+    this.syncHost = {
+      store,
+      lru: this.lru,
+      state: this.sync,
+      isClosed: () => this.closed,
+      applyWalEntry: (entry) => this.applyWalEntry(entry),
+      emitChanged: (event) => this.emitChanged(event),
+      rebuildEngine: (cause) => this.rebuildEngine(cause),
+      recoverFromCorruptSnapshot: () => this.recoverFromCorruptSnapshot(),
+      loadFromColdBootData: (cold) => this.loadFromColdBootData(cold),
+    };
   }
 
   // `cacheBytes` to `wasmMemoryBytes` are for tests and the bench, which use
@@ -126,7 +135,7 @@ export class LocalWasmTransport implements IndexTransport {
   }
 
   generation(): number {
-    return this.currentGeneration;
+    return this.sync.generation;
   }
 
   getReindexLockName(): string {
@@ -213,7 +222,7 @@ export class LocalWasmTransport implements IndexTransport {
       const msg = event.data as IndexBroadcastMessage | undefined;
       if (!msg || msg.senderId === this.instanceId) return;
       void this.enqueueWrite(async () => {
-        await this.handleBroadcastMessage(msg);
+        await handleBroadcastMessage(this.syncHost, msg);
       }).catch((err) => {
         console.warn("[index] Failed to process broadcast message:", err);
       });
@@ -241,7 +250,7 @@ export class LocalWasmTransport implements IndexTransport {
     await this.loadFromColdBootData(cold);
   }
 
-  async loadFromColdBootData(cold: {
+  private async loadFromColdBootData(cold: {
     meta: IndexStoreMeta | undefined;
     sections: Uint8Array[];
     walTail: WalEntry[];
@@ -250,8 +259,8 @@ export class LocalWasmTransport implements IndexTransport {
   }): Promise<string[]> {
     const wasm = this.requireWasm();
     wasm.exports.reset();
-    this.currentGeneration = 0;
-    this.epoch = cold.head.epoch;
+    this.sync.generation = 0;
+    this.sync.epoch = cold.head.epoch;
     this.lineage = undefined;
     this.fullSaveNeeded = false;
 
@@ -278,11 +287,11 @@ export class LocalWasmTransport implements IndexTransport {
     try {
       if (cold.sections.length > 0) {
         wasm.loadSnapshot(cold.sections);
-        this.currentGeneration = this.readWasmGeneration();
+        this.sync.generation = this.readWasmGeneration();
         const snapshotGen = cold.meta?.snapshotGen ?? 0;
-        if (this.currentGeneration !== snapshotGen) {
+        if (this.sync.generation !== snapshotGen) {
           throw new SnapshotCorruptError(
-            `Snapshot sections are at generation ${this.currentGeneration}, metadata says ${snapshotGen}`,
+            `Snapshot sections are at generation ${this.sync.generation}, metadata says ${snapshotGen}`,
           );
         }
       }
@@ -292,17 +301,17 @@ export class LocalWasmTransport implements IndexTransport {
         const res = this.applyWalEntry(entry);
         for (const t of res.changed_tags) changedTags.add(t);
       }
-      if (this.currentGeneration !== cold.head.gen) {
+      if (this.sync.generation !== cold.head.gen) {
         throw new SnapshotCorruptError(
-          `WAL ends at generation ${this.currentGeneration}, store head is ${cold.head.gen}`,
+          `WAL ends at generation ${this.sync.generation}, store head is ${cold.head.gen}`,
         );
       }
 
       this.lineage = cold.sections.length > 0 ? cold.lineage : undefined;
       this.persistedSectionCount = cold.sections.length;
       this.lastSnapshotGen = cold.meta?.snapshotGen ?? 0;
-      this.walPendingCount = cold.walTail.length;
-      this.walPendingBytes = estimateValueBytes(cold.walTail);
+      this.sync.walPendingCount = cold.walTail.length;
+      this.sync.walPendingBytes = estimateValueBytes(cold.walTail);
       return [...changedTags];
     } catch (err) {
       console.warn(
@@ -314,18 +323,18 @@ export class LocalWasmTransport implements IndexTransport {
     }
   }
 
-  async recoverFromCorruptSnapshot(): Promise<void> {
+  private async recoverFromCorruptSnapshot(): Promise<void> {
     const wasm = this.requireWasm();
     wasm.exports.reset();
     this.lru.clear();
-    this.currentGeneration = 0;
+    this.sync.generation = 0;
     this.lineage = undefined;
     this.persistedSectionCount = 0;
     this.lastSnapshotGen = 0;
-    this.walPendingCount = 0;
-    this.walPendingBytes = 0;
+    this.sync.walPendingCount = 0;
+    this.sync.walPendingBytes = 0;
     await this.store.clearCorruptSnapshots(true);
-    this.epoch = (await this.store.getHead()).epoch;
+    this.sync.epoch = (await this.store.getHead()).epoch;
   }
 
   /**
@@ -333,10 +342,10 @@ export class LocalWasmTransport implements IndexTransport {
    * this engine and the store disagree, which `loadFromColdBootData` and
    * `syncFromStore` turn into a clean reload.
    */
-  applyWalEntry(entry: WalEntry): MutationResult {
-    if (entry.generation !== this.currentGeneration + 1) {
+  private applyWalEntry(entry: WalEntry): MutationResult {
+    if (entry.generation !== this.sync.generation + 1) {
       throw new SnapshotCorruptError(
-        `WAL gap: expected generation ${this.currentGeneration + 1}, found ${entry.generation}`,
+        `WAL gap: expected generation ${this.sync.generation + 1}, found ${entry.generation}`,
       );
     }
     const res = this.applyWalRecordToWasm(entry.record);
@@ -345,7 +354,7 @@ export class LocalWasmTransport implements IndexTransport {
         `Engine generation ${res.generation} after applying WAL generation ${entry.generation}`,
       );
     }
-    this.currentGeneration = res.generation;
+    this.sync.generation = res.generation;
     return res;
   }
 
@@ -359,7 +368,7 @@ export class LocalWasmTransport implements IndexTransport {
     write: (firstGen: number) => Promise<T>,
   ): Promise<{ firstGen: number; value: T }> {
     for (let attempt = 1; ; attempt++) {
-      const firstGen = this.currentGeneration + 1;
+      const firstGen = this.sync.generation + 1;
       try {
         const value = await write(firstGen);
         return { firstGen, value };
@@ -376,11 +385,11 @@ export class LocalWasmTransport implements IndexTransport {
   }
 
   private async catchUpWithStore(head: StoreHead): Promise<void> {
-    if (head.epoch !== this.epoch || head.gen < this.currentGeneration) {
+    if (head.epoch !== this.sync.epoch || head.gen < this.sync.generation) {
       // The store was wiped (or reset) behind this engine's back.
-      await this.reloadSnapshotFromStore();
+      await reloadSnapshotFromStore(this.syncHost);
     } else {
-      await this.syncFromStore(head.gen);
+      await syncFromStore(this.syncHost, head.gen);
     }
   }
 
@@ -399,16 +408,16 @@ export class LocalWasmTransport implements IndexTransport {
     } catch (err) {
       if (!(err instanceof WebAssembly.RuntimeError)) throw err;
       await this.rebuildEngine(err);
-      return { generation: this.currentGeneration, changed_tags: [] };
+      return { generation: this.sync.generation, changed_tags: [] };
     }
     if (res.generation !== expected) {
       console.error(
         `[index] Engine generation ${res.generation} after commit, expected ${expected}; reloading from store`,
       );
-      await this.reloadSnapshotFromStore();
-      return { generation: this.currentGeneration, changed_tags: [] };
+      await reloadSnapshotFromStore(this.syncHost);
+      return { generation: this.sync.generation, changed_tags: [] };
     }
-    this.currentGeneration = res.generation;
+    this.sync.generation = res.generation;
     return res;
   }
 
@@ -417,7 +426,7 @@ export class LocalWasmTransport implements IndexTransport {
    * source of truth, so start a fresh instance and cold boot from it. If that
    * traps too, the engine is unusable: every later call fails loudly.
    */
-  async rebuildEngine(cause: unknown): Promise<void> {
+  private async rebuildEngine(cause: unknown): Promise<void> {
     console.error("[index] Wasm engine trapped; rebuilding from store", cause);
     try {
       this.wasm = await this.instantiateWasm();
@@ -425,7 +434,7 @@ export class LocalWasmTransport implements IndexTransport {
       this.lru.clear();
       await this.coldBootFromStore();
       this.emitChanged({
-        generation: this.currentGeneration,
+        generation: this.sync.generation,
         changedTags: [],
         remote: false,
         fullReload: true,
@@ -535,7 +544,7 @@ export class LocalWasmTransport implements IndexTransport {
     if (
       this.autoCompact &&
       this.store.isPersistent &&
-      this.walPendingCount > 0
+      this.sync.walPendingCount > 0
     ) {
       this.scheduleCompaction();
     }
@@ -597,7 +606,7 @@ export class LocalWasmTransport implements IndexTransport {
     return this.enqueueWrite(async () => {
       this.assertOpen();
       const { firstGen, value: next } = await this.commitToStore((gen) =>
-        this.store.writePageMutation(record, gen, this.epoch),
+        this.store.writePageMutation(record, gen, this.sync.epoch),
       );
       const res = await this.applyCommitted(record, firstGen);
       if (next?.length) {
@@ -605,13 +614,13 @@ export class LocalWasmTransport implements IndexTransport {
       } else {
         this.lru.delete(record.page);
       }
-      this.walPendingCount += 1;
-      this.walPendingBytes += estimateValueBytes(record);
+      this.sync.walPendingCount += 1;
+      this.sync.walPendingBytes += estimateValueBytes(record);
       this.maybeScheduleCompaction();
       this.postBroadcast({
         senderId: this.instanceId,
         kind: "mutation",
-        epoch: this.epoch,
+        epoch: this.sync.epoch,
         generation: res.generation,
         prevGeneration: firstGen - 1,
         record,
@@ -629,8 +638,8 @@ export class LocalWasmTransport implements IndexTransport {
     if (
       this.autoCompact &&
       this.store.isPersistent &&
-      (this.walPendingCount >= this.walCompactionThreshold ||
-        this.walPendingBytes >= this.walCompactionBytes)
+      (this.sync.walPendingCount >= this.walCompactionThreshold ||
+        this.sync.walPendingBytes >= this.walCompactionBytes)
     ) {
       this.scheduleCompaction();
     }
@@ -696,7 +705,7 @@ export class LocalWasmTransport implements IndexTransport {
             // ahead of this tab, whose broadcasts for the skipped generations
             // will then be ignored, so announce the reload unless it was a
             // pure layout change.
-            await this.reloadSnapshotFromStore("ifMoved");
+            await reloadSnapshotFromStore(this.syncHost, "ifMoved");
           }
         }
       }),
@@ -723,13 +732,13 @@ export class LocalWasmTransport implements IndexTransport {
 
     if (
       sectionsWritten.length === 0 &&
-      this.walPendingCount === 0 &&
-      this.currentGeneration === this.lastSnapshotGen
+      this.sync.walPendingCount === 0 &&
+      this.sync.generation === this.lastSnapshotGen
     ) {
       return this.notCompacted();
     }
 
-    const snapshotGen = this.currentGeneration;
+    const snapshotGen = this.sync.generation;
     let lineage: string;
     try {
       lineage = await this.store.writeCompactedSnapshot(
@@ -738,7 +747,7 @@ export class LocalWasmTransport implements IndexTransport {
         snapshotGen,
         this.persistedSectionCount,
         {
-          epoch: this.epoch,
+          epoch: this.sync.epoch,
           expected: this.lineage
             ? { lineage: this.lineage, gen: this.lastSnapshotGen }
             : undefined,
@@ -753,12 +762,12 @@ export class LocalWasmTransport implements IndexTransport {
     this.lineage = lineage;
     this.persistedSectionCount = totalSections;
     this.lastSnapshotGen = snapshotGen;
-    this.walPendingCount = 0;
-    this.walPendingBytes = 0;
+    this.sync.walPendingCount = 0;
+    this.sync.walPendingBytes = 0;
     this.postBroadcast({
       senderId: this.instanceId,
       kind: "compacted",
-      epoch: this.epoch,
+      epoch: this.sync.epoch,
       snapshotGen,
     });
 
@@ -793,22 +802,6 @@ export class LocalWasmTransport implements IndexTransport {
   private sendWalRecordToWasm(record: WalRecord): MutationResult {
     const wasm = this.requireWasm();
     return wasm.callJson<MutationResult>(wasm.exports.apply, [record]);
-  }
-
-  private async handleBroadcastMessage(
-    msg: IndexBroadcastMessage,
-  ): Promise<void> {
-    await handleBroadcastMessage(this, msg);
-  }
-
-  private async syncFromStore(targetGen?: number): Promise<void> {
-    await syncFromStore(this, targetGen);
-  }
-
-  private async reloadSnapshotFromStore(
-    emit: "always" | "ifMoved" = "always",
-  ): Promise<void> {
-    await reloadSnapshotFromStore(this, emit);
   }
 
   async getByRef(
@@ -857,7 +850,13 @@ export class LocalWasmTransport implements IndexTransport {
 
   async hydrateLocators(locators: DocLocator[]): Promise<ObjectValue[]> {
     this.assertOpen();
-    return hydrateLocators(this, locators);
+    return hydrateLocators(
+      this.store,
+      this.lru,
+      () => this.sync.generation,
+      () => this.closed,
+      locators,
+    );
   }
 
   async clearAll(): Promise<void> {
@@ -872,13 +871,13 @@ export class LocalWasmTransport implements IndexTransport {
       wasm.exports.reset();
       this.lru.clear();
       await this.store.clearAll();
-      this.epoch = (await this.store.getHead()).epoch;
-      this.currentGeneration = 0;
+      this.sync.epoch = (await this.store.getHead()).epoch;
+      this.sync.generation = 0;
       this.lineage = undefined;
       this.persistedSectionCount = 0;
       this.lastSnapshotGen = 0;
-      this.walPendingCount = 0;
-      this.walPendingBytes = 0;
+      this.sync.walPendingCount = 0;
+      this.sync.walPendingBytes = 0;
 
       this.postBroadcast({
         senderId: this.instanceId,
@@ -910,7 +909,7 @@ export class LocalWasmTransport implements IndexTransport {
     return this.enqueueWrite(async () => {
       if (this.closed || !this.wasm || this.failure) return;
       const head = await this.store.getHead();
-      if (head.epoch !== this.epoch || head.gen !== this.currentGeneration) {
+      if (head.epoch !== this.sync.epoch || head.gen !== this.sync.generation) {
         await this.catchUpWithStore(head);
       }
     });
@@ -964,7 +963,7 @@ export class LocalWasmTransport implements IndexTransport {
     };
   }
 
-  emitChanged(event: IndexChangeEvent): void {
+  private emitChanged(event: IndexChangeEvent): void {
     for (const listener of this.listeners) {
       listener(event);
     }
@@ -990,7 +989,7 @@ export class LocalWasmTransport implements IndexTransport {
     this.compactionScheduled = false;
     await this.activeCompaction?.catch(() => {});
     await this.writeQueue.catch(() => {});
-    await this.channel?.close();
+    this.channel?.close();
     this.channel = undefined;
     this.listeners.clear();
     this.lru.clear();
