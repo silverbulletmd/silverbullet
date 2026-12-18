@@ -428,8 +428,7 @@ async function executeChunkedHybridQuery(
  * Whether only a row-wise `select` and/or `distinct`, with `limit`/`offset`,
  * are left for Lua, so rows can be read in the engine's order until the
  * limit is filled. Rows past that point never run `select`, and
- * `normalizeSelectResults` sees only the rows read: the same trade the KV
- * engine makes for `select ... limit` (`KvIndexTransport.queryTag`).
+ * `normalizeSelectResults` sees only the rows read.
  */
 function canStreamSelect(
   plan: Awaited<ReturnType<typeof planSingleQuery>>["plan"],

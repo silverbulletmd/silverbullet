@@ -44,8 +44,8 @@ export function firstRows(value: unknown, n: number): unknown {
  * - A widget gets the full result (it pages large lists itself, and a partial
  *   list would look complete) and `readOnly`, so editing in the preview can't
  *   write. It renders as a whole (`sliced` false).
- * - Unsorted and ungrouped, the first rows don't need every object read
- *   (`leadingRowsNeeded`): read `LEADING_ROWS` of them first.
+ * - Unsorted and ungrouped, the first rows don't need every object read:
+ *   read `LEADING_ROWS` of them first.
  * - Otherwise read it all without the limit, to count "N of M".
  */
 export type PreviewPlan = {

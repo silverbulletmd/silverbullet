@@ -578,10 +578,8 @@ describe("Differential Parity Suite: KvIndexTransport vs LocalWasmTransport", ()
       isIndexQueryCollection(h.wasmIndex.rootTaggedObjects("task", "urgent")),
     ).toBe(true);
 
-    // KV collections remain plain LuaQueryCollection
-    expect(isIndexQueryCollection(h.kvIndex.objectsWithTag("page"))).toBe(
-      false,
-    );
+    // KV collections go through the same door
+    expect(isIndexQueryCollection(h.kvIndex.objectsWithTag("page"))).toBe(true);
 
     const unorderedQueries = [
       `query[[from index.tag("project")]]`,

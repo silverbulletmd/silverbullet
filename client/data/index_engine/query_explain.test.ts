@@ -671,6 +671,25 @@ describe("explainQuery on the Wasm engine", () => {
       expect(await explain(empty, q)).toEqual(await explain(full, q));
     }
   });
+
+  test("a collection that isn't an index query collection is Lua", async () => {
+    const h = await makeHarness("wasm");
+    // A syscall handing out a plain `{ query }` collection
+    h.env.setLocal(
+      "index",
+      new LuaTable({
+        tag: new LuaNativeJSFunction({
+          kind: "syscall",
+          name: "index.tag",
+          callback: () => ({ query: async () => [] }),
+        }),
+      }),
+    );
+    const ex = await explain(h, SIMPLE);
+    expect(ex.kind).toBe("lua");
+    expect(ex.notes.map((n) => n.reason)).toEqual(["source_not_index"]);
+    expect(ex.sources[0].indexed).toBe(false);
+  });
 });
 
 describe("explainQuery on the KV engine", () => {
@@ -688,15 +707,6 @@ describe("explainQuery on the KV engine", () => {
     });
     expect(ex.notes.map((n) => n.reason)).toEqual(["kv_engine"]);
     expect(ex.plan).toBeUndefined();
-  });
-
-  test("a collection that isn't an index query collection is Lua", async () => {
-    // The KV index hands out plain `{ query }` collections
-    const h = await makeHarness("kv");
-    const ex = await explain(h, SIMPLE, undefined, "wasm");
-    expect(ex.kind).toBe("lua");
-    expect(ex.notes.map((n) => n.reason)).toEqual(["source_not_index"]);
-    expect(ex.sources[0].indexed).toBe(false);
   });
 
   test("a join warns about the cross product", async () => {

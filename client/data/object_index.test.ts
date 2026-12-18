@@ -14,14 +14,18 @@ import { LuaEnv, LuaStackFrame, LuaTable } from "../space_lua/runtime.ts";
 import { luaBuildStandardEnv } from "../space_lua/stdlib.ts";
 import { DataStore } from "./datastore.ts";
 import { InMemoryPayloadStore } from "./index_engine/idb_store.ts";
+import {
+  type IndexQueryCollection,
+  isIndexQueryCollection,
+} from "./index_engine/query_planner.ts";
 import { testIndexEngine, testTransport } from "./index_engine/test_engine.ts";
 import { LocalWasmTransport } from "./index_engine/wasm_transport.ts";
 import { MemoryKvPrimitives } from "./memory_kv_primitives.ts";
 import { DataStoreMQ } from "./mq.datastore.ts";
 import { ObjectIndex } from "./object_index.ts";
 
-// Tests of the KV scan itself (memoized scans, rows read, its lock name):
-// skipped when object_index.wasm.test.ts runs this file against Wasm.
+// Tests of the KV transport itself (its lock name): skipped when
+// object_index.wasm.test.ts runs this file against Wasm.
 const kvOnly = test.skipIf(testIndexEngine() !== "kv");
 
 function makeObjectIndex(): ObjectIndex {
@@ -33,20 +37,8 @@ function makeObjectIndex(): ObjectIndex {
   return new ObjectIndex(ds, config, eventHook, mq, testTransport(ds));
 }
 
-function makeCountingObjectIndex() {
-  const kv = new MemoryKvPrimitives();
-  let indexScans = 0;
-  const scansByTag = new Map<string, number>();
-  const origQuery = kv.query.bind(kv);
-  kv.query = (opts: any) => {
-    if (opts.prefix?.[0] === "idx") {
-      indexScans++;
-      const tag = String(opts.prefix[1]);
-      scansByTag.set(tag, (scansByTag.get(tag) ?? 0) + 1);
-    }
-    return origQuery(opts);
-  };
-  const ds = new DataStore(kv);
+function makeIndexWithConfig() {
+  const ds = new DataStore(new MemoryKvPrimitives());
   const eventHook = new EventHook();
   const mq = new DataStoreMQ(ds, eventHook);
   const config = new Config();
@@ -57,13 +49,7 @@ function makeCountingObjectIndex() {
     mq,
     testTransport(ds),
   );
-  return {
-    objectIndex,
-    config,
-    kv,
-    indexScans: () => indexScans,
-    scansOf: (tag: string) => scansByTag.get(tag) ?? 0,
-  };
+  return { objectIndex, config };
 }
 
 function taskObject(ref: string, page: string): ObjectValue<any> {
@@ -89,24 +75,9 @@ async function queryPages(objectIndex: ObjectIndex): Promise<any[]> {
   return objectIndex.queryLuaObjects(new LuaEnv(), "page", {});
 }
 
-describe("ObjectIndex scan memoization", () => {
-  kvOnly(
-    "repeated queries within the memo window scan the store once",
-    async () => {
-      const { objectIndex, indexScans } = makeCountingObjectIndex();
-      await objectIndex.indexObjects("TestPage", [pageObject("a")]);
-      const before = indexScans();
-      await queryPages(objectIndex);
-      await queryPages(objectIndex);
-      await objectIndex
-        .objectsWithTag("page")
-        .query({}, new LuaEnv(), LuaStackFrame.lostFrame);
-      expect(indexScans()).toBe(before + 1);
-    },
-  );
-
+describe("ObjectIndex queries", () => {
   test("callers get isolated copies, not shared objects", async () => {
-    const { objectIndex } = makeCountingObjectIndex();
+    const { objectIndex } = makeIndexWithConfig();
     await objectIndex.indexObjects("TestPage", [pageObject("a")]);
     const first = await queryPages(objectIndex);
     first[0].name = "MUTATED";
@@ -114,39 +85,24 @@ describe("ObjectIndex scan memoization", () => {
     expect(second[0].name).toBe("a");
   });
 
-  test("an index write invalidates the memo", async () => {
-    const { objectIndex } = makeCountingObjectIndex();
+  test("an index write shows in the next query", async () => {
+    const { objectIndex } = makeIndexWithConfig();
     await objectIndex.indexObjects("TestPage", [pageObject("a")]);
     expect((await queryPages(objectIndex)).length).toBe(1);
     await objectIndex.indexObjects("OtherPage", [pageObject("b")]);
     expect((await queryPages(objectIndex)).length).toBe(2);
   });
 
-  test("clearing a file's index invalidates the memo", async () => {
-    const { objectIndex } = makeCountingObjectIndex();
+  test("clearing a file's index shows in the next query", async () => {
+    const { objectIndex } = makeIndexWithConfig();
     await objectIndex.indexObjects("TestPage", [pageObject("a")]);
     expect((await queryPages(objectIndex)).length).toBe(1);
     await objectIndex.clearFileIndex("TestPage.md");
     expect((await queryPages(objectIndex)).length).toBe(0);
   });
 
-  test("a write only invalidates the tags it touches", async () => {
-    const { objectIndex, scansOf } = makeCountingObjectIndex();
-    await objectIndex.indexObjects("TestPage", [pageObject("a")]);
-    await queryPages(objectIndex);
-    const pageScans = scansOf("page");
-    await objectIndex.indexObjects("OtherPage", [
-      taskObject("OtherPage@1", "OtherPage"),
-    ]);
-    expect((await queryPages(objectIndex)).length).toBe(1);
-    expect(scansOf("page")).toBe(pageScans);
-    expect(
-      (await objectIndex.queryLuaObjects(new LuaEnv(), "task", {})).length,
-    ).toBe(1);
-  });
-
-  test("clearing a file's index invalidates every tag the file had", async () => {
-    const { objectIndex } = makeCountingObjectIndex();
+  test("clearing a file's index clears every tag the file had", async () => {
+    const { objectIndex } = makeIndexWithConfig();
     await objectIndex.indexObjects("TestPage", [
       pageObject("TestPage"),
       taskObject("TestPage@1", "TestPage"),
@@ -162,33 +118,8 @@ describe("ObjectIndex scan memoization", () => {
     ).toBe(0);
   });
 
-  test("a scan that overlaps a write does not memoize the pre-write rows", async () => {
-    const { objectIndex, kv } = makeCountingObjectIndex();
-    await objectIndex.indexObjects("TestPage", [pageObject("a")]);
-    let release!: () => void;
-    const gate = new Promise<void>((r) => (release = r));
-    const origQuery = kv.query.bind(kv);
-    kv.query = (opts: any) => {
-      const it = origQuery(opts);
-      if (opts.prefix?.[0] !== "idx" || opts.prefix?.[1] !== "page") return it;
-      return (async function* () {
-        const rows = [];
-        for await (const row of it) rows.push(row);
-        await gate;
-        yield* rows;
-      })();
-    };
-    const stale = queryPages(objectIndex);
-    await new Promise((r) => setTimeout(r, 0));
-    kv.query = origQuery;
-    await objectIndex.indexObjects("OtherPage", [pageObject("b")]);
-    release();
-    await stale;
-    expect((await queryPages(objectIndex)).length).toBe(2);
-  });
-
-  test("where filters over the memo without letting callers mutate it", async () => {
-    const { objectIndex } = makeCountingObjectIndex();
+  test("where results don't let callers mutate the store", async () => {
+    const { objectIndex } = makeIndexWithConfig();
     await objectIndex.indexObjects("TestPage", [pageObject("a")]);
     await objectIndex.indexObjects("OtherPage", [pageObject("b")]);
     const first = await queryWhere(objectIndex, "page", `_.name == "a"`);
@@ -203,26 +134,8 @@ describe("ObjectIndex scan memoization", () => {
     ]);
   });
 
-  kvOnly("a long where scan yields to other tasks", async () => {
-    const { objectIndex } = makeCountingObjectIndex();
-    for (let i = 0; i < 20; i++) {
-      await objectIndex.indexObjects(`Page${i}`, [pageObject(`p${i}`)]);
-    }
-    await queryPages(objectIndex);
-    objectIndex.scanYieldEveryMs = 0;
-    let timerRan = false;
-    setTimeout(() => {
-      timerRan = true;
-    }, 0);
-    let timerRanBeforeDone = false;
-    await queryWhere(objectIndex, "page", `_.name == "none"`).then(() => {
-      timerRanBeforeDone = timerRan;
-    });
-    expect(timerRanBeforeDone).toBe(true);
-  });
-
   test("where sees a tag's metatable, and results keep it", async () => {
-    const { objectIndex, config } = makeCountingObjectIndex();
+    const { objectIndex, config } = makeIndexWithConfig();
     const index = new LuaTable();
     void index.set("kind", "special");
     const mt = new LuaTable();
@@ -245,7 +158,7 @@ describe("ObjectIndex scan memoization", () => {
   });
 
   test("filtered collections combine their filter with the query's where", async () => {
-    const { objectIndex } = makeCountingObjectIndex();
+    const { objectIndex } = makeIndexWithConfig();
     await objectIndex.indexObjects("Folder/A", [pageObject("Folder/A")]);
     await objectIndex.indexObjects("Folder/B", [pageObject("Folder/B")]);
     await objectIndex.indexObjects("Other", [pageObject("Other")]);
@@ -259,43 +172,27 @@ describe("ObjectIndex scan memoization", () => {
     );
     expect(results.map((p: any) => p.name)).toEqual(["Folder/A"]);
   });
+});
 
-  kvOnly(
-    "forgetScans shows what another window sharing the store indexed",
-    async () => {
-      const ds = new DataStore(new MemoryKvPrimitives());
-      const open = () => {
-        const eventHook = new EventHook();
-        const mq = new DataStoreMQ(ds, eventHook);
-        return new ObjectIndex(
-          ds,
-          new Config(),
-          eventHook,
-          mq,
-          testTransport(ds),
-        );
-      };
-      const headless = open();
-      const editor = open();
-      await headless.indexObjects("TestPage", [pageObject("a")]);
-      expect((await queryPages(headless)).length).toBe(1);
-      await editor.indexObjects("OtherPage", [pageObject("b")]);
-      expect((await queryPages(headless)).length).toBe(1);
-      headless.forgetScans();
-      expect((await queryPages(headless)).length).toBe(2);
-    },
-  );
-
-  kvOnly("the memo expires after its TTL", async () => {
-    const { objectIndex, indexScans } = makeCountingObjectIndex();
-    objectIndex.scanMemoTTLMs = 5;
-    await objectIndex.indexObjects("TestPage", [pageObject("a")]);
-    const before = indexScans();
-    await queryPages(objectIndex);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    await queryPages(objectIndex);
-    expect(indexScans()).toBe(before + 2);
-  });
+test("every collection is answered through the index transport", async () => {
+  const objectIndex = makeObjectIndex();
+  const transport = objectIndex.getTransport();
+  for (const collection of [
+    objectIndex.objectsWithTag("page"),
+    objectIndex.linkObjects(),
+    objectIndex.contentPages(),
+    objectIndex.libraryPages("t"),
+    objectIndex.relations("spouse"),
+    objectIndex.rootTaggedObjects("page", "t"),
+    objectIndex.tagRecords(),
+    objectIndex.dataObjects(),
+    objectIndex.dataObjects("t"),
+    objectIndex.subPages("Folder"),
+  ]) {
+    expect(isIndexQueryCollection(collection)).toBe(true);
+    expect((collection as IndexQueryCollection).transport).toBe(transport);
+  }
+  await objectIndex.close();
 });
 
 test("catching up shows what another window sharing the store indexed", async () => {
@@ -310,36 +207,14 @@ test("catching up shows what another window sharing the store indexed", async ()
   await headless.indexObjects("TestPage", [pageObject("a")]);
   expect((await queryPages(headless)).length).toBe(1);
   // Straight after the other window's write: its change message (Wasm)
-  // or the memo's expiry (KV) can't be relied on yet.
+  // can't be relied on yet.
   await editor.indexObjects("OtherPage", [pageObject("b")]);
   await headless.catchUpWithOtherWindows();
   expect((await queryPages(headless)).length).toBe(2);
   await Promise.all([headless.close(), editor.close()]);
 });
 
-describe("ObjectIndex leading-rows queries", () => {
-  function makeRowCountingIndex() {
-    const kv = new MemoryKvPrimitives();
-    let rowsRead = 0;
-    const origQuery = kv.query.bind(kv);
-    kv.query = async function* (opts: any) {
-      for await (const row of origQuery(opts)) {
-        rowsRead++;
-        yield row;
-      }
-    };
-    const ds = new DataStore(kv);
-    const eventHook = new EventHook();
-    const objectIndex = new ObjectIndex(
-      ds,
-      new Config(),
-      eventHook,
-      new DataStoreMQ(ds, eventHook),
-      testTransport(ds),
-    );
-    return { objectIndex, rowsRead: () => rowsRead };
-  }
-
+describe("ObjectIndex limited queries", () => {
   const pages = () =>
     Array.from({ length: 50 }, (_, i) =>
       pageObject(`p${String(i).padStart(2, "0")}`),
@@ -352,23 +227,8 @@ describe("ObjectIndex leading-rows queries", () => {
     });
   }
 
-  kvOnly("a plain limit reads only the rows it returns", async () => {
-    const { objectIndex, rowsRead } = makeRowCountingIndex();
-    await objectIndex.indexObjects("TestPage", pages());
-    const before = rowsRead();
-    const results = await query(objectIndex, { limit: 5, offset: 2 });
-    expect(results.map((p) => p.name)).toEqual([
-      "p02",
-      "p03",
-      "p04",
-      "p05",
-      "p06",
-    ]);
-    expect(rowsRead() - before).toBe(7);
-  });
-
   test("a plain limit returns what the full scan would", async () => {
-    const { objectIndex } = makeRowCountingIndex();
+    const { objectIndex } = makeIndexWithConfig();
     await objectIndex.indexObjects("TestPage", pages());
     const select = parseExpressionString("p.name");
     const limited = await query(objectIndex, { limit: 3, select });
@@ -376,45 +236,8 @@ describe("ObjectIndex leading-rows queries", () => {
     expect(limited).toEqual(all.slice(0, 3));
   });
 
-  kvOnly("a filter, sort or aggregate still reads every row", async () => {
-    const { objectIndex, rowsRead } = makeRowCountingIndex();
-    await objectIndex.indexObjects("TestPage", pages());
-    for (const q of [
-      { where: parseExpressionString('p.name ~= "p00"') },
-      { orderBy: [{ expr: parseExpressionString("p.name"), desc: true }] },
-      { select: parseExpressionString("count(p.name)") },
-    ]) {
-      objectIndex.scanMemoTTLMs = 0;
-      const before = rowsRead();
-      await query(objectIndex, { ...q, limit: 1 });
-      expect(rowsRead() - before).toBe(50);
-    }
-  });
-
-  kvOnly("distinct rows read on until enough are left", async () => {
-    const { objectIndex, rowsRead } = makeRowCountingIndex();
-    await objectIndex.indexObjects("TestPage", pages());
-    // Every page has the same `extra`: one distinct row, found only by reading all
-    const select = parseExpressionString("p.extra");
-    let before = rowsRead();
-    expect(
-      await query(objectIndex, { select, distinct: true, limit: 2 }),
-    ).toEqual(["x"]);
-    expect(rowsRead() - before).toBeGreaterThanOrEqual(50);
-    // Distinct names don't collapse, so the first rows are enough
-    objectIndex.scanMemoTTLMs = 0;
-    before = rowsRead();
-    const names = await query(objectIndex, {
-      select: parseExpressionString("p.name"),
-      distinct: true,
-      limit: 3,
-    });
-    expect(names).toEqual(["p00", "p01", "p02"]);
-    expect(rowsRead() - before).toBe(3);
-  });
-
   test("callers can't change the store through limited results", async () => {
-    const { objectIndex } = makeRowCountingIndex();
+    const { objectIndex } = makeIndexWithConfig();
     await objectIndex.indexObjects("TestPage", pages());
     const [first] = await query(objectIndex, { limit: 1 });
     first.name = "MUTATED";
@@ -783,27 +606,6 @@ describe("ObjectIndex dataObjects", () => {
     ] as ObjectValue<any>[]);
     const refs = (await run(objectIndex.dataObjects())).map((o: any) => o.ref);
     expect(refs.sort()).toEqual(["P@1", "P@2"]);
-  });
-
-  test("reads a root tag too big to memoize from the store", async () => {
-    const objectIndex = makeObjectIndex();
-    objectIndex.scanMemoMaxRows = 1;
-    await objectIndex.indexObjects("P", [
-      dataObject("P@1", "data"),
-      dataObject("P@2", "data"),
-      dataObject("P@3", "contact"),
-      dataObject("P@4", "contact"),
-      {
-        ref: "contact",
-        tag: "tag",
-        name: "contact",
-        page: "P",
-        parent: "data",
-      },
-      { ref: "other", tag: "tag", name: "other", page: "P" },
-    ] as ObjectValue<any>[]);
-    const refs = (await run(objectIndex.dataObjects())).map((o: any) => o.ref);
-    expect(refs.sort()).toEqual(["P@1", "P@2", "P@3", "P@4"]);
   });
 
   test("filters by a root or user tag", async () => {

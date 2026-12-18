@@ -1,4 +1,3 @@
-import { libraryPageLua } from "@silverbulletmd/silverbullet/lib/library_pages";
 import type {
   IndexQueueBody,
   KV,
@@ -17,12 +16,9 @@ import {
   getAggregateSpec,
   getBuiltinAggregateEntries,
 } from "../space_lua/aggregates.ts";
-import { YIELD_EVERY_MS } from "../space_lua/budget.ts";
 import { tagChangedEvent } from "../space_lua/dependencies.ts";
-import { parseExpressionString } from "../space_lua/parse.ts";
 import {
   ArrayQueryCollection,
-  applyQuery,
   type LuaCollectionQuery,
   type LuaQueryCollection,
 } from "../space_lua/query_collection.ts";
@@ -91,23 +87,6 @@ export class ObjectIndex {
   public rebuildInProgress = false;
   private indexReadyAnnounced = false;
   private readonly transport: IndexTransport;
-  private readonly kvTransport?: KvIndexTransport;
-
-  /**
-   * How long a memoized full-tag scan stays valid. Same-window index writes
-   * invalidate immediately; the TTL bounds staleness from writes made by
-   * another window/tab sharing the IndexedDB.
-   */
-  scanMemoTTLMs = 5000;
-  /**
-   * The most rows a tag may have for its scan to be memoized and shared. A
-   * bigger tag is read from the store by each query, which keeps only the
-   * rows it matches, so memory follows the result rather than the tag. For
-   * clients with a small heap; unbounded by default.
-   */
-  scanMemoMaxRows = Number.POSITIVE_INFINITY;
-  /** How long a memoized scan runs before it lets input and rendering in. */
-  scanYieldEveryMs = YIELD_EVERY_MS;
 
   // Tags written since the last flush: announced once the batch settles, so a
   // listener never sees a page between clearing and rewriting its objects
@@ -126,17 +105,7 @@ export class ObjectIndex {
     private mq: DataStoreMQ,
     transport?: IndexTransport,
   ) {
-    if (transport) {
-      this.transport = transport;
-      if (transport instanceof KvIndexTransport) {
-        transport.setLimits(this);
-        this.kvTransport = transport;
-      }
-    } else {
-      const kvTransport = new KvIndexTransport(ds, this, desiredIndexVersion);
-      this.transport = kvTransport;
-      this.kvTransport = kvTransport;
-    }
+    this.transport = transport ?? new KvIndexTransport(ds, desiredIndexVersion);
 
     this.unsubTransport = this.transport.onChanged((event) => {
       if (event.fullReload) {
@@ -244,9 +213,9 @@ export class ObjectIndex {
     return this.transport;
   }
 
-  /** Which engine answers queries: the KV scan (Node, tests) or Wasm. */
+  /** Which engine answers queries: the KV scan (fallback, tests) or Wasm. */
   engine(): "wasm" | "kv" {
-    return this.kvTransport ? "kv" : "wasm";
+    return this.transport instanceof KvIndexTransport ? "kv" : "wasm";
   }
 
   async close(): Promise<void> {
@@ -261,36 +230,7 @@ export class ObjectIndex {
     await this.transport.close();
   }
 
-  private enricher(key: KvKey, value: any): any {
-    const tag = key[1];
-    const mt = this.config.get<LuaTable | undefined>(
-      ["tags", tag, "metatable"],
-      undefined,
-    );
-    if (!mt) {
-      return value;
-    }
-    value = jsToLuaValue(value);
-    value.metatable = mt;
-    return value;
-  }
-
-  private createCollection(
-    source: IndexSourceSpec,
-    legacyQuery: (
-      query: LuaCollectionQuery,
-      env: LuaEnv,
-      sf: LuaStackFrame,
-      config?: Config,
-    ) => Promise<any[]>,
-  ): LuaQueryCollection {
-    if (this.kvTransport) {
-      return { query: legacyQuery };
-    }
-    return this.engineCollection(source);
-  }
-
-  /** A collection the index engine answers; callers handle KV themselves. */
+  /** A collection the index engine answers through its transport. */
   private engineCollection(source: IndexSourceSpec): LuaQueryCollection {
     const collection: IndexQueryCollection = {
       indexSource: source,
@@ -321,18 +261,7 @@ export class ObjectIndex {
       // Special handling of deprecated "link" (virtual collection implementation)
       return this.linkObjects();
     }
-    return this.createCollection(
-      { kind: "tag", tag: tagName },
-      (query, env, sf, config?) =>
-        this.kvTransport!.queryTag(
-          tagName,
-          query,
-          env,
-          sf,
-          (key, value) => this.enricher(key, value),
-          config,
-        ),
-    );
+    return this.engineCollection({ kind: "tag", tag: tagName });
   }
 
   /**
@@ -340,48 +269,15 @@ export class ObjectIndex {
    * into the legacy `link` shape via `relationToLink`.
    */
   linkObjects(): LuaQueryCollection {
-    return this.createCollection({ kind: "links" }, (query, env, sf, config?) =>
-      this.kvTransport!.queryTag(
-        "relation",
-        query,
-        env,
-        sf,
-        (key, value) => {
-          const link = relationToLink(value);
-          if (!link) return undefined;
-          return this.enricher(key, link);
-        },
-        config,
-      ),
-    );
+    return this.engineCollection({ kind: "links" });
   }
 
   contentPages(tagName?: string): LuaQueryCollection {
-    if (this.kvTransport) {
-      return this.pagesWhere((v) => `not (${libraryPageLua(v)})`, tagName);
-    }
     return this.engineCollection({ kind: "content_pages", tag: tagName });
   }
 
   libraryPages(tagName?: string): LuaQueryCollection {
-    if (this.kvTransport) {
-      return this.pagesWhere(libraryPageLua, tagName);
-    }
     return this.engineCollection({ kind: "library_pages", tag: tagName });
-  }
-
-  /** Pages matching `condition`, optionally only those carrying a user tag */
-  private pagesWhere(
-    condition: (varName: string) => string,
-    tagName?: string,
-  ): LuaQueryCollection {
-    if (tagName) {
-      return this.filteredTag(
-        tagName,
-        (v) => `${v}.tag == "page" and ${condition(v)}`,
-      );
-    }
-    return this.filteredTag("page", condition);
   }
 
   aspiringPages(): LuaQueryCollection {
@@ -394,34 +290,13 @@ export class ObjectIndex {
 
   relations(kind?: string): LuaQueryCollection {
     if (kind) {
-      // `kind` isn't part of the key, so on KV this still scans every relation --
-      // but rejecting in the enricher skips both enrichment and the Lua
-      // predicate for the rows that don't match, and never materializes them.
-      return this.createCollection(
-        { kind: "relations", relationKind: kind },
-        (query, env, sf, config?) =>
-          this.kvTransport!.queryTag(
-            "relation",
-            query,
-            env,
-            sf,
-            (key, value) =>
-              value?.kind === kind ? this.enricher(key, value) : undefined,
-            config,
-          ),
-      );
+      return this.engineCollection({ kind: "relations", relationKind: kind });
     }
     return this.objectsWithTag("relation");
   }
 
   rootTaggedObjects(rootTag: string, tag?: string): LuaQueryCollection {
     if (tag) {
-      if (this.kvTransport) {
-        return this.filteredTag(
-          tag,
-          (varName) => `${varName}.tag == "${rootTag}"`,
-        );
-      }
       return this.engineCollection({ kind: "root_tag", rootTag, tag });
     }
     return this.objectsWithTag(rootTag);
@@ -432,9 +307,6 @@ export class ObjectIndex {
    * #tag (e.g. a paragraph), which has no tag name.
    */
   tagRecords(): LuaQueryCollection {
-    if (this.kvTransport) {
-      return this.filteredTag("tag", (varName) => `${varName}.tag == "tag"`);
-    }
     return this.engineCollection({ kind: "tag_records" });
   }
 
@@ -444,80 +316,13 @@ export class ObjectIndex {
    * carrying it.
    */
   dataObjects(tag?: string): LuaQueryCollection {
-    if (tag) {
-      if (this.kvTransport) {
-        return this.filteredTag(
-          tag,
-          (varName) =>
-            `table.find(${varName}.itags, function(t) return t == "data" end)`,
-        );
-      }
-      return this.engineCollection({ kind: "data", tag });
-    }
-    return this.createCollection(
-      { kind: "data" },
-      async (query, env, sf, config?) => {
-        // Every user-defined root tag is declared by a tag object with parent "data"
-        const rootTags = new Set(["data"]);
-        for await (const { value } of this.kvTransport!.scanTagRawRows("tag")) {
-          if (value?.parent === "data") rootTags.add(value.name);
-        }
-        const objects: any[] = [];
-        for (const rootTag of rootTags) {
-          for await (const { key, value } of this.kvTransport!.scanTagRawRows(
-            rootTag,
-          )) {
-            // Also stored under each user tag; only count it under its root tag
-            if (value?.tag !== rootTag || !value.itags?.includes("data")) {
-              continue;
-            }
-            const item = this.enricher(key, structuredClone(value));
-            if (item !== undefined) objects.push(item);
-          }
-        }
-        return applyQuery(objects, query, env, sf, config);
-      },
+    return this.engineCollection(
+      tag ? { kind: "data", tag } : { kind: "data" },
     );
   }
 
   subPages(pageName: string): LuaQueryCollection {
-    if (this.kvTransport) {
-      const prefix = JSON.stringify(`${pageName}/`);
-      return this.filteredTag(
-        "page",
-        (varName) => `string.startsWith(${varName}.name, ${prefix})`,
-      );
-    }
     return this.engineCollection({ kind: "sub_pages", page: pageName });
-  }
-
-  private filteredTag(
-    tagName: string,
-    buildFilterExpr: (varName: string) => string,
-  ): LuaQueryCollection {
-    return {
-      query: (query, env, sf, config?): Promise<any[]> => {
-        const varName = query.objectVariable || "_";
-        const filter = parseExpressionString(buildFilterExpr(varName));
-        const where = query.where
-          ? {
-              type: "Binary" as const,
-              operator: "and",
-              left: filter,
-              right: query.where,
-              ctx: {},
-            }
-          : filter;
-        return this.kvTransport!.queryTag(
-          tagName,
-          { ...query, where },
-          env,
-          sf,
-          (key, value) => this.enricher(key, value),
-          config,
-        );
-      },
-    };
   }
 
   /**
@@ -770,9 +575,6 @@ export class ObjectIndex {
   }
 
   public async getCurrentIndexVersion(): Promise<number | undefined> {
-    if (this.kvTransport) {
-      return this.kvTransport.getCurrentIndexVersion();
-    }
     if (await this.transport.hasFullIndexCompleted()) {
       return desiredIndexVersion;
     }
@@ -839,21 +641,11 @@ export class ObjectIndex {
   }
 
   /**
-   * Drops memoized scans, so the next query also sees what another window
-   * or runtime sharing the index wrote within the TTL. Without `tags`, drops
-   * every tag's.
-   */
-  forgetScans(tags?: Iterable<string>): void {
-    this.kvTransport?.forgetScans(tags);
-  }
-
-  /**
    * Makes the next query see everything other windows or runtimes sharing
-   * the index have written: drops memoized KV scans, and brings the Wasm
-   * engine up to date with the store instead of waiting for broadcasts.
+   * the index have written: brings the engine up to date with the store
+   * instead of waiting for broadcasts.
    */
   async catchUpWithOtherWindows(): Promise<void> {
-    this.forgetScans();
     await this.transport.catchUp?.();
   }
 
@@ -937,16 +729,6 @@ export class ObjectIndex {
         ObjectValue<T>[]
       >;
     }
-    if (this.kvTransport) {
-      return this.kvTransport.queryTag(
-        tag,
-        query,
-        env,
-        sf,
-        undefined,
-        this.config,
-      );
-    }
     return executeHybridQuery(
       this.transport,
       { kind: "tag", tag, rawObjects: true },
@@ -963,11 +745,6 @@ export class ObjectIndex {
       key: wellFormedKey(key),
       value: value && typeof value === "object" ? wellFormedKeys(value) : value,
     }));
-    if (this.kvTransport) {
-      const res = await this.kvTransport.batchSet(page, kvs);
-      this.scheduleTagNotifications(res.changed_tags);
-      return;
-    }
     const byCanonical = new Map<string, IndexEntry>();
     for (const { key, value } of kvs) {
       if (!value?.tag) continue;
@@ -993,11 +770,6 @@ export class ObjectIndex {
   async batchDelete(page: string, keys: KvKey[]): Promise<void> {
     page = toWellFormed(page);
     keys = keys.map(wellFormedKey);
-    if (this.kvTransport) {
-      const res = await this.kvTransport.batchDelete(page, keys);
-      this.scheduleTagNotifications(res.changed_tags);
-      return;
-    }
     const changed = new Set<string>();
     for (const key of keys) {
       const res = await this.transport.deleteObject(

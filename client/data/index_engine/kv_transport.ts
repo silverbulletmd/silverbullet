@@ -1,17 +1,6 @@
 import type { KV, KvKey } from "@silverbulletmd/silverbullet/type/datastore";
 import type { ObjectValue } from "@silverbulletmd/silverbullet/type/index";
-import type { Config } from "../../config.ts";
-import { macrotaskYield, YIELD_EVERY_MS } from "../../space_lua/budget.ts";
-import {
-  applyQuery,
-  type LuaCollectionQuery,
-  leadingRowsNeeded,
-  planQuery,
-} from "../../space_lua/query_collection.ts";
-import { isPromise } from "../../space_lua/rp.ts";
-import type { LuaEnv, LuaStackFrame } from "../../space_lua/runtime.ts";
 import type { DataStore } from "../datastore.ts";
-import { TagScanCache } from "../tag_scan_cache.ts";
 import {
   type AggregateOp,
   cleanRefKey,
@@ -37,12 +26,6 @@ export const KV_INDEX_KEY = "idx";
 export const KV_PAGE_KEY = "ridx";
 export const KV_INDEX_VERSION_KEY: KvKey = ["$indexVersion"];
 export const KV_REINDEX_IN_PROGRESS_KEY: KvKey = ["$reindexInProgress"];
-
-export type KvScanLimits = {
-  readonly scanMemoTTLMs: number;
-  readonly scanMemoMaxRows: number;
-  readonly scanYieldEveryMs?: number;
-};
 
 type KvCandidate = {
   docId: number;
@@ -141,14 +124,14 @@ function compareScalarForSort(
 }
 
 function extractScanTag(pred: Predicate): string | undefined {
-  if (pred.kind === "tag") return pred.tag;
-  if (pred.kind === "root_tag") return pred.tag;
+  if (pred.kind === "tag") return toWellFormed(pred.tag);
+  if (pred.kind === "root_tag") return toWellFormed(pred.tag);
   if (pred.kind === "and") {
     for (const p of pred.preds) {
-      if (p.kind === "tag") return p.tag;
+      if (p.kind === "tag") return toWellFormed(p.tag);
     }
     for (const p of pred.preds) {
-      if (p.kind === "root_tag") return p.tag;
+      if (p.kind === "root_tag") return toWellFormed(p.tag);
     }
     for (const p of pred.preds) {
       const nested = extractScanTag(p);
@@ -202,9 +185,9 @@ function evalPredicateOnCandidate(
     case "all":
       return true;
     case "tag":
-      return hasTagOnCandidate(cand, pred.tag);
+      return hasTagOnCandidate(cand, toWellFormed(pred.tag));
     case "root_tag":
-      return cand.rootTag === pred.tag;
+      return cand.rootTag === toWellFormed(pred.tag);
     case "eq":
       if (strictErrors) assertValidDottedParent(cand, pred.field);
       return luaEqValue(
@@ -451,54 +434,13 @@ function checkJoinEdge(
 }
 
 export class KvIndexTransport implements IndexTransport {
-  private limits: KvScanLimits;
-  private scans: TagScanCache;
   private listeners = new Set<(event: IndexChangeEvent) => void>();
   private currentGeneration = 0;
 
   constructor(
     private readonly ds: DataStore,
-    limits: KvScanLimits = {
-      scanMemoTTLMs: 5000,
-      scanMemoMaxRows: Number.POSITIVE_INFINITY,
-    },
     private readonly desiredIndexVersion = DESIRED_INDEX_VERSION,
-  ) {
-    this.limits = limits;
-    this.scans = new TagScanCache((tag) => this.readTagStream(tag), {
-      get scanMemoTTLMs() {
-        return limits.scanMemoTTLMs;
-      },
-      get scanMemoMaxRows() {
-        return limits.scanMemoMaxRows;
-      },
-    });
-  }
-
-  private getLimitSource(): KvScanLimits {
-    return this.limits;
-  }
-
-  /**
-   * Bind live scan limits (e.g. an `ObjectIndex` instance whose
-   * `scanMemoTTLMs` / `scanMemoMaxRows` properties can be mutated at runtime).
-   */
-  setLimits(limits: KvScanLimits): void {
-    this.limits = limits;
-    const getLimits = () => this.getLimitSource();
-    this.scans = new TagScanCache((tag) => this.readTagStream(tag), {
-      get scanMemoTTLMs() {
-        return getLimits().scanMemoTTLMs;
-      },
-      get scanMemoMaxRows() {
-        return getLimits().scanMemoMaxRows;
-      },
-    });
-  }
-
-  private readTagStream(tag: string): AsyncIterable<KV> {
-    return this.ds.query({ prefix: [KV_INDEX_KEY, tag] });
-  }
+  ) {}
 
   async init(): Promise<void> {}
 
@@ -541,99 +483,11 @@ export class KvIndexTransport implements IndexTransport {
     return (await this.ds.get(KV_REINDEX_IN_PROGRESS_KEY)) === true;
   }
 
-  forgetScans(tags?: Iterable<string>): void {
-    this.scans.invalidate(tags);
-  }
-
-  scanTagRawRows(tag: string): AsyncIterable<KV> {
-    return this.scans.rows(toWellFormed(tag));
-  }
-
-  private async leadingRows(
-    tag: string,
-    n: number,
-    enricher?: (key: KvKey, item: any) => any,
-  ): Promise<any[]> {
-    const results: any[] = [];
-    if (n <= 0) return results;
-    // Nothing in this loop may await: IndexedDB ends the transaction on it
-    for await (const { key, value } of this.ds.query({
-      prefix: [KV_INDEX_KEY, tag],
-    })) {
-      if (enricher && enricher(key, value) === undefined) continue;
-      // Some stores hand out their own objects
-      const item = structuredClone(value);
-      results.push(enricher ? enricher(key, item) : item);
-      if (results.length >= n) break;
-    }
-    return results;
-  }
-
-  /**
-   * Drop-in equivalent of `ds.luaQuery(["idx", tag], ...)` backed by the
-   * memoized `TagScanCache`.
-   */
-  async queryTag<T>(
-    tag: string,
-    query: LuaCollectionQuery,
-    env: LuaEnv,
-    sf: LuaStackFrame,
-    enricher?: (key: KvKey, item: any) => any,
-    config?: Config,
-  ): Promise<T[]> {
-    // Keys are well-formed (see `wellFormedKeys`), as the Wasm engine makes
-    // every string it is sent
-    tag = toWellFormed(tag);
-    const leading = leadingRowsNeeded(query, config);
-    if (leading !== undefined && !this.scans.isMemoized(tag)) {
-      // Distinct rows can collapse: read a longer start until enough are
-      // left, or settle for the full scan
-      for (let n = leading; n <= 10_000; n *= 4) {
-        const rows = await this.leadingRows(tag, n, enricher);
-        const results = await applyQuery(rows, query, env, sf, config);
-        if (rows.length < n || results.length >= query.limit!) return results;
-      }
-    }
-    // A select that works row by row runs as rows are read, so a query that
-    // matches most of a big tag keeps only what it selects
-    const plan = planQuery(query, env, sf, config);
-    const results: any[] = [];
-    const yieldEveryMs = this.limits.scanYieldEveryMs ?? YIELD_EVERY_MS;
-    // Each `where` resolves as a microtask, so a scan over tens of thousands
-    // of rows would otherwise hold the main thread until it is done
-    let lastYield = performance.now();
-    for await (const { key, value } of this.scans.rows(tag)) {
-      if (performance.now() - lastYield >= yieldEveryMs) {
-        await macrotaskYield();
-        lastYield = performance.now();
-      }
-      if (query.where) {
-        const probe = enricher ? enricher(key, value) : value;
-        if (probe === undefined) continue;
-        let ok = plan.matches(probe);
-        if (isPromise(ok)) ok = await ok;
-        if (!ok) continue;
-      }
-      const clone = structuredClone(value);
-      const item = enricher ? enricher(key, clone) : clone;
-      if (item !== undefined) {
-        results.push(plan.select ? await plan.select(item) : item);
-      }
-      if (leading !== undefined && results.length >= leading) break;
-    }
-    return plan.finish(results);
-  }
-
-  private async writeInvalidating(
+  private async commit(
     tags: Set<string>,
     write: () => Promise<void>,
   ): Promise<MutationResult> {
-    this.scans.invalidate(tags);
-    try {
-      await write();
-    } finally {
-      this.scans.invalidate(tags);
-    }
+    await write();
     this.currentGeneration += 1;
     const changedTags = [...tags].sort();
     this.emitChanged({
@@ -645,36 +499,6 @@ export class KvIndexTransport implements IndexTransport {
       generation: this.currentGeneration,
       changed_tags: changedTags,
     };
-  }
-
-  batchSet(page: string, kvs: KV[]): Promise<MutationResult> {
-    const finalBatch: KV[] = [];
-    const tags = new Set<string>();
-    for (const { key, value } of kvs) {
-      tags.add(String(key[0]));
-      finalBatch.push(
-        {
-          key: [KV_INDEX_KEY, ...key, page],
-          value,
-        },
-        {
-          // Reverse key storage for quick deletions
-          key: [KV_PAGE_KEY, page, ...key],
-          value: true,
-        },
-      );
-    }
-    return this.writeInvalidating(tags, () => this.ds.batchSet(finalBatch));
-  }
-
-  batchDelete(page: string, keys: KvKey[]): Promise<MutationResult> {
-    const finalBatch: KvKey[] = [];
-    const tags = new Set<string>();
-    for (const key of keys) {
-      tags.add(String(key[0]));
-      finalBatch.push([KV_INDEX_KEY, ...key, page]);
-    }
-    return this.writeInvalidating(tags, () => this.ds.batchDelete(finalBatch));
   }
 
   async replacePage(
@@ -704,7 +528,7 @@ export class KvIndexTransport implements IndexTransport {
       }
     }
 
-    return this.writeInvalidating(tags, async () => {
+    return this.commit(tags, async () => {
       if (existingKeys.length > 0) {
         await this.ds.batchDelete(existingKeys);
       }
@@ -731,7 +555,7 @@ export class KvIndexTransport implements IndexTransport {
         );
       }
     }
-    return this.writeInvalidating(tags, () => this.ds.batchSet(finalBatch));
+    return this.commit(tags, () => this.ds.batchSet(finalBatch));
   }
 
   async clearPage(page: string): Promise<MutationResult> {
@@ -744,7 +568,7 @@ export class KvIndexTransport implements IndexTransport {
       allKeys.push([KV_INDEX_KEY, ...key.slice(2), page]);
       tags.add(String(key[2]));
     }
-    return this.writeInvalidating(tags, () => this.ds.batchDelete(allKeys));
+    return this.commit(tags, () => this.ds.batchDelete(allKeys));
   }
 
   async deleteObject(
@@ -767,9 +591,7 @@ export class KvIndexTransport implements IndexTransport {
       keysToDelete.push([KV_INDEX_KEY, t, refKey, page]);
       keysToDelete.push([KV_PAGE_KEY, page, t, refKey]);
     }
-    return this.writeInvalidating(tagsToRemove, () =>
-      this.ds.batchDelete(keysToDelete),
-    );
+    return this.commit(tagsToRemove, () => this.ds.batchDelete(keysToDelete));
   }
 
   async getByRef(
@@ -805,7 +627,6 @@ export class KvIndexTransport implements IndexTransport {
   }
 
   async clearAll(): Promise<void> {
-    this.scans.clear();
     const allKeys: KvKey[] = [];
     for await (const { key } of this.ds.query({ prefix: [KV_INDEX_KEY] })) {
       allKeys.push(key);
@@ -864,7 +685,9 @@ export class KvIndexTransport implements IndexTransport {
     if (scanTag) {
       const out: KvCandidate[] = [];
       let docId = 0;
-      for await (const { key, value } of this.scans.rows(scanTag)) {
+      for await (const { key, value } of this.ds.query({
+        prefix: [KV_INDEX_KEY, scanTag],
+      })) {
         if (!value || typeof value !== "object") continue;
         const page = String(key[key.length - 1]);
         const refKey = String(key[2]);
