@@ -13,7 +13,7 @@ import {
   luaValueToJS,
 } from "../../space_lua/runtime.ts";
 import { SLIQ_NULL } from "../../space_lua/sliq_null.ts";
-import { makeIndexCollection } from "./hybrid_executor.ts";
+import { makeIndexCollection } from "./hybrid_query.ts";
 import { InMemoryPayloadStore } from "./memory_store.ts";
 import type {
   IndexQueryCollection,

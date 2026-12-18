@@ -1,6 +1,5 @@
 import type { ObjectValue } from "@silverbulletmd/silverbullet/type/index";
 import type { Config } from "../../config.ts";
-import { setCrossJoinExecutor } from "../../space_lua/query_build.ts";
 import {
   applyQuery,
   type LuaCollectionQuery,
@@ -10,20 +9,13 @@ import {
   type LuaEnv,
   type LuaStackFrame,
   LuaTable,
-  type LuaValue,
 } from "../../space_lua/runtime.ts";
 import {
   filterDocsWithWhere,
   hasPostWhereResidualStages,
-  resolveDataRootTags,
-  withProseStored,
 } from "./hybrid_executor.ts";
-import { type NamedSource, planJoinQuery } from "./planner_join.ts";
-import {
-  enrichIndexObject,
-  type IndexQueryCollection,
-  isIndexQueryCollection,
-} from "./planner_source.ts";
+import type { NamedSource } from "./planner_join.ts";
+import { enrichIndexObject, type JoinPlan } from "./planner_source.ts";
 import {
   cleanRefKey,
   type DocLocator,
@@ -35,46 +27,20 @@ function locatorKey(loc: DocLocator): string {
   return `${loc.page}\0${loc.tag}\0${loc.ref}`;
 }
 
-/** The join's sources, prepared as `prepareSingleSource` prepares one. */
-export async function resolveJoinSources(
-  transport: IndexTransport,
-  sources: { name: string; collection: IndexQueryCollection }[],
-): Promise<NamedSource[]> {
-  const needsDataRootTags = sources.some(
-    ({ collection: { indexSource: s } }) =>
-      s.kind === "data" && !s.tag && !s.rootTags,
-  );
-  const sharedRootTags = needsDataRootTags
-    ? await resolveDataRootTags(transport)
-    : undefined;
+/** A join, planned and ready to run (`runPlanned`). */
+export type PlannedJoin = JoinPlan & {
+  kind: "join";
+  transport: IndexTransport;
+  sources: NamedSource[];
+  query: LuaCollectionQuery;
+  env: LuaEnv;
+  sf: LuaStackFrame;
+  config: Config;
+};
 
-  return Promise.all(
-    sources.map(async ({ name, collection }) => {
-      const s = collection.indexSource;
-      return {
-        name,
-        spec: await withProseStored(transport, s),
-        rows: collection.rows,
-        dataRootTags:
-          s.kind === "data" && !s.tag && !s.rootTags
-            ? sharedRootTags
-            : s.kind === "data"
-              ? s.rootTags
-              : undefined,
-      };
-    }),
-  );
-}
-
-async function executePlannedJoin(
-  transport: IndexTransport,
-  sources: NamedSource[],
-  planned: NonNullable<Awaited<ReturnType<typeof planJoinQuery>>>,
-  query: LuaCollectionQuery,
-  env: LuaEnv,
-  sf: LuaStackFrame,
-  config: Config,
-): Promise<any[]> {
+/** Runs a planned join: the engine pairs rows, Lua runs the residual. */
+export async function runJoin(planned: PlannedJoin): Promise<any[]> {
+  const { transport, sources, query, env, sf, config } = planned;
   let { plan, residual } = planned;
   let resp: QueryResponse = await transport.execute({
     kind: "join",
@@ -241,47 +207,3 @@ async function executePlannedJoin(
   }
   return combined;
 }
-
-/**
- * Intercept multi-source `from a = ..., b = ...` queries (`runCrossJoin` in
- * `query_build.ts`) when every
- * evaluated source is an `IndexQueryCollection` sharing one `IndexTransport` and
- * the `where` clause contains at least one pushable join predicate.
- */
-export async function tryExecuteEvaluatedJoin(
-  evaluated: { name: string; value: LuaValue }[],
-  query: LuaCollectionQuery,
-  env: LuaEnv,
-  sf: LuaStackFrame,
-  config?: Config,
-): Promise<any[] | null> {
-  if (evaluated.length < 2) return null;
-
-  const sources: { name: string; collection: IndexQueryCollection }[] = [];
-  for (const item of evaluated) {
-    if (!isIndexQueryCollection(item.value)) return null;
-    // Sources on different engines can't be joined there.
-    if (item.value.transport !== evaluated[0].value.transport) return null;
-    sources.push({ name: item.name, collection: item.value });
-  }
-  const { transport } = sources[0].collection;
-  const resolvedConfig = config ?? sources[0].collection.config;
-  const resolvedSources = await resolveJoinSources(transport, sources);
-  const planned = await planJoinQuery(resolvedSources, query, env, sf, {
-    pushdown: transport.pushdown,
-    config: resolvedConfig,
-  });
-  if (!planned) return null;
-
-  return executePlannedJoin(
-    transport,
-    resolvedSources,
-    planned,
-    query,
-    env,
-    sf,
-    resolvedConfig,
-  );
-}
-
-setCrossJoinExecutor(tryExecuteEvaluatedJoin);

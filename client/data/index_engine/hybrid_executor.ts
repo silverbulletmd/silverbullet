@@ -21,13 +21,10 @@ import { SLIQ_NULL } from "../../space_lua/sliq_null.ts";
 import {
   buildSourcePredicate,
   enrichIndexObject,
-  type IndexQueryCollection,
-  type IndexRows,
-  type IndexSourceSpec,
   type MultiKeyProjectionInfo,
-  PROSE_ROOT_TAGS,
   type PreparedSource,
   type ResidualPlan,
+  type SinglePlan,
 } from "./planner_source.ts";
 import type {
   DocLocator,
@@ -35,9 +32,23 @@ import type {
   ProjectField,
   QueryResponse,
 } from "./query_plan.ts";
-import { planSingleQuery } from "./query_planner.ts";
-// Registers the cross-join executor (a module-global hook) as before the split.
-import "./hybrid_join.ts";
+
+/** A single-source query, planned and ready to run (`runPlanned`). */
+export type PlannedSingle = SinglePlan & {
+  kind: "single";
+  transport: IndexTransport;
+  source: PreparedSource;
+  query: LuaCollectionQuery;
+  env: LuaEnv;
+  sf: LuaStackFrame;
+  config: Config;
+};
+
+/** A planned query as it runs: the plan plus how it reads its rows. */
+type HybridRun = PlannedSingle & {
+  /** The objects at `locators`, shaped as the collection returns rows. */
+  hydrate(locators: DocLocator[]): Promise<any[]>;
+};
 
 const LOCATOR_CHUNK_SIZE = 500;
 
@@ -45,14 +56,11 @@ const LOCATOR_CHUNK_SIZE = 500;
 type LocatorChunks = (offset: number) => Promise<QueryResponse>;
 
 /**
- * Reads `plan`'s locators a chunk at a time. An engine that pushes down
+ * Reads the plan's locators a chunk at a time. An engine that pushes down
  * slices them itself; one that doesn't scans its whole source on every
  * call, so it is asked once and its locators are sliced here.
  */
-function locatorChunks(
-  transport: IndexTransport,
-  plan: Awaited<ReturnType<typeof planSingleQuery>>["plan"],
-): LocatorChunks {
+function locatorChunks({ transport, plan }: HybridRun): LocatorChunks {
   if (transport.pushdown) {
     return (offset) =>
       transport.execute({
@@ -74,51 +82,24 @@ function locatorChunks(
   };
 }
 
-/** `data` plus every root tag declared by a tag record with parent "data". */
-export async function resolveDataRootTags(
-  transport: IndexTransport,
-): Promise<string[]> {
-  const resp = await transport.execute({
-    kind: "single",
-    pred: {
-      kind: "and",
-      preds: [
-        { kind: "tag", tag: "tag" },
-        { kind: "root_tag", tag: "tag" },
-        { kind: "eq", field: "parent", value: "data" },
-      ],
-    },
-  });
-  const locators =
-    resp.kind === "locators"
-      ? [...resp.docs, ...resp.overflow_candidates]
-      : resp.kind === "overflow_bailout"
-        ? resp.docs
-        : [];
-  const tags = new Set<string>(["data"]);
-  for (const obj of await transport.hydrateLocators(locators)) {
-    if (obj?.parent === "data" && typeof obj.name === "string" && obj.name) {
-      tags.add(obj.name);
-    }
-  }
-  return [...tags];
+/** Every locator a response names, overflow candidates included. */
+export function responseLocators(resp: QueryResponse): DocLocator[] {
+  return resp.kind === "locators"
+    ? [...resp.docs, ...resp.overflow_candidates]
+    : resp.kind === "overflow_bailout"
+      ? resp.docs
+      : [];
 }
 
-async function hydrateAndEnrich(
-  transport: IndexTransport,
+async function hydrateRows(
+  { transport, source, config }: PlannedSingle,
   locators: DocLocator[],
-  source: IndexSourceSpec,
-  config: Config,
-  rows: IndexRows,
 ): Promise<any[]> {
   if (locators.length === 0) return [];
-  const rawDocs = await transport.hydrateLocators(locators);
   const out: any[] = [];
-  for (const obj of rawDocs) {
-    const enriched = enrichIndexObject(obj, source, rows, config);
-    if (enriched !== undefined) {
-      out.push(enriched);
-    }
+  for (const obj of await transport.hydrateLocators(locators)) {
+    const row = enrichIndexObject(obj, source.spec, source.rows, config);
+    if (row !== undefined) out.push(row);
   }
   return out;
 }
@@ -254,43 +235,41 @@ function buildPostWhereQuery(
   };
 }
 
-async function fallbackErrorBailout(
-  transport: IndexTransport,
+/**
+ * The engine hit an error evaluating a pushed clause on `offending`: Space
+ * Lua's `where` on that object throws the exact error with AST context. If
+ * it doesn't (the error was in `having` or `min`/`max`), the whole query
+ * runs in Lua.
+ */
+async function errorBailout(
+  run: HybridRun,
   offending: DocLocator,
-  source: IndexSourceSpec,
-  query: LuaCollectionQuery,
-  env: LuaEnv,
-  sf: LuaStackFrame,
-  config: Config,
-  rows: IndexRows,
-  resolvedDataRootTags?: string[],
 ): Promise<any[]> {
-  const offendingDocs = await hydrateAndEnrich(
-    transport,
-    [offending],
-    source,
-    config,
-    rows,
-  );
+  const { transport, source, query, env, sf, config } = run;
+  const offendingDocs = await run.hydrate([offending]);
   if (offendingDocs.length > 0 && query.where) {
-    // Re-running Space Lua's `where` on the single offending doc throws the exact LuaRuntimeError with AST context.
     await planQuery(query, env, sf).matches(offendingDocs[0]);
   }
-
-  // If `where` didn't throw (e.g., error occurred in `having` or `min`/`max`), evaluate full query in Space Lua.
   const allResp = await transport.execute({
     kind: "single",
-    pred: buildSourcePredicate(source, resolvedDataRootTags),
+    pred: buildSourcePredicate(source.spec, source.dataRootTags),
     strict_errors: false,
   });
-  const locs =
-    allResp.kind === "locators"
-      ? [...allResp.docs, ...allResp.overflow_candidates]
-      : allResp.kind === "overflow_bailout"
-        ? allResp.docs
-        : [];
-  const allDocs = await hydrateAndEnrich(transport, locs, source, config, rows);
+  const allDocs = await run.hydrate(responseLocators(allResp));
   return applyQuery(allDocs, query, env, sf, config);
+}
+
+/** A bailout's rows, or undefined for a response the strategy reads on. */
+async function bailout(
+  run: HybridRun,
+  resp: QueryResponse,
+): Promise<any[] | undefined> {
+  if (resp.kind === "error_bailout") return errorBailout(run, resp.offending);
+  if (resp.kind === "overflow_bailout") {
+    const docs = await run.hydrate(resp.docs);
+    return applyQuery(docs, run.query, run.env, run.sf, run.config);
+  }
+  return undefined;
 }
 
 export async function filterDocsWithWhere(
@@ -323,18 +302,29 @@ export async function filterDocsWithWhere(
   return out;
 }
 
-async function executeChunkedHybridQuery(
-  transport: IndexTransport,
-  chunks: LocatorChunks,
-  source: IndexSourceSpec,
-  query: LuaCollectionQuery,
-  residual: ResidualPlan,
-  env: LuaEnv,
-  sf: LuaStackFrame,
-  config: Config,
-  rows: IndexRows,
-  resolvedDataRootTags?: string[],
-): Promise<any[]> {
+/**
+ * Whether a residual `where` and a `limit` are left without residual
+ * sorts, groupings or `distinct`, so locators can be read a chunk at a time
+ * until the limit is filled.
+ */
+function canStreamChunks({ plan, residual, query }: HybridRun): boolean {
+  return (
+    residual.where !== undefined &&
+    !residual.orderBy &&
+    !residual.groupBy &&
+    !residual.having &&
+    !residual.distinct &&
+    (!plan.order_by || plan.order_by.length === 0) &&
+    !plan.group_by &&
+    !plan.project &&
+    query.limit !== undefined &&
+    query.limit > 0
+  );
+}
+
+async function streamChunks(run: HybridRun): Promise<any[]> {
+  const { query, residual, env, sf, config } = run;
+  const chunks = locatorChunks(run);
   const need = (query.offset ?? 0) + query.limit!;
   const survivors: any[] = [];
   const residualWhereQuery: LuaCollectionQuery = {
@@ -347,32 +337,8 @@ async function executeChunkedHybridQuery(
 
   while (survivors.length < need) {
     const resp = await chunks(chunkOffset);
-
-    if (resp.kind === "error_bailout") {
-      return fallbackErrorBailout(
-        transport,
-        resp.offending,
-        source,
-        query,
-        env,
-        sf,
-        config,
-        rows,
-        resolvedDataRootTags,
-      );
-    }
-
-    if (resp.kind === "overflow_bailout") {
-      const allDocs = await hydrateAndEnrich(
-        transport,
-        resp.docs,
-        source,
-        config,
-        rows,
-      );
-      return applyQuery(allDocs, query, env, sf, config);
-    }
-
+    const bailed = await bailout(run, resp);
+    if (bailed) return bailed;
     if (resp.kind !== "locators") {
       throw new Error(
         `Unexpected response kind '${resp.kind}' during chunked locator streaming`,
@@ -380,28 +346,16 @@ async function executeChunkedHybridQuery(
     }
 
     const [batchDocs, overflowDocs] = await Promise.all([
-      hydrateAndEnrich(transport, resp.docs, source, config, rows),
-      !checkedOverflow && resp.overflow_candidates.length > 0
-        ? hydrateAndEnrich(
-            transport,
-            resp.overflow_candidates,
-            source,
-            config,
-            rows,
-          )
-        : Promise.resolve([]),
+      run.hydrate(resp.docs),
+      checkedOverflow ? [] : run.hydrate(resp.overflow_candidates),
     ]);
 
     if (!checkedOverflow) {
       checkedOverflow = true;
       if (overflowDocs.length > 0) {
-        const passingOverflow = await filterDocsWithWhere(
-          overflowDocs,
-          query,
-          env,
-          sf,
+        survivors.push(
+          ...(await filterDocsWithWhere(overflowDocs, query, env, sf)),
         );
-        survivors.push(...passingOverflow);
       }
     }
 
@@ -441,11 +395,7 @@ async function executeChunkedHybridQuery(
  * limit is filled. Rows past that point never run `select`, and
  * `normalizeSelectResults` sees only the rows read.
  */
-function canStreamSelect(
-  plan: Awaited<ReturnType<typeof planSingleQuery>>["plan"],
-  residual: ResidualPlan,
-  query: LuaCollectionQuery,
-): boolean {
+function canStreamSelect({ plan, residual, query }: HybridRun): boolean {
   return (
     residual.where === undefined &&
     !residual.orderBy &&
@@ -464,23 +414,13 @@ function canStreamSelect(
 /** How many locators to hydrate and select at a time. */
 const SELECT_BATCH_MIN = 16;
 
-async function executeStreamingSelectQuery(
-  transport: IndexTransport,
-  chunks: LocatorChunks,
-  source: IndexSourceSpec,
-  query: LuaCollectionQuery,
-  residual: ResidualPlan,
-  env: LuaEnv,
-  sf: LuaStackFrame,
-  config: Config,
-  rows: IndexRows,
-  resolvedDataRootTags?: string[],
-): Promise<any[] | undefined> {
-  const residualQuery = buildPostWhereQuery(query, residual);
-  const lua = planQuery(residualQuery, env, sf, config);
+async function streamSelect(run: HybridRun): Promise<any[] | undefined> {
+  const { query, residual, env, sf, config } = run;
+  const lua = planQuery(buildPostWhereQuery(query, residual), env, sf, config);
   // A `select` that isn't row-wise (an aggregate) needs every row
   if (residual.select !== undefined && !lua.select) return undefined;
 
+  const chunks = locatorChunks(run);
   const limit = residual.limit!;
   const need = (residual.offset ?? 0) + limit;
   const batchSize = Math.max(SELECT_BATCH_MIN, need);
@@ -495,13 +435,7 @@ async function executeStreamingSelectQuery(
     undecided = false,
   ): Promise<boolean> => {
     for (let i = 0; i < locators.length; i += batchSize) {
-      let docs = await hydrateAndEnrich(
-        transport,
-        locators.slice(i, i + batchSize),
-        source,
-        config,
-        rows,
-      );
+      let docs = await run.hydrate(locators.slice(i, i + batchSize));
       // The engine couldn't decide the pushed `where` for these: Lua does
       if (undecided) docs = await filterDocsWithWhere(docs, query, env, sf);
       for (const doc of docs) {
@@ -525,30 +459,8 @@ async function executeStreamingSelectQuery(
   let checkedOverflow = false;
   while (true) {
     const resp = await chunks(chunkOffset);
-
-    if (resp.kind === "error_bailout") {
-      return fallbackErrorBailout(
-        transport,
-        resp.offending,
-        source,
-        query,
-        env,
-        sf,
-        config,
-        rows,
-        resolvedDataRootTags,
-      );
-    }
-    if (resp.kind === "overflow_bailout") {
-      const allDocs = await hydrateAndEnrich(
-        transport,
-        resp.docs,
-        source,
-        config,
-        rows,
-      );
-      return applyQuery(allDocs, query, env, sf, config);
-    }
+    const bailed = await bailout(run, resp);
+    if (bailed) return bailed;
     if (resp.kind !== "locators") {
       throw new Error(
         `Unexpected response kind '${resp.kind}' during select streaming`,
@@ -571,289 +483,135 @@ async function executeStreamingSelectQuery(
   return lua.finish(selected);
 }
 
-/**
- * Whether no task, item or paragraph carries `tag`: those keep `name` and
- * `text` in their payload only, so the engine can't compare them.
- */
-async function tagHoldsNoProseRows(
-  transport: IndexTransport,
-  tag: string,
-): Promise<boolean> {
-  const resp = await transport.execute({
-    kind: "single",
-    pred: {
-      kind: "and",
-      preds: [
-        { kind: "tag", tag },
-        {
-          kind: "or",
-          preds: [...PROSE_ROOT_TAGS].map((rt) => ({
-            kind: "root_tag" as const,
-            tag: rt,
-          })),
-        },
-      ],
-    },
-    count_only: true,
+type ResponseOf<K extends QueryResponse["kind"]> = Extract<
+  QueryResponse,
+  { kind: K }
+>;
+
+function decodeGroups(resp: ResponseOf<"groups">, run: HybridRun): any[] {
+  const { scalarProjectAlias: alias, multiKeyProjection: multiKey } =
+    run.residual;
+  return resp.groups.map((row) => {
+    if (!alias) return recordToSelectLuaTable(row, multiKey);
+    const val = row[alias];
+    if (
+      multiKey?.aliases.includes(alias) &&
+      val !== null &&
+      typeof val === "object" &&
+      !Array.isArray(val)
+    ) {
+      return buildMultiKeyTable(val as Record<string, any>, multiKey);
+    }
+    return jsToLuaValue(val ?? null);
   });
-  return (
-    resp.kind === "count" &&
-    resp.count === 0 &&
-    resp.overflow_candidates.length === 0
-  );
 }
 
-/** A `tag` source, marked when its rows all store `name`/`text` as columns. */
-export async function withProseStored(
-  transport: IndexTransport,
-  source: IndexSourceSpec,
-): Promise<IndexSourceSpec> {
-  if (
-    source.kind !== "tag" ||
-    source.proseStored !== undefined ||
-    !transport.pushdown
-  ) {
-    return source;
-  }
-  return {
-    ...source,
-    proseStored: await tagHoldsNoProseRows(transport, source.tag),
-  };
-}
-
-/**
- * The source as the planner sees it: for a `tag` source whether its rows
- * store prose as columns, and for `index.data()` the data root tags read
- * from the index.
- */
-export async function prepareSingleSource(
-  transport: IndexTransport,
-  source: IndexSourceSpec,
-  rows: IndexRows,
-): Promise<PreparedSource> {
-  const spec = await withProseStored(transport, source);
-  const dataRootTags =
-    spec.kind === "data" && !spec.tag && !spec.rootTags
-      ? await resolveDataRootTags(transport)
-      : spec.kind === "data"
-        ? spec.rootTags
-        : undefined;
-  return { spec, rows, dataRootTags };
-}
-
-/** Plans and runs `query` on an index collection. */
-export async function executeHybridQuery(
-  collection: IndexQueryCollection,
-  query: LuaCollectionQuery,
-  env: LuaEnv,
-  sf: LuaStackFrame,
-  config: Config,
+async function decodeProjected(
+  resp: ResponseOf<"projected">,
+  run: HybridRun,
 ): Promise<any[]> {
-  const { transport, indexSource: source, rows } = collection;
-  const prepared = await prepareSingleSource(transport, source, rows);
-  const resolvedDataRootTags = prepared.dataRootTags;
+  const { plan, query, env, sf } = run;
+  const alias = run.residual.scalarProjectAlias;
+  const out = resp.rows.map((row) =>
+    alias ? jsToLuaValue(row[alias] ?? null) : projectedRowToLuaTable(row),
+  );
 
-  const { plan, residual } = await planSingleQuery(prepared, query, env, sf, {
-    pushdown: transport.pushdown,
-    config,
-  });
+  if (resp.overflow_candidates.length > 0 && query.select) {
+    const overflowDocs = await run.hydrate(resp.overflow_candidates);
+    const passing = await filterDocsWithWhere(overflowDocs, query, env, sf);
+    for (const doc of passing) {
+      if (plan.limit !== null && plan.limit !== undefined) {
+        if (out.length >= plan.limit) break;
+      }
+      out.push(
+        await evalSelectForOverflowItem(doc, query, plan.project, env, sf),
+      );
+    }
+  }
+  return alias ? out : normalizeSelectResults(out);
+}
 
-  // Use chunked locator streaming when residual `where` + `limit` coexist
-  // without residual sorts, groupings, or distinct deduplication.
-  const canStreamChunks =
-    residual.where !== undefined &&
-    !residual.orderBy &&
-    !residual.groupBy &&
-    !residual.having &&
-    !residual.distinct &&
-    (!plan.order_by || plan.order_by.length === 0) &&
-    !plan.group_by &&
-    !plan.project &&
-    query.limit !== undefined &&
-    query.limit > 0;
+async function decodeLocators(
+  resp: ResponseOf<"locators">,
+  run: HybridRun,
+): Promise<any[]> {
+  const { plan, residual, query, env, sf, config } = run;
+  const [docs, overflowDocs] = await Promise.all([
+    run.hydrate(resp.docs),
+    run.hydrate(resp.overflow_candidates),
+  ]);
 
-  if (canStreamSelect(plan, residual, query)) {
-    const streamed = await executeStreamingSelectQuery(
-      transport,
-      locatorChunks(transport, plan),
-      source,
+  let combined: any[];
+  if (residual.where) {
+    const residualWhereQuery: LuaCollectionQuery = {
+      objectVariable: query.objectVariable,
+      where: residual.where,
+    };
+    const [passingDocs, passingOverflow] = await Promise.all([
+      filterDocsWithWhere(docs, residualWhereQuery, env, sf),
+      filterDocsWithWhere(overflowDocs, query, env, sf),
+    ]);
+    combined = [...passingDocs, ...passingOverflow];
+  } else if (overflowDocs.length > 0) {
+    const passingOverflow = await filterDocsWithWhere(
+      overflowDocs,
       query,
-      residual,
+      env,
+      sf,
+    );
+    combined = [...docs, ...passingOverflow];
+  } else {
+    combined = docs;
+  }
+
+  if (hasPostWhereResidualStages(residual)) {
+    return applyQuery(
+      combined,
+      buildPostWhereQuery(query, residual),
       env,
       sf,
       config,
-      rows,
-      resolvedDataRootTags,
     );
+  }
+  if (plan.limit !== null && plan.limit !== undefined) {
+    return combined.slice(0, plan.limit);
+  }
+  return combined;
+}
+
+/** How each response to a one-shot plan becomes rows. */
+const DECODE: {
+  [K in QueryResponse["kind"]]?: (
+    resp: ResponseOf<K>,
+    run: HybridRun,
+  ) => any[] | Promise<any[]>;
+} = {
+  groups: decodeGroups,
+  projected: decodeProjected,
+  locators: decodeLocators,
+};
+
+async function runOnce(run: HybridRun): Promise<any[]> {
+  const resp = await run.transport.execute({ kind: "single", ...run.plan });
+  const bailed = await bailout(run, resp);
+  if (bailed) return bailed;
+  const decode = DECODE[resp.kind] as
+    | ((resp: QueryResponse, run: HybridRun) => any[] | Promise<any[]>)
+    | undefined;
+  if (!decode) throw new Error(`Unexpected response kind '${resp.kind}'`);
+  return decode(resp, run);
+}
+
+/** Runs a planned single-source query: streamed when it can stop early. */
+export async function runSingle(planned: PlannedSingle): Promise<any[]> {
+  const run: HybridRun = {
+    ...planned,
+    hydrate: (locators) => hydrateRows(planned, locators),
+  };
+  if (canStreamSelect(run)) {
+    const streamed = await streamSelect(run);
     if (streamed) return streamed;
   }
-
-  if (canStreamChunks) {
-    return executeChunkedHybridQuery(
-      transport,
-      locatorChunks(transport, plan),
-      source,
-      query,
-      residual,
-      env,
-      sf,
-      config,
-      rows,
-      resolvedDataRootTags,
-    );
-  }
-
-  const resp = await transport.execute({ kind: "single", ...plan });
-
-  switch (resp.kind) {
-    case "error_bailout":
-      return fallbackErrorBailout(
-        transport,
-        resp.offending,
-        source,
-        query,
-        env,
-        sf,
-        config,
-        rows,
-        resolvedDataRootTags,
-      );
-
-    case "overflow_bailout": {
-      const hydrated = await hydrateAndEnrich(
-        transport,
-        resp.docs,
-        source,
-        config,
-        rows,
-      );
-      return applyQuery(hydrated, query, env, sf, config);
-    }
-
-    case "groups":
-      return resp.groups.map((row) => {
-        if (residual.scalarProjectAlias) {
-          const val = row[residual.scalarProjectAlias];
-          if (
-            residual.multiKeyProjection?.aliases.includes(
-              residual.scalarProjectAlias,
-            ) &&
-            val !== null &&
-            typeof val === "object" &&
-            !Array.isArray(val)
-          ) {
-            return buildMultiKeyTable(
-              val as Record<string, any>,
-              residual.multiKeyProjection,
-            );
-          }
-          return jsToLuaValue(val ?? null);
-        }
-        return recordToSelectLuaTable(row, residual.multiKeyProjection);
-      });
-
-    case "projected": {
-      const out = resp.rows.map((row) =>
-        residual.scalarProjectAlias
-          ? jsToLuaValue(row[residual.scalarProjectAlias] ?? null)
-          : projectedRowToLuaTable(row),
-      );
-
-      if (resp.overflow_candidates.length > 0 && query.select) {
-        const overflowDocs = await hydrateAndEnrich(
-          transport,
-          resp.overflow_candidates,
-          source,
-          config,
-          rows,
-        );
-        const passingOverflow = await filterDocsWithWhere(
-          overflowDocs,
-          query,
-          env,
-          sf,
-        );
-        for (const doc of passingOverflow) {
-          if (
-            plan.limit !== null &&
-            plan.limit !== undefined &&
-            out.length >= plan.limit
-          ) {
-            break;
-          }
-          out.push(
-            await evalSelectForOverflowItem(doc, query, plan.project, env, sf),
-          );
-        }
-      }
-      return residual.scalarProjectAlias ? out : normalizeSelectResults(out);
-    }
-
-    case "locators": {
-      const [docs, overflowDocs] = await Promise.all([
-        hydrateAndEnrich(transport, resp.docs, source, config, rows),
-        resp.overflow_candidates.length > 0
-          ? hydrateAndEnrich(
-              transport,
-              resp.overflow_candidates,
-              source,
-              config,
-              rows,
-            )
-          : Promise.resolve([]),
-      ]);
-
-      let combined: any[];
-      if (residual.where) {
-        const residualWhereQuery: LuaCollectionQuery = {
-          objectVariable: query.objectVariable,
-          where: residual.where,
-        };
-        const [passingDocs, passingOverflow] = await Promise.all([
-          filterDocsWithWhere(docs, residualWhereQuery, env, sf),
-          filterDocsWithWhere(overflowDocs, query, env, sf),
-        ]);
-        combined = [...passingDocs, ...passingOverflow];
-      } else if (overflowDocs.length > 0) {
-        const passingOverflow = await filterDocsWithWhere(
-          overflowDocs,
-          query,
-          env,
-          sf,
-        );
-        combined = [...docs, ...passingOverflow];
-      } else {
-        combined = docs;
-      }
-
-      if (hasPostWhereResidualStages(residual)) {
-        return applyQuery(
-          combined,
-          buildPostWhereQuery(query, residual),
-          env,
-          sf,
-          config,
-        );
-      }
-      if (plan.limit !== null && plan.limit !== undefined) {
-        return combined.slice(0, plan.limit);
-      }
-      return combined;
-    }
-
-    default:
-      throw new Error(`Unexpected response kind '${resp.kind}'`);
-  }
-}
-
-/** An index collection whose `query` runs through the index engine. */
-export function makeIndexCollection(
-  fields: Omit<IndexQueryCollection, "query">,
-): IndexQueryCollection {
-  const collection: IndexQueryCollection = {
-    ...fields,
-    query: (query, env, sf, config) =>
-      executeHybridQuery(collection, query, env, sf, config ?? fields.config),
-  };
-  return collection;
+  if (canStreamChunks(run)) return streamChunks(run);
+  return runOnce(run);
 }

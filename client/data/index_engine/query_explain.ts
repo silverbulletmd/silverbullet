@@ -28,8 +28,7 @@ import {
   LuaTable,
   type LuaValue,
 } from "../../space_lua/runtime.ts";
-import { prepareSingleSource } from "./hybrid_executor.ts";
-import { resolveJoinSources } from "./hybrid_join.ts";
+import { planCollections } from "./hybrid_query.ts";
 import { type PlanNote, PlanTrace, REASON_MESSAGES } from "./plan_notes.ts";
 import {
   fieldToLua,
@@ -37,7 +36,6 @@ import {
   predicateToLua,
   withoutSourcePredicate,
 } from "./plan_print.ts";
-import { planJoinQuery } from "./planner_join.ts";
 import {
   buildSourcePredicate,
   type IndexQueryCollection,
@@ -46,13 +44,11 @@ import {
   type ResidualPlan,
 } from "./planner_source.ts";
 import type {
-  IndexTransport,
   JoinEdge,
   JoinQuery,
   QueryPlan,
   SingleQuery,
 } from "./query_plan.ts";
-import { planSingleQuery } from "./query_planner.ts";
 
 export type QueryExplanation = {
   engine: "wasm" | "kv";
@@ -446,7 +442,6 @@ export async function explainQuery(
     calls.push([e as LuaFunctionCallExpression, fn]);
   }
 
-  let transport: IndexTransport | undefined;
   const collections: IndexQueryCollection[] = [];
   for (let i = 0; i < calls.length; i++) {
     const [call, fn] = calls[i];
@@ -461,53 +456,33 @@ export async function explainQuery(
       );
     }
     if (!isIndexQueryCollection(value)) return notIndexed(i);
-    const t = value.transport;
     out.sources[i].indexed = true;
-    if (transport && transport !== t) {
-      // Sources on different engines can't be joined there (`tryExecuteEvaluatedJoin`).
-      trace.warn("join", "join_source_unsupported");
-      return out;
-    }
-    transport = t;
     collections.push(value);
   }
 
-  const ctx = { pushdown: transport!.pushdown, config, trace };
-  if (from.kind === "single") {
-    // As the collection's `query` runs it (`executeHybridQuery`).
-    const prepared = await prepareSingleSource(
-      transport!,
-      collections[0].indexSource,
-      collections[0].rows,
-    );
-    const { plan, residual } = await planSingleQuery(
-      prepared,
-      query,
-      env,
-      sf,
-      ctx,
-    );
-    out.kind = "single";
-    out.engine_part = singleEnginePart(
-      plan,
-      buildSourcePredicate(prepared.spec, prepared.dataRootTags),
-      query,
-    );
-    out.lua_part = luaPart(residual);
-    out.plan = { kind: "single", ...plan };
-    return out;
-  }
-
-  // As `tryExecuteEvaluatedJoin` prepares them.
-  const resolved = await resolveJoinSources(
-    transport!,
-    from.sources.map((s, i) => ({ name: s.name, collection: collections[i] })),
+  // Planned as a run plans it (`executeHybridQuery`, `tryExecuteEvaluatedJoin`)
+  const planned = await planCollections(
+    fromSources.map((s, i) => ({ name: s.name, collection: collections[i] })),
+    query,
+    env,
+    sf,
+    config,
+    trace,
   );
-  const planned = await planJoinQuery(resolved, query, env, sf, ctx);
   if (!planned) return out;
-  out.kind = "join";
-  out.engine_part = joinEnginePart(planned.plan, resolved);
+  out.kind = planned.kind;
   out.lua_part = luaPart(planned.residual);
-  out.plan = { kind: "join", ...planned.plan };
+  if (planned.kind === "single") {
+    const { spec, dataRootTags } = planned.source;
+    out.engine_part = singleEnginePart(
+      planned.plan,
+      buildSourcePredicate(spec, dataRootTags),
+      query,
+    );
+    out.plan = { kind: "single", ...planned.plan };
+  } else {
+    out.engine_part = joinEnginePart(planned.plan, planned.sources);
+    out.plan = { kind: "join", ...planned.plan };
+  }
   return out;
 }

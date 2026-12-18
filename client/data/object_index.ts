@@ -30,7 +30,7 @@ import {
   LuaEnv as RuntimeLuaEnv,
 } from "../space_lua/runtime.ts";
 import type { DataStore } from "./datastore.ts";
-import { makeIndexCollection } from "./index_engine/hybrid_executor.ts";
+import { makeIndexCollection } from "./index_engine/hybrid_query.ts";
 import { KvIndexTransport } from "./index_engine/kv_transport.ts";
 import type {
   IndexRows,
