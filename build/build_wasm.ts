@@ -1,8 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { accessSync, constants } from "node:fs";
 import { copyFile, mkdir, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { delimiter, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 
@@ -42,35 +41,9 @@ function resolveWasmOpt(): string {
   }
 }
 
-function resolveExecutable(name: string): string | null {
-  const pathEnv = process.env.PATH;
-  if (!pathEnv) return null;
-  const exts =
-    process.platform === "win32"
-      ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
-          .split(";")
-          .filter(Boolean)
-      : [""];
-  for (const dir of pathEnv.split(delimiter)) {
-    if (!dir) continue;
-    for (const ext of exts) {
-      const candidate = join(dir, `${name}${ext}`);
-      try {
-        accessSync(candidate, constants.X_OK);
-        return candidate;
-      } catch {
-        // Skip missing or inaccessible PATH entries (e.g. sandboxed directories).
-      }
-    }
-  }
-  return null;
-}
-
 export async function buildWasm(): Promise<void> {
-  const cargoBin = process.env.CARGO || resolveExecutable("cargo");
-  if (!cargoBin) {
-    throw new Error("Could not find `cargo` on PATH");
-  }
+  // `execFileSync` resolves a bare `cargo` through PATH (and `.exe` on Windows).
+  const cargoBin = process.env.CARGO ?? "cargo";
 
   console.log("Building silverbullet-index-wasm (wasm32-unknown-unknown)...");
   execFileSync(
