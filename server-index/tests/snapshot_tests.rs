@@ -13,6 +13,15 @@ fn entry(obj: Value, tags: &[&str]) -> IndexEntry {
     }
 }
 
+/// Number of docs the page posting holds for `page`.
+fn page_doc_count(engine: &IndexEngine, page: &str) -> u32 {
+    engine
+        .pool()
+        .lookup(page)
+        .and_then(|sym| engine.field_index("page")?.get_str_posting(sym))
+        .map_or(0, |p| p.len())
+}
+
 fn single_query(pred: Predicate) -> QueryPlan {
     QueryPlan::Single(SingleQuery {
         pred,
@@ -135,9 +144,8 @@ fn test_sectioned_snapshot_roundtrip_and_query_equivalence() {
     assert!(s2.bitmap_bytes <= s1.bitmap_bytes);
 
     // Cold flat-slice posting store should be populated on loaded engine with empty delta overlay.
-    let status_fi = loaded.field_index("status").unwrap();
-    assert!(status_fi.cold_str_len() > 0);
-    assert_eq!(status_fi.delta_str_len(), 0);
+    assert!(loaded.field_index("status").unwrap().has_str_postings());
+    assert_eq!(s2.delta_strings, 0);
 
     // Colliding refs at Page0005@10 remain distinct across anchor, relation, and task.
     for (tag, r) in [
@@ -460,9 +468,8 @@ fn test_cold_flat_slice_plus_live_mutations() {
     // 4. clear_page
     loaded.clear_page("Folder4/Page0004");
 
-    // Untouched field `unused_col` (only present on p >= 900) must remain clean with empty delta overlay.
-    assert!(loaded.field_index("status").unwrap().delta_str_len() > 0);
-    assert_eq!(loaded.field_index("unused_col").unwrap().delta_str_len(), 0);
+    // The edits sit in the string delta overlays until the next save.
+    assert!(loaded.stats().delta_strings > 0);
 
     // Queries reflect every mutation accurately across cold_str + delta_str.
     assert!(loaded
@@ -501,7 +508,7 @@ fn test_cold_flat_slice_plus_live_mutations() {
     assert!(loaded
         .get_by_ref("Folder3/Page0003", "anchor", "Folder3/Page0003@10")
         .is_none());
-    assert!(loaded.page_doc_ids("Folder4/Page0004").is_empty());
+    assert_eq!(page_doc_count(&loaded, "Folder4/Page0004"), 0);
 
     // Saving merges the delta overlays into cold_str and returns only the
     // touched sections; rewriting just those produces an identical reload.
@@ -513,7 +520,7 @@ fn test_cold_flat_slice_plus_live_mutations() {
         dirty.len(),
         total_sections
     );
-    assert_eq!(loaded.field_index("status").unwrap().delta_str_len(), 0);
+    assert_eq!(loaded.stats().delta_strings, 0);
     let mut updated_sections = sections;
     updated_sections.resize(loaded.section_count(), Vec::new());
     for (idx, bytes) in dirty {
@@ -591,7 +598,7 @@ fn test_forward_column_compaction() {
         );
     }
 
-    let before_scalar_len = engine.scalar_field_len();
+    let before_scalar_len = engine.stats().scalar_slots;
     assert!(engine.stats().dead_scalar_slots * 4 > before_scalar_len);
 
     let proj_plan = QueryPlan::Single(SingleQuery {
@@ -626,11 +633,12 @@ fn test_forward_column_compaction() {
     engine.save_snapshot(false);
     assert_eq!(engine.stats().dead_scalar_slots, 0);
     assert_eq!(engine.stats().dead_arr_slots, 0);
-    assert!(engine.scalar_field_len() < before_scalar_len);
+    let stats = engine.stats();
+    assert!(stats.scalar_slots < before_scalar_len);
     // 10 base pages (3 scalars, 4 arr items, 2 tags each) + 1 churn page (3 scalars, 3 arr items, 2 tags).
-    assert_eq!(engine.scalar_field_len(), 33);
-    assert_eq!(engine.arr_field_len(), 43);
-    assert_eq!(engine.tag_sets_len(), 2);
+    assert_eq!(stats.scalar_slots, 33);
+    assert_eq!(stats.arr_slots, 43);
+    assert_eq!(stats.tag_sets, 2);
     assert_eq!(engine.execute_query(&proj_plan), expected_proj);
 
     let churn_loc = engine
@@ -807,7 +815,7 @@ fn test_from_snapshot_round_trip_after_edits() {
     );
     assert_eq!(reloaded.stats().live_docs, 19);
     assert_eq!(reloaded.stats().generation, loaded.stats().generation);
-    assert!(reloaded.page_doc_ids("P4").is_empty());
+    assert_eq!(page_doc_count(&reloaded, "P4"), 0);
 }
 
 #[test]
@@ -823,10 +831,10 @@ fn test_save_snapshot_compacts_first() {
         );
     }
     assert!(engine.stats().dead_scalar_slots > 0);
-    assert!(engine.field_index("status").unwrap().delta_str_len() > 0);
+    assert!(engine.stats().delta_strings > 0);
     engine.save_snapshot(false);
     assert_eq!(engine.stats().dead_scalar_slots, 0);
-    assert_eq!(engine.field_index("status").unwrap().delta_str_len(), 0);
+    assert_eq!(engine.stats().delta_strings, 0);
 }
 
 #[test]

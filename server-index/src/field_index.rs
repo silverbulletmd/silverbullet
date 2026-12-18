@@ -202,14 +202,6 @@ impl FieldIndex {
         self.demoted_forward_only
     }
 
-    pub fn cold_str_len(&self) -> usize {
-        self.cold_syms.len()
-    }
-
-    pub fn delta_str_len(&self) -> usize {
-        self.delta_str.len()
-    }
-
     #[inline]
     pub(crate) fn cold_posting_from<'a>(
         cold_pos: &'a [u32],

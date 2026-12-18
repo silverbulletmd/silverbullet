@@ -119,8 +119,12 @@ export type IndexStats = {
   bitmap_bytes: number;
   forward_bytes: number;
   string_bytes: number;
+  scalar_slots: number;
+  arr_slots: number;
   dead_scalar_slots: number;
   dead_arr_slots: number;
+  tag_sets: number;
+  delta_strings: number;
 };
 
 export type QueryResponse =

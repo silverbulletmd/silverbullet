@@ -471,13 +471,6 @@ impl Roaring {
             .and_then(|(high, c)| c.max().map(|low| ((*high as u32) << 16) | (low as u32)))
     }
 
-    pub fn is_bitmap_chunk(&self, high: u16) -> Option<bool> {
-        self.chunks
-            .binary_search_by_key(&high, |&(h, _)| h)
-            .ok()
-            .map(|idx| self.chunks[idx].1.is_bitmap())
-    }
-
     pub fn chunks_all_array(&self) -> bool {
         !self.chunks.iter().any(|(_, c)| c.is_bitmap())
     }

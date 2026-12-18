@@ -168,8 +168,15 @@ pub struct IndexStats {
     pub bitmap_bytes: usize,
     pub forward_bytes: usize,
     pub string_bytes: usize,
+    /// Forward-column slots, dead ones included.
+    pub scalar_slots: usize,
+    pub arr_slots: usize,
     pub dead_scalar_slots: usize,
     pub dead_arr_slots: usize,
+    pub tag_sets: usize,
+    /// String postings in the delta overlays, merged into the cold store at
+    /// the next save.
+    pub delta_strings: usize,
 }
 
 pub fn clean_key<'a>(ref_str: &'a str, page: &str) -> &'a str {
@@ -306,22 +313,6 @@ impl IndexEngine {
         &self.pool
     }
 
-    pub fn scalar_field_len(&self) -> usize {
-        self.scalar_field_tag.len()
-    }
-
-    pub fn arr_field_len(&self) -> usize {
-        self.arr_field.len()
-    }
-
-    pub fn doc_tag_syms_len(&self) -> usize {
-        0
-    }
-
-    pub fn tag_sets_len(&self) -> usize {
-        self.tag_sets.len()
-    }
-
     #[inline]
     pub(crate) fn doc_root_tag_sym(&self, doc_id: u32) -> u32 {
         self.root_tag_syms[self.docs[doc_id as usize].root_tag_id as usize]
@@ -354,16 +345,6 @@ impl IndexEngine {
     pub fn field_index(&self, name: &str) -> Option<&FieldIndex> {
         self.lookup_field(name)
             .map(|fid| &self.fields[fid as usize])
-    }
-
-    pub fn page_doc_ids(&self, page: &str) -> Vec<u32> {
-        let Some(page_sym) = self.pool.lookup(page) else {
-            return Vec::new();
-        };
-        let Some(posting) = self.fields[self.f_page as usize].get_str_posting(page_sym) else {
-            return Vec::new();
-        };
-        posting.to_vec()
     }
 
     pub fn get_tag_bitmap(&self, tag: &str) -> Option<&Roaring> {
@@ -1192,8 +1173,12 @@ impl IndexEngine {
             bitmap_bytes,
             forward_bytes,
             string_bytes: self.pool.heap_bytes(),
+            scalar_slots: self.scalar_field_tag.len(),
+            arr_slots: self.arr_field.len(),
             dead_scalar_slots: self.dead_scalar_slots,
             dead_arr_slots: self.dead_arr_slots,
+            tag_sets: self.tag_sets.len(),
+            delta_strings: self.fields.iter().map(|f| f.delta_str.len()).sum(),
         }
     }
 }

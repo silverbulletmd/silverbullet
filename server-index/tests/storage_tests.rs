@@ -4,6 +4,15 @@ use silverbullet_index::{
 };
 use std::cmp::Ordering;
 
+/// Number of docs the page posting holds for `page`.
+fn page_doc_count(engine: &IndexEngine, page: &str) -> u32 {
+    engine
+        .pool()
+        .lookup(page)
+        .and_then(|sym| engine.field_index("page")?.get_str_posting(sym))
+        .map_or(0, |p| p.len())
+}
+
 #[test]
 fn test_roaring_array_bitmap_transitions() {
     let mut a = Roaring::new();
@@ -12,11 +21,11 @@ fn test_roaring_array_bitmap_transitions() {
     }
     assert!(!a.insert(42));
     assert_eq!(a.len(), 4096);
-    assert_eq!(a.is_bitmap_chunk(0), Some(false));
+    assert!(a.chunks_all_array());
 
     // Crossing 4096 transitions Array -> Bitmap.
     assert!(a.insert(4096));
-    assert_eq!(a.is_bitmap_chunk(0), Some(true));
+    assert!(!a.chunks_all_array());
     for id in 4097..5000u32 {
         assert!(a.insert(id));
     }
@@ -64,7 +73,7 @@ fn test_roaring_array_bitmap_transitions() {
     }
     assert!(!a.remove(0));
     assert_eq!(a.len(), 1000);
-    assert_eq!(a.is_bitmap_chunk(0), Some(false));
+    assert!(a.chunks_all_array());
     assert!(a.heap_bytes() < 5000);
     assert_eq!(a.to_vec(), (4000..5000u32).collect::<Vec<_>>());
 
@@ -483,7 +492,7 @@ fn test_replace_page_duplicate_canonical_keys_deduplicates_page_docs() {
     );
 
     assert_eq!(engine.stats().live_docs, 1);
-    assert_eq!(engine.page_doc_ids("P").len(), 1);
+    assert_eq!(page_doc_count(&engine, "P"), 1);
     assert!(engine
         .get_tag_bitmap("urgent")
         .is_none_or(|bm| bm.is_empty()));
@@ -494,11 +503,11 @@ fn test_replace_page_duplicate_canonical_keys_deduplicates_page_docs() {
 
     engine.delete_object("P", "later", "P@10");
     assert_eq!(engine.stats().live_docs, 1);
-    assert_eq!(engine.page_doc_ids("P").len(), 1);
+    assert_eq!(page_doc_count(&engine, "P"), 1);
 
     engine.clear_page("P");
     assert_eq!(engine.stats().live_docs, 0);
-    assert!(engine.page_doc_ids("P").is_empty());
+    assert_eq!(page_doc_count(&engine, "P"), 0);
 }
 
 #[test]
@@ -579,7 +588,7 @@ fn test_numeric_ref_pos_not_interned_and_csr_inline_vs_large() {
     assert!(engine.pool().lookup("100").is_none());
     assert!(engine.pool().lookup("3090").is_none());
     assert_eq!(engine.stats().pages, 1);
-    assert_eq!(engine.page_doc_ids("Big").len(), 300);
+    assert_eq!(page_doc_count(&engine, "Big"), 300);
 
     // Saving compacts into flat CSR buffers: <= 256 inline Slice, > 256 Bitmap.
     engine.save_snapshot(false);
@@ -619,7 +628,7 @@ fn test_numeric_ref_pos_not_interned_and_csr_inline_vs_large() {
     assert_eq!(engine.get_by_ref("Big", "task", "110"), Some(loc));
     engine.delete_object("Big", "task", "Big@110");
     assert!(engine.get_by_ref("Big", "task", "Big@110").is_none());
-    assert_eq!(engine.page_doc_ids("Big").len(), 299);
+    assert_eq!(page_doc_count(&engine, "Big"), 299);
 }
 
 #[test]
