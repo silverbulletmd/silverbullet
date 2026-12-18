@@ -40,21 +40,38 @@ function luaEq(a: unknown, b: unknown): boolean {
   return (a ?? null) === (b ?? null);
 }
 
-/** The tag to scan for `pred`, when it requires one. */
-function scanTagOf(pred: Predicate): string | undefined {
-  if (pred.kind === "tag" || pred.kind === "root_tag") {
-    return toWellFormed(pred.tag);
+/**
+ * The tags whose rows hold every object `pred` can match, when it pins them
+ * down: one tag it requires, or for an `or` the tags of all its branches.
+ */
+function scanTagsOf(pred: Predicate): string[] | undefined {
+  switch (pred.kind) {
+    case "tag":
+    case "root_tag":
+      return [toWellFormed(pred.tag)];
+    case "and": {
+      for (const kind of ["tag", "root_tag"] as const) {
+        const p = pred.preds.find((p) => p.kind === kind);
+        if (p) return scanTagsOf(p);
+      }
+      for (const p of pred.preds) {
+        const nested = scanTagsOf(p);
+        if (nested) return nested;
+      }
+      return undefined;
+    }
+    case "or": {
+      const tags = new Set<string>();
+      for (const p of pred.preds) {
+        const branch = scanTagsOf(p);
+        if (!branch) return undefined;
+        for (const tag of branch) tags.add(tag);
+      }
+      return [...tags];
+    }
+    default:
+      return undefined;
   }
-  if (pred.kind !== "and") return undefined;
-  for (const kind of ["tag", "root_tag"] as const) {
-    const p = pred.preds.find((p) => p.kind === kind);
-    if (p) return scanTagOf(p);
-  }
-  for (const p of pred.preds) {
-    const nested = scanTagOf(p);
-    if (nested) return nested;
-  }
-  return undefined;
 }
 
 /**
@@ -362,11 +379,22 @@ export class KvIndexTransport implements IndexTransport {
   }
 
   private async collectCandidates(pred: Predicate): Promise<KvCandidate[]> {
-    const scanTag = scanTagOf(pred);
+    const prefixes = scanTagsOf(pred)?.map((tag) => [KV_INDEX_KEY, tag]) ?? [
+      [KV_INDEX_KEY],
+    ];
+    // An object stored under several of the tags is one candidate
     const byCanonical = new Map<string, KvCandidate>();
-    for await (const { key, value } of this.ds.query({
-      prefix: scanTag ? [KV_INDEX_KEY, scanTag] : [KV_INDEX_KEY],
-    })) {
+    for (const prefix of prefixes) {
+      await this.collectRows(prefix, byCanonical);
+    }
+    return [...byCanonical.values()];
+  }
+
+  private async collectRows(
+    prefix: KvKey,
+    byCanonical: Map<string, KvCandidate>,
+  ): Promise<void> {
+    for await (const { key, value } of this.ds.query({ prefix })) {
       if (!value || typeof value !== "object") continue;
       const idxTag = String(key[1]);
       const refKey = String(key[2]);
@@ -387,7 +415,6 @@ export class KvIndexTransport implements IndexTransport {
         indexedTags: new Set([idxTag]),
       });
     }
-    return [...byCanonical.values()];
   }
 
   async execute(

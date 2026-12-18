@@ -130,3 +130,58 @@ describe("KvIndexTransport", () => {
     );
   });
 });
+
+test("an or of tags scans only those tags", async () => {
+  const ds = new DataStore(new MemoryKvPrimitives());
+  const transport = new KvIndexTransport(ds);
+  await transport.upsertPageObjects("P", [
+    {
+      object: { ref: "P@1", tag: "data", page: "P", itags: ["data"] },
+      indexed_tags: ["data"],
+    },
+    {
+      object: {
+        ref: "P@2",
+        tag: "contact",
+        page: "P",
+        tags: ["data"],
+        itags: ["contact", "data"],
+      },
+      indexed_tags: ["contact", "data"],
+    },
+    {
+      object: { ref: "P@3", tag: "task", page: "P", itags: ["task"] },
+      indexed_tags: ["task"],
+    },
+  ]);
+  const prefixes: unknown[] = [];
+  const query = ds.query.bind(ds);
+  ds.query = (opts) => {
+    prefixes.push(opts.prefix);
+    return query(opts);
+  };
+  const rootPred = (tag: string) => ({
+    kind: "and" as const,
+    preds: [
+      { kind: "tag" as const, tag },
+      { kind: "root_tag" as const, tag },
+    ],
+  });
+  const resp = await transport.execute({
+    kind: "single",
+    pred: {
+      kind: "and",
+      preds: [
+        { kind: "or", preds: [rootPred("data"), rootPred("contact")] },
+        { kind: "includes", field: "itags", value: "data" },
+      ],
+    },
+  });
+  expect(
+    resp.kind === "locators" && resp.docs.map((d) => d.ref).sort(),
+  ).toEqual(["P@1", "P@2"]);
+  expect(prefixes).toEqual([
+    ["idx", "data"],
+    ["idx", "contact"],
+  ]);
+});
