@@ -202,6 +202,36 @@ export class KvIndexTransport implements IndexTransport {
     };
   }
 
+  /** Every `ridx` key of a page: one per (tag, ref) the page indexes. */
+  private async pageKeys(page: string): Promise<KvKey[]> {
+    const keys: KvKey[] = [];
+    for await (const { key } of this.ds.query({
+      prefix: [KV_PAGE_KEY, page],
+    }))
+      keys.push(key);
+    return keys;
+  }
+
+  /**
+   * The tags the stored object with this root tag and ref is indexed under.
+   * The same ref can belong to an object of another root tag, so each `idx`
+   * row is checked.
+   */
+  private async storedTags(
+    page: string,
+    refKey: string,
+    rootTag: string,
+    pageKeys: KvKey[],
+  ): Promise<string[]> {
+    const tags = pageKeys
+      .filter((key) => key[3] === refKey)
+      .map((key) => String(key[2]));
+    const stored = await this.ds.batchGet(
+      tags.map((t) => [KV_INDEX_KEY, t, refKey, page]),
+    );
+    return tags.filter((_, j) => stored[j]?.tag === rootTag);
+  }
+
   async upsertPageObjects(
     page: string,
     entries: IndexEntry[],
@@ -230,23 +260,14 @@ export class KvIndexTransport implements IndexTransport {
       const refKey = refKeys[i];
       tags.add(rootTag);
       if (olds[i]) {
-        if (!pageKeys) {
-          pageKeys = [];
-          for await (const { key } of this.ds.query({
-            prefix: [KV_PAGE_KEY, page],
-          }))
-            pageKeys.push(key);
-        }
-        const oldTags = pageKeys
-          .filter((key) => key[3] === refKey)
-          .map((key) => String(key[2]));
-        // The same ref can belong to an object of another root tag.
-        const stored = await this.ds.batchGet(
-          oldTags.map((t) => [KV_INDEX_KEY, t, refKey, page]),
-        );
+        pageKeys ??= await this.pageKeys(page);
         const kept = new Set(entry.indexed_tags);
-        for (const [j, t] of oldTags.entries()) {
-          if (stored[j]?.tag !== rootTag) continue;
+        for (const t of await this.storedTags(
+          page,
+          refKey,
+          rootTag,
+          pageKeys,
+        )) {
           tags.add(t);
           if (!kept.has(t)) {
             staleKeys.push(
@@ -290,12 +311,21 @@ export class KvIndexTransport implements IndexTransport {
   ): Promise<MutationResult> {
     const refKey = cleanRefKey(ref, page);
     const existing = await this.ds.get([KV_INDEX_KEY, tag, refKey, page]);
+    const changed = new Set<string>();
     const tagsToRemove = new Set<string>([tag]);
-    // Deleting by root tag deletes the whole canonical object and its secondary tags,
-    // matching `IndexEngine::delete_object`.
-    if (existing && existing.tag === tag && Array.isArray(existing.tags)) {
-      for (const t of existing.tags) {
-        if (typeof t === "string") tagsToRemove.add(t);
+    if (existing) {
+      // A secondary tag's delete changes what root-tag sources naming it
+      // (`index.tasks("urgent")`) find, and those listen on the root tag.
+      changed.add(tag);
+      if (typeof existing.tag === "string") changed.add(existing.tag);
+      // Deleting by root tag deletes the whole canonical object, whatever tags
+      // it is indexed under (matching `IndexEngine::delete_object`).
+      if (existing.tag === tag) {
+        const pageKeys = await this.pageKeys(page);
+        for (const t of await this.storedTags(page, refKey, tag, pageKeys)) {
+          tagsToRemove.add(t);
+          changed.add(t);
+        }
       }
     }
     const keysToDelete: KvKey[] = [];
@@ -303,10 +333,6 @@ export class KvIndexTransport implements IndexTransport {
       keysToDelete.push([KV_INDEX_KEY, t, refKey, page]);
       keysToDelete.push([KV_PAGE_KEY, page, t, refKey]);
     }
-    // A secondary tag's delete changes what root-tag sources naming it
-    // (`index.tasks("urgent")`) find, and those listen on the root tag.
-    const changed = new Set(tagsToRemove);
-    if (existing && typeof existing.tag === "string") changed.add(existing.tag);
     return this.commit(changed, () => this.ds.batchDelete(keysToDelete));
   }
 

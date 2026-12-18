@@ -103,6 +103,54 @@ describe("KvIndexTransport", () => {
     expect(res.changed_tags).toEqual(["task", "u"]);
   });
 
+  describe("a transform that changed .tags", () => {
+    // The object's `.tags` no longer lists what it was indexed under.
+    async function seeded() {
+      const ds = new DataStore(new MemoryKvPrimitives());
+      const transport = new KvIndexTransport(ds);
+      await transport.upsertPageObjects("A", [
+        {
+          object: { ref: "A@1", tag: "task", page: "A", tags: ["x"] },
+          indexed_tags: ["task", "x", "stale"],
+        },
+      ]);
+      const ridx = async () => {
+        const keys: string[] = [];
+        for await (const { key } of ds.query({ prefix: ["ridx", "A"] })) {
+          keys.push(String(key[2]));
+        }
+        return keys.sort();
+      };
+      return { transport, ridx };
+    }
+
+    test("delete by root tag removes every ridx row of the ref", async () => {
+      const { transport, ridx } = await seeded();
+      expect(await ridx()).toEqual(["stale", "task", "x"]);
+      const res = await transport.deleteObject("A", "task", "A@1");
+      expect(res.changed_tags).toEqual(["stale", "task", "x"]);
+      expect(await ridx()).toEqual([]);
+      expect(await transport.countTag("stale")).toBe(0);
+    });
+
+    test("upsert removes the ridx rows of the tags it drops", async () => {
+      const { transport, ridx } = await seeded();
+      await transport.upsertPageObjects("A", [
+        {
+          object: { ref: "A@1", tag: "task", page: "A", tags: [] },
+          indexed_tags: ["task"],
+        },
+      ]);
+      expect(await ridx()).toEqual(["task"]);
+    });
+
+    test("deleting what is not there announces nothing", async () => {
+      const { transport } = await seeded();
+      const res = await transport.deleteObject("A", "task", "A@nope");
+      expect(res.changed_tags).toEqual([]);
+    });
+  });
+
   test("counts what a source predicate matches", async () => {
     const transport = await makeTransport();
     const resp = await transport.execute({
