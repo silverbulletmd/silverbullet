@@ -6,7 +6,7 @@ import { safeRun } from "@silverbulletmd/silverbullet/lib/async";
 import { applyCachedFonts } from "@silverbulletmd/silverbullet/lib/fonts";
 import { loadConfig } from "./boot_config.ts";
 import { loadBootFiles } from "./boot_fetch.ts";
-import { Client } from "./client.ts";
+import { Client, type PrestartedIndex, prestartIndex } from "./client.ts";
 import type { Config } from "./config.ts";
 import { initLogger } from "./lib/logger.ts";
 import { logoutInProgress } from "./logout.ts";
@@ -130,6 +130,7 @@ safeRun(async () => {
     (e: Error) => e,
   );
   let tooling: Tooling | undefined;
+  let index: PrestartedIndex | undefined;
   try {
     const { configText } = await loadBootFiles(".config", {
       fetch: globalThis.fetch.bind(globalThis),
@@ -146,6 +147,10 @@ safeRun(async () => {
       },
     });
     bootConfig = JSON.parse(configText);
+    // Encrypted, the index needs the key, which comes later
+    if (!localStorage.getItem("enableEncryption")) {
+      index = prestartIndex(bootConfig!);
+    }
     tooling = await resolveBootTooling(
       await toolingFetch,
       bootToolingCache(
@@ -341,7 +346,7 @@ safeRun(async () => {
   globalThis.client = client;
   clientProxy.setTarget(client);
   try {
-    await client.init(encryptionKey);
+    await client.init(encryptionKey, index);
   } finally {
     // A failed or abandoned boot must not leave a spinner spinning forever
     hideBootIndicator();

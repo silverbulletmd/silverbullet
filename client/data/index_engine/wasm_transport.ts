@@ -559,7 +559,15 @@ export class LocalWasmTransport implements IndexTransport {
     return this.requireWasm().exports.memory.buffer.byteLength;
   }
 
-  async init(): Promise<void> {
+  private initialized?: Promise<void>;
+
+  /** Loads the engine from the store; later calls share the first one's work. */
+  init(): Promise<void> {
+    this.initialized ??= this.initOnce();
+    return this.initialized;
+  }
+
+  private async initOnce(): Promise<void> {
     if (this.closed) {
       throw new Error("LocalWasmTransport is closed");
     }

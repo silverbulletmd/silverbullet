@@ -350,7 +350,11 @@ export class Client implements ClientCore {
   /**
    * This is a separated from the constructor to allow for async initialization
    */
-  async init(encryptionKey?: CryptoKey) {
+  /**
+   * `index`: a Wasm index `prestartIndex` started for this boot config, used
+   * when it is the one this client would open (same database, no encryption).
+   */
+  async init(encryptionKey?: CryptoKey, index?: PrestartedIndex) {
     recordMark("sb:client-init");
     const baseUri = document.baseURI.replace(/\/$/, "");
     const dbName = await deriveDbName(
@@ -379,6 +383,7 @@ export class Client implements ClientCore {
     this.contentManager = new ContentManager(this);
     if (!(await waitForLogout())) {
       this.ds.kv.close();
+      void index?.then((p) => p.transport.close()).catch(() => {});
       return;
     }
     registerLogoutParticipant(() => saveCurrentEditor(this));
@@ -389,17 +394,24 @@ export class Client implements ClientCore {
       baseUri,
       encryptionKey,
     );
-    const indexStore = this.bootConfig.ephemeralStorage
-      ? new InMemoryPayloadStore(indexDbName)
-      : new IndexedDBStore(
-          indexDbName,
-          encryptionKey ? { encryptionKey } : undefined,
+    const prestarted = await index?.catch(() => undefined);
+    const reuse =
+      !encryptionKey &&
+      prestarted?.dbName === indexDbName &&
+      prestarted.ephemeral === !!this.bootConfig.ephemeralStorage;
+    if (prestarted && !reuse) void prestarted.transport.close();
+    const wasm = reuse
+      ? prestarted.transport
+      : new LocalWasmTransport(
+          this.bootConfig.ephemeralStorage
+            ? new InMemoryPayloadStore(indexDbName)
+            : new IndexedDBStore(
+                indexDbName,
+                encryptionKey ? { encryptionKey } : undefined,
+              ),
         );
     const { transport, fellBack } = await timedSpan("index-init", () =>
-      startIndexTransport(
-        new LocalWasmTransport(indexStore),
-        () => new KvIndexTransport(this.ds),
-      ),
+      startIndexTransport(wasm, () => new KvIndexTransport(this.ds)),
     );
     this.indexFellBack = fellBack;
     if (fellBack) {
@@ -2120,6 +2132,33 @@ export function indexFallbackNotice(
   return env.WebAssembly === undefined && env.indexedDB === undefined
     ? INDEX_ENGINE_LOCKDOWN
     : INDEX_ENGINE_FALLBACK;
+}
+
+export type PrestartedIndex = Promise<{
+  dbName: string;
+  ephemeral: boolean;
+  transport: LocalWasmTransport;
+}>;
+
+/**
+ * Starts loading the (unencrypted) Wasm index as soon as the boot config is
+ * known, while boot still waits on the network for tooling and runs the
+ * config scripts: on a warm reload that is the whole index init, off the
+ * critical path. `Client.init` takes it over, and reports a failure.
+ */
+export function prestartIndex(bootConfig: BootConfig): PrestartedIndex {
+  const ephemeral = !!bootConfig.ephemeralStorage;
+  return deriveDbName(
+    "index",
+    bootConfig.spaceFolderPath,
+    document.baseURI.replace(/\/$/, ""),
+  ).then((dbName) => {
+    const transport = new LocalWasmTransport(
+      ephemeral ? new InMemoryPayloadStore(dbName) : new IndexedDBStore(dbName),
+    );
+    transport.init().catch(() => {});
+    return { dbName, ephemeral, transport };
+  });
 }
 
 /**
