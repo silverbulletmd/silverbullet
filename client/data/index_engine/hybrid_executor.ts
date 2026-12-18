@@ -42,6 +42,39 @@ import {
 
 const LOCATOR_CHUNK_SIZE = 500;
 
+/** The plan's response for the `LOCATOR_CHUNK_SIZE` locators from `offset`. */
+type LocatorChunks = (offset: number) => Promise<QueryResponse>;
+
+/**
+ * Reads `plan`'s locators a chunk at a time. An engine that pushes down
+ * slices them itself; one that doesn't scans its whole source on every
+ * call, so it is asked once and its locators are sliced here.
+ */
+function locatorChunks(
+  transport: IndexTransport,
+  plan: Awaited<ReturnType<typeof planSingleQuery>>["plan"],
+): LocatorChunks {
+  if (transport.pushdown) {
+    return (offset) =>
+      transport.execute({
+        kind: "single",
+        ...plan,
+        offset,
+        limit: LOCATOR_CHUNK_SIZE,
+      });
+  }
+  let all: Promise<QueryResponse> | undefined;
+  return async (offset) => {
+    all ??= transport.execute({ kind: "single", ...plan });
+    const resp = await all;
+    if (resp.kind !== "locators") return resp;
+    return {
+      ...resp,
+      docs: resp.docs.slice(offset, offset + LOCATOR_CHUNK_SIZE),
+    };
+  };
+}
+
 /** `data` plus every root tag declared by a tag record with parent "data". */
 async function resolveDataRootTags(
   transport: IndexTransport,
@@ -292,9 +325,9 @@ async function filterDocsWithWhere(
 
 async function executeChunkedHybridQuery(
   transport: IndexTransport,
+  chunks: LocatorChunks,
   source: IndexSourceSpec,
   query: LuaCollectionQuery,
-  plan: Awaited<ReturnType<typeof planSingleQuery>>["plan"],
   residual: ResidualPlan,
   env: LuaEnv,
   sf: LuaStackFrame,
@@ -313,12 +346,7 @@ async function executeChunkedHybridQuery(
   let checkedOverflow = false;
 
   while (survivors.length < need) {
-    const resp = await transport.execute({
-      kind: "single",
-      ...plan,
-      offset: chunkOffset,
-      limit: LOCATOR_CHUNK_SIZE,
-    });
+    const resp = await chunks(chunkOffset);
 
     if (resp.kind === "error_bailout") {
       return fallbackErrorBailout(
@@ -438,9 +466,9 @@ const SELECT_BATCH_MIN = 16;
 
 async function executeStreamingSelectQuery(
   transport: IndexTransport,
+  chunks: LocatorChunks,
   source: IndexSourceSpec,
   query: LuaCollectionQuery,
-  plan: Awaited<ReturnType<typeof planSingleQuery>>["plan"],
   residual: ResidualPlan,
   env: LuaEnv,
   sf: LuaStackFrame,
@@ -496,12 +524,7 @@ async function executeStreamingSelectQuery(
   let chunkOffset = 0;
   let checkedOverflow = false;
   while (true) {
-    const resp = await transport.execute({
-      kind: "single",
-      ...plan,
-      offset: chunkOffset,
-      limit: LOCATOR_CHUNK_SIZE,
-    });
+    const resp = await chunks(chunkOffset);
 
     if (resp.kind === "error_bailout") {
       return fallbackErrorBailout(
@@ -588,7 +611,7 @@ async function withProseStored(
   if (
     source.kind !== "tag" ||
     source.proseStored !== undefined ||
-    transport.pushdown === false
+    !transport.pushdown
   ) {
     return source;
   }
@@ -659,9 +682,9 @@ export async function executeHybridQuery(
   if (canStreamSelect(plan, residual, query)) {
     const streamed = await executeStreamingSelectQuery(
       transport,
+      locatorChunks(transport, plan),
       source,
       query,
-      plan,
       residual,
       env,
       sf,
@@ -675,9 +698,9 @@ export async function executeHybridQuery(
   if (canStreamChunks) {
     return executeChunkedHybridQuery(
       transport,
+      locatorChunks(transport, plan),
       source,
       query,
-      plan,
       residual,
       env,
       sf,

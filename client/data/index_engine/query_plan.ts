@@ -182,11 +182,11 @@ export type IndexChangeEvent = {
 
 export type IndexTransport = {
   /**
-   * False when `execute` evaluates only the source predicates
-   * `buildSourcePredicate` emits (the KV fallback): the planner then keeps
-   * every clause in Lua. Absent means the engine runs the whole plan.
+   * Whether `execute` runs the whole plan. False when it evaluates only the
+   * source predicates `buildSourcePredicate` emits (the KV fallback): the
+   * planner then keeps every clause in Lua.
    */
-  readonly pushdown?: boolean;
+  readonly pushdown: boolean;
   init(): Promise<void>;
   close(): Promise<void>;
   generation(): number;

@@ -222,3 +222,51 @@ describe("rows hydrated", () => {
     expect(hydrated).toBeLessThanOrEqual(64);
   });
 });
+
+/** The `n` of the last two tasks in the order KV reads them. */
+async function lastTwoRead(h: Harness): Promise<number[]> {
+  const resp = await h.transport.execute({
+    kind: "single",
+    pred: { kind: "tag", tag: "task" },
+  });
+  if (resp.kind !== "locators") throw new Error(resp.kind);
+  expect(resp.docs.length).toBeGreaterThan(1000);
+  return resp.docs.slice(-2).map((d) => Number(d.ref.split("@")[1]));
+}
+
+describe("a transport that doesn't push down", () => {
+  test("reads its source once for a where ... limit that scans in chunks", async () => {
+    const h = await makeHarness("kv");
+    const [a, b] = await lastTwoRead(h);
+    const spy = vi.spyOn(h.transport, "execute");
+    // Not distinct (a query[[...]] is), so it takes the chunked path
+    const res = await h.index.objectsWithTag("task").query(
+      {
+        objectVariable: "t",
+        where: parseExpressionString(`t.n == ${a} or t.n == ${b}`),
+        limit: 2,
+      },
+      h.env,
+      LuaStackFrame.createWithGlobalEnv(h.env),
+    );
+    expect(res.map((t) => rowField(t, "n"))).toEqual([a, b]);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  test("reads its source once for a select ... limit that streams", async () => {
+    const h = await makeHarness("kv");
+    const [a, b] = await lastTwoRead(h);
+    const spy = vi.spyOn(h.transport, "execute");
+    h.env.setLocal(
+      "late",
+      new LuaNativeJSFunction((t: any) =>
+        [a, b].includes(rowField(t, "n")) ? "late" : "early",
+      ),
+    );
+    const res = await h.run(
+      'query[[from t = index.tag "task" select late(t) limit 2]]',
+    );
+    expect(res).toEqual(["early", "late"]);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+});

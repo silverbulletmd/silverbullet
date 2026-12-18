@@ -649,6 +649,7 @@ describe("QueryPlanner", () => {
 
     const executedPlans: QueryPlan[] = [];
     const spyTransport: IndexTransport = {
+      pushdown: true,
       init: () => transport.init(),
       close: () => transport.close(),
       generation: () => transport.generation(),

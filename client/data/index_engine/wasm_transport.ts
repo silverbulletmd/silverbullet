@@ -476,6 +476,7 @@ function createInstanceId(): string {
 }
 
 export class LocalWasmTransport implements IndexTransport {
+  readonly pushdown = true;
   private wasm?: WasmInstanceWrapper;
   private lru: PayloadLruCache;
   private readonly desiredIndexVersion: number;
