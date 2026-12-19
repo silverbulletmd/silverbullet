@@ -545,6 +545,21 @@ describe("index:ready", () => {
     expect(fired()).toBe(1);
   });
 
+  test("index:scriptsLoaded fires only once the index is complete", async () => {
+    const { objectIndex, eventHook } = makeFreshSetup();
+    let fired = 0;
+    eventHook.addLocalListener("index:scriptsLoaded", () => {
+      fired++;
+    });
+    await objectIndex.announceScriptsLoaded();
+    expect(fired).toBe(0);
+
+    await objectIndex.markFullIndexComplete();
+    await objectIndex.announceScriptsLoaded();
+    await objectIndex.announceScriptsLoaded();
+    expect(fired).toBe(2);
+  });
+
   test("fires after a manual reindex", async () => {
     const { objectIndex, eventHook } = makeFreshSetup();
     const fired = countReady(eventHook);

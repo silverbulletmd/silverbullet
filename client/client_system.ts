@@ -351,6 +351,9 @@ export class ClientSystem {
       this.objectIndex.reindexChangedTagDecorations().catch((e) => {
         console.error("Could not re-index pages for tag decorations:", e);
       });
+      this.objectIndex.announceScriptsLoaded().catch((e) => {
+        console.error("Error in an index:scriptsLoaded listener:", e);
+      });
     } catch (e: any) {
       console.error("Error loading Lua script:", e.message);
     }

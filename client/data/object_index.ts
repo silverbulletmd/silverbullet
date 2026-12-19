@@ -1139,6 +1139,16 @@ export class ObjectIndex {
   }
 
   /**
+   * Fires `index:scriptsLoaded`, so scripts can bring the objects they derive
+   * from configuration up to date. Not while the index is incomplete: the
+   * index being built indexes every file with the scripts already loaded.
+   */
+  async announceScriptsLoaded(): Promise<void> {
+    if (!(await this.hasFullIndexCompleted())) return;
+    await this.eventHook.dispatchEvent("index:scriptsLoaded");
+  }
+
+  /**
    * Re-queues the pages carrying a tag whose `pageDecoration` changed since the
    * last call (persisted, so changes made while closed count too), because the
    * decoration is baked into indexed page objects.
