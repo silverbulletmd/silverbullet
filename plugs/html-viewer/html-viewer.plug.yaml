@@ -1,0 +1,5 @@
+name: html-viewer
+functions:
+  HtmlViewer:
+    path: ./viewer.ts:viewer
+    editor: ["html", "htm"]
