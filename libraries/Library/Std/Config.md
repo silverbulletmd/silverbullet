@@ -718,7 +718,6 @@ config.set("actionButtons", {
     description = "Search",
     command = "Space: Search",
     priority = 2.8,
-    dropdown = false,
   },
   {
     icon = "book",
