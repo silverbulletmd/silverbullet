@@ -76,16 +76,19 @@ export async function wikiLinkSelection() {
 }
 
 export async function numberListifySelection() {
-  let text = await editor.getText();
+  const text = await editor.getText();
   const selection = await editor.getSelection();
   const from = lineStart(text, selection.from);
-  text = text.slice(from, selection.to);
+  const selected = text.slice(from, selection.to);
   let counter = 1;
-  text = `1. ${text.replaceAll(/\n(?!\n)/g, () => {
+  const numbered = selected.replaceAll("\n", (_, offset) => {
+    // The next line can start just outside the selection.
+    const next = text[from + offset + 1];
+    if (next === undefined || next === "\n") return "\n";
     counter++;
     return `\n${counter}. `;
-  })}`;
-  await editor.replaceRange(from, selection.to, text);
+  });
+  await editor.replaceRange(from, selection.to, `1. ${numbered}`);
 }
 
 export async function linkSelection() {
