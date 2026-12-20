@@ -498,6 +498,7 @@ export function patternFind(
   init: number = 1,
   plain: boolean = false,
 ): { start: number; end: number; captures: CaptureResult[] } | null {
+  if (init < 0) init = s.length + init + 1;
   if (init < 1) init = 1;
   if (init > s.length + 1) return null;
   const si0 = init - 1;
@@ -530,6 +531,7 @@ export function patternMatch(
   pattern: string,
   init: number = 1,
 ): CaptureResult[] | null {
+  if (init < 0) init = s.length + init + 1;
   if (init < 1) init = 1;
   if (init > s.length + 1) return null;
   const si0 = init - 1;
@@ -556,6 +558,7 @@ export function patternGmatch(
   pattern: string,
   init: number = 1,
 ): () => CaptureResult[] | null {
+  if (init < 0) init = s.length + init + 1;
   if (init < 1) init = 1;
   let p = pattern;
   let anchor = false;
