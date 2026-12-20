@@ -2,7 +2,7 @@ import type { ObjectValue } from "@silverbulletmd/silverbullet/type/index";
 import { relationToLink } from "../../../plugs/index/link.ts";
 import fieldPolicy from "../../../server-index/field_policy.json";
 import type { Config } from "../../config.ts";
-import type { LuaExpression } from "../../space_lua/ast.ts";
+import { unwrapParens, type LuaExpression } from "../../space_lua/ast.ts";
 import type {
   LuaGroupByEntry,
   LuaOrderBy,
@@ -151,7 +151,9 @@ export const PROSE_ROOT_TAGS = new Set<string>(
   fieldPolicy.payloadOnly.proseRootTags,
 );
 
-const PROSE_FIELDS = new Set<string>(fieldPolicy.payloadOnly.proseFields);
+export const PROSE_FIELDS = new Set<string>(
+  fieldPolicy.payloadOnly.proseFields,
+);
 
 const RELATION_PAYLOAD_FIELDS = new Set<string>(
   fieldPolicy.payloadOnly.relationFields,
@@ -192,7 +194,7 @@ export function isIndexQueryCollection(
 
 /**
  * Whether the source reshapes its rows after reading them (`links` projects
- * relations, dropping malformed ones), so nothing but the source pushes.
+ * relations, dropping malformed ones), so Lua must check the projected rows.
  */
 export function reshapesRows(source: IndexSourceSpec): boolean {
   return source.kind === "links";
@@ -569,12 +571,4 @@ export function fieldReason(
 export function isVariableNamed(expr: LuaExpression, name: string): boolean {
   const e = unwrapParens(expr);
   return e.type === "Variable" && e.name === name;
-}
-
-export function unwrapParens(expr: LuaExpression): LuaExpression {
-  let cur = expr;
-  while (cur.type === "Parenthesized") {
-    cur = cur.expression;
-  }
-  return cur;
 }

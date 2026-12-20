@@ -123,6 +123,8 @@ pub enum Output {
     Count,
     /// One row per match, holding the given fields.
     Project(Vec<ProjectField>),
+    /// The caller needs only the requested rows, so distinct can stop early.
+    ProjectPage(Vec<ProjectField>),
     /// One row per group of equal `by` values; `by` empty is one implicit group.
     Group {
         by: Vec<String>,
@@ -138,6 +140,7 @@ impl Output {
     /// ignored.
     pub(crate) fn from_wire(
         count_only: bool,
+        omit_total: bool,
         group_by: Option<Vec<String>>,
         aggregates: Option<Vec<AggregateSelect>>,
         having: Option<Vec<HavingPredicate>>,
@@ -153,7 +156,11 @@ impl Output {
                 project,
             }
         } else if let Some(fields) = project {
-            Output::Project(fields)
+            if omit_total {
+                Output::ProjectPage(fields)
+            } else {
+                Output::Project(fields)
+            }
         } else {
             Output::Locators
         }
@@ -200,6 +207,8 @@ impl Serialize for SingleQuery {
             having: Option<&'a [HavingPredicate]>,
             project: Option<&'a [ProjectField]>,
             count_only: bool,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            omit_total: bool,
             strict_errors: bool,
         }
         let mut wire = Wire {
@@ -213,12 +222,17 @@ impl Serialize for SingleQuery {
             having: None,
             project: None,
             count_only: false,
+            omit_total: false,
             strict_errors: self.strict_errors,
         };
         match &self.output {
             Output::Locators => {}
             Output::Count => wire.count_only = true,
             Output::Project(fields) => wire.project = Some(fields),
+            Output::ProjectPage(fields) => {
+                wire.project = Some(fields);
+                wire.omit_total = true;
+            }
             Output::Group {
                 by,
                 aggregates,
@@ -263,6 +277,8 @@ pub struct JoinEdge {
 pub struct JoinQuery {
     pub sources: Vec<JoinSource>,
     pub edges: Vec<JoinEdge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<Vec<ProjectField>>,
     #[serde(default)]
     pub order_by: Vec<OrderBySpec>,
     #[serde(default)]
@@ -495,6 +511,7 @@ fn query_plan(v: &Value) -> Parsed<QueryPlan> {
             distinct: defaulted(o, "distinct")?,
             output: Output::from_wire(
                 defaulted(o, "count_only")?,
+                defaulted(o, "omit_total")?,
                 defaulted(o, "group_by")?,
                 optional_list(o, "aggregates", aggregate)?,
                 optional_list(o, "having", having)?,
@@ -505,6 +522,7 @@ fn query_plan(v: &Value) -> Parsed<QueryPlan> {
         PlanKind::Join => QueryPlan::Join(JoinQuery {
             sources: list(required(o, "sources")?, join_source)?,
             edges: list(required(o, "edges")?, join_edge)?,
+            project: optional_list(o, "project", project)?,
             order_by: order_by()?,
             limit: defaulted(o, "limit")?,
             offset: defaulted(o, "offset")?,
@@ -535,7 +553,8 @@ pub enum QueryResponse {
         groups: Vec<Value>,
     },
     Projected {
-        total_matched: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        total_matched: Option<u32>,
         rows: Vec<Value>,
         overflow_candidates: Vec<DocLocator>,
     },
@@ -664,6 +683,7 @@ mod tests {
             "strict_errors": true,
         });
         let join = QueryPlan::Join(JoinQuery {
+            project: None,
             sources: vec![JoinSource {
                 alias: "a".into(),
                 pred,
@@ -700,6 +720,7 @@ mod tests {
             Output::Locators,
             Output::Count,
             Output::Project(fields.clone()),
+            Output::ProjectPage(fields.clone()),
             Output::Group {
                 by: vec!["f".into()],
                 aggregates: vec![AggregateSelect {
@@ -739,11 +760,11 @@ mod tests {
             }])
         };
         assert_eq!(
-            Output::from_wire(true, by(), None, None, fields()),
+            Output::from_wire(true, false, by(), None, None, fields()),
             Output::Count
         );
         assert_eq!(
-            Output::from_wire(false, by(), None, None, fields()),
+            Output::from_wire(false, false, by(), None, None, fields()),
             Output::Group {
                 by: vec!["f".into()],
                 aggregates: vec![],

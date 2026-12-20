@@ -217,18 +217,28 @@ fn json_hash_u64(v: &Value) -> u64 {
     h.finish()
 }
 
-pub(super) fn dedup_values(rows: Vec<Value>) -> Vec<Value> {
-    let mut seen: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let h = json_hash_u64(&row);
-        let bucket = seen.entry(h).or_default();
-        if !bucket.iter().any(|&idx| lua_eq_json(&out[idx], &row)) {
-            bucket.push(out.len());
-            out.push(row);
+#[derive(Default)]
+pub(super) struct DistinctRows {
+    seen: FxHashMap<u64, Vec<usize>>,
+    pub rows: Vec<Value>,
+}
+
+impl DistinctRows {
+    pub fn push(&mut self, row: Value) {
+        let bucket = self.seen.entry(json_hash_u64(&row)).or_default();
+        if !bucket.iter().any(|&idx| lua_eq_json(&self.rows[idx], &row)) {
+            bucket.push(self.rows.len());
+            self.rows.push(row);
         }
     }
-    out
+}
+
+pub(super) fn dedup_values(rows: Vec<Value>) -> Vec<Value> {
+    let mut distinct = DistinctRows::default();
+    for row in rows {
+        distinct.push(row);
+    }
+    distinct.rows
 }
 
 pub(super) fn slice_vec<T>(mut items: Vec<T>, offset: usize, limit: Option<usize>) -> Vec<T> {

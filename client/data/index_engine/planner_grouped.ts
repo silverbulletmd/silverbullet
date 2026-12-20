@@ -1,7 +1,7 @@
 import type { QueryCollationConfig } from "../../../plug-api/types/config.ts";
 import type { Config } from "../../config.ts";
 import { getAggregateSpec } from "../../space_lua/aggregates.ts";
-import type { LuaExpression } from "../../space_lua/ast.ts";
+import { unwrapParens, type LuaExpression } from "../../space_lua/ast.ts";
 import type {
   LuaCollectionQuery,
   LuaOrderBy,
@@ -27,7 +27,6 @@ import {
   reshapesRows,
   type SourceFieldPolicy,
   isVariableNamed,
-  unwrapParens,
 } from "./planner_source.ts";
 import type {
   AggregateOp,
@@ -650,23 +649,33 @@ export function tryPlanSelectFields(
   const unwrapped = unwrapParens(selectExpr);
   const sel =
     tableSelectAsConstructor(unwrapped, objectVariable, env) ?? unwrapped;
+  return planFieldProjection(sel, policy.trace, (expr) =>
+    extractPushableField(expr, objectVariable, policy, env),
+  );
+}
+
+export function planFieldProjection(
+  sel: LuaExpression,
+  trace: PlanTrace,
+  resolve: (expr: LuaExpression) => string | null,
+): { project: ProjectField[]; scalarProjectAlias?: string } | null {
   if (sel.type === "TableConstructor") {
     const seenKeys = new Set<string>();
     const project: ProjectField[] = [];
     for (const f of sel.fields) {
       if (f.type !== "PropField" || seenKeys.has(f.key)) {
-        policy.trace.why("select_shape");
+        trace.why("select_shape");
         return null;
       }
       seenKeys.add(f.key);
-      const field = extractPushableField(f.value, objectVariable, policy, env);
+      const field = resolve(f.value);
       if (!field) return null;
       project.push({ alias: f.key, field });
     }
     return { project };
   }
 
-  const singleField = extractPushableField(sel, objectVariable, policy, env);
+  const singleField = resolve(sel);
   if (singleField) {
     return {
       project: [{ alias: INTERNAL_SCALAR_ALIAS, field: singleField }],

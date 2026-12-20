@@ -17,7 +17,7 @@ use crate::roaring::Roaring;
 use crate::storage::{DocLocator, IndexEngine};
 use predicate::EvalResult;
 use serde_json::{Map, Value};
-use value::{dedup_values, slice_vec};
+use value::{slice_vec, DistinctRows};
 
 /// Why a query stops early: the host re-runs it over these docs in Lua, or
 /// raises the error the Lua evaluator would raise on this doc.
@@ -68,7 +68,9 @@ impl IndexEngine {
                     overflow_candidates: self.locators_from_bitmap(&overflow),
                 });
             }
-            Output::Project(fields) => return self.execute_projected(query, &eval, fields),
+            Output::Project(fields) | Output::ProjectPage(fields) => {
+                return self.execute_projected(query, &eval, fields)
+            }
             Output::Group {
                 by,
                 aggregates,
@@ -159,35 +161,35 @@ impl IndexEngine {
             return Err(Bail::Overflow(eval.confirmed.or(&overflow)));
         }
 
-        let doc_ids = if !query.order_by.is_empty() {
-            let sort_limit = if query.distinct { None } else { query.limit };
-            let sort_offset = if query.distinct { 0 } else { query.offset };
-            self.order_and_limit(&eval.confirmed, &query.order_by, sort_limit, sort_offset)?
-        } else if query.distinct {
-            eval.confirmed.to_vec()
-        } else {
-            take_bitmap_slice(&eval.confirmed, query.offset, query.limit)
-        };
-
-        let mut rows = Vec::with_capacity(doc_ids.len());
-        for doc_id in doc_ids {
+        let project = |doc_id| {
             let mut obj = Map::with_capacity(project_fields.len());
             for pf in project_fields {
                 obj.insert(pf.alias.clone(), self.get_doc_field_json(doc_id, &pf.field));
             }
-            rows.push(Value::Object(obj));
-        }
-
-        let (total_matched, rows) = if query.distinct {
-            let deduped = dedup_values(rows);
-            let total = deduped.len() as u32;
-            (total, slice_vec(deduped, query.offset, query.limit))
+            Value::Object(obj)
+        };
+        let omit_total = matches!(query.output, Output::ProjectPage(_));
+        let (total, rows) = if query.distinct {
+            let need = if omit_total {
+                query.limit.map(|limit| query.offset.saturating_add(limit))
+            } else {
+                None
+            };
+            let mut distinct = DistinctRows::default();
+            self.visit_ordered(&eval.confirmed, &query.order_by, need, &mut |id| {
+                distinct.push(project(id));
+                need.is_none_or(|n| distinct.rows.len() < n)
+            })?;
+            let total = distinct.rows.len() as u32;
+            (total, slice_vec(distinct.rows, query.offset, query.limit))
         } else {
-            (eval.confirmed.len(), rows)
+            let ids =
+                self.order_and_limit(&eval.confirmed, &query.order_by, query.limit, query.offset)?;
+            (eval.confirmed.len(), ids.into_iter().map(project).collect())
         };
 
         Ok(QueryResponse::Projected {
-            total_matched,
+            total_matched: (!omit_total).then_some(total),
             rows,
             overflow_candidates: self.locators_from_bitmap(&overflow),
         })

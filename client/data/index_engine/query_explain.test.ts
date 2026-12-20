@@ -213,6 +213,20 @@ describe("explainQuery on the Wasm engine", () => {
     expect(ex.plan?.kind).toBe("join");
   });
 
+  test("a join can read fields from both sources before Lua removes duplicates", async () => {
+    const h = await makeHarness("wasm");
+    const ex = await explain(
+      h,
+      'query[[from t = index.tag "task", p = index.pages() where t.page == p.ref select { task = t.ref, project = p.name } limit 10]]',
+    );
+    expect(ex.engine_part.select).toContain("project = p.name");
+    expect(ex.lua_part).toEqual({ limit: 10 });
+    expect(ex.notes.map((n) => n.reason)).toEqual([
+      "join_projection",
+      "join_projection",
+    ]);
+  });
+
   test("a join across two engines runs in Lua over each source's own index read", async () => {
     const h = await makeHarness("wasm");
     const other = await makeHarness("wasm");

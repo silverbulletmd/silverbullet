@@ -1,5 +1,5 @@
 import type { QueryCollationConfig } from "../../../plug-api/types/config.ts";
-import type { LuaExpression } from "../../space_lua/ast.ts";
+import { unwrapParens, type LuaExpression } from "../../space_lua/ast.ts";
 import { walkLuaAst } from "../../space_lua/ast_walk.ts";
 import {
   containsAggregate,
@@ -12,6 +12,7 @@ import {
   isBuiltinStringStartsWith,
   isBuiltinTableIncludes,
 } from "./planner_expr.ts";
+import { planFieldProjection } from "./planner_grouped.ts";
 import {
   combinePredicates,
   compileSinglePredicate,
@@ -34,7 +35,6 @@ import {
   reshapesRows,
   type SourceFieldPolicy,
   isVariableNamed,
-  unwrapParens,
 } from "./planner_source.ts";
 import type {
   JoinEdge,
@@ -410,6 +410,25 @@ export async function planJoinQuery(
     );
   }
 
+  const projection =
+    query.select &&
+    !residualWhere &&
+    !residualOrderBy &&
+    !isGrouped &&
+    !query.having
+      ? planFieldProjection(unwrapParens(query.select), trace, (expr) => {
+          const ref = extractQualifiedSourceField(
+            expr,
+            sourceIndexByName,
+            policies,
+            trace,
+          );
+          // A missing parent can raise in Lua. Only read top-level fields here.
+          if (!ref || ref.field.includes(".")) return null;
+          return `${sources[ref.sourceIdx].name}.${ref.field}`;
+        })
+      : null;
+  const residualSelect = projection ? undefined : query.select;
   const residualDistinct = Boolean(query.select) && (query.distinct ?? false);
   let pushedLimit: number | null = null;
   let pushedOffset = 0;
@@ -429,11 +448,12 @@ export async function planJoinQuery(
     residualOffset = undefined;
   }
 
-  // The index engine never groups or projects join rows.
+  // Lua normalizes missing columns across the whole result before distinct and slicing.
   if (query.groupBy) trace.warn("group_by", "join_rows_in_lua");
   if (query.having) trace.warn("having", "join_rows_in_lua");
-  if (query.select) trace.warn("select", "join_rows_in_lua");
-  if (residualDistinct) trace.warn("distinct", "after_lua_select");
+  if (residualSelect) trace.warn("select", "join_rows_in_lua");
+  if (residualDistinct)
+    trace.warn("distinct", projection ? "join_projection" : "after_lua_select");
   // The stage that keeps `limit` and `offset` in Lua, first in pipeline order.
   const after: PlanNoteReason = residualWhere
     ? "after_lua_where"
@@ -441,13 +461,16 @@ export async function planJoinQuery(
       ? "join_rows_in_lua"
       : residualOrderBy
         ? "after_lua_order_by"
-        : "after_lua_select";
+        : projection
+          ? "join_projection"
+          : "after_lua_select";
   if (residualLimit !== undefined) trace.warn("limit", after);
   if (residualOffset !== undefined) trace.warn("offset", after);
 
   const plan: JoinQuery = {
     sources: joinSources,
     edges,
+    ...(projection ? { project: projection.project } : {}),
     order_by: pushedOrderBy,
     limit: pushedLimit,
     offset: pushedOffset,
@@ -458,7 +481,8 @@ export async function planJoinQuery(
     orderBy: residualOrderBy,
     groupBy: query.groupBy,
     having: query.having,
-    select: query.select,
+    select: residualSelect,
+    scalarProjectAlias: projection?.scalarProjectAlias,
     limit: residualLimit,
     offset: residualOffset,
     distinct: residualDistinct,
@@ -467,7 +491,7 @@ export async function planJoinQuery(
       !residualOrderBy &&
       !query.groupBy &&
       !query.having &&
-      !query.select &&
+      !residualSelect &&
       residualLimit === undefined &&
       residualOffset === undefined &&
       !residualDistinct,

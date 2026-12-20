@@ -3,6 +3,7 @@
 // `index.explainQuery` takes only the first step, so an explanation is the
 // plan a run executes.
 import type { Config } from "../../config.ts";
+import { walkLuaAst } from "../../space_lua/ast_walk.ts";
 import type { LuaCollectionQuery } from "../../space_lua/query_collection.ts";
 import type {
   LuaEnv,
@@ -21,8 +22,10 @@ import {
   type IndexQueryCollection,
   type IndexSourceSpec,
   isIndexQueryCollection,
+  PROSE_FIELDS,
   PROSE_ROOT_TAGS,
   type PreparedSource,
+  reshapesRows,
 } from "./planner_source.ts";
 import type { IndexTransport } from "./query_plan.ts";
 import { planSingleQuery } from "./query_planner.ts";
@@ -120,13 +123,25 @@ const readsDataRootTags = (s: IndexSourceSpec) =>
 async function prepareSources(
   transport: IndexTransport,
   collections: IndexQueryCollection[],
+  query: LuaCollectionQuery,
 ): Promise<PreparedSource[]> {
+  // Probing the tag costs a round trip to the host. A string key can
+  // also name a prose column in t["name"] or table.select(t, "name").
+  const checkProse =
+    transport.pushdown &&
+    collections.some((c) => c.indexSource.kind === "tag") &&
+    walkLuaAst(query, (node) => {
+      if (node.type === "Variable") return PROSE_FIELDS.has(node.name);
+      if (node.type === "PropertyAccess")
+        return PROSE_FIELDS.has(node.property);
+      return node.type === "String" && PROSE_FIELDS.has(node.value);
+    });
   const dataRootTags = collections.some((c) => readsDataRootTags(c.indexSource))
     ? await resolveDataRootTags(transport)
     : undefined;
   return Promise.all(
     collections.map(async ({ indexSource: s, rows }) => ({
-      spec: await withProseStored(transport, s),
+      spec: checkProse ? await withProseStored(transport, s) : s,
       rows,
       dataRootTags: readsDataRootTags(s)
         ? dataRootTags
@@ -157,7 +172,7 @@ export async function planCollections(
     trace.warn("join", "join_source_unsupported");
     return null;
   }
-  const prepared = await prepareSources(transport, collections);
+  const prepared = await prepareSources(transport, collections, query);
   const ctx = { pushdown: transport.pushdown, config, trace };
   const run = { transport, query, env, sf, config };
   if (sources.length === 1) {
@@ -201,6 +216,36 @@ export function makeIndexCollection(
     ...fields,
     query: (query, env, sf, config) =>
       executeHybridQuery(collection, query, env, sf, config ?? fields.config),
+    async queryLength(query, env, sf, config) {
+      const planned = await planCollections(
+        [{ collection }],
+        query,
+        env,
+        sf,
+        config ?? fields.config,
+      );
+      if (planned?.kind !== "single") {
+        throw new Error("Expected a single index source");
+      }
+      const { transport, plan, residual, source } = planned;
+      if (
+        transport.pushdown &&
+        residual.isEmpty &&
+        !reshapesRows(source.spec)
+      ) {
+        const resp = await transport.execute({
+          kind: "single",
+          ...plan,
+          count_only: true,
+        });
+        if (resp.kind === "count" && resp.overflow_candidates.length === 0) {
+          return resp.count;
+        }
+      }
+      // Overflow and Lua predicates still need the rows. Reuse the plan so
+      // row-invariant expressions are not evaluated a second time.
+      return (await runSingle(planned)).length;
+    },
     crossJoin: tryExecuteEvaluatedJoin,
   };
   return collection;

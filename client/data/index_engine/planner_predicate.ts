@@ -1,5 +1,5 @@
 import type { QueryCollationConfig } from "../../../plug-api/types/config.ts";
-import type { LuaExpression } from "../../space_lua/ast.ts";
+import { unwrapParens, type LuaExpression } from "../../space_lua/ast.ts";
 import type { LuaOrderBy } from "../../space_lua/query_collection.ts";
 import type { LuaEnv, LuaStackFrame } from "../../space_lua/runtime.ts";
 import { NO_TRACE, type PlanTrace } from "./plan_notes.ts";
@@ -20,7 +20,6 @@ import {
   NUMERIC_BUILTIN_FIELDS,
   type SourceFieldPolicy,
   isVariableNamed,
-  unwrapParens,
 } from "./planner_source.ts";
 import type { OrderBySpec, Predicate } from "./query_plan.ts";
 

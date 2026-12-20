@@ -1,10 +1,11 @@
 // Test helper: builds an ObjectIndex over the KV scan or the Wasm engine, so
 // one suite can run against both with `describe.each(TEST_ENGINES)`.
+import type { EventHookT } from "@silverbulletmd/silverbullet/type/manifest";
 import type { ClientCore } from "../../client_core.ts";
 import { Config } from "../../config.ts";
 import { EventHook } from "../../plugos/hooks/event.ts";
 import { indexSyscalls } from "../../plugos/syscalls/index.ts";
-import type { SyscallDefinition } from "../../plugos/system.ts";
+import { type SyscallDefinition, System } from "../../plugos/system.ts";
 import { LuaNativeJSFunction, LuaTable } from "../../space_lua/runtime.ts";
 import { DataStore } from "../datastore.ts";
 import { MemoryKvPrimitives } from "../memory_kv_primitives.ts";
@@ -65,6 +66,8 @@ export async function createTestIndex(
 ): Promise<TestIndex> {
   const ds = parts.ds ?? new DataStore(new MemoryKvPrimitives());
   const eventHook = parts.eventHook ?? new EventHook();
+  // Deferred tag notifications can fire even in tests without listeners.
+  if (!parts.eventHook) new System<EventHookT>(undefined).addHook(eventHook);
   const mq = parts.mq ?? new DataStoreMQ(ds, eventHook);
   const config = parts.config ?? new Config();
   const index = new ObjectIndex(

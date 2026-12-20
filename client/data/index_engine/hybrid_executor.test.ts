@@ -270,3 +270,82 @@ describe("a transport that doesn't push down", () => {
     expect(spy).toHaveBeenCalledTimes(1);
   });
 });
+
+test("limited distinct projections only request the visible rows", async () => {
+  const h = await makeHarness("wasm");
+  const spy = vi.spyOn(h.transport, "execute");
+  const q =
+    'query[[from t = index.tag "task" order by t.n select t.status limit 2 offset 1]]';
+  expect(await h.run(q)).toEqual(["waiting", "open"]);
+  expect(spy).toHaveBeenCalledWith(
+    expect.objectContaining({ distinct: true, omit_total: true }),
+  );
+});
+
+describe("query length", () => {
+  test("counts indexed matches without loading their objects", async () => {
+    const h = await makeHarness("wasm");
+    const execute = vi.spyOn(h.transport, "execute");
+    const hydrate = vi.spyOn(h.transport, "hydrateLocators");
+    expect(
+      await h.run(
+        '#query[[from t = index.tag "task" where t.status == "open"]]',
+      ),
+    ).toBe(400);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(
+      await h.run('#(query[[from t = index.tag "task" where t.n < 0]])'),
+    ).toBe(0);
+    expect(hydrate).not.toHaveBeenCalled();
+  });
+
+  test("keeps Lua filters, overflow, and distinct projections in the count", async () => {
+    const h = await makeHarness("wasm");
+    for (const q of [
+      '#query[[from t = index.tag "task" where status(t) == "open"]]',
+      `#query[[from t = index.tag "task" where t.long == "${"A".repeat(120)}"]]`,
+      '#query[[from t = index.tag "task" select t.status]]',
+      '#query[[from t = index.tag "task" where t.n <= 8 limit 10 offset 2]]',
+    ]) {
+      expect(await h.run(q)).toBe(await allLua(q));
+    }
+  });
+});
+
+describe("join projections", () => {
+  const join =
+    'from a = index.tag "task", b = index.tag "task" where a.n == b.n';
+
+  test("reads columns from both sources without fetching objects, then deduplicates before slicing", async () => {
+    const h = await makeHarness("wasm");
+    const hydrate = vi.spyOn(h.transport, "hydrateLocators");
+    expect(
+      await h.run(
+        `query[[${join} order by a.n select b.status limit 2 offset 1]]`,
+      ),
+    ).toEqual(["waiting", "open"]);
+    const rows = await h.run(
+      `query[[${join} order by a.n select {id=a.n, state=b.status} limit 2]]`,
+    );
+    expect(rows.map((r) => [rowField(r, "id"), rowField(r, "state")])).toEqual([
+      [1, "blocked"],
+      [2, "waiting"],
+    ]);
+    expect(hydrate).not.toHaveBeenCalled();
+  });
+
+  test("uses the original select for overflow, payload fields, and Lua filters", async () => {
+    const h = await makeHarness("wasm");
+    expect(
+      await h.run(`query[[${join} order by a.n select b.long limit 1]]`),
+    ).toEqual(["A".repeat(120)]);
+    expect(
+      await h.run(`query[[${join} order by a.n select b.name limit 1]]`),
+    ).toEqual(["task 1"]);
+    expect(
+      await h.run(
+        `query[[${join} and status(a) == "open" order by a.n select b.n limit 1]]`,
+      ),
+    ).toEqual([3]);
+  });
+});

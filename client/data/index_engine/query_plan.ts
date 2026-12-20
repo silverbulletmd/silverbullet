@@ -58,6 +58,8 @@ export type SingleQuery = {
   having?: HavingPredicate[] | null;
   project?: ProjectField[] | null;
   count_only?: boolean;
+  /** A projection may stop when this page is full. */
+  omit_total?: boolean;
   strict_errors?: boolean;
 };
 
@@ -83,6 +85,7 @@ export type JoinEdge = {
 export type JoinQuery = {
   sources: JoinSource[];
   edges: JoinEdge[];
+  project?: ProjectField[];
   order_by?: OrderBySpec[];
   limit?: number | null;
   offset?: number;
@@ -131,7 +134,7 @@ export type QueryResponse =
     }
   | {
       kind: "projected";
-      total_matched: number;
+      total_matched?: number;
       rows: Record<string, any>[];
       overflow_candidates: DocLocator[];
     }

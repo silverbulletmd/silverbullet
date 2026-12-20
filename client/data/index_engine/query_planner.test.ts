@@ -1109,6 +1109,52 @@ describe("QueryPlanner edge cases", () => {
     }
   });
 
+  test("link target equality reads only matching relations and still checks the link type", async () => {
+    const transport = await createTransport();
+    await transport.upsertPageObjects("Source", [
+      relationEntry("Source", "Source@1", {
+        to: "Other",
+        toTag: "page",
+        range: [1, 2],
+      }),
+      relationEntry("Source", "Source@2", {
+        to: "Target",
+        toTag: "document",
+        range: [2, 3],
+      }),
+      relationEntry("Source", "Source@3", {
+        to: "Target",
+        toTag: "page",
+        range: [3, 4],
+      }),
+    ]);
+    const { env, sf } = makeEnv();
+    const config = new Config();
+    const hydrate = vi.spyOn(transport, "hydrateLocators");
+    const run = (where: string) =>
+      executeHybridQuery(
+        transport,
+        { kind: "links" },
+        parseCollectionQuery(`query[[from l = src where ${where}]]`).query,
+        env,
+        sf,
+        config,
+      );
+    expect(await run('l.toPage == "Target"')).toMatchObject([
+      { ref: "Source@3" },
+    ]);
+    expect(
+      hydrate.mock.calls.flatMap(([docs]) => docs.map((d) => d.ref)),
+    ).toEqual(["Source@2", "Source@3"]);
+    expect(await run('"Target" == l.toFile')).toMatchObject([
+      { ref: "Source@2" },
+    ]);
+    expect(await run("l.toPage == nil")).toMatchObject([{ ref: "Source@2" }]);
+    expect(
+      await run('l.toPage == "Target" or l.toPage == "Other"'),
+    ).toHaveLength(2);
+  });
+
   test("test_virtual_collections_links_data_tag_records", async () => {
     const transport = await createTransport();
     await transport.upsertPageObjects("Source", [

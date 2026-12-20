@@ -7,6 +7,7 @@ import type {
   LuaUnaryExpression,
   NumericType,
 } from "../ast.ts";
+import { unwrapParens } from "../ast.ts";
 import { makeLuaFloat, makeLuaZero } from "../numeric.ts";
 import { astNumberKind } from "../operators.ts";
 import {
@@ -201,7 +202,12 @@ export abstract class ExpressionEmitter {
    * shared helpers (query_build.ts). Per-row clauses stay expressions for the
    * query engine; they see our locals through the bridge env.
    */
-  private query(q: LuaQueryExpression, scope: Scope, fs: FnState): string {
+  private query(
+    q: LuaQueryExpression,
+    scope: Scope,
+    fs: FnState,
+    lengthOnly = false,
+  ): string {
     const from = queryFrom(q);
     if (from.kind === "error") {
       // Raised when the query runs
@@ -232,7 +238,7 @@ export abstract class ExpressionEmitter {
     );
     const limits = queryLimitExpressions(q).map((l) => this.ex(l, scope, fs));
     parts.push(
-      `R(${this.awBare(`rt.runQuery(${c},${this.pool.k(queryBoundNames(from))},rt.buildQuery(${qk},${JSON.stringify(from.objectVariable) ?? "undefined"},[${limits.join(",")}]),${this.bridge(scope, fs)},sf)`)})`,
+      `R(${this.awBare(`rt.runQuery(${c},${this.pool.k(queryBoundNames(from))},rt.buildQuery(${qk},${JSON.stringify(from.objectVariable) ?? "undefined"},[${limits.join(",")}]),${this.bridge(scope, fs)},sf${lengthOnly ? ",true" : ""})`)})`,
     );
     return `(${parts.join(",")})`;
   }
@@ -414,6 +420,16 @@ export abstract class ExpressionEmitter {
           : this.pool.k(makeLuaZero(-0, "float"));
       }
       return this.numberLit(-num.value, num.numericType);
+    }
+    if (e.operator === "#") {
+      const arg = unwrapParens(e.argument);
+      if (
+        arg.type === "Query" &&
+        queryFrom(arg).kind === "single" &&
+        arg.clauses.every((c) => c.type === "From" || c.type === "Where")
+      ) {
+        return this.query(arg, scope, fs, true);
+      }
     }
     const arg = this.ex(e.argument, scope, fs);
     if (e.operator === "not") return `!T(${arg})`;

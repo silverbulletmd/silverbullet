@@ -47,6 +47,7 @@ export type PlanNoteReason =
   | "unsupported_join_condition"
   | "throws_in_join"
   | "join_rows_in_lua"
+  | "join_projection"
   | "source_not_index"
   | "source_not_explainable"
   | "kv_engine"
@@ -91,7 +92,7 @@ export const REASON_MESSAGES: Record<PlanNoteReason, string> = {
   grouped_in_lua:
     "Stays in Lua because the grouped query runs as one unit and part of it runs in Lua.",
   no_pushdown_for_source:
-    "This source reshapes its objects after reading them, so the index engine can't filter, sort or limit them.",
+    "This source reshapes objects after reading them. Lua checks the resulting rows even when the index narrows the candidates.",
   short_circuit:
     "Stays in Lua so `and` keeps evaluating left to right after a condition that runs in Lua.",
   after_lua_where: "Stays in Lua because part of `where` does.",
@@ -108,7 +109,9 @@ export const REASON_MESSAGES: Record<PlanNoteReason, string> = {
   throws_in_join:
     "Can raise an error on some objects, which the index engine doesn't report while filtering a join source, so it runs in Lua.",
   join_rows_in_lua:
-    "The index engine only filters, joins and sorts the rows of a join; grouping and `select` on them run in Lua.",
+    "Grouping and expressions that need the joined objects run in Lua.",
+  join_projection:
+    "Lua aligns missing columns across the joined rows before removing duplicates and applying the page limits.",
   source_not_index:
     "The source isn't an index query, so the whole query runs in Lua.",
   source_not_explainable:

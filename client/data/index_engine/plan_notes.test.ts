@@ -320,9 +320,8 @@ const JOIN_CASES: [string, JoinSources, Expected | null][] = [
     `query[[${FROM_AB} where a.project == b.ref order by a.ref select { t = a.ref } limit 3]]`,
     A_B,
     [
-      { clause: "select", reason: "join_rows_in_lua" },
-      { clause: "distinct", reason: "after_lua_select" },
-      { clause: "limit", reason: "after_lua_select" },
+      { clause: "distinct", reason: "join_projection" },
+      { clause: "limit", reason: "join_projection" },
     ],
   ],
   [

@@ -162,6 +162,13 @@ export type LuaCollectionQuery = {
 };
 
 export type LuaQueryCollection = {
+  /** Length of a single-source query with only from and where. */
+  queryLength?(
+    query: LuaCollectionQuery,
+    env: LuaEnv,
+    sf: LuaStackFrame,
+    config?: Config,
+  ): Promise<number>;
   query(
     query: LuaCollectionQuery,
     env: LuaEnv,

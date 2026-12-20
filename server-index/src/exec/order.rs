@@ -1,10 +1,11 @@
 //! Ordering matched docs: a full sort, or a top-k walk of the index.
 
-use super::value::{compare_scalar_vals, slice_vec, FieldRef};
+use super::value::{compare_scalar_vals, FieldRef};
 use super::{take_bitmap_slice, Bail, Exec};
 use crate::plan::OrderBySpec;
 use crate::roaring::Roaring;
-use crate::storage::IndexEngine;
+use crate::storage::{IndexEngine, REF_CUSTOM};
+use crate::strings::cmp_utf16;
 use std::cmp::Ordering;
 
 const INDEX_SORT_THRESHOLD: usize = 4096;
@@ -80,8 +81,71 @@ impl IndexEngine {
         limit: Option<usize>,
         offset: usize,
     ) -> Exec<Vec<u32>> {
+        if order_by.is_empty() {
+            return Ok(take_bitmap_slice(matched, offset, limit));
+        }
+        let need = limit.map(|n| if n == 0 { 0 } else { offset.saturating_add(n) });
+        // A distinct projection cannot use this bound: it can consume many
+        // more than offset + limit document refs to fill the page.
+        if let ([spec], Some(k @ 1..=128)) = (order_by, need) {
+            if spec.field == "ref" && k < matched.len() as usize {
+                let mut top = Vec::with_capacity(k);
+                matched.for_each(|id| {
+                    let before = |&other: &u32| {
+                        let cmp = self.compare_refs(other, id);
+                        if spec.desc {
+                            !cmp.is_lt()
+                        } else {
+                            !cmp.is_gt()
+                        }
+                    };
+                    if top.len() == k {
+                        if before(&top[k - 1]) {
+                            return true;
+                        }
+                        top.pop();
+                    }
+                    top.insert(top.partition_point(before), id);
+                    true
+                });
+                top.drain(..offset);
+                return Ok(top);
+            }
+        }
+        let mut ids = Vec::with_capacity(
+            limit
+                .unwrap_or(usize::MAX)
+                .min((matched.len() as usize).saturating_sub(offset)),
+        );
+        let mut skip = offset;
+        self.visit_ordered(matched, order_by, need, &mut |id| {
+            if skip > 0 {
+                skip -= 1;
+            } else {
+                ids.push(id);
+            }
+            limit.is_none_or(|n| ids.len() < n)
+        })?;
+        Ok(ids)
+    }
+
+    /// The visitor decides when to stop: a distinct projection can need many
+    /// more documents than the number of rows it wants.
+    pub(super) fn visit_ordered(
+        &self,
+        matched: &Roaring,
+        order_by: &[OrderBySpec],
+        need: Option<usize>,
+        visit: &mut dyn FnMut(u32) -> bool,
+    ) -> Exec<()> {
         if matched.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
+        }
+        if order_by.is_empty() {
+            if need != Some(0) {
+                matched.for_each(visit);
+            }
+            return Ok(());
         }
 
         let mut primary_mode = SortMode::AllNull;
@@ -94,26 +158,38 @@ impl IndexEngine {
             }
         }
 
-        if let Some(lim) = limit {
-            if lim == 0 {
-                return Ok(Vec::new());
-            }
-            let need = offset.saturating_add(lim);
-            if matched.len() as usize > INDEX_SORT_THRESHOLD
-                && need < matched.len() as usize
-                && !matches!(self.resolve_field(&order_by[0].field), FieldRef::Ref)
-            {
-                if let Some(ids) =
-                    self.try_index_top_k(matched, order_by, primary_mode, need, offset)
-                {
-                    return Ok(ids);
-                }
-            }
+        if need == Some(0) {
+            return Ok(());
         }
-
+        if matched.len() as usize > INDEX_SORT_THRESHOLD
+            && need.is_some_and(|n| n < matched.len() as usize)
+            && self
+                .try_visit_index(matched, order_by, primary_mode, visit)
+                .is_some()
+        {
+            return Ok(());
+        }
         let mut ids = matched.to_vec();
         self.sort_doc_ids(&mut ids, order_by);
-        Ok(slice_vec(ids, offset, limit))
+        ids.into_iter().all(visit);
+        Ok(())
+    }
+
+    fn compare_refs(&self, a: u32, b: u32) -> Ordering {
+        let left = self.docs[a as usize];
+        let right = self.docs[b as usize];
+        if left.ref_pos != REF_CUSTOM
+            && right.ref_pos != REF_CUSTOM
+            && left.page_sym != right.page_sym
+        {
+            let x = self.pool.get(left.page_sym);
+            let y = self.pool.get(right.page_sym);
+            // The suffix can change the order for prefix pairs (A@1 vs A/B).
+            if !x.starts_with(y) && !y.starts_with(x) {
+                return cmp_utf16(x, y);
+            }
+        }
+        cmp_utf16(&self.format_ref(a), &self.format_ref(b))
     }
 
     fn sort_doc_ids(&self, ids: &mut [u32], order_by: &[OrderBySpec]) {
@@ -133,9 +209,18 @@ impl IndexEngine {
 
         ids.sort_by(|&a, &b| {
             for &(fref, desc, nulls_first) in &frefs {
-                let va = self.doc_scalar(a, fref);
-                let vb = self.doc_scalar(b, fref);
-                let ord = compare_scalar_vals(&va, &vb, nulls_first, desc);
+                let ord = if matches!(fref, FieldRef::Ref) {
+                    let cmp = self.compare_refs(a, b);
+                    if desc {
+                        cmp.reverse()
+                    } else {
+                        cmp
+                    }
+                } else {
+                    let va = self.doc_scalar(a, fref);
+                    let vb = self.doc_scalar(b, fref);
+                    compare_scalar_vals(&va, &vb, nulls_first, desc)
+                };
                 if ord != Ordering::Equal {
                     return ord;
                 }
@@ -144,29 +229,37 @@ impl IndexEngine {
         });
     }
 
-    fn try_index_top_k(
+    fn try_visit_index(
         &self,
         matched: &Roaring,
         order_by: &[OrderBySpec],
         primary_mode: SortMode,
-        need: usize,
-        offset: usize,
-    ) -> Option<Vec<u32>> {
+        visit: &mut dyn FnMut(u32) -> bool,
+    ) -> Option<()> {
         let primary = &order_by[0];
         let rest = &order_by[1..];
         let nulls_first = primary.nulls_first.unwrap_or(primary.desc);
 
-        let fref = self.resolve_field(&primary.field);
-        if matches!(primary_mode, SortMode::AllNull) {
-            return Some(if rest.is_empty() {
-                take_bitmap_slice(matched, offset, Some(need - offset))
+        let mut visit_bucket = |bucket: &Roaring| {
+            if rest.is_empty() {
+                let mut more = true;
+                bucket.for_each(|id| {
+                    more = visit(id);
+                    more
+                });
+                more
             } else {
-                let mut all = matched.to_vec();
-                self.sort_doc_ids(&mut all, rest);
-                slice_vec(all, offset, Some(need - offset))
-            });
+                let mut ids = bucket.to_vec();
+                self.sort_doc_ids(&mut ids, rest);
+                ids.into_iter().all(&mut *visit)
+            }
+        };
+        if matches!(primary_mode, SortMode::AllNull) {
+            visit_bucket(matched);
+            return Some(());
         }
 
+        let fref = self.resolve_field(&primary.field);
         let fi_idx = self.field_idx_mut_id(fref)?;
         if self.fields[fi_idx].is_demoted_forward_only() {
             return None;
@@ -184,25 +277,8 @@ impl IndexEngine {
         } else {
             (matched.and_not(&self.fields[fi_idx].exists), None)
         };
-        let mut collected = Vec::with_capacity(need.min(matched.len() as usize));
-
-        let push_bucket = |engine: &IndexEngine, bucket: &Roaring, out: &mut Vec<u32>| -> bool {
-            if bucket.is_empty() {
-                return false;
-            }
-            if rest.is_empty() {
-                let remaining = need - out.len();
-                out.extend(take_bitmap_slice(bucket, 0, Some(remaining)));
-            } else {
-                let mut chunk = bucket.to_vec();
-                engine.sort_doc_ids(&mut chunk, rest);
-                out.extend(chunk);
-            }
-            out.len() >= need
-        };
-
-        if nulls_first && !nulls.is_empty() && push_bucket(self, &nulls, &mut collected) {
-            return Some(slice_vec(collected, offset, Some(need - offset)));
+        if nulls_first && !nulls.is_empty() && !visit_bucket(&nulls) {
+            return Some(());
         }
 
         match primary_mode {
@@ -214,8 +290,8 @@ impl IndexEngine {
                     for &sym in syms.iter().rev() {
                         if let Some(posting) = fi.get_str_posting(sym) {
                             let bucket = posting.and_roaring(&str_cands);
-                            if push_bucket(self, &bucket, &mut collected) {
-                                return Some(slice_vec(collected, offset, Some(need - offset)));
+                            if !visit_bucket(&bucket) {
+                                return Some(());
                             }
                         }
                     }
@@ -223,8 +299,8 @@ impl IndexEngine {
                     for &sym in syms.iter() {
                         if let Some(posting) = fi.get_str_posting(sym) {
                             let bucket = posting.and_roaring(&str_cands);
-                            if push_bucket(self, &bucket, &mut collected) {
-                                return Some(slice_vec(collected, offset, Some(need - offset)));
+                            if !visit_bucket(&bucket) {
+                                return Some(());
                             }
                         }
                     }
@@ -235,15 +311,15 @@ impl IndexEngine {
                 if primary.desc {
                     for bm in fi.nums.values().rev() {
                         let bucket = bm.and(matched);
-                        if push_bucket(self, &bucket, &mut collected) {
-                            return Some(slice_vec(collected, offset, Some(need - offset)));
+                        if !visit_bucket(&bucket) {
+                            return Some(());
                         }
                     }
                 } else {
                     for bm in fi.nums.values() {
                         let bucket = bm.and(matched);
-                        if push_bucket(self, &bucket, &mut collected) {
-                            return Some(slice_vec(collected, offset, Some(need - offset)));
+                        if !visit_bucket(&bucket) {
+                            return Some(());
                         }
                     }
                 }
@@ -257,8 +333,8 @@ impl IndexEngine {
                 };
                 for bm in order {
                     let bucket = bm.and(matched);
-                    if push_bucket(self, &bucket, &mut collected) {
-                        return Some(slice_vec(collected, offset, Some(need - offset)));
+                    if !visit_bucket(&bucket) {
+                        return Some(());
                     }
                 }
             }
@@ -266,9 +342,9 @@ impl IndexEngine {
         }
 
         if !nulls_first && !nulls.is_empty() {
-            let _ = push_bucket(self, &nulls, &mut collected);
+            visit_bucket(&nulls);
         }
 
-        Some(slice_vec(collected, offset, Some(need - offset)))
+        Some(())
     }
 }

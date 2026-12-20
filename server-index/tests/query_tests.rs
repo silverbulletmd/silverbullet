@@ -707,7 +707,7 @@ fn test_project_and_distinct() {
             rows,
             overflow_candidates,
         } => {
-            assert_eq!(total_matched, 3);
+            assert_eq!(total_matched, Some(3));
             assert!(overflow_candidates.is_empty());
             assert_eq!(
                 rows,
@@ -1525,6 +1525,7 @@ fn test_prefix_join_placed_on_the_prefix_side_reads_the_placed_doc() {
     // The page source is smaller, so it is placed first and the task (full
     // string) side is joined to it.
     let plan = QueryPlan::Join(JoinQuery {
+        project: None,
         sources: vec![
             JoinSource {
                 alias: "t".into(),
@@ -1644,4 +1645,113 @@ fn test_string_order_range_and_prefix_see_unsaved_edits_through_a_shared_ref() {
     check(&engine);
     let loaded = IndexEngine::from_snapshot(sections.iter().map(Vec::as_slice)).unwrap();
     check(&loaded);
+}
+
+#[test]
+fn projected_page_skips_duplicates_before_offset_without_reporting_a_partial_total() {
+    let mut engine = IndexEngine::new();
+    let entries: Vec<_> = (0..5000)
+        .map(|i| {
+            entry(
+                json!({
+                    "tag":"task", "ref":format!("Work@{i}"), "page":"Work",
+                    "priority": i / 1000, "done": i % 2 == 0,
+                }),
+                &["task"],
+            )
+        })
+        .collect();
+    engine.replace_page("Work", &entries);
+    let mut wire = json!({
+        "kind":"single", "pred":{"kind":"tag","tag":"task"},
+        "order_by":[{"field":"priority","desc":true},{"field":"done"}],
+        "project":[{"field":"priority","alias":"p"}], "distinct":true,
+        "offset":1, "limit":2, "omit_total":true
+    });
+    let execute = |wire: &Value| {
+        let plan: QueryPlan = serde_json::from_value(wire.clone()).unwrap();
+        serde_json::to_value(engine.execute_query(&plan)).unwrap()
+    };
+    let page = execute(&wire);
+    assert_eq!(page["rows"], json!([{"p":3},{"p":2}]));
+    assert!(page.get("total_matched").is_none());
+    wire["omit_total"] = json!(false);
+    assert_eq!(execute(&wire)["total_matched"], 5);
+    wire["omit_total"] = json!(true);
+    wire["order_by"] = json!([]);
+    wire["offset"] = json!(4);
+    assert_eq!(execute(&wire)["rows"], json!([{"p":4}]));
+    wire["limit"] = json!(0);
+    assert_eq!(execute(&wire)["rows"], json!([]));
+}
+
+#[test]
+fn limited_ref_order_compares_complete_utf16_refs_and_keeps_ties_stable() {
+    let mut engine = IndexEngine::new();
+    for (page, refs) in [
+        ("Path", vec!["Path@2", "Path@10", "Path", "🚀", "！"]),
+        ("Path/child", vec!["Path/child@1"]),
+        ("Other", vec!["Path@10"]),
+    ] {
+        let entries = refs
+            .into_iter()
+            .map(|r| entry(json!({"ref":r, "page":page, "tag":"card"}), &["card"]))
+            .collect::<Vec<_>>();
+        engine.replace_page(page, &entries);
+    }
+    let page = |desc| {
+        let plan = serde_json::from_value(json!({
+            "kind":"single","pred":{"kind":"tag","tag":"card"},
+            "order_by":[{"field":"ref","desc":desc}], "offset":1, "limit":4,
+            "project":[{"field":"ref","alias":"r"},{"field":"page","alias":"p"}]
+        }))
+        .unwrap();
+        let QueryResponse::Projected { rows, .. } = engine.execute_query(&plan) else {
+            panic!()
+        };
+        rows.into_iter()
+            .map(|r| format!("{}:{}", r["p"].as_str().unwrap(), r["r"].as_str().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        page(false),
+        [
+            "Path/child:Path/child@1",
+            "Path:Path@10",
+            "Other:Path@10",
+            "Path:Path@2"
+        ]
+    );
+    assert_eq!(
+        page(true),
+        ["Path:🚀", "Path:Path@2", "Path:Path@10", "Other:Path@10"]
+    );
+}
+
+#[test]
+fn join_projection_uses_the_named_source_or_returns_pairs_for_overflow() {
+    let engine = engine_of(json!([["Plan", [
+        [{"tag":"page","ref":"Plan","name":"Plan","status":"open"}, ["page"]],
+        [{"tag":"task","ref":"Plan@2","page":"Plan","status":"blocked","detail":"x".repeat(150)}, ["task"]],
+        [{"tag":"task","ref":"Plan@1","page":"Plan","status":"new"}, ["task"]]
+    ]]]));
+    let mut plan = equi_plan("t", "task", "page", "p", "page", "name", "t.ref");
+    plan["project"] = json!([
+        {"alias":"task","field":"t.status"},
+        {"alias":"project","field":"p.status"}
+    ]);
+    let execute =
+        |wire: &Value| engine.execute_query(&serde_json::from_value(wire.clone()).unwrap());
+    let QueryResponse::Projected { rows, .. } = execute(&plan) else {
+        panic!("expected projected rows")
+    };
+    assert_eq!(
+        rows,
+        vec![
+            json!({"task":"new","project":"open"}),
+            json!({"task":"blocked","project":"open"})
+        ]
+    );
+    plan["project"][0]["field"] = json!("t.detail");
+    assert!(matches!(execute(&plan), QueryResponse::JoinPairs { .. }));
 }

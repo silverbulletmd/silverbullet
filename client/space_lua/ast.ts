@@ -374,3 +374,11 @@ export type LuaHavingClause = {
   type: "Having";
   expression: LuaExpression;
 } & ASTContext;
+
+export function unwrapParens(expr: LuaExpression): LuaExpression {
+  let cur = expr;
+  while (cur.type === "Parenthesized") {
+    cur = cur.expression;
+  }
+  return cur;
+}

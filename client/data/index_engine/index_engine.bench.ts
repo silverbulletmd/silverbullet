@@ -16,6 +16,7 @@ import { MemoryKvPrimitives } from "../memory_kv_primitives.ts";
 import { DataStoreMQ } from "../mq.datastore.ts";
 import { ObjectIndex } from "../object_index.ts";
 import { InMemoryPayloadStore } from "./memory_store.ts";
+import { mergeUpsertEntries } from "./page_entries.ts";
 import type { IndexEntry } from "./query_plan.ts";
 import { indexLuaTable } from "./test_engine.ts";
 import { LocalWasmTransport } from "./wasm_transport.ts";
@@ -246,6 +247,7 @@ async function evalBenchQuery(
     env,
     LuaStackFrame.createWithGlobalEnv(env),
   );
+  if (typeof res === "number") return res;
   if (res instanceof LuaTable) {
     return res.length;
   }
@@ -275,12 +277,28 @@ const AST_TWO_WAY_JOIN = parseExpressionString(`query[[
   limit 50
 ]]`);
 
+const AST_PROJECTED_JOIN = parseExpressionString(`query[[
+  from t = index.tasks(), p = index.pages("project")
+  where t.page == p.ref select {task = t.ref, project = p.name}
+]]`);
+
 const AST_TOP20_DUE = parseExpressionString(`query[[
   from t = index.tasks()
   where not t.done
   order by t.due
   limit 20
 ]]`);
+
+const AST_PROJECTED_DUE = parseExpressionString(`query[[
+  from t = index.tasks() where not t.done
+  order by t.due select {ref = t.ref, due = t.due} limit 20
+]]`);
+const AST_TOP_REFS = parseExpressionString(
+  "query[[from t = index.tasks() order by t.ref limit 20]]",
+);
+const AST_OPEN_COUNT = parseExpressionString(
+  "#query[[from t = index.tasks() where not t.done]]",
+);
 
 // An anchored Lua pattern with no magic is a prefix test.
 const AST_PREFIX_FIND = parseExpressionString(`query[[
@@ -449,6 +467,22 @@ expect(
   ),
 ).toBe(98);
 
+const projectionAndCountCases = [
+  ["Top 20 due tasks with projection", AST_PROJECTED_DUE, 20],
+  ["Top 20 task refs", AST_TOP_REFS, 20],
+  ["Count open tasks", AST_OPEN_COUNT, 50_013],
+  [
+    "Project tasks and project names",
+    AST_PROJECTED_JOIN,
+    3 * (PROJECT_PAGE_COUNT - 2),
+  ],
+] as const;
+for (const [, ast, expected] of projectionAndCountCases) {
+  expect(await evalBenchQuery(ast, warmHarness.env, warmHarness.config)).toBe(
+    expected,
+  );
+}
+
 describe("25k-Page / 375k-Object Wasm Index Benchmarks", () => {
   bench(
     "cold boot from snapshot (25k pages / 375k docs)",
@@ -486,6 +520,12 @@ describe("25k-Page / 375k-Object Wasm Index Benchmarks", () => {
     await evalBenchQuery(AST_TOP20_DUE, warmHarness.env, warmHarness.config);
   });
 
+  for (const [label, ast] of projectionAndCountCases) {
+    bench(`warm E2E: ${label}`, async () => {
+      await evalBenchQuery(ast, warmHarness.env, warmHarness.config);
+    });
+  }
+
   bench(
     'warm E2E: prefix via string.find(p.name, "^Projects/Proj_00")',
     async () => {
@@ -507,4 +547,20 @@ describe("25k-Page / 375k-Object Wasm Index Benchmarks", () => {
       );
     },
   );
+  let edit = 0;
+  bench("replace one task on an indexed page", async () => {
+    const { page, entries } = buildPageEntries(3000 + (edit++ % 500));
+    const task = entries[1];
+    task.object.name = `Edited task ${edit}`;
+    await warmTransport.upsertPageObjects(page, [task]);
+  });
+
+  const page = "Backlog";
+  const tasks: IndexEntry[] = Array.from({ length: 2000 }, (_, i) => ({
+    object: { tag: "task", page, ref: `${page}@${i}`, done: false },
+    indexed_tags: ["task"],
+  }));
+  bench("merge 2,000 task updates on one page before storage", () => {
+    mergeUpsertEntries(tasks, tasks, page);
+  });
 });

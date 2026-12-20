@@ -17,6 +17,11 @@ Done on this branch:
   - `select t` drops the select stage, keeping only `distinct` in Lua. `table.select(t, "a", ...)` (the builtin) plans as `{a = t.a, ...}`.
   - A pushed `select { ... }` leaves out a nil field and lines rows up with `normalizeSelectResults`, as Lua does.
 - The `ObjectIndex` test suite runs against both engines.
+- For a single source, `#query[[from ... where ...]]` requests a count when all predicates run in the engine. A Lua predicate, a source that reshapes rows, or an undecided match requires the normal row evaluation. The planner probes a tag for prose objects only when the query might read a prose column.
+- Limited distinct projections request `omit_total`. The engine visits matches in query order until it has enough distinct rows for the offset and limit. Other projected queries retain their exact `total_matched`. The default distinct behavior is unchanged.
+- Joins can project top-level indexed columns from multiple sources. Lua still normalizes missing columns across the full result before applying distinct, offset and limit. An unresolved predicate, an overflowing column or an older engine can return tuples instead, in which case Lua evaluates the original select.
+- A leading equality on a legacy link target (`toPage`, `toFile`, or `toURL`) and a string literal can filter on the stored relation's `to` field. Lua still checks the projected link.
+- Small pages of results ordered by `ref` can use a bounded sort. Large page upserts build a temporary lookup by tag and cleaned ref to avoid repeatedly scanning the growing page. Neither optimization adds a persistent index.
 - Performance work:
   - Columns grow by 1/8 with headroom instead of doubling.
   - The Wasm module is built with `opt-level = "s"` (`wasm-opt -Os`) instead of `"z"`; decoding is about 2.3× faster for ~23 KB more gzipped (197 KB vs 174 KB).

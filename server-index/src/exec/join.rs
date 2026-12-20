@@ -3,10 +3,13 @@
 use super::value::{compare_scalar_vals, slice_vec, FieldRef, JoinKey, ScalarVal};
 use super::Exec;
 use crate::field_index::OrderedF64;
-use crate::plan::{JoinEdge, JoinMode, JoinQuery, JoinSource, OrderBySpec, QueryResponse};
+use crate::plan::{
+    JoinEdge, JoinMode, JoinQuery, JoinSource, OrderBySpec, ProjectField, QueryResponse,
+};
 use crate::roaring::Roaring;
 use crate::storage::{DocLocator, IndexEngine};
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde_json::{Map, Value};
 use std::cmp::Ordering;
 
 const HASH_JOIN_THRESHOLD: usize = 256;
@@ -45,6 +48,13 @@ impl TupleDocs {
 struct JoinRow {
     docs: TupleDocs,
     overflow: bool,
+}
+
+fn join_field<'a>(sources: &[JoinSource], qualified: &'a str) -> Option<(usize, &'a str)> {
+    sources.iter().enumerate().find_map(|(i, s)| {
+        let field = qualified.strip_prefix(&s.alias)?.strip_prefix('.')?;
+        Some((i, field))
+    })
 }
 
 impl IndexEngine {
@@ -239,6 +249,17 @@ impl IndexEngine {
         let total_matched = confirmed_rows.len() as u32;
         let sliced = slice_vec(confirmed_rows, query.offset, query.limit);
 
+        // An undecided match needs its original tuple for Lua to check the full predicate.
+        if let ([], Some(fields)) = (overflow_rows.as_slice(), &query.project) {
+            if let Some(rows) = self.project_join_rows(&sliced, &query.sources, fields) {
+                return Ok(QueryResponse::Projected {
+                    total_matched: Some(total_matched),
+                    rows,
+                    overflow_candidates: Vec::new(),
+                });
+            }
+        }
+
         let tuples = sliced
             .into_iter()
             .map(|r| (0..n).map(|i| self.doc_locator(r.docs.get(i))).collect())
@@ -253,6 +274,45 @@ impl IndexEngine {
             tuples,
             overflow_candidates,
         })
+    }
+
+    fn project_join_rows(
+        &self,
+        rows: &[JoinRow],
+        sources: &[JoinSource],
+        fields: &[ProjectField],
+    ) -> Option<Vec<Value>> {
+        let mut columns = Vec::with_capacity(fields.len());
+        for pf in fields {
+            let (source, field) = join_field(sources, &pf.field)?;
+            if field.contains('.') {
+                return None;
+            }
+            if let Some(index) = self.field_index_for_ref(self.resolve_field(field)) {
+                if !index.overflow_docs.is_empty()
+                    && rows
+                        .iter()
+                        .any(|r| index.overflow_docs.contains(r.docs.get(source)))
+                {
+                    return None;
+                }
+            }
+            columns.push((source, field, &pf.alias));
+        }
+        Some(
+            rows.iter()
+                .map(|row| {
+                    let mut out = Map::with_capacity(columns.len());
+                    for &(source, field, alias) in &columns {
+                        out.insert(
+                            alias.clone(),
+                            self.get_doc_field_json(row.docs.get(source), field),
+                        );
+                    }
+                    Value::Object(out)
+                })
+                .collect(),
+        )
     }
 
     fn pick_primary_edge(edges: &[&JoinEdge]) -> usize {
@@ -417,12 +477,7 @@ impl IndexEngine {
     ) -> bool {
         let mut resolved: Vec<(usize, FieldRef, bool, bool)> = Vec::with_capacity(order_by.len());
         for spec in order_by {
-            let Some((src_idx, field)) = sources.iter().enumerate().find_map(|(i, s)| {
-                spec.field
-                    .strip_prefix(&s.alias)
-                    .and_then(|rest| rest.strip_prefix('.'))
-                    .map(|f| (i, f))
-            }) else {
+            let Some((src_idx, field)) = join_field(sources, &spec.field) else {
                 return false;
             };
             let fref = self.resolve_field(field);

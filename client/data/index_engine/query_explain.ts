@@ -290,6 +290,7 @@ function edgeText(edge: JoinEdge, plan: JoinQuery): string {
 function joinEnginePart(
   plan: JoinQuery,
   sources: PreparedSource[],
+  query: LuaCollectionQuery,
 ): QueryExplanation["engine_part"] {
   const wheres = plan.sources.flatMap((s, i) => {
     const own = withoutSourcePredicate(
@@ -299,6 +300,7 @@ function joinEnginePart(
     return own ? [predicateToLua(own, s.alias)] : [];
   });
   return compact({
+    select: plan.project && query.select ? print(query.select) : undefined,
     join: plan.edges.map((e) => edgeText(e, plan)).join(" and "),
     where: wheres.length ? wheres.join(" and ") : undefined,
     order_by: plan.order_by?.length
@@ -463,7 +465,7 @@ export async function explainQuery(
     );
     out.plan = { kind: "single", ...planned.plan };
   } else {
-    out.engine_part = joinEnginePart(planned.plan, planned.sources);
+    out.engine_part = joinEnginePart(planned.plan, planned.sources, query);
     out.plan = { kind: "join", ...planned.plan };
   }
   return out;

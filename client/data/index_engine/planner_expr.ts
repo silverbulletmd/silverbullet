@@ -1,7 +1,8 @@
-import type {
-  LuaExpression,
-  LuaPropField,
-  LuaTableConstructor,
+import {
+  unwrapParens,
+  type LuaExpression,
+  type LuaPropField,
+  type LuaTableConstructor,
 } from "../../space_lua/ast.ts";
 import { walkLuaAst } from "../../space_lua/ast_walk.ts";
 import { evalExpression } from "../../space_lua/compiler/compile.ts";
@@ -21,7 +22,6 @@ import {
   isPushableField,
   type SourceFieldPolicy,
   isVariableNamed,
-  unwrapParens,
 } from "./planner_source.ts";
 
 type PushableLiteral = string | number | boolean | null;

@@ -13,6 +13,7 @@ import {
 import {
   filterDocsWithWhere,
   hasPostWhereResidualStages,
+  projectedRows,
 } from "./hybrid_executor.ts";
 import type { NamedSource } from "./planner_join.ts";
 import { enrichIndexObject, type JoinPlan } from "./planner_source.ts";
@@ -47,6 +48,20 @@ export async function runJoin(planned: PlannedJoin): Promise<any[]> {
     ...plan,
   });
 
+  if (resp.kind === "projected") {
+    const { finish } = planQuery(
+      { ...query, where: undefined, orderBy: undefined },
+      env,
+      sf,
+      config,
+    );
+    return finish(projectedRows(resp.rows, residual.scalarProjectAlias));
+  }
+  if (plan.project) {
+    // Overflow or an older engine returns tuples. Reapply the original select.
+    residual = { ...residual, select: query.select, isEmpty: false };
+  }
+
   if (resp.kind === "error_bailout") {
     const rawDocs = await transport.hydrateLocators([resp.offending]);
     if (rawDocs.length > 0 && query.where) {
@@ -72,6 +87,7 @@ export async function runJoin(planned: PlannedJoin): Promise<any[]> {
   if (resp.kind === "overflow_bailout") {
     plan = {
       ...plan,
+      project: undefined,
       order_by: [],
       offset: 0,
       limit: null,

@@ -389,10 +389,20 @@ export function runQuery(
   query: LuaCollectionQuery,
   env: LuaEnv,
   sf: LuaStackFrame,
+  lengthOnly = false,
 ): Promise<LuaValue> {
+  const withHint = (err: unknown): never => {
+    throw withQueryHint(err, boundNames);
+  };
+  if (lengthOnly && collection.queryLength) {
+    return collection
+      .queryLength(query, env, sf, clientConfig())
+      .catch(withHint);
+  }
   return collection
     .query(query, env, sf, clientConfig())
-    .then(jsToLuaValue, (err: unknown) => {
-      throw withQueryHint(err, boundNames);
-    });
+    .then(
+      lengthOnly ? (rows) => jsToLuaValue(rows).length : jsToLuaValue,
+      withHint,
+    );
 }

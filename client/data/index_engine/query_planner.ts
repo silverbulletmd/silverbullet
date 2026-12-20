@@ -1,12 +1,12 @@
 import type { QueryCollationConfig } from "../../../plug-api/types/config.ts";
-import type { LuaExpression } from "../../space_lua/ast.ts";
+import { unwrapParens, type LuaExpression } from "../../space_lua/ast.ts";
 import {
   containsAggregate,
   type LuaCollectionQuery,
 } from "../../space_lua/query_collection.ts";
 import type { LuaEnv, LuaStackFrame } from "../../space_lua/runtime.ts";
 import { NO_TRACE, type PlanNoteReason } from "./plan_notes.ts";
-import { extractPushableField } from "./planner_expr.ts";
+import { extractFieldPath, extractPushableField } from "./planner_expr.ts";
 import {
   noteGroupedResidual,
   tryPlanGroupedQuery,
@@ -28,7 +28,6 @@ import {
   type ResidualPlan,
   reshapesRows,
   type SinglePlan,
-  unwrapParens,
 } from "./planner_source.ts";
 import type {
   OrderBySpec,
@@ -36,6 +35,26 @@ import type {
   ProjectField,
   SingleQuery,
 } from "./query_plan.ts";
+
+// A page, file or URL link can only match a string target if its relation
+// has that target. Lua still checks the link type after relationToLink.
+function linkTargetFilter(
+  expr: LuaExpression,
+  row: string | undefined,
+  env: LuaEnv,
+): Predicate | undefined {
+  const e = unwrapParens(expr);
+  if (e.type !== "Binary" || e.operator !== "==") return;
+  const left = unwrapParens(e.left);
+  const right = unwrapParens(e.right);
+  const [field, target] =
+    left.type === "String" ? [right, left] : [left, right];
+  if (target.type !== "String") return;
+  const path = extractFieldPath(field, row, env);
+  if (path === "toPage" || path === "toFile" || path === "toURL") {
+    return { kind: "eq", field: "to", value: target.value };
+  }
+}
 
 export async function planSingleQuery(
   prepared: PreparedSource,
@@ -87,6 +106,11 @@ export async function planSingleQuery(
 
   if (query.where) {
     const conjuncts = flattenAnd(query.where);
+    if (source.kind === "links" && !policy.hasMetatable) {
+      // Skipping rows ahead of a preceding Lua test could suppress its errors.
+      const target = linkTargetFilter(conjuncts[0], query.objectVariable, env);
+      if (target) pushedPreds.push(target);
+    }
     for (const conjunct of conjuncts) {
       trace.begin();
       const compiled = hasPostFilterProjection
@@ -340,6 +364,7 @@ export async function planSingleQuery(
     limit: pushedLimit,
     offset: pushedOffset,
     distinct: pushedDistinct,
+    ...(pushedDistinct && pushedLimit != null ? { omit_total: true } : {}),
     ...(pushedProject ? { project: pushedProject } : {}),
     strict_errors: true,
   };

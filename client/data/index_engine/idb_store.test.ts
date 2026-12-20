@@ -81,6 +81,36 @@ describe("IndexedDBStore", () => {
     }
   });
 
+  test("a large upsert keeps page order and the last value for each tag and cleaned ref", async () => {
+    const store = new IndexedDBStore(uniqueDbName("dense"));
+    openStores.push(store);
+    await store.init();
+    const page = "Notes";
+    const tasks = Array.from({ length: 100 }, (_, i) =>
+      makeTaskEntry(page, i, `Task ${i}`),
+    );
+    await store.writePageMutation(
+      { op: "replace_page", page, entries: [tasks[1], tasks[0]] },
+      1,
+    );
+    const changed = makeTaskEntry(page, 0, "Updated");
+    changed.object.ref = "0";
+    const anchor = {
+      object: { ...tasks[1].object, tag: "anchor" },
+      indexed_tags: ["anchor"],
+    };
+    await store.writePageMutation(
+      { op: "upsert_page_objects", page, entries: [...tasks, anchor, changed] },
+      2,
+    );
+    expect((await store.getPages([page])).get(page)).toEqual([
+      tasks[1],
+      changed,
+      ...tasks.slice(2),
+      anchor,
+    ]);
+  });
+
   test("persists pages, merges upserts, handles root vs secondary deleteObject, and compacts WAL", async () => {
     const dbName = uniqueDbName("idb_crud");
     const store = new IndexedDBStore(dbName);

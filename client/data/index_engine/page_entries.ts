@@ -15,13 +15,41 @@ export function mergeUpsertEntries(
     object: e.object,
     indexed_tags: [...e.indexed_tags],
   }));
+  // Large batches otherwise scan the growing page once per object. Avoid
+  // allocating a second lookup for the usual small edit.
+  const positions =
+    incoming.length >= 32 ? new Map<string, Map<string, number>>() : undefined;
+  function position(tag: string, key: string, next: number): number {
+    if (!positions) {
+      return merged.findIndex(
+        (e) =>
+          e.object.tag === tag &&
+          cleanRefKey(e.object.ref ?? page, page) === key,
+      );
+    }
+    let refs = positions.get(tag);
+    if (!refs) {
+      refs = new Map();
+      positions.set(tag, refs);
+    }
+    const idx = refs.get(key);
+    if (idx !== undefined) return idx;
+    refs.set(key, next);
+    return -1;
+  }
+  if (positions) {
+    for (const [i, { object }] of merged.entries()) {
+      if (object.tag)
+        position(object.tag, cleanRefKey(object.ref ?? page, page), i);
+    }
+  }
   for (const item of incoming) {
-    if (!item.object?.tag) continue;
-    const incomingRefKey = cleanRefKey(item.object.ref ?? page, page);
-    const idx = merged.findIndex(
-      (e) =>
-        e.object.tag === item.object.tag &&
-        cleanRefKey(e.object.ref ?? page, page) === incomingRefKey,
+    const tag = item.object?.tag;
+    if (!tag) continue;
+    const idx = position(
+      tag,
+      cleanRefKey(item.object.ref ?? page, page),
+      merged.length,
     );
     const copy: IndexEntry = {
       object: item.object,

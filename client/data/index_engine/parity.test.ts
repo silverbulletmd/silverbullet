@@ -969,6 +969,11 @@ describe.each(TEST_ENGINES)(
         `query[[from t = index.tasks(), p = index.pages("project") where table.includes(t.ilinks, p.name) order by t.ref asc, p.name asc limit 3 select { task = t.ref, project = p.name }]]`,
       );
 
+      // The first task has no due date, but a later row supplies the column.
+      await h.expectSameOrdered(
+        `query[[from t = index.tasks(), p = index.pages("project") where t.page == p.ref order by t.ref desc select { project = p.name, due = t.due } limit 1]]`,
+      );
+
       // Equi-join: r.to == p.name
       await h.expectSameUnordered(
         `query[[from r = index.relations(), p = index.pages() where r.to == p.name select { fromPage = r.page, target = p.name, kind = r.kind }]]`,

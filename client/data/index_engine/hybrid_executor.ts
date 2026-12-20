@@ -506,15 +506,22 @@ function decodeGroups(resp: ResponseOf<"groups">, run: HybridRun): any[] {
   });
 }
 
+export function projectedRows(
+  rows: ResponseOf<"projected">["rows"],
+  alias?: string,
+): LuaValue[] {
+  return rows.map((row) =>
+    alias ? jsToLuaValue(row[alias] ?? null) : projectedRowToLuaTable(row),
+  );
+}
+
 async function decodeProjected(
   resp: ResponseOf<"projected">,
   run: HybridRun,
 ): Promise<any[]> {
   const { plan, query, env, sf } = run;
   const alias = run.residual.scalarProjectAlias;
-  const out = resp.rows.map((row) =>
-    alias ? jsToLuaValue(row[alias] ?? null) : projectedRowToLuaTable(row),
-  );
+  const out = projectedRows(resp.rows, alias);
 
   if (resp.overflow_candidates.length > 0 && query.select) {
     const overflowDocs = await run.hydrate(resp.overflow_candidates);
