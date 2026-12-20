@@ -12,6 +12,7 @@ import {
   folderPrefix,
 } from "./phrase.ts";
 import { defaultSegmentIndex } from "./segments.ts";
+import { isManualExpandFolder } from "./expansion.ts";
 import { createTreeCommands } from "./tree_commands.ts";
 
 type TreeClick =
@@ -304,7 +305,7 @@ export function createCommands({
           click.row.obj,
           returnTo.current,
         );
-        tree.expandPath(node.path);
+        if (!isManualExpandFolder(click.row.obj)) tree.expandPath(node.path);
         if (closesOnSelect && kept !== false) await dismiss();
         return;
       }
