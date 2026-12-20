@@ -264,6 +264,28 @@ test("dismissing a mobile drawer keeps its reopen target and saved occupant", as
   expect(slots.setDockTarget).not.toHaveBeenCalledWith("rhs", undefined);
 });
 
+test("closing a mobile sidebar drawer only hides it, keeping its reopen target and saved state", async () => {
+  const { config, getMeta } = makeConfig({ sidebarSlots: ["rhs"] });
+  mobile.isNarrowScreen.mockReturnValue(true);
+  getMeta.mockReturnValue({ dock: "rhs" });
+  const lc = createPanelLifecycle(config);
+
+  await lc.open("history");
+  await lc.hide("rhs");
+
+  expect(lc.current("rhs")).toBeUndefined();
+  expect(datastore.del).not.toHaveBeenCalledWith([
+    "navigator",
+    "docked",
+    "rhs",
+  ]);
+  expect(slots.setDockTarget).not.toHaveBeenCalledWith("rhs", undefined);
+  expect(datastore.set).not.toHaveBeenCalledWith(
+    ["navigator", "history", "open"],
+    false,
+  );
+});
+
 test("replaceInSlot never persists to dockedKey, unlike open", async () => {
   const { config, getMeta } = makeConfig();
   getMeta.mockReturnValue({ dock: "lhs" });

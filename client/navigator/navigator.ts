@@ -269,7 +269,11 @@ export async function moveDock(name: string, dock: string): Promise<void> {
   if (!meta) return;
   const before = await dockState.resolveDock(name, meta);
   await dockState.setDock(name, dock);
-  if (isWindowDock(before) || before === "modal") await lifecycle.hide(before);
+  if (isWindowDock(before) || before === "modal") {
+    // The view left this dock for good, so on a narrow screen too the old
+    // drawer target must be forgotten (a plain close only dismisses it).
+    await lifecycle.hide(before, undefined, { recordIntent: true });
+  }
   if (isPageDock(before) || isPageDock(dock)) {
     await dockState.setOpen(name, isPageDock(dock));
     refreshPageSlots();

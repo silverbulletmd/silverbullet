@@ -278,11 +278,18 @@ export function createPanelLifecycle(config: PanelLifecycleConfig) {
     if (pending) config.onSlotClosedWithoutSuccessor?.(pending.view);
     if (sidebarSlots.includes(slot)) {
       const resident = await datastore.get(dockedKey(slot));
-      if (opts?.recordIntent !== false) {
+      // On a narrow screen a sidebar is a drawer over the editor: closing it
+      // (X, Escape, its toggle) dismisses the overlay rather than undocking
+      // the view, so its reopen target and saved state stay. Callers that do
+      // mean "forget this dock" (a dock move) pass recordIntent: true.
+      const transient =
+        opts?.recordIntent === false ||
+        (opts?.recordIntent !== true &&
+          isNarrowScreen() &&
+          (slot === "lhs" || slot === "rhs"));
+      if (!transient) {
         await datastore.del(dockedKey(slot));
         if (slot === "lhs" || slot === "rhs") setDockTarget(slot);
-      }
-      if (opts?.recordIntent !== false) {
         if (pending) {
           await datastore.set([NAMESPACE, pending.view, "open"], false);
         }
