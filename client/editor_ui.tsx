@@ -1,3 +1,4 @@
+import { toggleTouchMode } from "./codemirror/editing/touch_mode.ts";
 import { runScopeHandlers } from "@codemirror/view";
 import { getNameFromPath } from "@silverbulletmd/silverbullet/lib/ref";
 import type {
@@ -647,6 +648,27 @@ export class MainUI {
             }
           }}
           actionButtons={[
+            ...(viewState.isMobile &&
+            !client.isReadOnlyMode() &&
+            !viewState.uiOptions.forcedROMode &&
+            client.contentManager.hostEditorMode
+              ? [
+                  {
+                    icon: iconComponent(
+                      viewState.uiOptions.browseMode
+                        ? "keyboard-off"
+                        : "keyboard",
+                    ),
+                    description: "Browse without keyboard",
+                    pressed: viewState.uiOptions.browseMode,
+                    class: viewState.uiOptions.browseMode
+                      ? "sb-enabled"
+                      : undefined,
+                    dropdown: false,
+                    callback: () => toggleTouchMode(client),
+                  },
+                ]
+              : []),
             ...(viewState.isMobile &&
             client.config
               .get<string>("mobileMenuStyle", "hamburger")

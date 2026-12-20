@@ -553,3 +553,23 @@ test("a read-only editor rejects changes but allows selection and external updat
     warn.mockRestore();
   }
 });
+
+test("browsing suppresses native editing but keeps task changes writable across pages", () => {
+  const client = clientStub();
+  client.ui.viewState.uiOptions.browseMode = true;
+  for (const pageName of ["One", "Two"]) {
+    const state = createEditorState(
+      client,
+      { kind: "page", pageName },
+      "- [ ] Pack",
+      false,
+    );
+    expect(state.facet(EditorView.editable)).toBe(false);
+    expect(state.readOnly).toBe(false);
+    expect(
+      state
+        .update({ changes: { from: 3, to: 4, insert: "x" } })
+        .newDoc.toString(),
+    ).toBe("- [x] Pack");
+  }
+});

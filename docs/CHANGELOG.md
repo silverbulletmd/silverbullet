@@ -28,6 +28,7 @@ An attempt at documenting the changes/new features introduced in each release.
 * Convenience APIs: [[API/dom]] helpers: `dom.trackPointer` follows a pointer drag (frame-coalesced moves, drag cursor, cancel on Escape), and `dom.onConnected` runs code once an element is on screen.
 * `view.define` takes a `priority` to order views that share a page dock: higher draws first, so a library can put its own page-bottom view above Linked Mentions ([[API/view]]).
 * Links, URLs and bookmarks to a page's `aliases` now open that page ([[Frontmatter]]), and renaming a page that read-only pages link to offers to keep the old name as an alias (new [[API/editor|editor.choose]] dialog).
+* On phones and tablets, double-tap text or tap the keyboard button to browse without opening the keyboard. Links, tasks and widgets still work. Double-tap text again to edit at that spot. The keyboard button replaces the lock button. **Editor: Toggle Read Only Mode** is still in the command palette.
 * Wiki links built with `markdown.link` now show the target's `displayName` when no alias is given.
 * Performance: a bunch of optimization of bundle size, lazy loading of code.
 * Fix: `assert` now behaves as in standard Lua: it returns all its arguments (so `local n = assert(tonumber(s))` works), only `nil` and `false` fail it (no longer `0` or `""`), and it raises its message as given, or `assertion failed!`.

@@ -70,6 +70,7 @@ import {
   customDeleteMarkupBackward,
   customEnterCommand,
 } from "./editing/markdown_enter.ts";
+import { touchEditing } from "./editing/touch_mode.ts";
 import { pointerPreview } from "./editing/pointer_preview.ts";
 import { createSmartQuoteKeyBindings } from "./editing/smart_quotes.ts";
 import { externalPresence } from "./external_presence.ts";
@@ -227,6 +228,9 @@ export function buildSharedEditorExtensions(
 
     client.vimCompartment.of([]),
     readOnlyExtensions,
+    touchEditing.of(
+      EditorView.editable.of(!client.ui.viewState.uiOptions.browseMode),
+    ),
     syntaxHighlighting(editorHighlightStyle()),
     highlightSpecialChars(),
     undoHistory,

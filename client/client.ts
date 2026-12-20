@@ -62,6 +62,7 @@ import { setGitSyncStreamConnected } from "./git_sync_status.ts";
 import { hideBootIndicator, setBootStatus } from "./lib/boot_indicator.ts";
 import { isValidEditor } from "./lib/command_filters.ts";
 import { installHoverReveal } from "./lib/hover_reveal.ts";
+import { installTouchMode } from "./codemirror/editing/touch_mode.ts";
 import { isMobileDevice, primeSoftKeyboard } from "./lib/mobile.ts";
 import { recordMark, timedSpan } from "./lib/perf.ts";
 import {
@@ -442,6 +443,7 @@ export class Client implements ClientCore {
       state: createEditorState(this, { kind: "page", pageName: "" }, "", true),
       parent: document.getElementById("sb-editor")!,
     });
+    if (isMobileDevice()) installTouchMode(this);
     const contentDOM = this.editorView.contentDOM;
     this.widgetCache.setWidth(contentDOM.clientWidth);
     if (typeof ResizeObserver !== "undefined") {

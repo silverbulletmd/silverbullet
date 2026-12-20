@@ -53,6 +53,7 @@ export type AppViewState = {
     markdownSyntaxRendering: boolean;
     markupBar: boolean;
     forcedROMode: boolean;
+    browseMode: boolean;
     customStyles?: string;
   };
 
@@ -116,6 +117,7 @@ export const initialViewState: AppViewState = {
     markdownSyntaxRendering: false,
     markupBar: true,
     forcedROMode: false,
+    browseMode: false,
   },
   isMobile: false,
   isStandalone: false,
