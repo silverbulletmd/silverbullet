@@ -90,6 +90,18 @@ pub(crate) struct DocHeader {
 
 const _: () = assert!(std::mem::size_of::<DocHeader>() == 24);
 
+type PageDocs<'a> = FxHashMap<(&'a str, &'a str), usize>;
+
+fn entry_identity<'a>(page: &'a str, entry: &'a IndexEntry) -> Option<(&'a str, &'a str)> {
+    let root_tag = entry.object.get("tag")?.as_str()?;
+    let reference = entry
+        .object
+        .get("ref")
+        .and_then(Value::as_str)
+        .unwrap_or(page);
+    Some((root_tag, clean_key(reference, page)))
+}
+
 pub struct IndexEngine {
     pub(crate) generation: u64,
     /// The generation the last saved (or loaded) snapshot holds.
@@ -572,6 +584,7 @@ impl IndexEngine {
         page_sym: u32,
         entry: &IndexEntry,
         changed_tags: &mut FxHashSet<u32>,
+        slot: Option<&mut Option<u32>>,
     ) -> Option<u32> {
         let map = entry.object.as_object()?;
         let root_tag = map.get("tag").and_then(|v| v.as_str())?;
@@ -579,11 +592,12 @@ impl IndexEngine {
 
         let root_tag_sym = self.pool.intern(root_tag);
         let root_tag_id = self.intern_root_tag_id(root_tag_sym);
-        let ref_key = clean_key(ref_str, page);
-        let parsed_num = Self::parse_canonical_u32(ref_key);
-
-        let mut old_id: Option<u32> = None;
-        if let Some(posting) = self.fields[self.f_page as usize].get_str_posting(page_sym) {
+        let mut old_id = None;
+        if let Some(id) = &slot {
+            old_id = **id;
+        } else if let Some(posting) = self.fields[self.f_page as usize].get_str_posting(page_sym) {
+            let ref_key = clean_key(ref_str, page);
+            let parsed_num = Self::parse_canonical_u32(ref_key);
             posting.for_each(|id| {
                 if self.docs[id as usize].root_tag_id == root_tag_id
                     && self.doc_matches_ref_key(id, page, ref_key, parsed_num)
@@ -599,6 +613,9 @@ impl IndexEngine {
         }
 
         let doc_id = self.alloc_doc_id();
+        if let Some(slot) = slot {
+            *slot = Some(doc_id);
+        }
         let ref_pos = self.encode_ref(doc_id, page, ref_str);
 
         self.live_docs.insert(doc_id);
@@ -707,8 +724,41 @@ impl IndexEngine {
         entries: &[IndexEntry],
         changed_tags: &mut FxHashSet<u32>,
     ) {
+        if entries.len() < 128 {
+            for entry in entries {
+                self.insert_entry(page, page_sym, entry, changed_tags, None);
+            }
+            return;
+        }
+        // Borrow keys from the batch. One pass over the page avoids scanning
+        // its growing posting per insertion, with scratch space bounded by the batch.
+        let mut slots = PageDocs::with_capacity_and_hasher(entries.len(), Default::default());
+        let mut ids = vec![None; entries.len()];
+        for (i, entry) in entries.iter().enumerate() {
+            if let Some(key) = entry_identity(page, entry) {
+                slots.insert(key, i);
+            }
+        }
+        if let Some(posting) = self.fields[self.f_page as usize].get_str_posting(page_sym) {
+            posting.for_each(|id| {
+                let tag = self.pool.get(self.doc_root_tag_sym(id));
+                let reference = self.format_ref(id);
+                if let Some(&i) = slots.get(&(tag, clean_key(&reference, page))) {
+                    ids[i] = Some(id);
+                }
+                true
+            });
+        }
         for entry in entries {
-            let _ = self.insert_entry(page, page_sym, entry, changed_tags);
+            if let Some(key) = entry_identity(page, entry) {
+                self.insert_entry(
+                    page,
+                    page_sym,
+                    entry,
+                    changed_tags,
+                    Some(&mut ids[slots[&key]]),
+                );
+            }
         }
     }
 

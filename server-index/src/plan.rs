@@ -275,6 +275,10 @@ pub struct JoinEdge {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JoinQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinct_limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub omit_total: bool,
     pub sources: Vec<JoinSource>,
     pub edges: Vec<JoinEdge>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -520,6 +524,8 @@ fn query_plan(v: &Value) -> Parsed<QueryPlan> {
             strict_errors: defaulted(o, "strict_errors")?,
         }),
         PlanKind::Join => QueryPlan::Join(JoinQuery {
+            distinct_limit: defaulted(o, "distinct_limit")?,
+            omit_total: defaulted(o, "omit_total")?,
             sources: list(required(o, "sources")?, join_source)?,
             edges: list(required(o, "edges")?, join_edge)?,
             project: optional_list(o, "project", project)?,
@@ -564,7 +570,8 @@ pub enum QueryResponse {
         overflow_candidates: Vec<DocLocator>,
     },
     JoinPairs {
-        total_matched: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        total_matched: Option<u32>,
         tuples: Vec<Vec<DocLocator>>,
         overflow_candidates: Vec<Vec<DocLocator>>,
     },
@@ -683,6 +690,8 @@ mod tests {
             "strict_errors": true,
         });
         let join = QueryPlan::Join(JoinQuery {
+            distinct_limit: None,
+            omit_total: false,
             project: None,
             sources: vec![JoinSource {
                 alias: "a".into(),

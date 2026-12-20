@@ -1525,6 +1525,8 @@ fn test_prefix_join_placed_on_the_prefix_side_reads_the_placed_doc() {
     // The page source is smaller, so it is placed first and the task (full
     // string) side is joined to it.
     let plan = QueryPlan::Join(JoinQuery {
+        distinct_limit: None,
+        omit_total: false,
         project: None,
         sources: vec![
             JoinSource {
@@ -1754,4 +1756,221 @@ fn join_projection_uses_the_named_source_or_returns_pairs_for_overflow() {
     );
     plan["project"][0]["field"] = json!("t.detail");
     assert!(matches!(execute(&plan), QueryResponse::JoinPairs { .. }));
+}
+
+#[test]
+fn limited_join_preserves_pair_order_and_only_omits_totals_on_request() {
+    for (left, right) in [(3, 5), (257, 257), (257, 261)] {
+        let mut engine = IndexEngine::new();
+        for (tag, count) in [("task", left), ("project", right)] {
+            let entries = (0..count)
+                .map(|i| {
+                    entry(
+                        json!({"tag":tag, "ref":format!("{tag}@{i}"), "key":i%17}),
+                        &[tag],
+                    )
+                })
+                .collect::<Vec<_>>();
+            engine.replace_page(tag, &entries);
+        }
+        let mut plan = equi_plan("t", "task", "project", "p", "key", "key", "t.ref");
+        plan["order_by"] = json!([]);
+        let execute = |wire: &Value| {
+            serde_json::to_value(
+                engine.execute_query(&serde_json::from_value(wire.clone()).unwrap()),
+            )
+            .unwrap()
+        };
+        let all = execute(&plan);
+        let tuples = all["tuples"].as_array().unwrap();
+        assert!(tuples.len() >= 3);
+        plan["offset"] = json!(1);
+        plan["limit"] = json!(2);
+        let page = execute(&plan);
+        assert_eq!(page["total_matched"], tuples.len());
+        assert_eq!(page["tuples"], json!(tuples[1..3]));
+        plan["omit_total"] = json!(true);
+        let limited = execute(&plan);
+        assert!(limited.get("total_matched").is_none());
+        assert_eq!(limited["tuples"], page["tuples"]);
+        plan["limit"] = json!(0);
+        assert_eq!(execute(&plan)["tuples"], json!([]));
+    }
+}
+
+#[test]
+fn limited_join_keeps_late_overflow_candidates_for_lua() {
+    let engine = engine_of(json!([["Plan", [
+        [{"tag":"page","ref":"Plan","key":"a"}, ["page"]],
+        [{"tag":"task","ref":"Plan@1","key":"a"}, ["task"]],
+        [{"tag":"task","ref":"Plan@2","key":"x".repeat(150)}, ["task"]]
+    ]]]));
+    let mut plan = equi_plan("t", "task", "page", "p", "key", "key", "t.ref");
+    plan["order_by"] = json!([]);
+    plan["limit"] = json!(1);
+    plan["omit_total"] = json!(true);
+    let response = engine.execute_query(&serde_json::from_value(plan).unwrap());
+    let QueryResponse::JoinPairs {
+        tuples,
+        overflow_candidates,
+        ..
+    } = response
+    else {
+        panic!()
+    };
+    assert_eq!(tuples.len(), 1);
+    assert_eq!(overflow_candidates.len(), 1);
+}
+
+#[test]
+fn ordered_join_pages_keep_the_full_count_and_stable_ties() {
+    let mut engine = IndexEngine::new();
+    for (tag, count) in [("task", 19), ("project", 13)] {
+        let entries = (0..count)
+            .map(|i| {
+                let mut obj = json!({"tag":tag, "ref":format!("{tag}@{i}"), "key":i%2});
+                if i % 4 != 0 {
+                    obj["priority"] = json!(i % 3);
+                }
+                entry(obj, &[tag])
+            })
+            .collect::<Vec<_>>();
+        engine.replace_page(tag, &entries);
+    }
+    let execute =
+        |wire: &Value| engine.execute_query(&serde_json::from_value(wire.clone()).unwrap());
+    for order in [
+        json!([{"field":"t.priority","desc":true,"nulls_first":false},{"field":"p.priority","nulls_first":true}]),
+        json!([{"field":"p.ref","desc":true}]),
+        json!([{"field":"t.key"}]),
+    ] {
+        let mut plan = equi_plan("t", "task", "project", "p", "key", "key", "t.ref");
+        plan["order_by"] = order;
+        let QueryResponse::JoinPairs { tuples: all, .. } = execute(&plan) else {
+            panic!()
+        };
+        assert_eq!(all.len(), 124);
+        for (limit, offset) in [(1, 0), (12, 6), (1, 123), (4, 124), (0, 7)] {
+            plan["limit"] = json!(limit);
+            plan["offset"] = json!(offset);
+            let QueryResponse::JoinPairs {
+                tuples,
+                total_matched,
+                ..
+            } = execute(&plan)
+            else {
+                panic!()
+            };
+            assert_eq!(total_matched, Some(124));
+            assert_eq!(tuples, all[offset..(offset + limit).min(124)]);
+        }
+    }
+}
+
+#[test]
+fn ordered_join_only_needs_sortable_values_on_matching_rows() {
+    let engine = engine_of(json!([["Plan", [
+        [{"tag":"page","ref":"Plan","key":"a"}, ["page"]],
+        [{"tag":"task","ref":"Plan@1","key":"a","rank":2}, ["task"]],
+        [{"tag":"task","ref":"Plan@2","key":"a","rank":1}, ["task"]],
+        [{"tag":"task","ref":"Plan@3","key":"b","rank":"x".repeat(150)}, ["task"]]
+    ]]]));
+    let mut plan = equi_plan("t", "task", "page", "p", "key", "key", "t.rank");
+    plan["limit"] = json!(1);
+    assert_eq!(
+        run(&engine, plan.clone())["tuples"],
+        json!([["Plan@2", "Plan"]])
+    );
+    plan["edges"] = json!([]);
+    assert!(matches!(
+        engine.execute_query(&serde_json::from_value(plan).unwrap()),
+        QueryResponse::OverflowBailout { .. }
+    ));
+}
+
+#[test]
+fn distinct_join_prefix_keeps_the_best_representative_and_all_late_columns() {
+    let engine = engine_of(json!([["Plan", [
+        [{"tag":"page","ref":"Plan","name":"Plan"}, ["page"]],
+        [{"tag":"task","ref":"Plan@1","page":"Plan","status":"a","rank":9}, ["task"]],
+        [{"tag":"task","ref":"Plan@2","page":"Plan","status":"a","rank":8}, ["task"]],
+        [{"tag":"task","ref":"Plan@3","page":"Plan","status":"b","rank":4}, ["task"]],
+        [{"tag":"task","ref":"Plan@4","page":"Plan","status":"c","rank":4}, ["task"]],
+        [{"tag":"task","ref":"Plan@5","page":"Plan","status":"a","rank":1,"due":2}, ["task"]]
+    ]]]));
+    let mut plan = equi_plan("t", "task", "page", "p", "page", "name", "t.rank");
+    plan["project"] = json!([{"field":"t.status","alias":"s"}]);
+    plan["omit_total"] = json!(true);
+    plan["distinct_limit"] = json!(2);
+    for order in [json!([{"field":"t.rank"}]), json!([])] {
+        plan["order_by"] = order;
+        assert_eq!(
+            run(&engine, plan.clone())["rows"],
+            json!([{"s":"a"},{"s":"b"}])
+        );
+    }
+    plan["project"] = json!([{"field":"t.status","alias":"s"},{"field":"t.due","alias":"due"}]);
+    let result = run(&engine, plan);
+    assert_eq!(result["rows"][4]["due"], 2);
+}
+
+#[test]
+fn scalar_groups_and_distinct_follow_first_matching_document_across_edits() {
+    let mut engine = IndexEngine::new();
+    let entries: Vec<_> = (0..6000)
+        .map(|i| {
+            let mut task =
+                json!({"tag":"task","ref":format!("Work@{i}"),"page":"Work","done":i%2==0});
+            if i % 6 != 3 {
+                task["status"] = json!(if i % 6 < 3 { "z" } else { "a" });
+            }
+            entry(task, &["task"])
+        })
+        .collect();
+    engine.replace_page("Work", &entries);
+    let ordered: QueryPlan = serde_json::from_value(json!({
+        "kind":"single","pred":{"kind":"tag","tag":"task"},
+        "order_by":[{"field":"tag"},{"field":"status","desc":true,"nulls_first":true}],
+        "offset":999,"limit":3
+    }))
+    .unwrap();
+    assert_eq!(
+        locator_refs(engine.execute_query(&ordered)),
+        ["Work@5997", "Work@0", "Work@1"]
+    );
+
+    let check = |engine: &IndexEngine, expected: Value, n: u32| {
+        let pred = json!({"kind":"and","preds":[{"kind":"tag","tag":"task"},{"kind":"eq","field":"done","value":false}]});
+        let execute = |wire: Value| {
+            serde_json::to_value(engine.execute_query(&serde_json::from_value(wire).unwrap()))
+                .unwrap()
+        };
+        let distinct = execute(
+            json!({"kind":"single","pred":pred,"distinct":true,"project":[{"field":"status","alias":"s"}]}),
+        );
+        assert_eq!(distinct["rows"], expected);
+        assert_eq!(distinct["total_matched"], 3);
+        let groups = execute(
+            json!({"kind":"single","pred":pred,"group_by":["status"],"aggregates":[{"op":"count","alias":"n"},{"op":"count","field":"status","alias":"present"}]}),
+        );
+        for (i, row) in expected.as_array().unwrap().iter().enumerate() {
+            let g = &groups["groups"][i];
+            assert_eq!(g["key"], row["s"]);
+            assert_eq!(g["n"], if row["s"] == "z" { n } else { 1000 });
+            assert_eq!(
+                g["present"],
+                if row["s"].is_null() {
+                    json!(0)
+                } else {
+                    g["n"].clone()
+                }
+            );
+        }
+    };
+    check(&engine, json!([{"s":"z"},{"s":null},{"s":"a"}]), 1000);
+    let sections = engine.save_snapshot(true);
+    let mut loaded =
+        IndexEngine::from_snapshot(sections.iter().map(|(_, data)| data.as_slice())).unwrap();
+    loaded.delete_object("Work", "task", "Work@1");
+    check(&loaded, json!([{"s":null},{"s":"a"},{"s":"z"}]), 999);
 }

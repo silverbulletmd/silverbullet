@@ -59,7 +59,7 @@ async function makeHarness(
 ): Promise<Harness> {
   const { index, config } = await createTestIndex(engine);
   open.push(index);
-  if (seed) await index.indexObjects("Work", SEED);
+  if (seed) await index.indexObjects("Work", structuredClone(SEED));
   const env = new LuaEnv(luaBuildStandardEnv());
   env.setLocal("index", indexTable(index));
   const spy = vi.fn(() => new LuaTable());
@@ -211,6 +211,35 @@ describe("explainQuery on the Wasm engine", () => {
     });
     expect(ex.lua_part).toEqual({});
     expect(ex.plan?.kind).toBe("join");
+  });
+
+  test("join limits distinguish tuple pages from a distinct projection prefix", async () => {
+    const h = await makeHarness("wasm");
+    const from =
+      'from t = index.tag "task", p = index.pages() where t.page == p.ref';
+    const plan = async (tail: string) =>
+      (await explain(h, `query[[${from} ${tail}]]`)).plan;
+    expect(await plan("limit 3 offset 2")).toMatchObject({
+      limit: 3,
+      offset: 2,
+      omit_total: true,
+    });
+    expect(await plan("select t.page limit 3 offset 2")).toMatchObject({
+      distinct_limit: 5,
+      limit: null,
+      offset: 0,
+      omit_total: true,
+    });
+    for (const tail of [
+      "",
+      "order by t.due limit 3",
+      "select t.name limit 3",
+      "select {_isWidget = t.done} limit 3",
+      "select t.page limit 3 offset -1",
+      "and #t.ref > 2 limit 3",
+    ]) {
+      expect(await plan(tail), tail).not.toHaveProperty("omit_total");
+    }
   });
 
   test("a join can read fields from both sources before Lua removes duplicates", async () => {

@@ -176,10 +176,25 @@ impl IndexEngine {
                 None
             };
             let mut distinct = DistinctRows::default();
-            self.visit_ordered(&eval.confirmed, &query.order_by, need, &mut |id| {
-                distinct.push(project(id));
-                need.is_none_or(|n| distinct.rows.len() < n)
-            })?;
+            let mut ids = Vec::new();
+            if let ([pf], []) = (project_fields, query.order_by.as_slice()) {
+                if need.is_none_or(|n| n > 1) {
+                    self.visit_scalar_groups(&eval.confirmed, &pf.field, &mut |first, _| {
+                        ids.push(first);
+                    });
+                }
+            }
+            if !ids.is_empty() {
+                ids.sort_unstable();
+                for id in ids {
+                    distinct.push(project(id));
+                }
+            } else {
+                self.visit_ordered(&eval.confirmed, &query.order_by, need, &mut |id| {
+                    distinct.push(project(id));
+                    need.is_none_or(|n| distinct.rows.len() < n)
+                })?;
+            }
             let total = distinct.rows.len() as u32;
             (total, slice_vec(distinct.rows, query.offset, query.limit))
         } else {

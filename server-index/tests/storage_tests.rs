@@ -735,3 +735,50 @@ fn test_mutation_decoder_refuses_malformed_input() {
         );
     }
 }
+
+#[test]
+fn large_page_updates_match_sequential_upserts_for_mixed_ref_forms() {
+    let page = "Board";
+    let mut batch = IndexEngine::new();
+    let mut sequential = IndexEngine::new();
+    let make = |tag: &str, reference: String, rank: i32| {
+        entry(
+            json!({"tag":tag, "ref":reference, "page":page, "rank":rank}),
+            &[tag],
+        )
+    };
+    let initial: Vec<_> = (0..256)
+        .map(|i| make("task", format!("Board@{i}"), i))
+        .collect();
+    batch.replace_page(page, &initial);
+    sequential.replace_page(page, &initial);
+    let mut updates: Vec<_> = (0..256)
+        .map(|i| make("task", i.to_string(), i + 1))
+        .collect();
+    updates.extend([
+        make("task", "Board@10".into(), -1),
+        make("task", "Board@010".into(), -2),
+        make("task", "010".into(), -3),
+        make("task", "Board".into(), -4),
+        make("task", "Board@Board".into(), -5),
+        make("anchor", "Board@10".into(), -6),
+    ]);
+    for entries in [&updates, &initial, &updates] {
+        batch.upsert_page_objects(page, entries);
+        for item in entries {
+            sequential.upsert_page_objects(page, std::slice::from_ref(item));
+        }
+        assert_eq!(batch.stats().live_docs, sequential.stats().live_docs);
+        for e in entries {
+            let tag = e.object["tag"].as_str().unwrap();
+            let reference = e.object["ref"].as_str().unwrap();
+            let got = batch.get_by_ref(page, tag, reference).unwrap();
+            let want = sequential.get_by_ref(page, tag, reference).unwrap();
+            assert_eq!(got, want);
+            assert_eq!(
+                batch.get_doc_field_json(got.doc_id, "rank"),
+                sequential.get_doc_field_json(want.doc_id, "rank")
+            );
+        }
+    }
+}

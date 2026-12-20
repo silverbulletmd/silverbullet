@@ -17,6 +17,11 @@ pub(super) enum SortMode {
     AllNull,
 }
 
+// Share one stable sort in the Wasm binary across ordering and join keys.
+pub(super) fn sort_ids<T>(ids: &mut [T], compare: &mut dyn FnMut(&T, &T) -> Ordering) {
+    ids.sort_by(compare);
+}
+
 impl IndexEngine {
     /// `None` when `field` can't be sorted on in the index: it overflows,
     /// holds tables, or mixes value types across `matched`.
@@ -178,6 +183,15 @@ impl IndexEngine {
     fn compare_refs(&self, a: u32, b: u32) -> Ordering {
         let left = self.docs[a as usize];
         let right = self.docs[b as usize];
+        if left.page_sym == right.page_sym
+            && left.ref_pos < REF_CUSTOM
+            && right.ref_pos < REF_CUSTOM
+        {
+            // Equal-width decimal suffixes have the same numeric and text order.
+            if left.ref_pos.max(1).ilog10() == right.ref_pos.max(1).ilog10() {
+                return left.ref_pos.cmp(&right.ref_pos);
+            }
+        }
         if left.ref_pos != REF_CUSTOM
             && right.ref_pos != REF_CUSTOM
             && left.page_sym != right.page_sym
@@ -185,11 +199,36 @@ impl IndexEngine {
             let x = self.pool.get(left.page_sym);
             let y = self.pool.get(right.page_sym);
             // The suffix can change the order for prefix pairs (A@1 vs A/B).
-            if !x.starts_with(y) && !y.starts_with(x) {
+            if x.len() == y.len() || (!x.starts_with(y) && !y.starts_with(x)) {
                 return cmp_utf16(x, y);
             }
         }
         cmp_utf16(&self.format_ref(a), &self.format_ref(b))
+    }
+
+    pub(super) fn compare_field(
+        &self,
+        a: u32,
+        b: u32,
+        fref: FieldRef,
+        desc: bool,
+        nulls_first: bool,
+    ) -> Ordering {
+        if a == b {
+            return Ordering::Equal;
+        }
+        if matches!(fref, FieldRef::Ref) {
+            let cmp = self.compare_refs(a, b);
+            if desc {
+                cmp.reverse()
+            } else {
+                cmp
+            }
+        } else {
+            let va = self.doc_scalar(a, fref);
+            let vb = self.doc_scalar(b, fref);
+            compare_scalar_vals(&va, &vb, nulls_first, desc)
+        }
     }
 
     fn sort_doc_ids(&self, ids: &mut [u32], order_by: &[OrderBySpec]) {
@@ -207,20 +246,9 @@ impl IndexEngine {
             })
             .collect();
 
-        ids.sort_by(|&a, &b| {
+        sort_ids(ids, &mut |&a, &b| {
             for &(fref, desc, nulls_first) in &frefs {
-                let ord = if matches!(fref, FieldRef::Ref) {
-                    let cmp = self.compare_refs(a, b);
-                    if desc {
-                        cmp.reverse()
-                    } else {
-                        cmp
-                    }
-                } else {
-                    let va = self.doc_scalar(a, fref);
-                    let vb = self.doc_scalar(b, fref);
-                    compare_scalar_vals(&va, &vb, nulls_first, desc)
-                };
+                let ord = self.compare_field(a, b, fref, desc, nulls_first);
                 if ord != Ordering::Equal {
                     return ord;
                 }
@@ -238,28 +266,114 @@ impl IndexEngine {
     ) -> Option<()> {
         let primary = &order_by[0];
         let rest = &order_by[1..];
-        let nulls_first = primary.nulls_first.unwrap_or(primary.desc);
-
         let mut visit_bucket = |bucket: &Roaring| {
-            if rest.is_empty() {
-                let mut more = true;
-                bucket.for_each(|id| {
+            let mut more = true;
+            let mut emit = |docs: &Roaring| {
+                docs.for_each(|id| {
                     more = visit(id);
                     more
                 });
                 more
+            };
+            if rest.is_empty() {
+                emit(bucket)
             } else {
+                // A low-cardinality first key (e.g. priority) can leave thousands
+                // of tied rows. Read the next index in order for just that tie.
+                if let [second] = rest {
+                    if self.visit_tied_bucket(bucket, second, &mut emit).is_some() {
+                        return more;
+                    }
+                }
                 let mut ids = bucket.to_vec();
                 self.sort_doc_ids(&mut ids, rest);
                 ids.into_iter().all(&mut *visit)
             }
         };
+        self.visit_index_buckets(
+            matched,
+            self.resolve_field(&primary.field),
+            primary_mode,
+            primary.desc,
+            primary.nulls_first.unwrap_or(primary.desc),
+            &mut visit_bucket,
+        )
+    }
+
+    fn visit_tied_bucket(
+        &self,
+        bucket: &Roaring,
+        spec: &OrderBySpec,
+        emit: &mut dyn FnMut(&Roaring) -> bool,
+    ) -> Option<()> {
+        if bucket.len() as usize <= INDEX_SORT_THRESHOLD {
+            return None;
+        }
+        let field = self.resolve_field(&spec.field);
+        let fi = self.field_index_for_ref(field)?;
+        // Avoid walking a high-cardinality index again for each primary value.
+        if fi.str_unique_count + fi.nums.len() > bucket.len() as usize / 4 {
+            return None;
+        }
+        let mode = self.classify_sort_mode(bucket, &spec.field)?;
+        self.visit_index_buckets(
+            bucket,
+            field,
+            mode,
+            spec.desc,
+            spec.nulls_first.unwrap_or(spec.desc),
+            emit,
+        )
+    }
+
+    pub(super) fn visit_scalar_groups(
+        &self,
+        matched: &Roaring,
+        field: &str,
+        collect: &mut dyn FnMut(u32, &Roaring),
+    ) {
+        if matched.len() < 1024 {
+            return;
+        }
+        let FieldRef::Col(fid) = self.resolve_field(field) else {
+            return;
+        };
+        let fi = &self.fields[fid as usize];
+        if fi.is_demoted_forward_only() || fi.str_unique_count + fi.nums.len() > 64 {
+            return;
+        }
+        let Some(mode) = self.classify_sort_mode(matched, field) else {
+            return;
+        };
+        self.visit_index_buckets(
+            matched,
+            FieldRef::Col(fid),
+            mode,
+            false,
+            false,
+            &mut |bucket| {
+                if let Some(first) = super::predicate::first_doc_id(bucket) {
+                    collect(first, bucket);
+                }
+                true
+            },
+        );
+    }
+
+    fn visit_index_buckets(
+        &self,
+        matched: &Roaring,
+        fref: FieldRef,
+        primary_mode: SortMode,
+        desc: bool,
+        nulls_first: bool,
+        visit_bucket: &mut dyn FnMut(&Roaring) -> bool,
+    ) -> Option<()> {
         if matches!(primary_mode, SortMode::AllNull) {
             visit_bucket(matched);
             return Some(());
         }
 
-        let fref = self.resolve_field(&primary.field);
         let fi_idx = self.field_idx_mut_id(fref)?;
         if self.fields[fi_idx].is_demoted_forward_only() {
             return None;
@@ -286,7 +400,7 @@ impl IndexEngine {
                 let fi = &self.fields[fi_idx];
                 let syms = fi.sorted_str_syms(&self.pool);
                 let str_cands = page_str_cands.unwrap_or_else(|| matched.and(&fi.str_docs));
-                if primary.desc {
+                if desc {
                     for &sym in syms.iter().rev() {
                         if let Some(posting) = fi.get_str_posting(sym) {
                             let bucket = posting.and_roaring(&str_cands);
@@ -308,7 +422,7 @@ impl IndexEngine {
             }
             SortMode::Number => {
                 let fi = &self.fields[fi_idx];
-                if primary.desc {
+                if desc {
                     for bm in fi.nums.values().rev() {
                         let bucket = bm.and(matched);
                         if !visit_bucket(&bucket) {
@@ -326,7 +440,7 @@ impl IndexEngine {
             }
             SortMode::Bool => {
                 let fi = &self.fields[fi_idx];
-                let order = if primary.desc {
+                let order = if desc {
                     [&fi.bool_true, &fi.bool_false]
                 } else {
                     [&fi.bool_false, &fi.bool_true]

@@ -334,6 +334,21 @@ describe("join projections", () => {
     expect(hydrate).not.toHaveBeenCalled();
   });
 
+  test("only returns the required distinct prefix when every column is present", async () => {
+    const h = await makeHarness("wasm");
+    const execute = vi.spyOn(h.transport, "execute");
+    const result = await h.run(
+      `query[[${join} select b.status limit 1 offset 1]]`,
+    );
+    const all = await h.run(`query[[${join} select b.status]]`);
+    expect(result).toEqual(all.slice(1, 2));
+    const response = await execute.mock.results[0].value;
+    expect(response).toMatchObject({
+      kind: "projected",
+      rows: [expect.anything(), expect.anything()],
+    });
+  });
+
   test("uses the original select for overflow, payload fields, and Lua filters", async () => {
     const h = await makeHarness("wasm");
     expect(

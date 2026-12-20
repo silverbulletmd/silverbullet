@@ -25,7 +25,7 @@ import type { IndexStats } from "./wasm_transport_config.ts";
 const PAGE_COUNT = 25_000;
 const PROJECT_PAGE_COUNT = 1_000;
 
-const MAX_GZIPPED_WASM_BYTES = 200 * 1024;
+const MAX_GZIPPED_WASM_BYTES = 176 * 1024;
 const MAX_COLD_BOOT_MS = 100;
 const MAX_COLD_WASM_MEMORY_BYTES = 40 * 1024 * 1024;
 const MAX_COLD_QUERY_MS = 10;
@@ -277,6 +277,32 @@ const AST_TWO_WAY_JOIN = parseExpressionString(`query[[
   limit 50
 ]]`);
 
+const AST_MANY_TO_MANY_JOIN = parseExpressionString(`query[[
+  from t = index.tasks(), p = index.pages("project")
+  where t.priority == p.priority and t.priority == 1 and not t.done
+  limit 20 offset 7
+]]`);
+
+const AST_ORDERED_JOIN = parseExpressionString(`query[[
+  from t = index.tasks(), p = index.pages("project")
+  where t.priority == p.priority and t.priority == 1 and not t.done
+  order by t.due limit 20 offset 7
+]]`);
+const AST_DISTINCT_JOIN = parseExpressionString(`query[[
+  from t = index.tasks(), p = index.pages("project")
+  where t.priority == p.priority and t.priority == 1 and not t.done and p.status == "draft"
+  order by t.due select p.name limit 20
+]]`);
+const AST_DISTINCT_PRIORITIES = parseExpressionString(
+  "query[[from t = index.tasks() select t.priority limit 20]]",
+);
+const AST_GROUPED_PRIORITIES = parseExpressionString(
+  "query[[from t = index.tasks() group by t.priority select {priority=t.priority, total=count()}]]",
+);
+const AST_PRIORITY_DUE = parseExpressionString(
+  "query[[from t = index.tasks() where not t.done order by t.priority desc, t.due limit 20]]",
+);
+
 const AST_PROJECTED_JOIN = parseExpressionString(`query[[
   from t = index.tasks(), p = index.pages("project")
   where t.page == p.ref select {task = t.ref, project = p.name}
@@ -416,7 +442,7 @@ console.log(
   [
     "",
     "=== 25k-Page / 375k-Object Wasm Index Benchmark Summary ===",
-    `Wasm dist size      : ${(distWasmBytes.byteLength / 1024).toFixed(1)} KB raw, ${(distWasmGzipBytes.byteLength / 1024).toFixed(1)} KB gzipped (limit <= 200.0 KB)`,
+    `Wasm dist size      : ${(distWasmBytes.byteLength / 1024).toFixed(1)} KiB raw, ${(distWasmGzipBytes.byteLength / 1024).toFixed(1)} KiB gzipped (limit <= ${MAX_GZIPPED_WASM_BYTES / 1024} KiB)`,
     `Corpus build        : ${coldStats?.pages ?? 0} pages, ${coldStats?.live_docs ?? 0} docs, ${coldStats?.unique_strings ?? 0} unique strings, ${coldStats?.fields ?? 0} fields`,
     `Seed + Compact      : ${seedElapsedMs.toFixed(1)} ms seed, ${compactElapsedMs.toFixed(1)} ms compact (${compactRes.sectionsWritten.length} sections)`,
     `Cold boot (median)  : ${medianColdBootMs.toFixed(2)} ms (samples: ${coldBootSamplesMs.map((n) => n.toFixed(2)).join(", ")} ms; target < ${MAX_COLD_BOOT_MS} ms)`,
@@ -467,7 +493,17 @@ expect(
   ),
 ).toBe(98);
 
-const projectionAndCountCases = [
+const warmQueryCases = [
+  [
+    "Many-to-many priority join with offset and limit",
+    AST_MANY_TO_MANY_JOIN,
+    20,
+  ],
+  ["Ordered many-to-many priority join", AST_ORDERED_JOIN, 20],
+  ["Distinct projects ordered by task due date", AST_DISTINCT_JOIN, 20],
+  ["Distinct task priorities", AST_DISTINCT_PRIORITIES, 5],
+  ["Task counts by priority", AST_GROUPED_PRIORITIES, 5],
+  ["Top 20 open tasks by priority and due date", AST_PRIORITY_DUE, 20],
   ["Top 20 due tasks with projection", AST_PROJECTED_DUE, 20],
   ["Top 20 task refs", AST_TOP_REFS, 20],
   ["Count open tasks", AST_OPEN_COUNT, 50_013],
@@ -477,7 +513,7 @@ const projectionAndCountCases = [
     3 * (PROJECT_PAGE_COUNT - 2),
   ],
 ] as const;
-for (const [, ast, expected] of projectionAndCountCases) {
+for (const [, ast, expected] of warmQueryCases) {
   expect(await evalBenchQuery(ast, warmHarness.env, warmHarness.config)).toBe(
     expected,
   );
@@ -520,7 +556,7 @@ describe("25k-Page / 375k-Object Wasm Index Benchmarks", () => {
     await evalBenchQuery(AST_TOP20_DUE, warmHarness.env, warmHarness.config);
   });
 
-  for (const [label, ast] of projectionAndCountCases) {
+  for (const [label, ast] of warmQueryCases) {
     bench(`warm E2E: ${label}`, async () => {
       await evalBenchQuery(ast, warmHarness.env, warmHarness.config);
     });
@@ -560,6 +596,9 @@ describe("25k-Page / 375k-Object Wasm Index Benchmarks", () => {
     object: { tag: "task", page, ref: `${page}@${i}`, done: false },
     indexed_tags: ["task"],
   }));
+  bench("upsert 2,000 tasks on one indexed page", async () => {
+    await warmTransport.upsertPageObjects(page, tasks);
+  });
   bench("merge 2,000 task updates on one page before storage", () => {
     mergeUpsertEntries(tasks, tasks, page);
   });

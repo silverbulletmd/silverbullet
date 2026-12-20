@@ -467,11 +467,33 @@ export async function planJoinQuery(
   if (residualLimit !== undefined) trace.warn("limit", after);
   if (residualOffset !== undefined) trace.warn("offset", after);
 
+  // A hint, since older engines and incomplete columns still need Lua's
+  // normalization, distinct and slice over the entire projection.
+  const offset = query.offset ?? 0;
+  const distinctLimit =
+    projection &&
+    residualDistinct &&
+    query.limit != null &&
+    Number.isSafeInteger(query.limit) &&
+    query.limit > 0 &&
+    Number.isSafeInteger(offset) &&
+    offset >= 0 &&
+    !projection.project.some(
+      ({ alias }) => alias === "_isWidget" || alias === "__proto__",
+    )
+      ? query.limit + offset
+      : undefined;
   const plan: JoinQuery = {
     sources: joinSources,
     edges,
     ...(projection ? { project: projection.project } : {}),
     order_by: pushedOrderBy,
+    ...(distinctLimit && distinctLimit <= 128
+      ? { distinct_limit: distinctLimit, omit_total: true }
+      : {}),
+    ...(pushedLimit !== null && !pushedOrderBy.length
+      ? { omit_total: true }
+      : {}),
     limit: pushedLimit,
     offset: pushedOffset,
   };

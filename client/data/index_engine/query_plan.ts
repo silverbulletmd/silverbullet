@@ -83,6 +83,8 @@ export type JoinEdge = {
 };
 
 export type JoinQuery = {
+  distinct_limit?: number;
+  omit_total?: boolean;
   sources: JoinSource[];
   edges: JoinEdge[];
   project?: ProjectField[];
@@ -146,7 +148,7 @@ export type QueryResponse =
     }
   | {
       kind: "join_pairs";
-      total_matched: number;
+      total_matched?: number;
       tuples: DocLocator[][];
       overflow_candidates: DocLocator[][];
     }

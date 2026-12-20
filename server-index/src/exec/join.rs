@@ -1,11 +1,9 @@
 //! Multi-source joins, built one source at a time along the plan's edges.
 
-use super::value::{compare_scalar_vals, slice_vec, FieldRef, JoinKey, ScalarVal};
+use super::value::{slice_vec, FieldRef, JoinKey, ScalarVal};
 use super::Exec;
 use crate::field_index::OrderedF64;
-use crate::plan::{
-    JoinEdge, JoinMode, JoinQuery, JoinSource, OrderBySpec, ProjectField, QueryResponse,
-};
+use crate::plan::{JoinEdge, JoinMode, JoinQuery, JoinSource, ProjectField, QueryResponse};
 use crate::roaring::Roaring;
 use crate::storage::{DocLocator, IndexEngine};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -50,6 +48,103 @@ struct JoinRow {
     overflow: bool,
 }
 
+struct JoinOrder {
+    source: usize,
+    field: FieldRef,
+    desc: bool,
+    nulls_first: bool,
+}
+
+struct JoinOutput<'a> {
+    engine: &'a IndexEngine,
+    rows: Vec<JoinRow>,
+    limit: usize,
+    order: Vec<JoinOrder>,
+    distinct: Vec<JoinOrder>,
+    matched: usize,
+}
+
+impl JoinOutput<'_> {
+    fn full(&self) -> bool {
+        self.order.is_empty() && self.rows.len() == self.limit
+    }
+
+    fn push(&mut self, row: JoinRow) -> bool {
+        if self.order.is_empty() && self.distinct.is_empty() {
+            self.rows.push(row);
+            return true;
+        }
+        self.matched += 1;
+        // A later tie belongs after every existing tie, as in the stable full sort.
+        let before = |other: &JoinRow| {
+            !self
+                .engine
+                .compare_join_rows(other, &row, &self.order)
+                .is_gt()
+        };
+        if self.rows.len() == self.limit && before(&self.rows[self.limit - 1]) {
+            return false;
+        }
+        if !self.distinct.is_empty() {
+            if let Some(pos) = self.rows.iter().position(|other| {
+                self.engine
+                    .compare_join_rows(other, &row, &self.distinct)
+                    .is_eq()
+            }) {
+                // A duplicate is not a cutoff: the next row may be a new value.
+                if before(&self.rows[pos]) {
+                    return true;
+                }
+                self.rows.remove(pos);
+            }
+            if self.order.is_empty() {
+                self.rows.push(row);
+                return true;
+            }
+        }
+        if self.rows.len() == self.limit {
+            self.rows.pop();
+        }
+        let at = if self.rows.first().is_some_and(|first| !before(first)) {
+            0
+        } else {
+            self.rows.partition_point(before)
+        };
+        self.rows.insert(at, row);
+        true
+    }
+
+    // Within a bucket the probing side is constant. A stable sort by the other
+    // side leaves the order of ties unchanged, including across repeated probes.
+    fn order_bucket<T>(&self, bucket: &mut [T], doc: impl Fn(&T, usize) -> Option<u32>) {
+        if bucket.len() <= self.limit
+            || !self
+                .order
+                .iter()
+                .any(|key| doc(&bucket[0], key.source).is_some())
+        {
+            return;
+        }
+        super::order::sort_ids(bucket, &mut |a, b| {
+            for key in &self.order {
+                if let (Some(left), Some(right)) = (doc(a, key.source), doc(b, key.source)) {
+                    let ord = self.engine.compare_field(
+                        left,
+                        right,
+                        key.field,
+                        key.desc,
+                        key.nulls_first,
+                    );
+                    if !ord.is_eq() {
+                        return ord;
+                    }
+                }
+            }
+            Ordering::Equal
+        });
+    }
+}
+
 fn join_field<'a>(sources: &[JoinSource], qualified: &'a str) -> Option<(usize, &'a str)> {
     sources.iter().enumerate().find_map(|(i, s)| {
         let field = qualified.strip_prefix(&s.alias)?.strip_prefix('.')?;
@@ -61,7 +156,7 @@ impl IndexEngine {
     pub(super) fn execute_join(&self, query: &JoinQuery) -> Exec<QueryResponse> {
         let no_pairs = || {
             Ok(QueryResponse::JoinPairs {
-                total_matched: 0,
+                total_matched: (!query.omit_total).then_some(0),
                 tuples: Vec::new(),
                 overflow_candidates: Vec::new(),
             })
@@ -122,6 +217,11 @@ impl IndexEngine {
             }
         }
 
+        let page_end = self.join_page_end(query, &source_all, &source_pred_ov);
+        if page_end == Some(0) {
+            return no_pairs();
+        }
+
         // Start greedily from the source with the smallest post-filter bitmap cardinality.
         let s0 = (0..n)
             .min_by_key(|&i| source_all[i].len())
@@ -141,7 +241,8 @@ impl IndexEngine {
         let mut placed = vec![false; n];
         placed[s0] = true;
 
-        for _ in 1..n {
+        let mut ordered_total = None;
+        for step in 1..n {
             if rows.is_empty() {
                 break;
             }
@@ -171,28 +272,56 @@ impl IndexEngine {
                 })
                 .collect();
 
+            // Later edges can reject any of the pairs we emit here.
+            let mut out = JoinOutput {
+                engine: self,
+                rows: Vec::new(),
+                limit: usize::MAX,
+                order: Vec::new(),
+                distinct: Vec::new(),
+                matched: 0,
+            };
+            if let Some(end) = page_end.filter(|_| step == n - 1 && connecting_edges.len() <= 1) {
+                // An unsortable source may still have a sortable subset. In
+                // that case the full sort checks just the rows that joined.
+                if let (Some(order), Some(distinct)) = (
+                    self.join_order(query, |source, field| {
+                        self.classify_sort_mode(&source_all[source], field)
+                            .is_some()
+                    }),
+                    self.join_distinct_columns(query, &source_all),
+                ) {
+                    out.order = order;
+                    out.distinct = distinct;
+                    out.limit = end;
+                }
+            }
             if connecting_edges.is_empty() {
                 // Disconnected Cartesian product fallback.
                 let next_docs = source_all[next_s].to_vec();
-                let mut next_rows = Vec::with_capacity(rows.len() * next_docs.len());
-                for row in &rows {
+                out.rows
+                    .reserve(rows.len().saturating_mul(next_docs.len()).min(out.limit));
+                'product: for row in &rows {
                     for &d_next in &next_docs {
                         let mut new_row = row.clone();
                         new_row.docs.set(next_s, d_next);
                         new_row.overflow |= source_pred_ov[next_s].contains(d_next);
-                        next_rows.push(new_row);
+                        out.push(new_row);
+                        if out.full() {
+                            break 'product;
+                        }
                     }
                 }
-                rows = next_rows;
             } else {
                 let primary_idx = Self::pick_primary_edge(&connecting_edges);
                 let primary = connecting_edges[primary_idx];
-                rows = self.join_step(
+                self.join_step(
                     &rows,
                     primary,
                     next_s,
                     &source_all[next_s],
                     &source_pred_ov[next_s],
+                    &mut out,
                 );
                 if connecting_edges.len() > 1 {
                     let extra_edges: Vec<&JoinEdge> = connecting_edges
@@ -201,7 +330,7 @@ impl IndexEngine {
                         .filter(|&(i, _)| i != primary_idx)
                         .map(|(_, &e)| e)
                         .collect();
-                    rows.retain_mut(|row| {
+                    out.rows.retain_mut(|row| {
                         let d_next = row.docs.get(next_s);
                         for &e in &extra_edges {
                             let (dl, dr) = if e.left_source == next_s {
@@ -219,18 +348,15 @@ impl IndexEngine {
                     });
                 }
             }
+            if !out.order.is_empty() {
+                ordered_total = Some(out.matched);
+            }
+            rows = out.rows;
             placed[next_s] = true;
         }
 
-        let mut confirmed_rows = Vec::new();
-        let mut overflow_rows = Vec::new();
-        for row in rows {
-            if row.overflow {
-                overflow_rows.push(row);
-            } else {
-                confirmed_rows.push(row);
-            }
-        }
+        let overflow_rows: Vec<_> = rows.extract_if(.., |row| row.overflow).collect();
+        let mut confirmed_rows = rows;
 
         // Not a `Bail`: these docs go back in tuple order, not doc-id order.
         let overflow_bailout = (!query.order_by.is_empty() && !overflow_rows.is_empty())
@@ -239,21 +365,23 @@ impl IndexEngine {
                 && confirmed_rows.len() < query.offset.saturating_add(query.limit.unwrap_or(1)))
             || (!query.order_by.is_empty()
                 && !confirmed_rows.is_empty()
-                && !self.sort_join_rows(&mut confirmed_rows, &query.sources, &query.order_by));
+                && ordered_total.is_none()
+                && !self.sort_join_rows(&mut confirmed_rows, query));
         if overflow_bailout {
             return Ok(QueryResponse::OverflowBailout {
                 docs: self.collect_unique_join_locators(&confirmed_rows, &overflow_rows, n),
             });
         }
 
-        let total_matched = confirmed_rows.len() as u32;
+        let total_matched =
+            (!query.omit_total).then_some(ordered_total.unwrap_or(confirmed_rows.len()) as u32);
         let sliced = slice_vec(confirmed_rows, query.offset, query.limit);
 
         // An undecided match needs its original tuple for Lua to check the full predicate.
         if let ([], Some(fields)) = (overflow_rows.as_slice(), &query.project) {
             if let Some(rows) = self.project_join_rows(&sliced, &query.sources, fields) {
                 return Ok(QueryResponse::Projected {
-                    total_matched: Some(total_matched),
+                    total_matched,
                     rows,
                     overflow_candidates: Vec::new(),
                 });
@@ -274,6 +402,83 @@ impl IndexEngine {
             tuples,
             overflow_candidates,
         })
+    }
+
+    fn join_page_end(
+        &self,
+        query: &JoinQuery,
+        all: &[Roaring],
+        predicate_overflow: &[Roaring],
+    ) -> Option<usize> {
+        let end = if query.project.is_some() {
+            if !query.omit_total || query.limit.is_some() || query.offset != 0 {
+                return None;
+            }
+            query.distinct_limit.filter(|&n| (1..=128).contains(&n))?
+        } else {
+            let limit = query.limit?;
+            let end = if limit == 0 {
+                0
+            } else {
+                query.offset.saturating_add(limit)
+            };
+            if query.order_by.is_empty() {
+                if !query.omit_total {
+                    return None;
+                }
+            } else if !(1..=128).contains(&end) {
+                return None;
+            }
+            end
+        };
+        // Lua still needs every uncertain pair, even after the page is full.
+        let overflow = |src: usize, field: &str| {
+            self.field_index_for_ref(self.resolve_field(field))
+                .is_some_and(|fi| all[src].intersects(&fi.overflow_docs))
+        };
+        if predicate_overflow.iter().any(|bm| !bm.is_empty())
+            || query.edges.iter().any(|e| {
+                overflow(e.left_source, &e.left_field) || overflow(e.right_source, &e.right_field)
+            })
+        {
+            return None;
+        }
+        Some(end)
+    }
+
+    fn join_distinct_columns(&self, query: &JoinQuery, all: &[Roaring]) -> Option<Vec<JoinOrder>> {
+        let Some(fields) = &query.project else {
+            return Some(Vec::new());
+        };
+        if fields.is_empty() {
+            return None;
+        }
+        // A missing value can change the Lua table's columns after the page
+        // is full. Only compare complete scalar projections in the engine.
+        fields
+            .iter()
+            .map(|pf| {
+                let (source, name) = join_field(&query.sources, &pf.field)?;
+                if name.contains('.') || pf.alias == "__proto__" {
+                    return None;
+                }
+                let docs = &all[source];
+                self.classify_sort_mode(docs, name)?;
+                let field = self.resolve_field(name);
+                let present = match field {
+                    FieldRef::Page => !docs.intersects(&self.page_field_absent),
+                    FieldRef::Ref | FieldRef::Tag => true,
+                    FieldRef::Missing => false,
+                    FieldRef::Col(id) => docs.and_not(&self.fields[id as usize].exists).is_empty(),
+                };
+                present.then_some(JoinOrder {
+                    source,
+                    field,
+                    desc: false,
+                    nulls_first: false,
+                })
+            })
+            .collect()
     }
 
     fn project_join_rows(
@@ -422,7 +627,8 @@ impl IndexEngine {
         next_s: usize,
         next_all: &Roaring,
         next_pred_ov: &Roaring,
-    ) -> Vec<JoinRow> {
+        out: &mut JoinOutput<'_>,
+    ) {
         let left = JoinSide {
             src: edge.left_source,
             fref: self.resolve_field(&edge.left_field),
@@ -445,15 +651,15 @@ impl IndexEngine {
             next_pred_ov,
         };
         match (edge.mode, next_is_right) {
-            (JoinMode::Eq, _) => step.eq(self),
+            (JoinMode::Eq, _) => step.eq(self, out),
             (JoinMode::LeftIncludesRight, true) | (JoinMode::RightIncludesLeft, false) => {
-                step.includes(self, true)
+                step.includes(self, out, true)
             }
             (JoinMode::LeftIncludesRight, false) | (JoinMode::RightIncludesLeft, true) => {
-                step.includes(self, false)
+                step.includes(self, out, false)
             }
-            (JoinMode::LeftPrefixRight, true) => step.prefix_onto_full(self),
-            (JoinMode::LeftPrefixRight, false) => step.full_onto_prefix(self),
+            (JoinMode::LeftPrefixRight, true) => step.prefix_onto_full(self, out),
+            (JoinMode::LeftPrefixRight, false) => step.full_onto_prefix(self, out),
         }
     }
 
@@ -469,46 +675,57 @@ impl IndexEngine {
         false
     }
 
-    fn sort_join_rows(
+    fn join_order(
         &self,
-        rows: &mut [JoinRow],
-        sources: &[JoinSource],
-        order_by: &[OrderBySpec],
-    ) -> bool {
-        let mut resolved: Vec<(usize, FieldRef, bool, bool)> = Vec::with_capacity(order_by.len());
-        for spec in order_by {
-            let Some((src_idx, field)) = join_field(sources, &spec.field) else {
-                return false;
-            };
-            let fref = self.resolve_field(field);
-            if self.field_index_for_ref(fref).is_some() {
-                let mut src_bm = Roaring::new();
-                for r in rows.iter() {
-                    src_bm.insert(r.docs.get(src_idx));
+        query: &JoinQuery,
+        sortable: impl Fn(usize, &str) -> bool,
+    ) -> Option<Vec<JoinOrder>> {
+        query
+            .order_by
+            .iter()
+            .map(|spec| {
+                let (source, name) = join_field(&query.sources, &spec.field)?;
+                let field = self.resolve_field(name);
+                if self.field_index_for_ref(field).is_some() && !sortable(source, name) {
+                    return None;
                 }
-                if self.classify_sort_mode(&src_bm, field).is_none() {
-                    return false;
-                }
-            }
-            resolved.push((
-                src_idx,
-                fref,
-                spec.desc,
-                spec.nulls_first.unwrap_or(spec.desc),
-            ));
-        }
+                Some(JoinOrder {
+                    source,
+                    field,
+                    desc: spec.desc,
+                    nulls_first: spec.nulls_first.unwrap_or(spec.desc),
+                })
+            })
+            .collect()
+    }
 
-        rows.sort_by(|a, b| {
-            for &(src_idx, fref, desc, nulls_first) in &resolved {
-                let va = self.doc_scalar(a.docs.get(src_idx), fref);
-                let vb = self.doc_scalar(b.docs.get(src_idx), fref);
-                let ord = compare_scalar_vals(&va, &vb, nulls_first, desc);
-                if ord != Ordering::Equal {
-                    return ord;
-                }
+    fn compare_join_rows(&self, a: &JoinRow, b: &JoinRow, order: &[JoinOrder]) -> Ordering {
+        for key in order {
+            let ord = self.compare_field(
+                a.docs.get(key.source),
+                b.docs.get(key.source),
+                key.field,
+                key.desc,
+                key.nulls_first,
+            );
+            if ord != Ordering::Equal {
+                return ord;
             }
-            Ordering::Equal
-        });
+        }
+        Ordering::Equal
+    }
+
+    fn sort_join_rows(&self, rows: &mut [JoinRow], query: &JoinQuery) -> bool {
+        let Some(order) = self.join_order(query, |source, field| {
+            let mut src_bm = Roaring::new();
+            for r in rows.iter() {
+                src_bm.insert(r.docs.get(source));
+            }
+            self.classify_sort_mode(&src_bm, field).is_some()
+        }) else {
+            return false;
+        };
+        rows.sort_by(|a, b| self.compare_join_rows(a, b, &order));
         true
     }
 
@@ -559,22 +776,57 @@ impl JoinStep<'_> {
     }
 
     /// Pushes `row` extended with `dn`, marked overflow if it or `overflow` is.
-    fn emit(&self, out: &mut Vec<JoinRow>, row: &JoinRow, dn: u32, overflow: bool) {
+    fn emit(&self, out: &mut JoinOutput<'_>, row: &JoinRow, dn: u32, overflow: bool) -> bool {
         let mut nr = row.clone();
         nr.docs.set(self.next.src, dn);
         nr.overflow |= overflow;
-        out.push(nr);
+        out.push(nr)
     }
 
     /// Pushes `row` extended with a `dn` the edge matched.
-    fn emit_match(&self, out: &mut Vec<JoinRow>, row: &JoinRow, dn: u32) {
+    fn emit_match(&self, out: &mut JoinOutput<'_>, row: &JoinRow, dn: u32) -> bool {
         self.emit(out, row, dn, self.next_pred_ov.contains(dn));
+        !out.full()
     }
 
-    fn emit_all_overflow(&self, out: &mut Vec<JoinRow>, row: &JoinRow, dns: Option<&[u32]>) {
+    fn emit_all_overflow(&self, out: &mut JoinOutput<'_>, row: &JoinRow, dns: Option<&[u32]>) {
         for &dn in dns.into_iter().flatten() {
             self.emit(out, row, dn, true);
         }
+    }
+
+    fn emit_bucket<'a, T>(
+        &self,
+        out: &mut JoinOutput<'_>,
+        bucket: &[T],
+        bucket_is_next: bool,
+        pair: impl Fn(&T) -> (&'a JoinRow, u32),
+    ) -> bool {
+        // Only large, ordered buckets were sorted. Once a row misses the
+        // cutoff, its successors can only contribute to the exact count.
+        let sorted = !out.order.is_empty() && bucket.len() > out.limit;
+        // If only the fixed side is projected, the first pair in order
+        // represents this whole bucket, including when its value is a duplicate.
+        let same_projection = !out.distinct.is_empty()
+            && (sorted || out.order.is_empty())
+            && out
+                .distinct
+                .iter()
+                .all(|key| (key.source == self.next.src) != bucket_is_next);
+        for (i, item) in bucket.iter().enumerate() {
+            let (row, dn) = pair(item);
+            let accepted = self.emit(out, row, dn, self.next_pred_ov.contains(dn));
+            if out.full() {
+                return false;
+            }
+            if same_projection
+                || (sorted && (!accepted || (out.distinct.is_empty() && i + 1 == out.limit)))
+            {
+                out.matched += bucket.len() - i - 1;
+                break;
+            }
+        }
+        true
     }
 
     /// The docs of `bm` as a list, or `None` when it is empty.
@@ -606,7 +858,7 @@ impl JoinStep<'_> {
 
     /// Equality: an index lookup per placed key when `next` is indexed and
     /// the side with fewer docs, otherwise a hash join.
-    fn eq(&self, engine: &IndexEngine) -> Vec<JoinRow> {
+    fn eq(&self, engine: &IndexEngine, out: &mut JoinOutput<'_>) {
         let (rows, p_fref, n_fref) = (self.rows, self.placed.fref, self.next.fref);
         let p_ov_bm = engine
             .field_index_for_ref(p_fref)
@@ -618,7 +870,6 @@ impl JoinStep<'_> {
             .unwrap_or_default();
 
         let next_normal = self.next_all.and_not(&n_ov_bm);
-        let mut out = Vec::new();
         let mut normal_rows = Vec::with_capacity(rows.len());
 
         // Conservative overflow emissions for docs overflowing on either join field.
@@ -627,15 +878,15 @@ impl JoinStep<'_> {
 
         for (idx, row) in rows.iter().enumerate() {
             if p_ov_bm.contains(self.placed_doc(row)) {
-                self.emit_all_overflow(&mut out, row, next_all_vec.as_deref());
+                self.emit_all_overflow(out, row, next_all_vec.as_deref());
             } else {
-                self.emit_all_overflow(&mut out, row, n_ov_vec.as_deref());
+                self.emit_all_overflow(out, row, n_ov_vec.as_deref());
                 normal_rows.push(idx);
             }
         }
 
         if normal_rows.is_empty() || next_normal.is_empty() {
-            return out;
+            return;
         }
 
         let indexed = |fref: FieldRef| {
@@ -687,13 +938,15 @@ impl JoinStep<'_> {
                             src_bm.and(&next_normal)
                         }
                     };
-                    bm.to_vec()
+                    let mut docs = bm.to_vec();
+                    out.order_bucket(&mut docs, |&id, src| (src == self.next.src).then_some(id));
+                    docs
                 });
-                for &dn in matches.iter() {
-                    self.emit_match(&mut out, row, dn);
+                if !self.emit_bucket(out, matches, true, |&dn| (row, dn)) {
+                    return;
                 }
             }
-            return out;
+            return;
         }
 
         // Hash join (interned-u32 SymId fast path when possible, general JoinKey otherwise):
@@ -717,12 +970,17 @@ impl JoinStep<'_> {
                 }
                 true
             });
+            if !out.order.is_empty() {
+                for docs in map.values_mut() {
+                    out.order_bucket(docs, |&id, src| (src == self.next.src).then_some(id));
+                }
+            }
             for &r_idx in &normal_rows {
                 let row = &rows[r_idx];
                 if let Some(k) = engine.doc_join_key(self.placed_doc(row), p_fref) {
                     if let Some(matches) = map.get(&normalize_key(k)) {
-                        for &dn in matches {
-                            self.emit_match(&mut out, row, dn);
+                        if !self.emit_bucket(out, matches, true, |&dn| (row, dn)) {
+                            return;
                         }
                     }
                 }
@@ -735,32 +993,34 @@ impl JoinStep<'_> {
                     map.entry(normalize_key(k)).or_default().push(r_idx);
                 }
             }
+            if !out.order.is_empty() {
+                for indices in map.values_mut() {
+                    out.order_bucket(indices, |&idx, src| {
+                        (src != self.next.src).then(|| rows[idx].docs.get(src))
+                    });
+                }
+            }
             next_normal.for_each(|dn| {
                 if let Some(k) = engine.doc_join_key(dn, n_fref) {
                     if let Some(l_indices) = map.get(&normalize_key(k)) {
-                        let dn_ov = self.next_pred_ov.contains(dn);
-                        for &r_idx in l_indices {
-                            self.emit(&mut out, &rows[r_idx], dn, dn_ov);
-                        }
+                        return self.emit_bucket(out, l_indices, false, |&idx| (&rows[idx], dn));
                     }
                 }
                 true
             });
         }
-
-        out
     }
 
     /// Array containment: one side's array field holds the other side's
     /// string value. `placed_is_arr` says which side holds the arrays.
-    fn includes(&self, engine: &IndexEngine, placed_is_arr: bool) -> Vec<JoinRow> {
+    fn includes(&self, engine: &IndexEngine, out: &mut JoinOutput<'_>, placed_is_arr: bool) {
         let (arr_fref, val_fref) = if placed_is_arr {
             (self.placed.fref, self.next.fref)
         } else {
             (self.next.fref, self.placed.fref)
         };
         let FieldRef::Col(arr_fid) = arr_fref else {
-            return Vec::new();
+            return;
         };
         let arr_fi = &engine.fields[arr_fid as usize];
         let val_ov_bm = engine
@@ -768,7 +1028,6 @@ impl JoinStep<'_> {
             .map(|fi| fi.overflow_docs.clone())
             .unwrap_or_default();
 
-        let mut out = Vec::new();
         let mut syms_buf = Vec::new();
 
         if placed_is_arr {
@@ -800,7 +1059,7 @@ impl JoinStep<'_> {
             for row in self.rows {
                 let dp = self.placed_doc(row);
                 if arr_fi.overflow_docs.contains(dp) {
-                    self.emit_all_overflow(&mut out, row, next_all_vec.as_deref());
+                    self.emit_all_overflow(out, row, next_all_vec.as_deref());
                     continue;
                 }
                 if !arr_fi.exists.contains(dp)
@@ -814,7 +1073,7 @@ impl JoinStep<'_> {
                 if syms_buf.is_empty() {
                     continue;
                 }
-                self.emit_all_overflow(&mut out, row, n_ov_vec.as_deref());
+                self.emit_all_overflow(out, row, n_ov_vec.as_deref());
                 if v_indexed {
                     let vfi = engine.field_index_for_ref(val_fref).unwrap();
                     let mut matched_n = Roaring::new();
@@ -823,16 +1082,16 @@ impl JoinStep<'_> {
                             posting.and_roaring_into(&next_str_cands, &mut matched_n);
                         }
                     }
-                    matched_n.for_each(|dn| {
-                        self.emit_match(&mut out, row, dn);
-                        true
-                    });
+                    matched_n.for_each(|dn| self.emit_match(out, row, dn));
+                    if out.full() {
+                        return;
+                    }
                 } else if let Some(ref vm) = val_map {
                     let mut seen_n = Roaring::new();
                     for &sym in &syms_buf {
                         for &dn in vm.get(&sym).into_iter().flatten() {
-                            if seen_n.insert(dn) {
-                                self.emit_match(&mut out, row, dn);
+                            if seen_n.insert(dn) && !self.emit_match(out, row, dn) {
+                                return;
                             }
                         }
                     }
@@ -886,12 +1145,12 @@ impl JoinStep<'_> {
                         if arr_fi.overflow_docs.contains(dn)
                             || engine.has_any_arr_elems(dn, arr_fid)
                         {
-                            self.emit(&mut out, row, dn, true);
+                            self.emit(out, row, dn, true);
                         }
                     }
                     continue;
                 }
-                self.emit_all_overflow(&mut out, row, n_arr_ov_vec.as_deref());
+                self.emit_all_overflow(out, row, n_arr_ov_vec.as_deref());
                 let sym_opt = match engine.doc_scalar(dp, val_fref) {
                     ScalarVal::Str(s) => engine.pool.lookup(s),
                     ScalarVal::OwnedStr(s) => engine.pool.lookup(&s),
@@ -913,17 +1172,17 @@ impl JoinStep<'_> {
                         .as_slice(),
                 };
                 for &dn in dns {
-                    self.emit_match(&mut out, row, dn);
+                    if !self.emit_match(out, row, dn) {
+                        return;
+                    }
                 }
             }
         }
-
-        out
     }
 
     /// `startsWith(left, right)` with the full string (`left`) placed: scans
     /// the prefix (`right`) docs for each row.
-    fn prefix_onto_full(&self, engine: &IndexEngine) -> Vec<JoinRow> {
+    fn prefix_onto_full(&self, engine: &IndexEngine, out: &mut JoinOutput<'_>) {
         let (l_fref, r_fref) = (self.placed.fref, self.next.fref);
         let l_ov_bm = engine
             .field_index_for_ref(l_fref)
@@ -942,32 +1201,30 @@ impl JoinStep<'_> {
             true
         });
 
-        let mut out = Vec::new();
         let next_all_vec = self.next_all_if_any_placed_in(&l_ov_bm);
         let r_ov_vec = Self::non_empty_vec(&r_ov_bm);
 
         for row in self.rows {
             let dl = self.placed_doc(row);
             if l_ov_bm.contains(dl) {
-                self.emit_all_overflow(&mut out, row, next_all_vec.as_deref());
+                self.emit_all_overflow(out, row, next_all_vec.as_deref());
                 continue;
             }
             let Some(ls) = engine.doc_scalar(dl, l_fref).as_str().map(str::to_string) else {
                 continue;
             };
-            self.emit_all_overflow(&mut out, row, r_ov_vec.as_deref());
+            self.emit_all_overflow(out, row, r_ov_vec.as_deref());
             for (dn, rs) in &right_items {
-                if ls.starts_with(rs) {
-                    self.emit_match(&mut out, row, *dn);
+                if ls.starts_with(rs) && !self.emit_match(out, row, *dn) {
+                    return;
                 }
             }
         }
-        out
     }
 
     /// `startsWith(left, right)` with the prefix (`right`) placed: a prefix
     /// lookup in the full-string (`left`) docs for each row.
-    fn full_onto_prefix(&self, engine: &IndexEngine) -> Vec<JoinRow> {
+    fn full_onto_prefix(&self, engine: &IndexEngine, out: &mut JoinOutput<'_>) {
         let (l_fref, r_fref) = (self.next.fref, self.placed.fref);
         let l_ov_bm = engine
             .field_index_for_ref(l_fref)
@@ -979,7 +1236,6 @@ impl JoinStep<'_> {
             .unwrap_or_default();
         let left_str_cands = Self::str_cands(engine, l_fref, self.next_all);
 
-        let mut out = Vec::new();
         let left_all_vec = self.next_all_if_any_placed_in(&r_ov_bm);
         let l_ov_vec = Self::non_empty_vec(&l_ov_bm);
 
@@ -987,22 +1243,22 @@ impl JoinStep<'_> {
         for row in self.rows {
             let dr = self.placed_doc(row);
             if r_ov_bm.contains(dr) {
-                self.emit_all_overflow(&mut out, row, left_all_vec.as_deref());
+                self.emit_all_overflow(out, row, left_all_vec.as_deref());
                 continue;
             }
             let Some(rs) = engine.doc_scalar(dr, r_fref).as_str().map(str::to_string) else {
                 continue;
             };
-            self.emit_all_overflow(&mut out, row, l_ov_vec.as_deref());
+            self.emit_all_overflow(out, row, l_ov_vec.as_deref());
             if !prefix_cache.contains_key(&rs) {
                 let bm = engine.match_str_prefix(l_fref, &left_str_cands, &rs);
                 prefix_cache.insert(rs.clone(), bm.to_vec());
             }
             for &dl in &prefix_cache[&rs] {
-                self.emit_match(&mut out, row, dl);
+                if !self.emit_match(out, row, dl) {
+                    return;
+                }
             }
         }
-
-        out
     }
 }

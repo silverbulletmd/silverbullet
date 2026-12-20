@@ -359,33 +359,48 @@ impl IndexEngine {
             .map(|a| a.field.as_deref().map(|f| self.resolve_field(f)))
             .collect();
 
-        let mut group_map: FxHashMap<Vec<ScalarKey>, usize> = FxHashMap::default();
         let mut groups: Vec<GroupState> = Vec::new();
-
-        eval.confirmed.for_each(|doc_id| {
-            let mut key_vec = Vec::with_capacity(group_frefs.len());
-            for &fref in &group_frefs {
-                key_vec.push(self.doc_scalar_key(doc_id, fref));
-            }
-            let g_idx = if let Some(&idx) = group_map.get(&key_vec) {
-                idx
-            } else {
-                let idx = groups.len();
-                let key_json = group_frefs
-                    .iter()
-                    .map(|&fref| self.doc_scalar(doc_id, fref).to_json())
-                    .collect();
-                group_map.insert(key_vec, idx);
-                groups.push(GroupState {
-                    doc_ids: Vec::new(),
-                    key_json,
-                    agg_values: vec![None; aggs.len()],
-                });
-                idx
-            };
-            groups[g_idx].doc_ids.push(doc_id);
-            true
-        });
+        if let [field] = group_fields {
+            self.visit_scalar_groups(&eval.confirmed, field, &mut |id, bucket| {
+                // Group order follows the first matching document, not the value.
+                let at = groups.partition_point(|g| g.doc_ids[0] < id);
+                groups.insert(
+                    at,
+                    GroupState {
+                        doc_ids: bucket.to_vec(),
+                        key_json: vec![self.doc_scalar(id, group_frefs[0]).to_json()],
+                        agg_values: vec![None; aggs.len()],
+                    },
+                );
+            });
+        }
+        if groups.is_empty() {
+            let mut group_map: FxHashMap<Vec<ScalarKey>, usize> = FxHashMap::default();
+            eval.confirmed.for_each(|doc_id| {
+                let mut key_vec = Vec::with_capacity(group_frefs.len());
+                for &fref in &group_frefs {
+                    key_vec.push(self.doc_scalar_key(doc_id, fref));
+                }
+                let g_idx = if let Some(&idx) = group_map.get(&key_vec) {
+                    idx
+                } else {
+                    let idx = groups.len();
+                    let key_json = group_frefs
+                        .iter()
+                        .map(|&fref| self.doc_scalar(doc_id, fref).to_json())
+                        .collect();
+                    group_map.insert(key_vec, idx);
+                    groups.push(GroupState {
+                        doc_ids: Vec::new(),
+                        key_json,
+                        agg_values: vec![None; aggs.len()],
+                    });
+                    idx
+                };
+                groups[g_idx].doc_ids.push(doc_id);
+                true
+            });
+        }
 
         // Evaluate only `having`-referenced aggregates before filtering groups by `having`.
         self.eval_group_aggregates(

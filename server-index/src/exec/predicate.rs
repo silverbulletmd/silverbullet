@@ -57,7 +57,7 @@ impl EvalResult {
     }
 }
 
-fn first_doc_id(bm: &Roaring) -> Option<u32> {
+pub(super) fn first_doc_id(bm: &Roaring) -> Option<u32> {
     let mut first = None;
     bm.for_each(|id| {
         first = Some(id);

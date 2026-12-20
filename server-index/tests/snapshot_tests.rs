@@ -291,6 +291,8 @@ fn test_sectioned_snapshot_roundtrip_and_query_equivalence() {
         }),
         // 4. Join query (array-containment + equi-join)
         QueryPlan::Join(JoinQuery {
+            distinct_limit: None,
+            omit_total: false,
             project: None,
             sources: vec![
                 JoinSource {
