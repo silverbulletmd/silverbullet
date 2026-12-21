@@ -216,7 +216,7 @@ impl CentralAuth {
         if !self.users.is_admin(&user) {
             return Err((StatusCode::FORBIDDEN, "Administrator access required"));
         }
-        if !crate::auth::browser_sessions::logout_allowed(headers) {
+        if !crate::auth::browser_sessions::same_origin_request(headers) {
             return Err((StatusCode::FORBIDDEN, "Cross-origin request refused"));
         }
         Ok(user)
@@ -441,7 +441,7 @@ async fn origin_guard(
             | "/.auth/central/signed-out"
             | "/.auth/central/public"
     ) || path.starts_with("/.auth/central/assets/");
-    if !navigation && !crate::auth::browser_sessions::logout_allowed(request.headers()) {
+    if !navigation && !crate::auth::browser_sessions::same_origin_request(request.headers()) {
         return error(StatusCode::FORBIDDEN, "Cross-origin request refused");
     }
     next.run(request).await
@@ -717,7 +717,7 @@ fn check_attempt(
     headers: &HeaderMap,
     body: &LoginBody,
 ) -> Result<(), (StatusCode, &'static str)> {
-    if !crate::auth::browser_sessions::logout_allowed(headers) {
+    if !crate::auth::browser_sessions::same_origin_request(headers) {
         return Err((StatusCode::FORBIDDEN, "Cross-origin request refused"));
     }
     let entries = state.attempts.entries.lock().unwrap();

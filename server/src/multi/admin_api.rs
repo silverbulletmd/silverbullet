@@ -1228,7 +1228,7 @@ async fn handle_revoke_mcp_grant(
     headers: axum::http::HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if !crate::auth::browser_sessions::logout_allowed(&headers) {
+    if !crate::auth::browser_sessions::same_origin_request(&headers) {
         return (StatusCode::FORBIDDEN, "Cross-origin request refused").into_response();
     }
     let Some(grants) = state.mcp_grants.clone() else {

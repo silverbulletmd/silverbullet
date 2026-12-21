@@ -135,7 +135,7 @@ async fn handle_login(
 }
 
 async fn handle_logout(State(state): State<Arc<DashboardState>>, headers: HeaderMap) -> Response {
-    if !crate::auth::browser_sessions::logout_allowed(&headers) {
+    if !crate::auth::browser_sessions::same_origin_request(&headers) {
         return (StatusCode::FORBIDDEN, "Cross-origin logout refused").into_response();
     }
     match state.login.end_browser_session(&headers) {
@@ -319,7 +319,7 @@ async fn handle_revoke_grant(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if !crate::auth::browser_sessions::logout_allowed(&headers) {
+    if !crate::auth::browser_sessions::same_origin_request(&headers) {
         return (StatusCode::FORBIDDEN, "Cross-origin request refused").into_response();
     }
     let Some(username) = current_username(&state, &headers) else {
@@ -399,7 +399,7 @@ async fn handle_update_grant(
     AxumPath(id): AxumPath<String>,
     Json(change): Json<GrantChange>,
 ) -> Response {
-    if !crate::auth::browser_sessions::logout_allowed(&headers) {
+    if !crate::auth::browser_sessions::same_origin_request(&headers) {
         return (StatusCode::FORBIDDEN, "Cross-origin request refused").into_response();
     }
     let Some(username) = current_username(&state, &headers) else {

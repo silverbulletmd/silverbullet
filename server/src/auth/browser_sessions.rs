@@ -262,7 +262,7 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn logout_allowed(headers: &axum::http::HeaderMap) -> bool {
+pub fn same_origin_request(headers: &axum::http::HeaderMap) -> bool {
     if let Some(value) = headers.get("sec-fetch-site") {
         if !matches!(value.to_str().ok(), Some("same-origin" | "none")) {
             return false;

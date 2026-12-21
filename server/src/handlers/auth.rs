@@ -102,6 +102,11 @@ pub async fn handle_auth_post(
     let Some(login) = state.login.clone() else {
         return (StatusCode::FORBIDDEN, "Authentication not enabled").into_response();
     };
+    // SameSite=Lax doesn't stop a cross-site form POST from *setting* the
+    // session cookie, which would sign the victim in as the attacker.
+    if !crate::auth::browser_sessions::same_origin_request(&headers) {
+        return (StatusCode::FORBIDDEN, "Cross-origin login refused").into_response();
+    }
 
     if form.username.is_empty() || form.password.is_empty() {
         return json_error("Please enter a username and password");
@@ -173,7 +178,7 @@ fn append_cookie(resp: &mut Response, name: &str, value: &str, opts: &CookieOpti
 }
 
 pub async fn handle_logout(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
-    if !crate::auth::browser_sessions::logout_allowed(&headers) {
+    if !crate::auth::browser_sessions::same_origin_request(&headers) {
         return (StatusCode::FORBIDDEN, "Cross-origin logout refused").into_response();
     }
     let page_prefix = state
@@ -347,6 +352,33 @@ mod tests {
             .unwrap();
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["status"], "error");
+    }
+
+    /// Login CSRF: a cross-site form auto-submitted with the attacker's
+    /// credentials would otherwise replace the victim's (server-wide) session.
+    #[tokio::test]
+    async fn login_rejects_cross_origin_requests() {
+        for (name, value) in [
+            ("origin", "https://elsewhere.example"),
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-site", "same-site"),
+        ] {
+            let resp = crate::build_router(auth_state("alice:s3cret"))
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/.auth")
+                        .header("host", "localhost:3000")
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .header(name, value)
+                        .body(Body::from("username=alice&password=s3cret"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{name}: {value}");
+            assert!(resp.headers().get(axum::http::header::SET_COOKIE).is_none());
+        }
     }
 
     async fn redirect_after_login(from: &'static str) -> String {
