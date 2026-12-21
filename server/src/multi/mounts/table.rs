@@ -79,7 +79,9 @@ impl MountTable {
     /// `Library/Config.md` for `library/config.md`, so a mount must not serve
     /// the source's file under another casing.
     pub fn host_only(&self, path: &str) -> bool {
-        CONFIG_FILES.iter().any(|file| file.eq_ignore_ascii_case(path))
+        CONFIG_FILES
+            .iter()
+            .any(|file| file.eq_ignore_ascii_case(path))
             || path.eq_ignore_ascii_case(&self.index_file)
             || path.split('/').any(|seg| seg.starts_with('.'))
     }
@@ -163,7 +165,12 @@ mod tests {
     #[test]
     fn host_only_names_match_in_any_casing() {
         let t = table(&[("a", "Library/")]);
-        for p in ["config.md", "Library/config.md", "Library/CONFIG.MD", "INDEX.md"] {
+        for p in [
+            "config.md",
+            "Library/config.md",
+            "Library/CONFIG.MD",
+            "INDEX.md",
+        ] {
             assert!(t.host_only(p), "{p}");
             assert_eq!(t.owner(p), Owner::Host, "{p}");
         }
