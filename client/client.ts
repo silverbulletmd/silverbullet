@@ -53,7 +53,7 @@ import { openClientKv } from "./data/client_kv.ts";
 import { Augmenter } from "./data/data_augmenter.ts";
 import { DataStore } from "./data/datastore.ts";
 import { EncryptedKvPrimitives } from "./data/encrypted_kv_primitives.ts";
-import type { KvPrimitives } from "./data/kv_primitives.ts";
+import type { LocalKvPrimitives } from "./data/kv_primitives.ts";
 import { DataStoreMQ } from "./data/mq.datastore.ts";
 import { ObjectIndex } from "./data/object_index.ts";
 import { MainUI } from "./editor_ui.tsx";
@@ -347,7 +347,7 @@ export class Client implements ClientCore {
       document.baseURI.replace(/\/$/, ""),
       encryptionKey,
     );
-    let kvPrimitives: KvPrimitives = await timedSpan("idb-open", () =>
+    let kvPrimitives: LocalKvPrimitives = await timedSpan("idb-open", () =>
       openClientKv(this.bootConfig, dbName),
     );
 
@@ -479,7 +479,9 @@ export class Client implements ClientCore {
 
     // Ping the remote space to ensure we're authenticated properly, if not will
     // result in a redirect to auth page. Plugs load meanwhile: on a slow link
-    // waiting for the ping first costs a full round trip.
+    // waiting for the ping first costs a full round trip. On a warm synced
+    // client, also open the cached page in parallel and run the ping in the
+    // background so network RTT never stalls initial render.
     const pingStart = performance.now();
     const pinged = timedSpan("ping", () => this.httpSpacePrimitives.ping())
       .then(() => undefined)
@@ -488,18 +490,42 @@ export class Client implements ClientCore {
     const plugsLoaded = timedSpan("load-plugs", () => this.loadPlugs())
       .then(() => undefined)
       .catch((e: Error) => e);
-    const pingError = await pinged;
-    if (pingError?.message === "Not authenticated") {
-      console.warn("Not authenticated, redirecting to auth page");
-      return;
-    }
-    if (pingError) {
-      console.warn(
-        "Could not reach remote server, we're offline or the server is down",
-        pingError,
-      );
+
+    // Widgets' ⋯ menus show on a resting mouse, like the line handle
+    installHoverReveal();
+    let earlyNavigator: Promise<void> | undefined;
+    if (this.fullIndexCompleted) {
+      earlyNavigator = timedSpan("init-navigator", () =>
+        this.initNavigator(),
+      ).then(() => {
+        hideBootIndicator();
+      });
+      void pinged.then((pingError) => {
+        if (pingError?.message === "Not authenticated") {
+          console.warn("Not authenticated, redirecting to auth page");
+        } else if (pingError) {
+          console.warn(
+            "Could not reach remote server, we're offline or the server is down",
+            pingError,
+          );
+        } else {
+          this.serverPingMs = pingDuration(pingStart);
+        }
+      });
     } else {
-      this.serverPingMs = pingDuration(pingStart);
+      const pingError = await pinged;
+      if (pingError?.message === "Not authenticated") {
+        console.warn("Not authenticated, redirecting to auth page");
+        return;
+      }
+      if (pingError) {
+        console.warn(
+          "Could not reach remote server, we're offline or the server is down",
+          pingError,
+        );
+      } else {
+        this.serverPingMs = pingDuration(pingStart);
+      }
     }
     const plugsError = await plugsLoaded;
     if (plugsError) throw plugsError;
@@ -511,11 +537,13 @@ export class Client implements ClientCore {
     );
     // On a fresh client or a reindex, indexing fires it once it's done
     void this.objectIndex.announceIndexReady();
-    setBootStatus("Opening page…");
-    // Widgets' ⋯ menus show on a resting mouse, like the line handle
-    installHoverReveal();
-    await timedSpan("init-navigator", () => this.initNavigator());
-    hideBootIndicator();
+    if (earlyNavigator) {
+      await earlyNavigator;
+    } else {
+      setBootStatus("Opening page…");
+      await timedSpan("init-navigator", () => this.initNavigator());
+      hideBootIndicator();
+    }
     await this.eventHook.dispatchEvent("system:ready");
     this.systemReady = true;
     recordMark("sb:system-ready");
@@ -1580,14 +1608,29 @@ export class Client implements ClientCore {
     }
   }
 
+  async applyFreshTooling(tooling: Tooling): Promise<void> {
+    this.toolingPayload = tooling;
+    await this.applySpaceTheme();
+    this.spaceStyles.load();
+    await this.clientSystem.loadLuaScripts(tooling);
+  }
+
   /**
    * Fetches `/.tooling` and makes it the current payload. When fetching fails
    * the current payload stays, which is none if there never was one.
    */
   async fetchTooling(): Promise<Tooling | undefined> {
     try {
+      const cached = this.toolingPayload?.etag
+        ? {
+            v: 2 as const,
+            etag: this.toolingPayload.etag,
+            tooling: this.toolingPayload,
+          }
+        : undefined;
       this.toolingPayload = await fetchTooling(
         globalThis.fetch.bind(globalThis),
+        { cached },
       );
     } catch (e) {
       console.error("Could not fetch Library pages:", e);

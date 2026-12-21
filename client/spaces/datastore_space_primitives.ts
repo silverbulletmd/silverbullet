@@ -15,9 +15,20 @@ const filesContentPrefix = ["content"];
 const foldersPrefix = ["folder"];
 
 /** "a/b/c.md" -> ["a", "a/b"] */
-function parentFolders(path: string): string[] {
+export function parentFolders(path: string): string[] {
   const parts = path.split("/");
   return parts.slice(1).map((_, i) => parts.slice(0, i + 1).join("/"));
+}
+
+export function fileEntries(meta: FileMeta, data: Uint8Array) {
+  return [
+    { key: [...filesMetaPrefix, meta.name], value: meta },
+    { key: [...filesContentPrefix, meta.name], value: data },
+  ];
+}
+
+export function folderEntry(folder: string) {
+  return { key: [...foldersPrefix, folder], value: true };
 }
 
 export class DataStoreSpacePrimitives implements SpacePrimitives {
@@ -75,18 +86,8 @@ export class DataStoreSpacePrimitives implements SpacePrimitives {
 
     // Write metadata, content and parent folders in same transaction
     await this.kv.batchSet([
-      {
-        key: [...filesMetaPrefix, path],
-        value: meta,
-      },
-      {
-        key: [...filesContentPrefix, path],
-        value: data,
-      },
-      ...parentFolders(path).map((folder) => ({
-        key: [...foldersPrefix, folder],
-        value: true,
-      })),
+      ...fileEntries(meta, data),
+      ...parentFolders(path).map(folderEntry),
     ]);
     return meta;
   }
@@ -129,12 +130,7 @@ export class DataStoreSpacePrimitives implements SpacePrimitives {
   }
 
   async createFolder(path: string): Promise<void> {
-    await this.kv.batchSet(
-      [...parentFolders(path), path].map((folder) => ({
-        key: [...foldersPrefix, folder],
-        value: true,
-      })),
-    );
+    await this.kv.batchSet([...parentFolders(path), path].map(folderEntry));
   }
 
   async deleteFolder(

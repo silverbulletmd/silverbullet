@@ -13,7 +13,7 @@ use tower_http::compression::CompressionLayer;
 
 use crate::auth::{AccessLevel, AuthOutcome};
 use crate::handlers::{
-    accounts, bundle, control, fs, lua_bundle, merge, revisions, search, tooling,
+    accounts, bundle, control, fs, lua_bundle, merge, pull, revisions, search, tooling,
 };
 use crate::state::ServerState;
 
@@ -37,6 +37,15 @@ where
     }
 }
 
+/// POSTs that only read the space: Read access suffices.
+const READ_POSTS: &[&str] = &[search::QUERY_PATH, search::RELATED_PATH, pull::PATH];
+
+/// Read routes that still refuse cross-origin cookie requests, like writes:
+/// every search endpoint, and every read POST.
+fn needs_same_origin(path: &str) -> bool {
+    path.starts_with("/.search/") || READ_POSTS.contains(&path)
+}
+
 /// Publishing current content does not publish its history; history reads
 /// require Write, while sync metadata is available to authenticated readers.
 pub(crate) fn required_level(method: &Method, path: &str) -> AccessLevel {
@@ -50,7 +59,7 @@ pub(crate) fn required_level(method: &Method, path: &str) -> AccessLevel {
         return AccessLevel::Read;
     }
 
-    if search::is_read_post(path) {
+    if *method == Method::POST && READ_POSTS.contains(&path) {
         return AccessLevel::Read;
     }
 
@@ -111,7 +120,7 @@ pub(crate) fn cross_origin_refused(
     method: &Method,
     path: &str,
 ) -> bool {
-    if required_level(method, path) != AccessLevel::Write && !search::needs_same_origin(path) {
+    if required_level(method, path) != AccessLevel::Write && !needs_same_origin(path) {
         return false;
     }
     if has_bearer(headers) || !has_session_cookie(headers) {
@@ -384,6 +393,12 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         )
         .route("/.client/manifest.json", get(control::handle_manifest))
         .route("/.accounts", get(accounts::handle_accounts))
+        .route(
+            pull::PATH,
+            post(pull::handle_pull)
+                .layer::<_, std::convert::Infallible>(DefaultBodyLimit::max(pull::REQUEST_BYTES))
+                .layer(CompressionLayer::new()),
+        )
         .route(
             "/.fs",
             get(fs::handle_fs_list).layer(CompressionLayer::new()),

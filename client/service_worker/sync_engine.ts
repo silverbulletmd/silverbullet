@@ -1,6 +1,6 @@
-import { jitter } from "@silverbulletmd/silverbullet/lib/async";
+import { jitter, PromiseQueue } from "@silverbulletmd/silverbullet/lib/async";
 import { compile as gitIgnoreCompiler } from "gitignore-parser";
-import type { KvPrimitives } from "../data/kv_primitives.ts";
+import type { LocalKvPrimitives } from "../data/kv_primitives.ts";
 import { EventEmitter } from "../plugos/event.ts";
 import { BaseStore } from "../spaces/base_store.ts";
 import { isStdLibFile } from "../spaces/constants.ts";
@@ -20,8 +20,8 @@ import {
   type SyncOrigin,
   shouldSkip,
 } from "./dirty_queue.ts";
+import { InitialPull, snapshotEntry, syncSnapshotKey } from "./initial_pull.ts";
 
-const syncSnapshotKey = ["$sync", "snapshot"];
 const syncInterval = 20;
 const syncIntervalRealtimeHealthy = 60;
 const realtimeHealthTtlMs = 45_000;
@@ -74,18 +74,25 @@ export class SyncEngine extends EventEmitter<SyncEngineEvents> {
     syncDocuments: true,
   };
 
-  stopping = false;
   syncAccepts: (path: string) => boolean = () => true;
   snapshot!: SyncSnapshot;
 
   private queue = new DirtyQueue();
+  private writes = new PromiseQueue();
+  private controller = new AbortController();
+  private bootstrap?: InitialPull;
+
+  get initialSyncPending() {
+    return this.bootstrap !== undefined;
+  }
   private realtimeHealthyUntil = 0;
   private baseStore!: BaseStore;
 
   constructor(
-    private kv: KvPrimitives,
+    private kv: LocalKvPrimitives,
     readonly local: SpacePrimitives,
     readonly remote: HttpSpacePrimitives,
+    readonly owner?: string,
   ) {
     super();
   }
@@ -132,16 +139,20 @@ export class SyncEngine extends EventEmitter<SyncEngineEvents> {
     if (!isMergeEligible(path, data.byteLength)) {
       return;
     }
-    const hash = await this.baseStore.putBase(data);
-    console.log("[sync]", "Editor buffer diverged from", hash, path);
-    this.snapshot.baseHashes.set(path, hash);
-    // Only where this replica has seen the remote report revisions at all;
-    // against a pre-revision remote the precondition would be ignored and the
-    // recorded hash would just misrepresent what the remote holds.
-    if (this.snapshot.remoteHashes.size > 0) {
-      this.snapshot.remoteHashes.set(path, hash);
-    }
-    await this.saveSnapshot(this.snapshot);
+    await this.writes.runInQueue(async () => {
+      this.controller.signal.throwIfAborted();
+      const hash = await this.baseStore.putBase(data);
+      console.log("[sync]", "Editor buffer diverged from", hash, path);
+      this.snapshot.baseHashes.set(path, hash);
+      // Only where this replica has seen the remote report revisions at all;
+      // against a pre-revision remote the precondition would be ignored and the
+      // recorded hash would just misrepresent what the remote holds.
+      if (this.snapshot.remoteHashes.size > 0) {
+        this.snapshot.remoteHashes.set(path, hash);
+      }
+      this.bootstrap?.abandon();
+      await this.persist(this.snapshot);
+    });
   }
 
   notifyRealtimeStatus(connected: boolean) {
@@ -155,8 +166,22 @@ export class SyncEngine extends EventEmitter<SyncEngineEvents> {
   }
 
   async start() {
-    this.snapshot = await this.loadSnapshot();
+    const [stored] = await this.kv.batchGet([syncSnapshotKey]);
+    this.snapshot = SyncSnapshot.fromJSON(stored);
     this.baseStore = new BaseStore(this.kv);
+    if (
+      (stored === undefined && this.owner) ||
+      this.snapshot.initialPull !== undefined
+    ) {
+      this.bootstrap = new InitialPull(
+        this,
+        this.kv,
+        this.queue,
+        this.writes,
+        this.controller.signal,
+      );
+      await this.bootstrap.restore();
+    }
 
     this.spaceSync = new SpaceSync(this.local, this.remote, {
       conflictResolver: this.stdLibAwareConflictResolver.bind(this),
@@ -175,7 +200,7 @@ export class SyncEngine extends EventEmitter<SyncEngineEvents> {
         lastProgressSave = Date.now();
         await this.saveSnapshot(snapshot);
       },
-      snapshotUpdated: this.saveSnapshot.bind(this),
+      snapshotUpdated: (snapshot) => this.saveSnapshot(snapshot),
       syncConflict: (path) => {
         void this.emit("syncConflict", path);
       },
@@ -203,12 +228,12 @@ export class SyncEngine extends EventEmitter<SyncEngineEvents> {
   }
 
   stop() {
-    this.stopping = true;
+    this.controller.abort();
   }
 
   async run() {
     while (true) {
-      if (this.stopping) {
+      if (this.controller.signal.aborted) {
         return;
       }
       try {
@@ -223,11 +248,12 @@ export class SyncEngine extends EventEmitter<SyncEngineEvents> {
         : syncInterval;
       const deadline = Date.now() + interval * 1000 + jitter();
       drain: while (Date.now() < deadline) {
-        if (this.stopping) {
+        if (this.controller.signal.aborted) {
           return;
         }
         const taken = await this.queue.take(
           Math.min(deadline - Date.now(), 500),
+          this.initialSyncPending,
         );
         switch (taken.kind) {
           case "timeout":
@@ -286,6 +312,11 @@ export class SyncEngine extends EventEmitter<SyncEngineEvents> {
   }
 
   public setSyncConfig(config: SyncConfig) {
+    if (
+      config.syncIgnore !== this.syncConfig.syncIgnore ||
+      config.syncDocuments !== this.syncConfig.syncDocuments
+    )
+      this.bootstrap?.abandon();
     this.syncConfig = config;
     this.syncAccepts = config.syncIgnore
       ? gitIgnoreCompiler(config.syncIgnore).accepts
@@ -305,8 +336,10 @@ export class SyncEngine extends EventEmitter<SyncEngineEvents> {
 
   async syncSpace(): Promise<number> {
     try {
-      const operations = await this.spaceSync.syncFiles(this.snapshot);
-      if (operations !== -1) {
+      const operations = this.bootstrap
+        ? await this.bootstrap.run(() => this.compare())
+        : await this.compare();
+      if (operations !== -1 && !this.controller.signal.aborted) {
         await this.baseStore.pruneSafety();
         await this.baseStore.pruneBases(
           new Set(this.snapshot.baseHashes.values()),
@@ -320,11 +353,32 @@ export class SyncEngine extends EventEmitter<SyncEngineEvents> {
     }
   }
 
+  private async compare() {
+    const operations = await this.spaceSync.syncFiles(this.snapshot);
+    if (operations !== -1 && this.bootstrap) {
+      await this.writes.runInQueue(async () => {
+        this.controller.signal.throwIfAborted();
+        // The comparison confirmed every file: the snapshot now stands alone.
+        const marker = this.snapshot.initialPull;
+        this.snapshot.initialPull = undefined;
+        try {
+          await this.persist(this.snapshot);
+        } catch (e) {
+          this.snapshot.initialPull = marker;
+          throw e;
+        }
+        this.bootstrap = undefined;
+      });
+    }
+    return operations;
+  }
+
   async syncSingleFile(
     path: string,
     signal: SyncSignal = { type: "unknown" },
   ): Promise<number> {
     try {
+      if (this.initialSyncPending) return -1;
       const operations = await this.spaceSync.syncSingleFile(
         path,
         this.snapshot,
@@ -339,31 +393,25 @@ export class SyncEngine extends EventEmitter<SyncEngineEvents> {
   }
 
   /**
-   * Loads the sync snapshot from the data store.
-   * @returns A map of sync status items.
-   */
-  async loadSnapshot(): Promise<SyncSnapshot> {
-    const [snapshot] = await this.kv.batchGet([syncSnapshotKey]);
-    return SyncSnapshot.fromJSON(snapshot);
-  }
-
-  /**
    * Saves the sync snapshot to the data store.
    * @param snapshot A map of sync status items.
    */
   saveSnapshot(snapshot: SyncSnapshot) {
-    return this.kv.batchSet([
-      {
-        key: syncSnapshotKey,
-        value: snapshot.toJSON(),
-      },
-    ]);
+    return this.writes.runInQueue(() =>
+      this.controller.signal.aborted
+        ? Promise.resolve()
+        : this.persist(snapshot),
+    );
+  }
+
+  private persist(snapshot: SyncSnapshot) {
+    return this.kv.batchSet([snapshotEntry(snapshot)]);
   }
 
   async wipe() {
     this.stop();
     console.log("Wiping sync database");
-    await this.kv.clear();
+    await this.writes.runInQueue(() => this.kv.clear());
     console.log("Done wiping");
   }
 

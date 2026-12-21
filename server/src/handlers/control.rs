@@ -58,14 +58,7 @@ pub(crate) async fn handle_config(
             boot_config: &boot_config,
             space_prefixes: state.space_prefixes.current(),
             bundled_repositories: &state.bundled_repositories,
-            share_owner_id: silverbullet_server_common::revision::sha256_hex(
-                format!(
-                    "{}\0{}",
-                    state.client_space_path,
-                    actor.username.as_deref().unwrap_or("single-user")
-                )
-                .as_bytes(),
-            ),
+            share_owner_id: state.share_owner_id(&actor),
         })
         .into_response(),
     )

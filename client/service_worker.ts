@@ -13,7 +13,7 @@ import {
 import { openCaptureStore } from "./capture/store.ts";
 import { EncryptedKvPrimitives } from "./data/encrypted_kv_primitives.ts";
 import { IndexedDBKvPrimitives } from "./data/indexeddb_kv_primitives.ts";
-import type { KvPrimitives } from "./data/kv_primitives.ts";
+import type { LocalKvPrimitives } from "./data/kv_primitives.ts";
 import { initLogger } from "./lib/logger.ts";
 import { cachesToDelete } from "./service_worker/cache_generations.ts";
 import { WorkerLogout } from "./service_worker/logout.ts";
@@ -312,6 +312,12 @@ self.addEventListener("message", async (event: any) => {
       // Refreshed ahead of the configured check: a space added since this
       // worker booted must stop being answered locally right away.
       proxyRouter.setSpacePrefixes(config.spacePrefixes ?? []);
+      if (
+        proxyRouter.syncEngine &&
+        proxyRouter.syncEngine.owner !== config.shareOwnerId
+      ) {
+        proxyRouter.reset();
+      }
       if (isConfigured()) {
         console.debug(
           "Service worker already configured: updating configs and syncing",
@@ -363,7 +369,7 @@ self.addEventListener("message", async (event: any) => {
           }, 1000);
         }
 
-        let kv: KvPrimitives = new IndexedDBKvPrimitives(dbName);
+        let kv: LocalKvPrimitives = new IndexedDBKvPrimitives(dbName);
         await (kv as IndexedDBKvPrimitives).init();
         console.debug("Using IndexedDB database", dbName);
 
@@ -398,15 +404,28 @@ self.addEventListener("message", async (event: any) => {
           undefined,
           clientId,
           "sync",
+          undefined,
+          config.shareOwnerId,
         );
 
-        const syncEngine = new SyncEngine(kv, local, remote);
+        const syncEngine = new SyncEngine(
+          kv,
+          local,
+          remote,
+          config.shareOwnerId,
+        );
         syncEngine.setSyncConfig({
           syncDocuments: config.syncDocuments,
           syncIgnore: config.syncIgnore,
         });
         const syncStartBegin = performance.now();
-        await syncEngine.start();
+        try {
+          await syncEngine.start();
+        } catch (e) {
+          syncEngine.stop();
+          broadcastMessage({ type: "sync-error", message: String(e) });
+          return;
+        }
 
         if (generation !== keyGeneration || workerLogout.active) {
           syncEngine.stop();

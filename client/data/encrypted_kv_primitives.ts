@@ -1,4 +1,4 @@
-import type { KvPrimitives, KvQueryOptions } from "./kv_primitives.ts";
+import type { LocalKvPrimitives, KvQueryOptions } from "./kv_primitives.ts";
 
 import type { KV, KvKey } from "../../plug-api/types/datastore.ts";
 import {
@@ -11,12 +11,12 @@ import {
 
 import { decode, encode } from "@msgpack/msgpack";
 
-export class EncryptedKvPrimitives implements KvPrimitives {
+export class EncryptedKvPrimitives implements LocalKvPrimitives {
   private keyKey: CryptoKey;
   private dataKey!: CryptoKey;
 
   constructor(
-    private wrapped: KvPrimitives,
+    private wrapped: LocalKvPrimitives,
     encryptionKey: CryptoKey,
   ) {
     this.keyKey = encryptionKey;
@@ -73,15 +73,26 @@ export class EncryptedKvPrimitives implements KvPrimitives {
     );
   }
 
-  async batchSet(entries: KV[]): Promise<void> {
-    const encryptedEntries: KV[] = await Promise.all(
+  private encryptEntries(entries: KV[]) {
+    return Promise.all(
       entries.map(async ({ key, value }) => {
         const encryptedKey = await this.encryptKey(key);
         const encryptedValue = await this.encryptValue(value);
         return { key: encryptedKey, value: encryptedValue };
       }),
     );
-    await this.wrapped.batchSet(encryptedEntries);
+  }
+
+  async batchSet(entries: KV[]): Promise<void> {
+    await this.wrapped.batchSet(await this.encryptEntries(entries));
+  }
+
+  async batchInsert(inserts: KV[], shared: KV[], guard: () => void) {
+    const [newEntries, sharedEntries] = await Promise.all([
+      this.encryptEntries(inserts),
+      this.encryptEntries(shared),
+    ]);
+    await this.wrapped.batchInsert(newEntries, sharedEntries, guard);
   }
 
   async batchDelete(keys: KvKey[]): Promise<void> {

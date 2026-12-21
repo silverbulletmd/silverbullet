@@ -1,6 +1,14 @@
-import { expect, openLivePage, test } from "../fixtures/offline.ts";
+import {
+  expect,
+  localContent,
+  openLivePage,
+  test,
+} from "../fixtures/offline.ts";
 
-test.use({ spaceFiles: { "Notes.md": "Offline notes\n" } });
+const notes = Object.fromEntries(
+  Array.from({ length: 520 }, (_, i) => [`Test${i}.md`, `Offline page ${i}\n`]),
+);
+test.use({ spaceFiles: { "Notes.md": "Offline notes\n", ...notes } });
 test.skip(
   ({ browserName }) => browserName !== "chromium",
   "Live service-worker synchronization is validated in Chromium",
@@ -12,14 +20,49 @@ test("features loaded on demand work offline after the first load", async ({
   page,
   sbServer,
 }) => {
+  const context = page.context();
+  const batches: string[][] = [];
+  let resume = false;
+  await context.route("**/.sync/pull", async (route) => {
+    const paths = route.request().postDataJSON().paths;
+    batches.push(paths);
+    if (!resume && batches.length > 1) await route.abort();
+    else await route.continue();
+  });
+  const session = await context.newCDPSession(page);
+  let worker: string | undefined;
+  session.on("ServiceWorker.workerVersionUpdated", ({ versions }) => {
+    for (const version of versions) {
+      if (
+        version.scriptURL.startsWith(sbServer.url) &&
+        version.status === "activated"
+      )
+        worker = version.versionId;
+    }
+  });
+  await session.send("ServiceWorker.enable");
+  await page.goto(`${sbServer.url}/Notes`);
+  await expect.poll(() => batches.length).toBeGreaterThan(1);
+  await expect.poll(() => worker).toBeTruthy();
+  await page.goto("about:blank");
+  await session.send("ServiceWorker.stopWorker", { versionId: worker! });
+  const restart = batches.length;
+  resume = true;
   await openLivePage(page, `${sbServer.url}/Notes`, "Offline notes");
   await page.waitForFunction(async () => {
     const registration = await navigator.serviceWorker.ready;
     return registration.active?.state === "activated";
   });
+  const remaining = new Set(batches.slice(restart).flat());
+  expect(batches[1].every((path) => remaining.has(path))).toBe(true);
+  expect(batches[0].some((path) => remaining.has(path))).toBe(false);
   // Stopping the server also cuts off the service worker, which
   // context.setOffline does not
   await sbServer.stop();
+  for (const batch of batches.slice(0, 2)) {
+    const path = batch.find((path) => path in notes)!;
+    expect(await localContent(page, path)).toBe(notes[path]);
+  }
   await page.reload();
   await expect(page.locator("#sb-editor .cm-content")).toContainText(
     "Offline notes",

@@ -12,7 +12,11 @@ import { fsEndpoint } from "../spaces/constants.ts";
 import type { SpacePrimitives } from "../spaces/space_primitives.ts";
 import { buildLocalFileResponse } from "./byte_range.ts";
 import type { SyncConfig, SyncEngine } from "./sync_engine.ts";
-import { buildToolingPayload } from "./tooling_payload.ts";
+import {
+  buildToolingPayload,
+  listLibraryMetas,
+  toolingEtag,
+} from "./tooling_payload.ts";
 
 // The server surfaces every space carries under its own base path. This worker
 // can answer exactly two of them for its OWN space — `.client` from the
@@ -22,6 +26,7 @@ import { buildToolingPayload } from "./tooling_payload.ts";
 const spaceSurfaces = [
   "/.client",
   "/.fs",
+  "/.sync",
   "/.events",
   "/.auth",
   "/.config",
@@ -215,7 +220,7 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
     // immediately instead of waiting for a new sync cycle to complete.
     // This survives service worker restarts because the snapshot is
     // persisted in IndexedDB.
-    if (syncEngine.snapshot.files.size > 0) {
+    if (syncEngine.snapshot.files.size > 0 && !syncEngine.initialSyncPending) {
       this.fullSyncConfirmed = true;
       console.log(
         "Previous sync snapshot found with",
@@ -455,7 +460,7 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
           } else if (pathname.startsWith(fsEndpoint)) {
             return this.handleRequest(pathname, request);
           } else if (pathname === "/.tooling" && request.method === "GET") {
-            return await this.handleTooling();
+            return await this.handleTooling(request);
           } else if (request.mode === "navigate") {
             return await this.navigateOrShell(request);
           } else {
@@ -491,10 +496,29 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
     return (await caches.match(this.precacheFiles["/"])) || fetch(request);
   }
 
-  async handleTooling(): Promise<Response> {
-    const payload = await buildToolingPayload(this.localSpacePrimitives!);
+  async handleTooling(request?: Request): Promise<Response> {
+    const metas = await listLibraryMetas(this.localSpacePrimitives!);
+    const etag = toolingEtag(metas);
+    const ifNoneMatch = request?.headers.get("If-None-Match");
+    if (ifNoneMatch && ifNoneMatch.includes(etag)) {
+      return new Response(null, {
+        status: 304,
+        headers: {
+          ETag: etag,
+          "Cache-Control": "private, no-cache",
+        },
+      });
+    }
+    const payload = await buildToolingPayload(
+      this.localSpacePrimitives!,
+      metas,
+    );
     return new Response(JSON.stringify(payload), {
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ETag: etag,
+        "Cache-Control": "private, no-cache",
+      },
     });
   }
 
@@ -536,12 +560,46 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
     return this.syncEngine!.snapshot.nonSyncedFiles;
   }
 
+  private inFlightListing?: Promise<string>;
+  private inFlightListingWithFolders?: Promise<string>;
+
   async handleFileListing(withFolders = false): Promise<Response> {
     if (!this.syncEngine || !this.localSpacePrimitives) {
       throw new Error("This should not happen");
     }
 
-    const local = this.localSpacePrimitives;
+    if (this.syncEngine.initialSyncPending) {
+      return new Response(offlineError.message, { status: 503 });
+    }
+    const existing = withFolders
+      ? this.inFlightListingWithFolders
+      : this.inFlightListing;
+    const pending =
+      existing ??
+      this.buildFileListingJson(withFolders).finally(() => {
+        if (withFolders) {
+          this.inFlightListingWithFolders = undefined;
+        } else {
+          this.inFlightListing = undefined;
+        }
+      });
+    if (!existing) {
+      if (withFolders) {
+        this.inFlightListingWithFolders = pending;
+      } else {
+        this.inFlightListing = pending;
+      }
+    }
+    const body = await pending;
+    return new Response(body, {
+      headers: {
+        "Content-Type": "application/json",
+      },
+    });
+  }
+
+  private async buildFileListingJson(withFolders: boolean): Promise<string> {
+    const local = this.localSpacePrimitives!;
     const { files, folders } = withFolders
       ? await local.fetchListing()
       : { files: await local.fetchFileList(), folders: undefined };
@@ -557,7 +615,7 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
     // as of the last sync (see `SpaceListing.readOnlyFolders`)
     let listing: unknown = files;
     if (folders) {
-      const readOnlyFolders = this.syncEngine.readOnlyFolders;
+      const readOnlyFolders = this.syncEngine!.readOnlyFolders;
       listing = {
         files,
         folders,
@@ -565,11 +623,7 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
           readOnlyFolders === undefined ? null : [...readOnlyFolders],
       };
     }
-    return new Response(JSON.stringify(listing), {
-      headers: {
-        "Content-Type": "application/json",
-      },
-    });
+    return JSON.stringify(listing);
   }
 
   /**

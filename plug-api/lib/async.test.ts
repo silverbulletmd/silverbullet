@@ -1,5 +1,6 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import {
+  idleTimeoutSignal,
   batchRequests,
   ConcurrencyLimiter,
   latestOnly,
@@ -207,4 +208,24 @@ test("cancel drops a run in flight", async () => {
   d.resolve(1);
   await run;
   expect(seen).toEqual([]);
+});
+
+test("an idle timeout resets on progress and stops with its parent", () => {
+  vi.useFakeTimers();
+  try {
+    const parent = new AbortController();
+    const idle = idleTimeoutSignal(parent.signal, 100);
+    vi.advanceTimersByTime(75);
+    idle.touch();
+    vi.advanceTimersByTime(75);
+    expect(idle.signal.aborted).toBe(false);
+    vi.advanceTimersByTime(25);
+    expect(idle.signal.aborted).toBe(true);
+    const next = idleTimeoutSignal(parent.signal, 100);
+    parent.abort();
+    expect(next.signal.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
 });

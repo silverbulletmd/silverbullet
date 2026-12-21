@@ -143,6 +143,11 @@ export class DirtyQueue {
   private fullScan = false;
   private waiter?: () => void;
 
+  hasLocalChange(path: string) {
+    const origin = this.pending.get(path);
+    return origin?.type === "local" || origin?.type === "any";
+  }
+
   mark(path: string, origin: SyncOrigin) {
     const existing = this.pending.get(path);
     if (existing === undefined) {
@@ -159,14 +164,14 @@ export class DirtyQueue {
     this.wake();
   }
 
-  async take(timeoutMs: number): Promise<Taken> {
+  async take(timeoutMs: number, fullScanOnly = false): Promise<Taken> {
     const deadline = Date.now() + timeoutMs;
     while (true) {
       if (this.fullScan) {
         this.fullScan = false;
         return { kind: "fullScan" };
       }
-      while (this.order.length > 0) {
+      while (!fullScanOnly && this.order.length > 0) {
         const path = this.order.shift()!;
         const origin = this.pending.get(path);
         if (origin !== undefined) {

@@ -168,3 +168,20 @@ pub struct ServerState {
     /// names no codegen; the endpoints then answer 404.
     pub lua_cache: Option<Arc<crate::lua_cache::LuaCache>>,
 }
+
+impl ServerState {
+    /// Identifies whose copy of this space a client holds: the served space
+    /// path and the account. Sent as `shareOwnerId` in `/.config` and as
+    /// `X-SilverBullet-Owner` on sync responses, so a replica never mixes
+    /// accounts.
+    pub(crate) fn share_owner_id(&self, actor: &crate::auth::Actor) -> String {
+        silverbullet_server_common::revision::sha256_hex(
+            format!(
+                "{}\0{}",
+                self.client_space_path,
+                actor.username.as_deref().unwrap_or("single-user")
+            )
+            .as_bytes(),
+        )
+    }
+}

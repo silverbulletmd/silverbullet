@@ -31,7 +31,7 @@ import {
 import { runtimeStats } from "./space_lua/compiler/rt.ts";
 import { generatedScript } from "./space_lua/compiler/sourcemap.ts";
 import { bootBlocks } from "./tooling.ts";
-import { bootToolingCache } from "./tooling_cache.ts";
+import { bootToolingCache, cacheStorageToolingCache } from "./tooling_cache.ts";
 import {
   fetchTooling,
   resolveBootTooling,
@@ -125,35 +125,95 @@ safeRun(async () => {
   let config: Config | undefined;
   // Placeholder proxy for Client object to be swapped in later
   const clientProxy = new BoxProxy({});
-  // Alongside the boot config, which decides what a failed fetch falls back to
-  const toolingFetch = fetchTooling(globalThis.fetch.bind(globalThis)).catch(
-    (e: Error) => e,
+  // Alongside the boot config, which decides what a failed fetch falls back to.
+  // When client encryption isn't opted in, read the pre-parsed cached tooling
+  // first so warm boots can start immediately (stale-while-revalidate) and
+  // revalidate with `If-None-Match` in the background.
+  const encryptionOptedIn = !!localStorage.getItem("enableEncryption");
+  const cacheKeyPrefix = `silverbullet.${document.baseURI}.`;
+  const bootFetchDeps = {
+    fetch: globalThis.fetch.bind(globalThis),
+    storage: localStorage,
+    cacheKeyPrefix,
+    logoutInProgress,
+    resetAndReload: async () => {
+      await unregisterServiceWorkers();
+      console.log("Ok, now going to reload, let's hope for the best");
+      location.reload();
+    },
+    navigate: (url: string) => {
+      location.href = url;
+    },
+  };
+  const cachedToolingPromise = !encryptionOptedIn
+    ? (cacheStorageToolingCache(document.baseURI)
+        ?.read()
+        .catch(() => undefined) ?? Promise.resolve(undefined))
+    : Promise.resolve(undefined);
+  const toolingFetch = cachedToolingPromise.then((cached) =>
+    fetchTooling(globalThis.fetch.bind(globalThis), { cached }).catch(
+      (e: Error) => e,
+    ),
   );
+  const configFetch = loadBootFiles(".config", bootFetchDeps);
   let tooling: Tooling | undefined;
+  let backgroundToolingRevalidation:
+    | Promise<{ fresh: Tooling; cachedEtag?: string } | undefined>
+    | undefined;
   try {
-    const { configText } = await loadBootFiles(".config", {
-      fetch: globalThis.fetch.bind(globalThis),
-      storage: localStorage,
-      cacheKeyPrefix: `silverbullet.${document.baseURI}.`,
-      logoutInProgress,
-      resetAndReload: async () => {
-        await unregisterServiceWorkers();
-        console.log("Ok, now going to reload, let's hope for the best");
-        location.reload();
-      },
-      navigate: (url) => {
-        location.href = url;
-      },
-    });
-    bootConfig = JSON.parse(configText);
-    tooling = await resolveBootTooling(
-      await toolingFetch,
-      bootToolingCache(
+    const cachedConfigText = !encryptionOptedIn
+      ? localStorage.getItem(`${cacheKeyPrefix}.config`)
+      : null;
+    const cachedTooling = await cachedToolingPromise;
+    let usedWarmCache = false;
+    if (cachedConfigText && cachedTooling?.etag) {
+      try {
+        const parsed = JSON.parse(cachedConfigText);
+        if (
+          typeof parsed === "object" &&
+          parsed !== null &&
+          !Array.isArray(parsed) &&
+          !parsed.ephemeralStorage &&
+          !(parsed.enableClientEncryption && encryptionOptedIn)
+        ) {
+          bootConfig = parsed;
+          tooling = cachedTooling.tooling;
+          usedWarmCache = true;
+          const cache = bootToolingCache(
+            bootConfig!,
+            document.baseURI,
+            encryptionOptedIn,
+          );
+          // Revalidate `.config` and `.tooling` in the background without
+          // blocking boot; auth redirects still fire from `loadBootFiles`.
+          void configFetch.catch(() => {});
+          backgroundToolingRevalidation = toolingFetch.then(async (fetched) => {
+            if (fetched instanceof Error) return undefined;
+            await resolveBootTooling(fetched, cache, cachedTooling);
+            if (fetched.etag !== cachedTooling.etag) {
+              return { fresh: fetched, cachedEtag: cachedTooling.etag };
+            }
+            return undefined;
+          });
+        }
+      } catch {
+        // Malformed cached config — fall through to blocking fetch.
+      }
+    }
+    if (!usedWarmCache) {
+      const { configText } = await configFetch;
+      bootConfig = JSON.parse(configText);
+      const cache = bootToolingCache(
         bootConfig!,
         document.baseURI,
-        !!localStorage.getItem("enableEncryption"),
-      ),
-    );
+        encryptionOptedIn,
+      );
+      tooling = await resolveBootTooling(
+        await toolingFetch,
+        cache,
+        cache ? cachedTooling : undefined,
+      );
+    }
     if (!navigator.serviceWorker) bootConfig!.disableServiceWorker = true;
     if (!globalThis.isSecureContext) bootConfig!.enableClientEncryption = false;
   } catch (e: any) {
@@ -342,6 +402,13 @@ safeRun(async () => {
   clientProxy.setTarget(client);
   try {
     await client.init(encryptionKey);
+    if (backgroundToolingRevalidation) {
+      void backgroundToolingRevalidation.then((changed) => {
+        if (changed) {
+          void client.applyFreshTooling(changed.fresh);
+        }
+      });
+    }
   } finally {
     // A failed or abandoned boot must not leave a spinner spinning forever
     hideBootIndicator();

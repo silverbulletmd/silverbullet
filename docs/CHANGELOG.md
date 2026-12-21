@@ -31,6 +31,7 @@ An attempt at documenting the changes/new features introduced in each release.
 * On phones and tablets, double-tap text or tap the keyboard button to browse without opening the keyboard. Links, tasks and widgets still work. Double-tap text again to edit at that spot. The keyboard button replaces the lock button. **Editor: Toggle Read Only Mode** is still in the command palette.
 * Wiki links built with `markdown.link` now show the target's `displayName` when no alias is given.
 * Performance: a bunch of optimization of bundle size, lazy loading of code.
+* The first sync in a new browser is faster, especially on slower connections. SilverBullet downloads files in batches and picks up where it left off if the download is interrupted.
 * Fix: `assert` now behaves as in standard Lua: it returns all its arguments (so `local n = assert(tonumber(s))` works), only `nil` and `false` fail it (no longer `0` or `""`), and it raises its message as given, or `assertion failed!`.
 * Fix: pages with queries, other widgets, or page-docked views such as Linked Mentions no longer jump around and resize the scrollbar as you scroll through them on first open. Opening a page now waits briefly for its widgets and measures those further down before showing it. In Safari, scrolling such a page with a mouse wheel no longer throws you back hundreds of pixels, which could make its end unreachable.
 * Fix: [[Linked Mention|Linked Mentions]] show a mention's child bullets again, nested under it, as before 3.0. Child tasks keep a working checkbox and a link to where they live.

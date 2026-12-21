@@ -54,7 +54,22 @@ type SyncHash = number;
 // and the second item the lastModified value of the secondary space
 export type SyncStatusItem = [SyncHash, SyncHash];
 
+/**
+ * Persisted while a bulk initial pull (`service_worker/initial_pull.ts`) owns
+ * this snapshot: its receipts are not folded in yet, so the snapshot alone
+ * does not describe the replica.
+ */
+export type InitialPullMarker = {
+  version: 1;
+  owner: string;
+  attempt: string;
+  phase: "downloading" | "reconciling";
+};
+
 export class SyncSnapshot {
+  /** Set while an initial pull is unfinished; validated by its restore. */
+  public initialPull?: InitialPullMarker;
+
   /**
    * The secondary's read-only folders (see `SpaceListing`) as of the last
    * full sync; undefined (unknown) until one has listed the secondary.
@@ -91,6 +106,7 @@ export class SyncSnapshot {
       baseHashes: Object.fromEntries(this.baseHashes),
       folders: [...this.folders],
       ...(this.readOnlyFolders && { readOnlyFolders: this.readOnlyFolders }),
+      ...(this.initialPull && { initialPull: this.initialPull }),
     };
   }
 
@@ -104,6 +120,9 @@ export class SyncSnapshot {
     );
     if (Array.isArray(json?.readOnlyFolders)) {
       snapshot.readOnlyFolders = json.readOnlyFolders;
+    }
+    if (json?.initialPull !== undefined) {
+      snapshot.initialPull = json.initialPull;
     }
     return snapshot;
   }
@@ -301,6 +320,10 @@ export type SyncStatus = {
   totalFiles: number;
 };
 
+export function plugPriority(a: string, b: string) {
+  return Number(b.endsWith(".plug.js")) - Number(a.endsWith(".plug.js"));
+}
+
 export type SyncOptions = {
   conflictResolver: (
     path: string,
@@ -388,14 +411,8 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
       ]);
 
       const sortedPaths = [...allFilesToProcess];
-      sortedPaths.sort((a, b) => {
-        // Make sure that plug files appear first
-        // This is important for the initial sync: plugs are loaded the moment they are pulled into the space,
-        // which would activate e.g. any indexing logic for the remaining space content
-        const aIsPlug = a.endsWith(".plug.js") ? 0 : 1;
-        const bIsPlug = b.endsWith(".plug.js") ? 0 : 1;
-        return aIsPlug - bIsPlug;
-      });
+      // Plugs activate indexing logic for the remaining files.
+      sortedPaths.sort(plugPriority);
       let filesProcessed = 0;
       await processWithConcurrency(
         sortedPaths,
@@ -439,10 +456,13 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
         `${(Date.now() - startTime) / 1000}s`,
       );
     } finally {
-      this.isSyncing = false;
-      // Always persist the snapshot, even when operations === 0,
-      // because nonSyncedFiles metadata may have been updated
-      void this.emit("snapshotUpdated", snapshot);
+      try {
+        // Keep the cycle exclusive until the comparison is durable, even
+        // when only metadata changed and there were no file operations.
+        await this.emit("snapshotUpdated", snapshot);
+      } finally {
+        this.isSyncing = false;
+      }
     }
 
     return operations;

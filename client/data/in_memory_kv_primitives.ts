@@ -1,4 +1,4 @@
-import type { KvPrimitives, KvQueryOptions } from "./kv_primitives.ts";
+import type { LocalKvPrimitives, KvQueryOptions } from "./kv_primitives.ts";
 
 import type { KV, KvKey } from "@silverbulletmd/silverbullet/type/datastore";
 
@@ -8,7 +8,7 @@ const memoryKeySeparator = "\0";
  * A key-value store that lives only in memory. Safe for the browser: a
  * "Shared computer" session keeps its datastore here instead of IndexedDB.
  */
-export class InMemoryKvPrimitives implements KvPrimitives {
+export class InMemoryKvPrimitives implements LocalKvPrimitives {
   protected store = new Map<string, any>();
 
   init(): Promise<void> {
@@ -31,6 +31,18 @@ export class InMemoryKvPrimitives implements KvPrimitives {
       this.store.set(key.join(memoryKeySeparator), value);
     }
     return Promise.resolve();
+  }
+
+  async batchInsert(inserts: KV[], shared: KV[], guard: () => void) {
+    guard();
+    const seen = new Set<string>();
+    for (const { key } of inserts) {
+      const id = key.join(memoryKeySeparator);
+      if (this.store.has(id) || seen.has(id))
+        throw new DOMException("Key already exists", "ConstraintError");
+      seen.add(id);
+    }
+    await this.batchSet([...inserts, ...shared]);
   }
 
   batchDelete(keys: KvKey[]): Promise<void> {

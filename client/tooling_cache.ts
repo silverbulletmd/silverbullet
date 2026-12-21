@@ -1,5 +1,4 @@
-import type { ToolingFile } from "./tooling.ts";
-import type { ToolingCache } from "./tooling_fetch.ts";
+import type { CachedTooling, ToolingCache } from "./tooling_fetch.ts";
 
 // Per-space Cache Storage caches, `silverbullet.<base URI>.<kind>`:
 // - `tooling`: the space's Library pages, for booting offline
@@ -66,14 +65,24 @@ export function cacheStorageToolingCache(
   if (!globalThis.caches) return undefined;
   const name = spaceCacheName(baseURI, "tooling");
   return {
-    async read(): Promise<ToolingFile[] | undefined> {
+    async read(): Promise<CachedTooling | undefined> {
       const response = await (await caches.open(name)).match(payloadKey);
-      return response?.json();
+      if (!response) return undefined;
+      const parsed = await response.json();
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        parsed.v === 2 &&
+        parsed.tooling
+      ) {
+        return parsed as CachedTooling;
+      }
+      return undefined;
     },
-    async write(files) {
+    async write(entry: CachedTooling) {
       await (await caches.open(name)).put(
         payloadKey,
-        new Response(JSON.stringify(files), {
+        new Response(JSON.stringify(entry), {
           headers: { "Content-Type": "application/json" },
         }),
       );

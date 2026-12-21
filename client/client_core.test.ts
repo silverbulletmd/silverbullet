@@ -112,7 +112,6 @@ function toolingWith(code: string): Tooling {
     styles: [],
     themeStyles: [],
     themes: [],
-    files: [],
   };
 }
 

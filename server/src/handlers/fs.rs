@@ -102,6 +102,7 @@ pub async fn handle_fs_list(
     Extension(actor): Extension<Actor>,
     RawQuery(query): RawQuery,
 ) -> impl IntoResponse {
+    let owner = state.share_owner_id(&actor);
     let with_folders = query_flag(query.as_deref(), "folders");
     let state_inner = state.clone();
     let listed = run_blocking(move || {
@@ -137,6 +138,8 @@ pub async fn handle_fs_list(
                 .status(StatusCode::OK)
                 .header("Content-Type", "application/json")
                 .header("X-Space-Path", &state.client_space_path)
+                .header("X-SilverBullet-Pull", "1")
+                .header("X-SilverBullet-Owner", owner)
                 .header("Cache-Control", FILE_CACHE_CONTROL)
                 .body(Body::from(json))
                 .unwrap()

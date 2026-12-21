@@ -7,10 +7,19 @@ import {
   pingTimeout,
   wrongSpacePathError,
 } from "@silverbulletmd/silverbullet/constants";
+import { idleTimeoutSignal } from "@silverbulletmd/silverbullet/lib/async";
 import { encodePageURI } from "@silverbulletmd/silverbullet/lib/ref";
 import type { FileMeta } from "@silverbulletmd/silverbullet/type/index";
 import { flushCachesAndUnregisterServiceWorker } from "../../client/service_worker/util.ts";
 import { headersToFileMeta } from "../lib/util.ts";
+import {
+  decodePull,
+  InvalidPull,
+  pullBody,
+  pullMediaType,
+  type PulledFile,
+} from "./bulk_pull.ts";
+import { fsEndpoint } from "./constants.ts";
 import { etagForHash, hashFromEtag } from "./revision.ts";
 import type { SpaceListing, SpacePrimitives } from "./space_primitives.ts";
 
@@ -103,6 +112,7 @@ function encodeExtensionDot(url: string): string {
 }
 
 export class HttpSpacePrimitives implements SpacePrimitives {
+  private readonly baseUrl: string;
   private nextRequestId = 0;
   private latestConnectivityRequestId = 0;
 
@@ -116,7 +126,12 @@ export class HttpSpacePrimitives implements SpacePrimitives {
     private clientId?: string,
     private source?: string,
     private connectivityCallback?: (isOnline: boolean) => void,
-  ) {}
+    private expectedOwner?: string,
+  ) {
+    this.baseUrl = url.endsWith(fsEndpoint)
+      ? url.slice(0, -fsEndpoint.length)
+      : url;
+  }
 
   private clientHeaders(): Record<string, string> {
     const headers: Record<string, string> = {};
@@ -133,7 +148,7 @@ export class HttpSpacePrimitives implements SpacePrimitives {
 
   public async authenticatedFetch(
     url: string,
-    options: RequestInit,
+    { readPost, ...options }: RequestInit & { readPost?: boolean },
     fetchTimeout: number = defaultFetchTimeout,
   ): Promise<Response> {
     const requestId = ++this.nextRequestId;
@@ -199,7 +214,7 @@ export class HttpSpacePrimitives implements SpacePrimitives {
         // routing it through the auth callback throws them to the login page
         // mid-session. Only a refused *read* means "you need to sign in".
         const method = (options.method ?? "GET").toUpperCase();
-        if (method !== "GET" && method !== "HEAD") {
+        if (!readPost && method !== "GET" && method !== "HEAD") {
           throw new PermissionDeniedError();
         }
         if (redirectHeader) {
@@ -251,6 +266,22 @@ export class HttpSpacePrimitives implements SpacePrimitives {
     });
 
     await this.validateSpacePathFromHeaders(resp);
+    return this.parseListing(resp);
+  }
+
+  async fetchPullListing(): Promise<SpaceListing | null> {
+    const resp = await this.authenticatedFetch(`${this.url}?folders=1`, {
+      method: "GET",
+    });
+    if (resp.headers.get("X-SilverBullet-Pull") !== "1") {
+      await resp.body?.cancel();
+      return null;
+    }
+    await this.validatePullIdentity(resp);
+    return this.parseListing(resp);
+  }
+
+  private async parseListing(resp: Response): Promise<SpaceListing> {
     const body = await resp.json();
     if (Array.isArray(body)) {
       return { files: body };
@@ -264,6 +295,45 @@ export class HttpSpacePrimitives implements SpacePrimitives {
         readOnlyFolders: body.readOnlyFolders ?? [],
       }),
     };
+  }
+
+  async pullFiles(
+    paths: string[],
+    signal: AbortSignal,
+  ): Promise<PulledFile[] | null> {
+    const idle = idleTimeoutSignal(signal, defaultFetchTimeout);
+    try {
+      const resp = await this.authenticatedFetch(
+        `${this.baseUrl}/.sync/pull`,
+        {
+          method: "POST",
+          readPost: true,
+          headers: {
+            "Content-Type": "application/json",
+            Accept: pullMediaType,
+          },
+          body: pullBody(paths),
+          signal: idle.signal,
+        },
+        0,
+      );
+      idle.touch();
+      if ([400, 404, 405, 406, 413].includes(resp.status)) return null;
+      if (resp.status !== 200)
+        throw new Error(`Bulk sync failed: ${resp.status}`);
+      await this.validatePullIdentity(resp);
+      if (
+        !resp.body ||
+        resp.headers.get("Content-Type")?.split(";")[0] !== pullMediaType
+      )
+        return null;
+      return await decodePull(resp.body, paths, idle.touch);
+    } catch (e) {
+      if (e instanceof InvalidPull) return null;
+      throw e;
+    } finally {
+      idle.cancel();
+    }
   }
 
   async createFolder(path: string): Promise<void> {
@@ -307,17 +377,30 @@ export class HttpSpacePrimitives implements SpacePrimitives {
    * (/.ping is unauthenticated and deliberately omits it, so this is a no-op there.)
    */
   async validateSpacePathFromHeaders(resp: Response) {
-    if (
-      resp.status === 200 &&
-      this.expectedSpacePath &&
-      resp.headers.get("X-Space-Path") &&
-      resp.headers.get("X-Space-Path") !== this.expectedSpacePath
-    ) {
+    if (resp.status !== 200) return;
+    const path = resp.headers.get("X-Space-Path");
+    if (this.expectedSpacePath && path && path !== this.expectedSpacePath) {
       console.log("Expected space path", this.expectedSpacePath);
-      console.log("Got space path", resp.headers.get("X-Space-Path"));
+      console.log("Got space path", path);
       await flushCachesAndUnregisterServiceWorker();
       this.authErrorCallback(wrongSpacePathError.message, "reload");
+      throw wrongSpacePathError;
     }
+    const owner = resp.headers.get("X-SilverBullet-Owner");
+    if (this.expectedOwner && owner !== null && owner !== this.expectedOwner)
+      throw new Error("Sync account changed");
+  }
+
+  /**
+   * Bulk pull installs files without comparing them first, so it also needs
+   * the identity headers to be present, not just consistent.
+   */
+  private async validatePullIdentity(resp: Response) {
+    await this.validateSpacePathFromHeaders(resp);
+    if (resp.status !== 200) return;
+    if (!resp.headers.get("X-Space-Path")) throw wrongSpacePathError;
+    if (this.expectedOwner && !resp.headers.has("X-SilverBullet-Owner"))
+      throw new Error("Sync account changed");
   }
 
   async readFile(path: string): Promise<{ data: Uint8Array; meta: FileMeta }> {
@@ -477,7 +560,7 @@ export class HttpSpacePrimitives implements SpacePrimitives {
 
   // If not: throws an error or invokes a redirect
   async ping(): Promise<string | undefined> {
-    const parentEndpoint = `${this.url.split("/").slice(0, -1).join("/")}/.ping`;
+    const parentEndpoint = `${this.baseUrl}/.ping`;
     const resp = await this.authenticatedFetch(
       parentEndpoint,
       {

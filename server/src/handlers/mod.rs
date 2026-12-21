@@ -12,6 +12,7 @@ pub mod merge;
 pub mod notice_page;
 pub mod oauth;
 pub mod proxy;
+pub mod pull;
 pub mod revisions;
 pub mod runtime;
 pub mod search;

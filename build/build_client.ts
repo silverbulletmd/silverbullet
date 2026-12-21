@@ -224,11 +224,6 @@ async function injectPreloads(indexPath: string, metafile: esbuild.Metafile) {
       (path) =>
         `<link rel="modulepreload" href="${path.slice(outdir.length)}" />`,
     );
-  // Must match fetchTooling()'s request (same-origin credentials, no custom
-  // headers), or the browser fetches it a second time.
-  links.push(
-    `<link rel="preload" href=".tooling" as="fetch" crossorigin="anonymous" />`,
-  );
   const html = await readFile(indexPath, "utf-8");
   const marker = "<!-- sb:preloads -->";
   if (!html.includes(marker)) {

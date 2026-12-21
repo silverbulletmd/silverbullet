@@ -812,3 +812,19 @@ test("DELETE of a synced file queues it for an immediate sync", async () => {
   expect(deleted).toEqual(["Note.md"]);
   expect(requestFileSync).toHaveBeenCalledWith("Note.md", { type: "local" });
 });
+
+test("an interrupted sync cannot supply an authoritative offline listing", async () => {
+  const router = new ProxyRouter("", "http://localhost/", {});
+  const local = new DataStoreSpacePrimitives(new MemoryKvPrimitives());
+  await local.writeFile("a.md", new Uint8Array([1]));
+  router.configure({
+    local,
+    initialSyncPending: true,
+    snapshot: {
+      files: new Map([["a.md", [1, 1]]]),
+      nonSyncedFiles: new Map(),
+    },
+    on: () => {},
+  } as any);
+  expect((await router.handleFileListing()).status).toBe(503);
+});
