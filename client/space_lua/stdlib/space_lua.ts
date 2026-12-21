@@ -2,10 +2,14 @@ import type { LuaFunctionInfo } from "../../../plug-api/types/index.ts";
 import { baseUrl } from "../../client_core.ts";
 import { renderApiDocumentationMarkdown } from "../api_documentation.ts";
 import type { LuaBlock, LuaExpression } from "../ast.ts";
-import { evalExpression } from "../compiler/compile.ts";
+import {
+  compileExpressionString,
+  evalExpression,
+} from "../compiler/compile.ts";
 import { scanLuaDirectiveEnd } from "../directive_scan.ts";
 import { containsWidget, isWidgetValue, makeFragment } from "../fragment.ts";
 import { parseBlock, parseExpressionString } from "../parse.ts";
+import { RowEnv } from "../query_env.ts";
 import {
   type PrintOptions,
   prettyPrintBlock,
@@ -16,6 +20,7 @@ import {
   renderResultToMarkdown,
 } from "../render_lua_markdown.ts";
 import {
+  type CompiledLuaExpr,
   type ILuaFunction,
   isILuaFunction,
   jsToLuaValue,
@@ -31,7 +36,7 @@ import {
   singleResult,
 } from "../runtime.ts";
 import { isPromise, rpRun } from "../rp.ts";
-import { isSqlNull } from "../sliq_null.ts";
+import { TextCache } from "../util.ts";
 
 /**
  * These are Space Lua specific functions that are available to all scripts, but are not part of the standard Lua language.
@@ -42,21 +47,15 @@ import { isSqlNull } from "../sliq_null.ts";
  */
 function createAugmentedEnv(
   sf: LuaStackFrame,
-  envAugmentation?: LuaTable,
+  envAugmentation?: LuaTable | Record<string, unknown>,
 ): LuaEnv {
   const globalEnv = sf.threadLocal.get("_GLOBAL");
   if (!globalEnv) {
     throw new Error("_GLOBAL not defined");
   }
-  const env = new LuaEnv(globalEnv);
-  if (envAugmentation) {
-    env.setLocal("_", envAugmentation);
-    for (const key of envAugmentation.keys()) {
-      const v = envAugmentation.rawGet(key);
-      env.setLocal(key, isSqlNull(v) ? null : v);
-    }
-  }
-  return env;
+  return envAugmentation
+    ? new RowEnv(globalEnv, sf, undefined, envAugmentation)
+    : new LuaEnv(globalEnv);
 }
 
 function globalEnv(sf: LuaStackFrame): LuaEnv {
@@ -186,6 +185,43 @@ function tableWithWidgets(v: unknown): boolean {
   }
 }
 
+type TemplatePart = string | { expr: string; fn: CompiledLuaExpr };
+const templatePlans = new TextCache<TemplatePart[]>(500);
+
+/** Splits `template` into literal text and compiled `${…}` expressions. */
+function templatePlan(template: string, sf: LuaStackFrame): TemplatePart[] {
+  return templatePlans.get(template, () => {
+    const plan: TemplatePart[] = [];
+    let currentIndex = 0;
+    while (true) {
+      const startIndex = template.indexOf("${", currentIndex);
+      if (startIndex === -1) {
+        if (currentIndex < template.length) {
+          plan.push(template.slice(currentIndex));
+        }
+        return plan;
+      }
+      if (startIndex > currentIndex) {
+        plan.push(template.slice(currentIndex, startIndex));
+      }
+      const end = scanLuaDirectiveEnd(template, startIndex);
+      if (end < 0) {
+        throw new LuaRuntimeError("Unclosed interpolation expression", sf);
+      }
+      const expr = template.slice(startIndex + 2, end - 1);
+      try {
+        plan.push({ expr, fn: compileExpressionString(expr).fn });
+      } catch (e: any) {
+        throw new LuaRuntimeError(
+          `Error evaluating "${expr}": ${e.message}`,
+          sf,
+        );
+      }
+      currentIndex = end;
+    }
+  });
+}
+
 /**
  * Interpolates a string with lua expressions and returns the result.
  *
@@ -197,7 +233,7 @@ function tableWithWidgets(v: unknown): boolean {
 export function interpolateLuaString(
   sf: LuaStackFrame,
   template: string,
-  envAugmentation?: LuaTable,
+  envAugmentation?: LuaTable | Record<string, unknown>,
 ): string | LuaTable | Promise<string | LuaTable> {
   // A plain value unless an expression (or its text) is a Promise
   try {
@@ -212,30 +248,24 @@ export function interpolateLuaString(
 function* interpolateBody(
   sf: LuaStackFrame,
   template: string,
-  envAugmentation?: LuaTable,
+  envAugmentation?: LuaTable | Record<string, unknown>,
 ): Generator<unknown, string | LuaTable, any> {
+  const plan = templatePlan(template, sf);
+  if (plan.length === 0) return "";
+  if (plan.length === 1 && typeof plan[0] === "string") return plan[0];
+
+  const env = createAugmentedEnv(sf, envAugmentation);
   const parts: unknown[] = [];
   let hasWidget = false;
-  let currentIndex = 0;
 
-  while (true) {
-    const startIndex = template.indexOf("${", currentIndex);
-    if (startIndex === -1) {
-      parts.push(template.slice(currentIndex));
-      break;
+  for (let i = 0; i < plan.length; i++) {
+    const part = plan[i];
+    if (typeof part === "string") {
+      parts.push(part);
+      continue;
     }
-
-    parts.push(template.slice(currentIndex, startIndex));
-
-    const end = scanLuaDirectiveEnd(template, startIndex);
-    if (end < 0) {
-      throw new LuaRuntimeError("Unclosed interpolation expression", sf);
-    }
-    const expr = template.slice(startIndex + 2, end - 1);
     try {
-      const parsedExpr = parseExpressionString(expr);
-      const env = createAugmentedEnv(sf, envAugmentation);
-      const v = evalExpression(parsedExpr, env, sf);
+      const v = part.fn(env, sf);
       const luaResult = singleResult(isPromise(v) ? yield v : v);
       if (isWidgetValue(luaResult) || tableWithWidgets(luaResult)) {
         // Rendered later, the way a page-level `${…}` renders it
@@ -257,10 +287,11 @@ function* interpolateBody(
         parts.push(isPromise(text) ? yield text : text);
       }
     } catch (e: any) {
-      throw new LuaRuntimeError(`Error evaluating "${expr}": ${e.message}`, sf);
+      throw new LuaRuntimeError(
+        `Error evaluating "${part.expr}": ${e.message}`,
+        sf,
+      );
     }
-
-    currentIndex = end;
   }
 
   return hasWidget ? makeFragment(parts) : (parts as string[]).join("");
@@ -536,10 +567,11 @@ export const spaceluaApi = new LuaTable({
    */
   interpolate: new LuaBuiltinFunction({
     callback: (sf, template: string, envAugmentation?: LuaTable | any) => {
-      if (envAugmentation && !(envAugmentation instanceof LuaTable)) {
-        envAugmentation = jsToLuaValue(envAugmentation);
-      }
-      if (envAugmentation != null && !(envAugmentation instanceof LuaTable)) {
+      if (
+        envAugmentation != null &&
+        !(envAugmentation instanceof LuaTable) &&
+        typeof envAugmentation !== "object"
+      ) {
         const shown =
           typeof envAugmentation === "string"
             ? ` ${JSON.stringify(envAugmentation.trim().slice(0, 40))}`
