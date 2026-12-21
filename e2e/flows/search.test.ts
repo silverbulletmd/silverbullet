@@ -19,7 +19,8 @@ test.describe("search", () => {
     spaceFiles: {
       "index.md": "# Welcome\n",
       "Garden.md": "# Garden\nWater the basil every morning.\n",
-      "Kitchen.md": "# Kitchen\nPesto needs garlic.\n",
+      "Kitchen.md":
+        "# Kitchen\nPesto needs garlic. See [[index]] and [[Garden]].\n",
       "Library/Mine/Tooling.md": "# Tooling\nThe pruning shears live here.\n",
     },
   });
@@ -27,6 +28,14 @@ test.describe("search", () => {
   test("finds a page by its words and opens it at the match", async ({
     sbPage: page,
   }) => {
+    const related = page.locator('[data-view="std.relatedPages"]');
+    await expect(related.getByRole("link", { name: "Garden" })).toHaveAttribute(
+      "data-ref",
+      "Garden@9",
+    );
+    await expect(
+      related.getByRole("link", { name: "Kitchen" }),
+    ).toHaveAttribute("data-ref", "Kitchen@34");
     const frame = await openPicker(page, shiftChord("f"), "Content");
     await navInput(page).fill("basil morning");
     const row = frame.locator(".sb-nav-row", { hasText: "Garden" }).first();
@@ -143,19 +152,30 @@ test.describe("semantic search on a multi-user server", () => {
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(page).toHaveURL(`${base}/.dashboard/`);
 
-    // The server starts without a search model: choose one in Settings → Search.
+    // Make the fixture the default so enabling search cannot download real weights.
+    await page.route("**/.dashboard/api/admin/search", async (route) => {
+      const response = await route.fetch();
+      const overview = await response.json();
+      overview.catalog = overview.catalog.filter(
+        (model: { id: string }) => model.id === "test-tiny",
+      );
+      await route.fulfill({ response, json: overview });
+    });
     await page.goto(`${base}/.dashboard/settings?section=search`);
-    // Choosing it turns semantic search on for the garden space, which
-    // follows the server's default: the dashboard asks first.
+    const toggle = page.getByLabel("Enable semantic search");
+    await expect(page.getByText(/Tiny test model/)).toBeVisible();
+    page.once("dialog", (dialog) => void dialog.dismiss());
+    await toggle.click();
+    await expect(toggle).not.toBeChecked();
+
     const question = new Promise<string>((resolve) =>
       page.once("dialog", async (dialog) => {
         resolve(dialog.message());
         await dialog.accept();
       }),
     );
-    await page
-      .getByLabel("Search model")
-      .selectOption({ label: "Tiny test model" });
+    await toggle.click();
+    await expect(toggle).toBeChecked();
     expect(await question).toContain("Turn on semantic search");
     const card = page.locator(".sb-search-model-card");
     await expect(card.getByText("Ready", { exact: true })).toBeVisible({
@@ -238,6 +258,7 @@ test.describe("semantic search on a multi-user server", () => {
     await expect(related.getByRole("link", { name: "Pesto" })).toBeVisible({
       timeout: 20_000,
     });
+    await expect(related).toContainText("Similar topic");
     await expect(related.getByRole("link", { name: "Basil" })).toHaveCount(0);
   });
 });
