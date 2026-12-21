@@ -19,7 +19,7 @@ const MAX_PAGES_PER_READ: usize = 20;
 const FLAT_LIMIT: usize = 60;
 const MAX_IMAGE_BYTES: usize = MAX_RESULT_BYTES * 7;
 /// Shared by the tools that take a page.
-pub const PAGE: &str = "Page name, e.g. \"Projects/Garden Plan\". The .md extension is optional, except for a name ending in a dot and letters or digits (\"Notes v1.2\"), which otherwise names a document.";
+pub const PAGE: &str = "Page name. Add .md for names like Notes v1.2 to distinguish documents.";
 const IF_REVISION: &str =
     "Revision from a previous read; the call fails instead of overwriting a newer change.";
 const WRITE_IF_REVISION: &str =
@@ -35,7 +35,10 @@ pub(super) struct ReadArgs {
     /// Several whole pages, instead of `page`.
     #[schemars(length(min = 1, max = MAX_PAGES_PER_READ))]
     pages: Option<Vec<String>>,
-    /// First line to return (1-based).
+    /// Numbered slices instead of whole pages.
+    #[schemars(length(min = 1, max = MAX_PAGES_PER_READ))]
+    ranges: Option<Vec<ReadRange>>,
+    /// First line (1-based).
     offset: Option<Count>,
     /// Maximum number of lines.
     limit: Option<Count>,
@@ -43,6 +46,57 @@ pub(super) struct ReadArgs {
     rendered: Option<bool>,
     /// Headings, code blocks and Lua functions with line numbers, instead of the text.
     outline: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReadRange {
+    page: String,
+    offset: Count,
+    limit: Count,
+}
+
+impl ReadRange {
+    fn end(&self) -> usize {
+        self.offset.0.saturating_add(self.limit.0 - 1)
+    }
+}
+
+fn merge_ranges(ranges: Vec<ReadRange>) -> Result<Vec<(String, PageView)>, ToolError> {
+    let mut merged: Vec<ReadRange> = Vec::new();
+    for mut range in ranges {
+        if range.page.ends_with('/') {
+            return Err("ranges require pages, not folder listings".into());
+        }
+        let mut at = merged.len();
+        for i in (0..merged.len()).rev() {
+            let other = &merged[i];
+            if range.page == other.page
+                && range.offset.0 <= other.end()
+                && other.offset.0 <= range.end()
+            {
+                let end = other.end().max(range.end());
+                range.offset.0 = range.offset.0.min(other.offset.0);
+                range.limit.0 = end - range.offset.0 + 1;
+                at = i;
+                merged.remove(i);
+            }
+        }
+        merged.insert(at, range);
+    }
+    Ok(merged
+        .into_iter()
+        .map(|r| {
+            (
+                r.page,
+                PageView {
+                    offset: Some(r.offset.0),
+                    limit: Some(r.limit.0),
+                    outline: false,
+                },
+            )
+        })
+        .collect())
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -88,10 +142,7 @@ pub(super) fn definitions() -> Vec<ToolDef> {
         ToolDef {
             name: "read",
             title: "Read a page",
-            description: "Read a page's Markdown and revision. `offset`/`limit` read a numbered \
-                slice; `outline` maps a long page first; `rendered` evaluates its queries, \
-                leaving widgets out, with lint problems (needs the runtime); `pages` reads several; a name ending in \"/\" lists \
-                the pages under it. Output is capped."
+            description: "Read Markdown and revision. Use page (trailing / lists a folder), pages or ranges. Output capped."
                 .into(),
             input_schema: input_schema::<ReadArgs>(),
             annotations: annotations(true, false, true),
@@ -236,27 +287,34 @@ impl Tools {
             space,
             page,
             pages,
+            ranges,
             offset,
             limit,
             rendered,
             outline,
         } = args;
-        if let Some(pages) = pages {
-            if page.is_some() {
-                return Err("pass either `page` or `pages`, not both".into());
+        if pages.is_some() || ranges.is_some() {
+            if page.is_some() || (pages.is_some() && ranges.is_some()) {
+                return Err("pass only one of page, pages or ranges".into());
             }
-            let sliced = [
-                ("offset", offset.is_some()),
-                ("limit", limit.is_some()),
-                ("rendered", rendered.is_some()),
-            ];
-            if let Some((option, _)) = sliced.iter().find(|(_, set)| *set) {
-                return Err(format!(
-                    "`{option}` works with `page` only; `pages` reads whole pages"
-                )
-                .into());
+            if offset.is_some() || limit.is_some() || rendered.is_some() || outline.is_some() {
+                return Err(
+                    "offset, limit, rendered and outline at the top level require page".into(),
+                );
             }
-            return self.read_several(caller, &space, &pages).await;
+            let reads = if let Some(ranges) = ranges {
+                if !(1..=MAX_PAGES_PER_READ).contains(&ranges.len()) {
+                    return Err(format!("pass 1 to {MAX_PAGES_PER_READ} ranges").into());
+                }
+                merge_ranges(ranges)?
+            } else {
+                pages
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|name| (name, PageView::default()))
+                    .collect()
+            };
+            return self.read_several(caller, &space, reads).await;
         }
         let Some(page) = page else {
             return Err("\"page\" is required and must be a string".into());
@@ -360,13 +418,16 @@ impl Tools {
         Ok(Some(PageOutput::Text { text, meta }))
     }
 
-    /// `read` with `pages`: each page under its own header, until the output
-    /// cap; the rest are named so they can be read separately.
-    async fn read_several(&self, caller: &Caller, space: &str, names: &[String]) -> Outcome {
-        if names.is_empty() {
+    async fn read_several(
+        &self,
+        caller: &Caller,
+        space: &str,
+        reads: Vec<(String, PageView)>,
+    ) -> Outcome {
+        if reads.is_empty() {
             return Err("`pages` must be a non-empty list of page names".into());
         }
-        if names.len() > MAX_PAGES_PER_READ {
+        if reads.len() > MAX_PAGES_PER_READ {
             return Err(
                 format!("`pages` takes at most {MAX_PAGES_PER_READ} pages per call").into(),
             );
@@ -375,9 +436,13 @@ impl Tools {
         let mut structured = Vec::new();
         let mut used = 0;
         let mut skipped = Vec::new();
-        for name in names {
+        for (name, view) in reads {
+            let label = match view.offset {
+                Some(start) => format!("{name} at line {start}"),
+                None => name.clone(),
+            };
             // Boxed: a listing in `pages` recurses through `read_page`.
-            let read = Box::pin(self.read_page(caller, space, name, PageView::default())).await;
+            let read = Box::pin(self.read_page(caller, space, &name, view)).await;
             let (header, body, item) = match read {
                 Ok(Some(PageOutput::Text { text, meta })) => (
                     format!("=== {} (revision {}) ===", meta.page, meta.revision),
@@ -394,7 +459,7 @@ impl Tools {
                     (format!("=== {name} (revision ) ==="), text, json!(listing))
                 }
                 Ok(None) => {
-                    let error = not_found(name);
+                    let error = not_found(&name);
                     (
                         format!("=== {name} (error) ==="),
                         error.clone(),
@@ -409,7 +474,7 @@ impl Tools {
             };
             let section = format!("{header}\n{body}");
             if used + section.len() > MAX_RESULT_BYTES && !sections.is_empty() {
-                skipped.push(name.clone());
+                skipped.push(label);
                 continue;
             }
             used += section.len();

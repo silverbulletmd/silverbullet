@@ -732,7 +732,7 @@ async fn search_right_after_a_write_sees_it() {
     let env = env(Script::new(|_, _, _| ok(Value::Null)));
     let mut revision = Value::Null;
     for word in ["fiddlehead", "bracken", "maidenhair"] {
-        let content = format!("# Ferns\n\nWater the {word} weekly.\n");
+        let content = format!("# Ferns\n\n🌿 Water the {word} weekly.\n");
         let mut args = json!({"page": "Garden/Ferns", "content": content});
         if !revision.is_null() {
             args["ifRevision"] = revision;
@@ -746,7 +746,11 @@ async fn search_right_after_a_write_sees_it() {
             r["structuredContent"]["items"][0]["page"], "Garden/Ferns",
             "{word}: {r}"
         );
-        assert!(text(&r).contains("Garden/Ferns — "), "{word}: {r}");
+        assert_eq!(
+            r["structuredContent"]["items"][0]["sourceRef"],
+            "Garden/Ferns@22"
+        );
+        assert!(text(&r).contains("[[Garden/Ferns@22]]"), "{word}: {r}");
         assert_eq!(r["content"].as_array().unwrap().len(), 1, "a note: {r}");
     }
 }
@@ -758,9 +762,83 @@ async fn search_rejects_bad_arguments() {
         json!({}),
         json!({"text": "  "}),
         json!({"text": "a", "mode": "fuzzy"}),
+        json!({"text": "a", "scope": "unknown"}),
+        json!({"text": "a", "alternatives": [" "]}),
+        json!({"text": "a", "alternatives": ["b", "c", "d"]}),
+        json!({"text": "a", "mode": "related", "alternatives": ["b"]}),
+        json!({"text": "a", "mode": "related", "include": ["b"]}),
         json!({"text": "a", "limit": 0}),
     ] {
         let r = env.call("search", args.clone()).await;
         assert!(is_error(&r), "{args}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_interleaves_filtered_pages_and_tracks_the_queries_for_each_passage() {
+    let env = env(Script::new(|_, _, _| ok(Value::Null)));
+    for (page, content) in [
+        (
+            "Orchard",
+            "# Changes\nPear harvest\nPear harvest\nPear harvest",
+        ),
+        ("Meadow", "Wildflower planting"),
+        ("Hill", "Pear harvest"),
+        ("Library/Harvest", "Wildflower planting"),
+        ("Lake", "Wildflower planting"),
+    ] {
+        let r = env
+            .call("write", json!({"page":page,"content":content}))
+            .await;
+        assert!(!is_error(&r), "{r}");
+    }
+    let r = env
+        .call_as(
+            "runtime-off",
+            "search",
+            json!({
+                "text":"pear","alternatives":["wildflower","harvest"],"mode":"phrase",
+                "scope":"pages","include":["Orchard","Hill","Library/Harvest","Meadow"],
+                "exclude":["Hill"],"limit":2
+            }),
+        )
+        .await;
+    assert!(!is_error(&r), "{r}");
+    let items = r["structuredContent"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4, "{r}");
+    assert_eq!(items[0]["page"], "Orchard");
+    assert_eq!(items[0]["queries"], json!([1, 3]));
+    assert_eq!(items[0]["sourceRef"], "Orchard@10");
+    assert_eq!(items[3]["page"], "Meadow");
+    assert_eq!(items[3]["queries"], json!([2]));
+    assert!(
+        text(&r).contains("Changes") && text(&r).contains("L2"),
+        "{r}"
+    );
+    let r = env
+        .call(
+            "search",
+            json!({"text":"pear missingterm","mode":"words","limit":1}),
+        )
+        .await;
+    assert_eq!(r["structuredContent"]["items"][0]["relaxed"], true, "{r}");
+    assert!(
+        text(&r).contains("relaxed") && text(&r).contains("1 of 2"),
+        "{r}"
+    );
+    let r = env
+        .call("search", json!({"text":"Orchard","mode":"phrase"}))
+        .await;
+    assert_eq!(r["structuredContent"]["items"][0]["nameOnly"], true, "{r}");
+    assert_eq!(r["structuredContent"]["items"][0]["sourceRef"], "Orchard");
+    assert!(text(&r).contains("[[Orchard]]"), "{r}");
+    assert!(!text(&r).contains("L1"), "{r}");
+    let r = env
+        .call(
+            "search",
+            json!({"text":"pear","alternatives":["wildflower"],"mode":"phrase","limit":1}),
+        )
+        .await;
+    assert_eq!(r["structuredContent"]["totalIsLowerBound"], true, "{r}");
+    assert!(text(&r).contains("1 of at least"), "{r}");
 }
