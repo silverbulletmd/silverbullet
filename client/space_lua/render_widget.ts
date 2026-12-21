@@ -12,10 +12,9 @@ import {
   type LuaBudget,
   LuaBudgetStopped,
 } from "./budget.ts";
-import { evalExpression } from "./compiler/compile.ts";
+import { compileExpressionString } from "./compiler/compile.ts";
 import { openTracker, type Tracker } from "./dependencies.ts";
 import { assignmentRenderValue, type PageScope } from "./page_scope.ts";
-import { parseExpressionString } from "./parse.ts";
 import { isLuaWidgetError, WIDGET_PLACEHOLDER } from "./render_lua_markdown.ts";
 import { renderThread, toRenderValue } from "./render_thread.ts";
 import {
@@ -136,9 +135,9 @@ export async function renderLuaExpression(
   if (expressionText.trim().length === 0) {
     return "**Error:** Empty Lua expression";
   }
-  let expr: ReturnType<typeof parseExpressionString>;
+  let compiled: ReturnType<typeof compileExpressionString>;
   try {
-    expr = parseExpressionString(expressionText);
+    compiled = compileExpressionString(expressionText);
   } catch (e) {
     // Report syntax errors like evaluation errors instead of rendering nothing
     return renderLuaWidgetResult(
@@ -153,8 +152,8 @@ export async function renderLuaExpression(
   }
   return renderLuaWidgetResult(
     client,
-    (env, sf) => evalExpression(expr, env, sf),
-    expr.ctx,
+    (env, sf) => compiled.fn(env, sf),
+    compiled.ctx,
     currentPageMeta,
     opts,
   );

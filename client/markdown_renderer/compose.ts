@@ -22,7 +22,7 @@ import {
   type LuaBudget,
   makeLuaBudget,
 } from "../space_lua/budget.ts";
-import { evalExpression } from "../space_lua/compiler/compile.ts";
+import { evalExpressionString } from "../space_lua/compiler/compile.ts";
 import { type Tracker, transclusionEvent } from "../space_lua/dependencies.ts";
 import { unescapeTableCellPipes } from "../space_lua/directive_scan.ts";
 import {
@@ -31,7 +31,6 @@ import {
   type PageScopes,
   pageScopeChangedEvent,
 } from "../space_lua/page_scope.ts";
-import { parseExpressionString } from "../space_lua/parse.ts";
 import {
   isBlockMarkdown,
   isLuaWidgetError,
@@ -251,7 +250,7 @@ export function evalDirective(
     ctx.budget.lastCheck = ctx.budget.now();
     return evaluateForRender(
       ctx.host.sle,
-      (env, sf) => evalExpression(parseExpressionString(exprText), env, sf),
+      (env, sf) => evalExpressionString(exprText, env, sf),
       {} as any,
       {
         currentPage: ctx.hostPage,

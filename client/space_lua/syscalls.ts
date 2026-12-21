@@ -9,7 +9,7 @@ import { isSendable } from "../plugos/util.ts";
 import { resolveASTReference } from "../space_lua.ts";
 import { buildThreadLocalEnv } from "../space_lua_api.ts";
 import type { ASTCtx, LuaBlock, LuaExpression } from "./ast.ts";
-import { evalExpression } from "./compiler/compile.ts";
+import { evalExpressionString } from "./compiler/compile.ts";
 import { lazyWarnings } from "./compiler/lazy_lint.ts";
 import { parseBlock, parseExpressionString } from "./parse.ts";
 import {
@@ -231,11 +231,14 @@ export function luaSyscalls(
     "lua.evalExpression": {
       callback: async (_ctx, expression: string) => {
         try {
-          const ast = parseExpressionString(expression);
           const globalEnv = getEnvironment();
           const env = await buildThreadLocalEnv(system, globalEnv);
           const sf = new LuaStackFrame(env, null);
-          const luaResult = await evalExpression(ast, globalEnv, sf);
+          const luaResult = await evalExpressionString(
+            expression,
+            globalEnv,
+            sf,
+          );
           const jsResult = luaValueToJS(luaResult, sf);
           if (isSendable(jsResult)) {
             return jsResult;

@@ -29,6 +29,7 @@ import type {
   LuaFunctionBody,
   LuaStatement,
 } from "../ast.ts";
+import { parseExpressionString } from "../parse.ts";
 import {
   type CompiledLuaBody,
   type CompiledLuaExpr,
@@ -40,6 +41,7 @@ import {
   type LuaValue,
 } from "../runtime.ts";
 import { Compiler } from "./codegen.ts";
+import { TextCache } from "../util.ts";
 import { PREAMBLE } from "./codegen_util.ts";
 import * as rt from "./rt.ts";
 import { withSourceMap } from "./sourcemap.ts";
@@ -228,8 +230,7 @@ export function compileStatement(s: LuaStatement): BodyFactory {
 // Query clauses are often fresh copies of the same AST (memoizeRowInvariants
 // copies per run, collections wrap `where` in new nodes), so the generated
 // source is cached too: same shape, same code, only the constants differ.
-const exprSourceCache = new Map<string, (rt: any, A: any[]) => any>();
-const EXPR_SOURCE_CACHE_MAX = 500;
+const exprSourceCache = new TextCache<(rt: any, A: any[]) => any>(500);
 
 /** Compiles an expression into `(env, sf) => value`. */
 export function compileExpression(e: LuaExpression): CompiledLuaExpr {
@@ -248,14 +249,11 @@ function compileExpressionInner(e: LuaExpression): CompiledLuaExpr {
   // Positions are part of the key: the same clause text elsewhere needs its
   // own source map
   const key = `${src}\n${c.marks.map((m) => `${m.ref}:${m.from}`).join(",")}`;
-  let make = exprSourceCache.get(key);
-  if (!make) {
+  const make = exprSourceCache.get(key, () => {
     compilerStats.exprSources++;
-    make = evalFactory(`(${src})`, c.marks, "expression");
-    if (exprSourceCache.size >= EXPR_SOURCE_CACHE_MAX) exprSourceCache.clear();
-    exprSourceCache.set(key, make!);
-  }
-  const fn = make!(rt, c.pool.consts);
+    return evalFactory(`(${src})`, c.marks, "expression");
+  });
+  const fn = make(rt, c.pool.consts);
   const ctx = e.ctx;
   if (isGenerator) {
     return (env, sf) => rt.runChunk(fn(env, sf), sf, ctx);
@@ -288,6 +286,29 @@ export function evalExpression(
     exprCache.set(e, fn);
   }
   return fn(env, sf);
+}
+
+const exprStringCache = new TextCache<{ fn: CompiledLuaExpr; ctx: ASTCtx }>(
+  500,
+);
+
+/** Parses and compiles an expression string, caching by source text. */
+export function compileExpressionString(expr: string): {
+  fn: CompiledLuaExpr;
+  ctx: ASTCtx;
+} {
+  return exprStringCache.get(expr, () => {
+    const ast = parseExpressionString(expr);
+    return { fn: compileExpression(ast), ctx: ast.ctx };
+  });
+}
+
+export function evalExpressionString(
+  expr: string,
+  env: LuaEnv,
+  sf: LuaStackFrame,
+): LuaValue | Promise<LuaValue> {
+  return compileExpressionString(expr).fn(env, sf);
 }
 
 /**

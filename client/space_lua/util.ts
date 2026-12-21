@@ -159,3 +159,23 @@ export async function asyncMergeSort(
     }
   }
 }
+
+/**
+ * A cache keyed by source text that empties itself when it reaches `max`
+ * entries: no bookkeeping per hit, and the hot set rebuilds after a clear.
+ */
+export class TextCache<V> {
+  private readonly map = new Map<string, V>();
+
+  constructor(private readonly max: number) {}
+
+  get(key: string, make: () => V): V {
+    let v = this.map.get(key);
+    if (v === undefined) {
+      v = make();
+      if (this.map.size >= this.max) this.map.clear();
+      this.map.set(key, v);
+    }
+    return v;
+  }
+}
