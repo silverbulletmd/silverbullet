@@ -297,7 +297,7 @@ export function systemSyscalls(
     "system.listAccounts": {
       callback: (): Promise<Account[]> => loadAccounts(client),
       description:
-        "Every account with access to this space, with the current user marked.",
+        "Every account with access to this space, with the current user marked. Only members and admins see the full list; anyone else sees just themselves.",
       signatures: ["system.listAccounts()"],
     },
     "system.getConfig": {

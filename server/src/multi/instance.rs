@@ -1832,6 +1832,71 @@ pub(crate) mod tests {
         assert_eq!(v[0]["fullName"], "Bob Smith");
     }
 
+    /// Public read lets any account in, but the roster is for collaborators:
+    /// an account with no entry on the space must not learn who the members
+    /// and admins are.
+    #[tokio::test]
+    async fn accounts_endpoint_hides_the_roster_from_a_public_reader() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut deps = test_deps(dir.path());
+        let store = crate::multi::users::UserStore::create_empty(dir.path()).unwrap();
+        store
+            .create_user(
+                "bob",
+                "bobpw12345",
+                false,
+                Profile {
+                    full_name: Some("Bob Smith".into()),
+                    email: None,
+                },
+            )
+            .unwrap();
+        store
+            .create_user("eve", "evepw12345", false, Profile::default())
+            .unwrap();
+        store
+            .create_user("root", "rootpw12345", true, Profile::default())
+            .unwrap();
+        let eve_token = store.create_token("eve", "t").unwrap();
+        let authenticator = Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into()));
+        deps.auth = InstanceAuth::accounts(store, authenticator, SessionPolicy::default());
+
+        let folder = dir.path().join("public");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut members = std::collections::BTreeMap::new();
+        members.insert("bob".to_string(), MemberEntry::default());
+        let cfg = space_users_model(
+            Binding::Prefix {
+                prefix: "/p".into(),
+            },
+            SpaceAccess::Read,
+            members,
+            folder.to_str().unwrap(),
+        );
+        let inst = build_instance("p", &cfg, &deps);
+        let router = inst.router.unwrap();
+
+        let resp = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/.accounts")
+                    .header("authorization", format!("Bearer {eve_token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 1, "body was {v}");
+        assert_eq!(v[0]["username"], "eve");
+        assert_eq!(v[0]["me"], true);
+    }
+
     #[tokio::test]
     async fn root_folder_space_cannot_read_server_control_files() {
         use tower::ServiceExt;

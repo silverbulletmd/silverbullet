@@ -160,7 +160,8 @@ export function getProfile(): Promise<ClientProfile> {
 /**
  * Every account with access to this space. `username` falls back to "me" for a
  * deployment without accounts, and exactly one entry is marked `me` whenever
- * the current user is known.
+ * the current user is known. Only members and admins see the full list; anyone
+ * else sees just themselves.
  */
 export function listAccounts(): Promise<Account[]> {
   return syscall("system.listAccounts");

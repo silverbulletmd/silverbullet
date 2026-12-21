@@ -29,7 +29,7 @@ Every account carries a profile — a display name and email, used for attributi
 * `PUT /.dashboard/api/admin/users/<name>/profile` (admin only): Sets another account’s profile. Same body and validation as `PUT /.dashboard/api/profile`.
 
 # Profile
-* `GET /.accounts`: Every account with access to this space, as `[{"username", "fullName", "me"}]`, with the caller’s own entry marked `me`. `username` is `null` where the deployment keeps no accounts (the caller is still reported, marked `me`, so their name is known even though they are nobody the space can address), `fullName` is omitted when unset, and `me` is omitted when false.
+* `GET /.accounts`: Every account with access to this space, as `[{"username", "fullName", "me"}]`, with the caller’s own entry marked `me`. Only members and admins of the space get the full list: a caller with no entry of their own (for example a signed-in reader of a public space) gets just themselves, and an anonymous caller gets an empty list. `username` is `null` where the deployment keeps no accounts (the caller is still reported, marked `me`, so their name is known even though they are nobody the space can address), `fullName` is omitted when unset, and `me` is omitted when false.
 
 # File system
 The space file system is exposed under the `/.fs` prefix. The [[Integrations/CLI#`fs`: remote files|`sb fs` CLI commands]] use these endpoints directly, including metadata and conditional writes, without requiring the Runtime API:
