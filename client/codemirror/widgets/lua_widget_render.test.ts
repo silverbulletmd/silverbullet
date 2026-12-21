@@ -39,6 +39,7 @@ test("re-rendering disposes views mounted by the previous content", async () => 
     editorView: { composing: true },
     currentName: () => "Host",
     isReadOnlyMode: () => false,
+    config: { get: (_k: unknown, d: unknown) => d },
     eventHook: { addLocalListener() {}, removeLocalListener() {} },
     eventInterest: new EventInterest(new EventHook()),
   } as any;
@@ -77,6 +78,7 @@ test("views render through renderValue, tagged and with one ⋯ menu button", as
     editorView: { composing: true },
     currentName: () => "Host",
     isReadOnlyMode: () => false,
+    config: { get: (_k: unknown, d: unknown) => d },
     eventHook: { addLocalListener() {}, removeLocalListener() {} },
     eventInterest: new EventInterest(new EventHook()),
   } as any;

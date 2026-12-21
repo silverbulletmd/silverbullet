@@ -1,11 +1,14 @@
-import { Alert, Button } from "@silverbulletmd/silverbullet/ui";
+import { Alert, Button, Loading } from "@silverbulletmd/silverbullet/ui";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { adminApi, formatApiError } from "../../api.ts";
+import { adminApi, formatApiError, getServerInfo } from "../../api.ts";
+import { chromeSandboxLabel } from "../../runtime_availability.ts";
 
 type RuntimeInfo = {
   id: string;
   spaceId: string;
   spaceName: string;
+  kind: string;
+  shared: boolean;
   username: string | null;
   status: string;
   cpuPercent: number | null;
@@ -33,6 +36,7 @@ export function RuntimesStatus({
   const [error, setError] = useState("");
   const [loadError, setLoadError] = useState("");
   const [pending, setPending] = useState("");
+  const [sandbox, setSandbox] = useState<string | null>(null);
   const manage = useRef<(id: string, action: "stop" | "reset") => void>(
     () => {},
   );
@@ -42,6 +46,19 @@ export function RuntimesStatus({
     let acting = false;
     let queued = false;
     let generation = 0;
+    // Decided by the first browser launch, and fixed after that.
+    let sandboxKnown = false;
+    const refreshSandbox = async () => {
+      try {
+        const label = chromeSandboxLabel((await getServerInfo()).chromeSandbox);
+        if (!disposed && label) {
+          sandboxKnown = true;
+          setSandbox(label);
+        }
+      } catch {
+        // The runtimes list reports errors; this line is optional.
+      }
+    };
     const reportError = (error: any, loading = false) => {
       if (disposed) return;
       if (error.unauthorized) onUnauthorized();
@@ -56,6 +73,7 @@ export function RuntimesStatus({
       fetching = true;
       const current = generation;
       try {
+        if (!sandboxKnown) void refreshSandbox();
         const result: RuntimeInfo[] = await adminApi("GET", "runtimes");
         if (!disposed && current === generation) {
           setRows(result);
@@ -107,9 +125,10 @@ export function RuntimesStatus({
       <p class="sb-help-text">
         Runtimes currently running for the runtime API.
       </p>
+      {sandbox && <p class="sb-help-text">{sandbox}</p>}
 
       {loadError && <Alert variant="error">{loadError}</Alert>}
-      {rows === null && !loadError && <p>Loading…</p>}
+      {rows === null && !loadError && <Loading />}
       {rows?.length === 0 && <p>No runtimes have been started.</p>}
       {rows && rows.length > 0 && (
         <div style={{ overflowX: "auto" }}>
@@ -117,6 +136,7 @@ export function RuntimesStatus({
             <thead>
               <tr>
                 <th>Space</th>
+                <th>Type</th>
                 <th>User</th>
                 <th>Status</th>
                 <th>CPU</th>
@@ -129,7 +149,10 @@ export function RuntimesStatus({
               {rows.map((row) => (
                 <tr key={row.id}>
                   <td>{row.spaceName}</td>
-                  <td>{row.username ?? "Accountless"}</td>
+                  <td>{row.kind}</td>
+                  <td>
+                    {row.shared ? "Everyone" : (row.username ?? "Accountless")}
+                  </td>
                   <td>
                     {row.status === "stop_failed" ? "Stop failed" : row.status}
                   </td>

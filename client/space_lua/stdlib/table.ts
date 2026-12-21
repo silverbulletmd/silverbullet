@@ -1,23 +1,27 @@
 import { isWidgetValue, makeFragment } from "../fragment.ts";
+import { isTaggedFloat } from "../numeric.ts";
+import { isPromise, rpRun } from "../rp.ts";
 import {
   getMetatable,
   type ILuaFunction,
+  LUA_NONE,
   LuaBuiltinFunction,
-  luaCall,
   type LuaEnv,
+  LuaMultiRes,
+  LuaRuntimeError,
+  LuaTable,
+  type LuaValue,
+  luaCall,
   luaEquals,
   luaFormatNumber,
   luaGet,
-  LuaMultiRes,
-  LuaRuntimeError,
+  luaRejection,
   luaSet,
-  LuaTable,
-  type LuaValue,
+  luaTruthy,
   luaValueToJS,
   singleResult,
 } from "../runtime.ts";
-import { asyncQuickSort, evalPromiseValues } from "../util.ts";
-import { isTaggedFloat } from "../numeric.ts";
+import { evalPromiseValues, rpQuickSort } from "../util.ts";
 
 // For `LuaTable` honor `__len` when present; otherwise use raw array
 // length.  For JS arrays use `.length`.
@@ -45,9 +49,298 @@ function luaLenForTableLib(
   return tbl.length;
 }
 
-async function luaLenForTableLibAsync(sf: any, tbl: LuaTable | any[]) {
-  const r = luaLenForTableLib(sf, tbl);
-  return r instanceof Promise ? await r : r;
+// The functions below run synchronously until something they call returns a
+// Promise: the generator bodies are written like async functions, with
+// `P(v) ? yield v : v` for `await v`, and run by rpRun. Without a Promise they
+// don't yield, so a loop over them is busy time for the run-time budget
+// (budgetTick), like any other Lua loop.
+
+function* concatBody(
+  sf: any,
+  tbl: LuaTable | any[],
+  sep?: string,
+  i?: number,
+  j?: number,
+): Generator<unknown, LuaValue, any> {
+  sep = sep ?? "";
+  i = i ?? 1;
+  if (j === undefined || j === null) {
+    let n = luaLenForTableLib(sf, tbl);
+    if (isPromise(n)) n = yield n;
+    j = n as number;
+  }
+
+  const luaConcatElemToString = (v: any, idx: number): string => {
+    // Concat errors on nil and non-string or non-number values.
+    if (v === null || v === undefined) {
+      throw new LuaRuntimeError(
+        `invalid value (nil) at index ${idx} in table for 'concat'`,
+        sf,
+      );
+    }
+    if (typeof v === "string") {
+      return v;
+    }
+    if (typeof v === "number") {
+      return luaFormatNumber(v);
+    }
+    if (isTaggedFloat(v)) {
+      return luaFormatNumber(v.value, "float");
+    }
+
+    const ty =
+      typeof v === "object" && v instanceof LuaTable ? "table" : typeof v;
+    throw new LuaRuntimeError(
+      `invalid value (${ty}) at index ${idx} in table for 'concat'`,
+      sf,
+    );
+  };
+
+  const parts: unknown[] = [];
+  let hasWidget = false;
+  for (let k = i; k <= j; k++) {
+    let v = Array.isArray(tbl)
+      ? tbl[k - 1]
+      : luaGet(tbl, k, sf.astCtx ?? null, sf);
+    if (isPromise(v)) v = yield v;
+    if (isWidgetValue(v)) {
+      hasWidget = true;
+      parts.push(v);
+    } else {
+      parts.push(luaConcatElemToString(v, k));
+    }
+  }
+  if (!hasWidget) return parts.join(sep);
+  return makeFragment(parts.flatMap((p, idx) => (idx ? [sep, p] : [p])));
+}
+
+function* insertBody(
+  sf: any,
+  tbl: LuaTable,
+  posOrValue: number | any,
+  value?: any,
+): Generator<unknown, LuaValue, any> {
+  let pos: number;
+  let v: any;
+
+  if (value === undefined) {
+    v = posOrValue;
+    let len = luaLenForTableLib(sf, tbl);
+    if (isPromise(len)) len = yield len;
+    pos = (len as number) + 1;
+  } else {
+    pos = posOrValue;
+    v = value;
+  }
+
+  let n = luaLenForTableLib(sf, tbl);
+  if (isPromise(n)) n = yield n;
+
+  // Shift up: for k = n, pos, -1 do t[k+1] = t[k] end
+  for (let k = n as number; k >= pos; k--) {
+    let cur = luaGet(tbl, k, sf.astCtx ?? null, sf);
+    if (isPromise(cur)) cur = yield cur;
+    const set = luaSet(tbl, k + 1, cur, sf);
+    if (isPromise(set)) yield set;
+  }
+
+  const set = luaSet(tbl, pos, v, sf);
+  if (isPromise(set)) yield set;
+  return LUA_NONE;
+}
+
+function* removeBody(
+  sf: any,
+  tbl: LuaTable,
+  pos?: number,
+): Generator<unknown, LuaValue, any> {
+  let n = luaLenForTableLib(sf, tbl);
+  if (isPromise(n)) n = yield n;
+  const p = pos ?? (n as number);
+
+  if (p < 1 || p > (n as number)) {
+    throw new LuaRuntimeError("position out of bounds", sf);
+  }
+
+  let v = luaGet(tbl, p, sf.astCtx ?? null, sf);
+  if (isPromise(v)) v = yield v;
+
+  // Shift down: for k = p, n-1 do t[k] = t[k+1] end; t[n] = nil
+  for (let k = p; k < (n as number); k++) {
+    let next = luaGet(tbl, k + 1, sf.astCtx ?? null, sf);
+    if (isPromise(next)) next = yield next;
+    const set = luaSet(tbl, k, next, sf);
+    if (isPromise(set)) yield set;
+  }
+  const set = luaSet(tbl, n, null, sf);
+  if (isPromise(set)) yield set;
+
+  return v;
+}
+
+function* moveBody(
+  sf: any,
+  a1: LuaTable | any[],
+  f: number,
+  e: number,
+  t: number,
+  a2?: LuaTable | any[],
+): Generator<unknown, LuaValue, any> {
+  if (a2 === undefined || a2 === null) {
+    a2 = a1;
+  }
+
+  if (e < f) {
+    return a2;
+  }
+
+  const count = e - f + 1;
+
+  // When source and destination overlap and destination is ahead of
+  // source then copy backwards to avoid clobbering unread values.
+  if (t > f && a2 === a1) {
+    for (let i = count - 1; i >= 0; i--) {
+      let v = luaGet(a1, f + i, sf.astCtx ?? null, sf);
+      if (isPromise(v)) v = yield v;
+      const set = luaSet(a2, t + i, v, sf);
+      if (isPromise(set)) yield set;
+    }
+  } else {
+    for (let i = 0; i < count; i++) {
+      let v = luaGet(a1, f + i, sf.astCtx ?? null, sf);
+      if (isPromise(v)) v = yield v;
+      const set = luaSet(a2, t + i, v, sf);
+      if (isPromise(set)) yield set;
+    }
+  }
+
+  return a2;
+}
+
+function* sortBody(
+  sf: any,
+  tbl: LuaTable | any[],
+  comp?: ILuaFunction,
+): Generator<unknown, LuaValue, any> {
+  if (Array.isArray(tbl)) {
+    const sorted = rpQuickSort(tbl, (a, b) => {
+      if (comp) {
+        const r = comp.call(sf, a, b);
+        const toOrder = (v: any) => (luaTruthy(singleResult(v)) ? -1 : 0);
+        return isPromise(r) ? r.then(toOrder) : toOrder(r);
+      }
+      return (a as any) < (b as any) ? -1 : 1;
+    });
+    return isPromise(sorted) ? yield sorted : sorted;
+  }
+
+  if (!(tbl instanceof LuaTable)) {
+    return tbl;
+  }
+
+  let n = luaLenForTableLib(sf, tbl);
+  if (isPromise(n)) n = yield n;
+
+  const values: any[] = [];
+  for (let i = 1; i <= (n as number); i++) {
+    let v = luaGet(tbl, i, sf.astCtx ?? null, sf);
+    if (isPromise(v)) v = yield v;
+    values.push(v);
+  }
+
+  const cmp = (a: any, b: any): number | Promise<number> => {
+    if (comp) {
+      const r = luaCall(comp, [a, b], sf.astCtx ?? {}, sf);
+      const toOrder = (v: any) => (luaTruthy(singleResult(v)) ? -1 : 0);
+      return isPromise(r) ? r.then(toOrder) : toOrder(r);
+    }
+
+    const av = isTaggedFloat(a) ? a.value : a;
+    const bv = isTaggedFloat(b) ? b.value : b;
+
+    if (typeof av === "number" && typeof bv === "number") {
+      return av < bv ? -1 : 1;
+    }
+    if (typeof av === "string" && typeof bv === "string") {
+      return av < bv ? -1 : 1;
+    }
+
+    const ta = typeof av;
+    const tb = typeof bv;
+    throw new LuaRuntimeError(`attempt to compare ${ta} with ${tb}`, sf);
+  };
+
+  let sorted = rpQuickSort(values, cmp);
+  if (isPromise(sorted)) sorted = yield sorted;
+
+  for (let i = 1; i <= (n as number); i++) {
+    const set = luaSet(tbl, i, (sorted as any[])[i - 1], sf);
+    if (isPromise(set)) yield set;
+  }
+
+  return tbl;
+}
+
+function* packBody(sf: any, args: any[]): Generator<unknown, LuaValue, any> {
+  const tbl = new LuaTable();
+  const n = args.length;
+  for (let i = 0; i < n; i++) {
+    const set = luaSet(tbl, i + 1, args[i], sf);
+    if (isPromise(set)) yield set;
+  }
+  void tbl.rawSet("n", n);
+  return tbl;
+}
+
+function* unpackBody(
+  sf: any,
+  tbl: LuaTable | any[],
+  i?: number,
+  j?: number,
+): Generator<unknown, LuaValue, any> {
+  i = i === undefined || i === null ? 1 : i;
+  if (j === undefined || j === null) {
+    let n = Array.isArray(tbl) ? tbl.length : luaLenForTableLib(sf, tbl);
+    if (isPromise(n)) n = yield n;
+    j = n as number;
+  }
+
+  if (i > j) {
+    return new LuaMultiRes([]);
+  }
+  const result: LuaValue[] = [];
+  for (let k = i; k <= j; k++) {
+    let v = Array.isArray(tbl)
+      ? tbl[k - 1]
+      : luaGet(tbl, k, sf.astCtx ?? null, sf);
+    if (isPromise(v)) v = yield v;
+    result.push(v);
+  }
+  return new LuaMultiRes(result);
+}
+
+function* findBody(
+  sf: any,
+  tbl: LuaTable | any[],
+  criteriaFn: ILuaFunction,
+  fromIndex: number,
+): Generator<unknown, LuaValue, any> {
+  if (!tbl) {
+    return null;
+  }
+  const startIndex = fromIndex < 1 ? 1 : fromIndex;
+  let n = Array.isArray(tbl) ? tbl.length : luaLenForTableLib(sf, tbl);
+  if (isPromise(n)) n = yield n;
+  for (let i = startIndex; i <= (n as number); i++) {
+    let val = luaGet(tbl, i, sf.astCtx ?? null, sf);
+    if (isPromise(val)) val = yield val;
+    let r = luaCall(criteriaFn, [val], sf.astCtx!, sf);
+    if (isPromise(r)) r = yield r;
+    if (luaTruthy(singleResult(r))) {
+      return new LuaMultiRes([i, val]);
+    }
+  }
+  return null;
 }
 
 export const tableApi = new LuaTable({
@@ -60,60 +353,18 @@ export const tableApi = new LuaTable({
    * @returns The concatenated string.
    */
   concat: new LuaBuiltinFunction({
-    callback: async (
+    callback: (
       sf,
       tbl: LuaTable | any[],
       sep?: string,
       i?: number,
       j?: number,
     ) => {
-      sep = sep ?? "";
-      i = i ?? 1;
-      if (j === undefined || j === null) {
-        j = await luaLenForTableLibAsync(sf, tbl);
+      try {
+        return rpRun(concatBody(sf, tbl, sep, i, j));
+      } catch (e) {
+        return luaRejection(e);
       }
-
-      const luaConcatElemToString = (v: any, idx: number): string => {
-        // Concat errors on nil and non-string or non-number values.
-        if (v === null || v === undefined) {
-          throw new LuaRuntimeError(
-            `invalid value (nil) at index ${idx} in table for 'concat'`,
-            sf,
-          );
-        }
-        if (typeof v === "string") {
-          return v;
-        }
-        if (typeof v === "number") {
-          return luaFormatNumber(v);
-        }
-        if (isTaggedFloat(v)) {
-          return luaFormatNumber(v.value, "float");
-        }
-
-        const ty =
-          typeof v === "object" && v instanceof LuaTable ? "table" : typeof v;
-        throw new LuaRuntimeError(
-          `invalid value (${ty}) at index ${idx} in table for 'concat'`,
-          sf,
-        );
-      };
-
-      const parts: unknown[] = [];
-      let hasWidget = false;
-      for (let k = i; k <= j; k++) {
-        const v = Array.isArray(tbl)
-          ? tbl[k - 1]
-          : await luaGet(tbl, k, sf.astCtx ?? null, sf);
-        if (isWidgetValue(v)) {
-          hasWidget = true;
-          parts.push(v);
-        } else {
-          parts.push(luaConcatElemToString(v, k));
-        }
-      }
-      if (!hasWidget) return parts.join(sep);
-      return makeFragment(parts.flatMap((p, idx) => (idx ? [sep, p] : [p])));
     },
     description:
       "Concatenates table elements from `i` through `j` using an optional separator.",
@@ -133,47 +384,39 @@ export const tableApi = new LuaTable({
    * @param value - The value to insert.
    */
   insert: new LuaBuiltinFunction({
-    callback: async (
+    callback: (
       sf,
       tbl: LuaTable | any[],
       posOrValue: number | any,
       value?: any,
     ) => {
-      if (Array.isArray(tbl)) {
-        // Since we're inserting/appending to a native JS array, we'll also convert the value to a JS value on the fly
-        // this seems like a reasonable heuristic
-        if (value === undefined) {
-          tbl.push(luaValueToJS(posOrValue, sf));
-        } else {
-          tbl.splice(posOrValue - 1, 0, luaValueToJS(value, sf));
+      try {
+        if (Array.isArray(tbl)) {
+          // Since we're inserting/appending to a native JS array, we'll also convert the value to a JS value on the fly
+          // this seems like a reasonable heuristic
+          if (value === undefined) {
+            tbl.push(luaValueToJS(posOrValue, sf));
+          } else {
+            tbl.splice(posOrValue - 1, 0, luaValueToJS(value, sf));
+          }
+          return LUA_NONE;
         }
-        return;
+
+        if (!(tbl instanceof LuaTable)) {
+          return LUA_NONE;
+        }
+
+        // Appending to a table without a metatable: what insertBody does
+        // when there is no __len or __newindex to call
+        if (value === undefined && tbl.metatable === null) {
+          const set = tbl.rawSet(tbl.length + 1, posOrValue);
+          return isPromise(set) ? set.then(() => LUA_NONE) : LUA_NONE;
+        }
+
+        return rpRun(insertBody(sf, tbl, posOrValue, value));
+      } catch (e) {
+        return luaRejection(e);
       }
-
-      if (!(tbl instanceof LuaTable)) {
-        return;
-      }
-
-      let pos: number;
-      let v: any;
-
-      if (value === undefined) {
-        v = posOrValue;
-        pos = (await luaLenForTableLibAsync(sf, tbl)) + 1;
-      } else {
-        pos = posOrValue;
-        v = value;
-      }
-
-      const n = await luaLenForTableLibAsync(sf, tbl);
-
-      // Shift up: for k = n, pos, -1 do t[k+1] = t[k] end
-      for (let k = n; k >= pos; k--) {
-        const cur = await luaGet(tbl, k, sf.astCtx ?? null, sf);
-        await luaSet(tbl, k + 1, cur, sf);
-      }
-
-      await luaSet(tbl, pos, v, sf);
     },
     description:
       "Inserts a value at a position, shifting later elements, or appends it when no position is supplied.",
@@ -206,40 +449,28 @@ export const tableApi = new LuaTable({
    * @param pos - The position of the element to remove.
    */
   remove: new LuaBuiltinFunction({
-    callback: async (sf, tbl: LuaTable | any[], pos?: number) => {
-      if (Array.isArray(tbl)) {
-        const n = tbl.length;
-        const p = pos ?? n;
-        if (p < 1 || p > n) {
-          throw new LuaRuntimeError("position out of bounds", sf);
+    callback: (sf, tbl: LuaTable | any[], pos?: number) => {
+      try {
+        if (Array.isArray(tbl)) {
+          const n = tbl.length;
+          const p = pos ?? n;
+          if (p < 1 || p > n) {
+            throw new LuaRuntimeError("position out of bounds", sf);
+          }
+          const idx = p - 1;
+          const v = tbl[idx];
+          tbl.splice(idx, 1);
+          return v;
         }
-        const idx = p - 1;
-        const v = tbl[idx];
-        tbl.splice(idx, 1);
-        return v;
+
+        if (!(tbl instanceof LuaTable)) {
+          return null;
+        }
+
+        return rpRun(removeBody(sf, tbl, pos));
+      } catch (e) {
+        return luaRejection(e);
       }
-
-      if (!(tbl instanceof LuaTable)) {
-        return null;
-      }
-
-      const n = await luaLenForTableLibAsync(sf, tbl);
-      const p = pos ?? n;
-
-      if (p < 1 || p > n) {
-        throw new LuaRuntimeError("position out of bounds", sf);
-      }
-
-      const v = await luaGet(tbl, p, sf.astCtx ?? null, sf);
-
-      // Shift down: for k = p, n-1 do t[k] = t[k+1] end; t[n] = nil
-      for (let k = p; k < n; k++) {
-        const next = await luaGet(tbl, k + 1, sf.astCtx ?? null, sf);
-        await luaSet(tbl, k, next, sf);
-      }
-      await luaSet(tbl, n, null, sf);
-
-      return v;
     },
     description:
       "Removes and returns an element, shifting later elements down.",
@@ -267,7 +498,7 @@ export const tableApi = new LuaTable({
    * @returns a2.
    */
   move: new LuaBuiltinFunction({
-    callback: async (
+    callback: (
       sf,
       a1: LuaTable | any[],
       f: number,
@@ -275,31 +506,11 @@ export const tableApi = new LuaTable({
       t: number,
       a2?: LuaTable | any[],
     ) => {
-      if (a2 === undefined || a2 === null) {
-        a2 = a1;
+      try {
+        return rpRun(moveBody(sf, a1, f, e, t, a2));
+      } catch (err) {
+        return luaRejection(err);
       }
-
-      if (e < f) {
-        return a2;
-      }
-
-      const count = e - f + 1;
-
-      // When source and destination overlap and destination is ahead of
-      // source then copy backwards to avoid clobbering unread values.
-      if (t > f && a2 === a1) {
-        for (let i = count - 1; i >= 0; i--) {
-          const v = await luaGet(a1, f + i, sf.astCtx ?? null, sf);
-          await luaSet(a2, t + i, v, sf);
-        }
-      } else {
-        for (let i = 0; i < count; i++) {
-          const v = await luaGet(a1, f + i, sf.astCtx ?? null, sf);
-          await luaSet(a2, t + i, v, sf);
-        }
-      }
-
-      return a2;
     },
     description:
       "Moves an inclusive element range to a destination table while handling overlaps.",
@@ -325,55 +536,12 @@ export const tableApi = new LuaTable({
    * @returns The sorted table.
    */
   sort: new LuaBuiltinFunction({
-    callback: async (sf, tbl: LuaTable | any[], comp?: ILuaFunction) => {
-      if (Array.isArray(tbl)) {
-        return await asyncQuickSort(tbl, async (a, b) => {
-          if (comp) {
-            return (await comp.call(sf, a, b)) ? -1 : 0;
-          }
-          return (a as any) < (b as any) ? -1 : 1;
-        });
+    callback: (sf, tbl: LuaTable | any[], comp?: ILuaFunction) => {
+      try {
+        return rpRun(sortBody(sf, tbl, comp));
+      } catch (e) {
+        return luaRejection(e);
       }
-
-      if (!(tbl instanceof LuaTable)) {
-        return tbl;
-      }
-
-      const n = await luaLenForTableLibAsync(sf, tbl);
-
-      const values: any[] = [];
-      for (let i = 1; i <= n; i++) {
-        values.push(await luaGet(tbl, i, sf.astCtx ?? null, sf));
-      }
-
-      const cmp = async (a: any, b: any): Promise<number> => {
-        if (comp) {
-          const r = await luaCall(comp, [a, b], sf.astCtx ?? {}, sf);
-          return r ? -1 : 0;
-        }
-
-        const av = isTaggedFloat(a) ? a.value : a;
-        const bv = isTaggedFloat(b) ? b.value : b;
-
-        if (typeof av === "number" && typeof bv === "number") {
-          return av < bv ? -1 : 1;
-        }
-        if (typeof av === "string" && typeof bv === "string") {
-          return av < bv ? -1 : 1;
-        }
-
-        const ta = typeof av;
-        const tb = typeof bv;
-        throw new LuaRuntimeError(`attempt to compare ${ta} with ${tb}`, sf);
-      };
-
-      const sorted = await asyncQuickSort(values, cmp);
-
-      for (let i = 1; i <= n; i++) {
-        await luaSet(tbl, i, sorted[i - 1], sf);
-      }
-
-      return tbl;
     },
     description:
       "Sorts a table in place using ascending order or an optional comparison function.",
@@ -499,14 +667,12 @@ export const tableApi = new LuaTable({
    * and t.n = n (the total number of arguments).
    */
   pack: new LuaBuiltinFunction({
-    callback: async (sf, ...args: any[]) => {
-      const tbl = new LuaTable();
-      const n = args.length;
-      for (let i = 0; i < n; i++) {
-        await luaSet(tbl, i + 1, args[i], sf);
+    callback: (sf, ...args: any[]) => {
+      try {
+        return rpRun(packBody(sf, args));
+      } catch (e) {
+        return luaRejection(e);
       }
-      void tbl.rawSet("n", n);
-      return tbl;
     },
     description:
       "Packs all arguments into a table with a count stored in field `n`.",
@@ -525,25 +691,12 @@ export const tableApi = new LuaTable({
    * Empty range returns no values (null), not an empty multi-res.
    */
   unpack: new LuaBuiltinFunction({
-    callback: async (sf, tbl: LuaTable | any[], i?: number, j?: number) => {
-      i = i === undefined || i === null ? 1 : i;
-      if (j === undefined || j === null) {
-        j = Array.isArray(tbl)
-          ? tbl.length
-          : await luaLenForTableLibAsync(sf, tbl);
+    callback: (sf, tbl: LuaTable | any[], i?: number, j?: number) => {
+      try {
+        return rpRun(unpackBody(sf, tbl, i, j));
+      } catch (e) {
+        return luaRejection(e);
       }
-
-      if (i > j) {
-        return new LuaMultiRes([]);
-      }
-      const result: LuaValue[] = [];
-      for (let k = i; k <= j; k++) {
-        const v = Array.isArray(tbl)
-          ? tbl[k - 1]
-          : await luaGet(tbl, k, sf.astCtx ?? null, sf);
-        result.push(v);
-      }
-      return new LuaMultiRes(result);
     },
     description:
       "Returns the table values from index `i` through `j` as separate results.",
@@ -567,26 +720,17 @@ export const tableApi = new LuaTable({
    * @returns Lua multi value of index, value, or nil if no element is found.
    */
   find: new LuaBuiltinFunction({
-    callback: async (
+    callback: (
       sf,
       tbl: LuaTable | any[],
       criteriaFn: ILuaFunction,
       fromIndex = 1,
     ) => {
-      if (!tbl) {
-        return null;
+      try {
+        return rpRun(findBody(sf, tbl, criteriaFn, fromIndex));
+      } catch (e) {
+        return luaRejection(e);
       }
-      const startIndex = fromIndex < 1 ? 1 : fromIndex;
-      const n = Array.isArray(tbl)
-        ? tbl.length
-        : await luaLenForTableLibAsync(sf, tbl);
-      for (let i = startIndex; i <= n; i++) {
-        const val = await luaGet(tbl, i, sf.astCtx ?? null, sf);
-        if (await luaCall(criteriaFn, [val], sf.astCtx!, sf)) {
-          return new LuaMultiRes([i, val]);
-        }
-      }
-      return null;
     },
     description:
       "Finds the first array element accepted by a predicate and returns its index and value.",

@@ -160,7 +160,9 @@ fn start_server_on(root: tempfile::TempDir) -> Option<(Server, String)> {
     let mut server = Server(child, root);
     let base = format!("http://127.0.0.1:{port}");
 
-    let client = reqwest::blocking::Client::new();
+    let client = silverbullet_server_common::http_client::blocking_client_builder()
+        .build()
+        .unwrap();
     for _ in 0..300 {
         if client
             .get(format!("{base}/.ping"))

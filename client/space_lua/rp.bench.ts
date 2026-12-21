@@ -1,10 +1,13 @@
-import { bench } from "vitest";
 import { readFile } from "node:fs/promises";
+import { bench } from "vitest";
+
 // Measure synchronous Result-or-Promise paths with parsing excluded.
 // Each benchmark gets a fresh environment with string.format and type;
 // extend makeEnv for snippets needing more standard-library functions.
 
-import { evalStatement } from "./eval.ts";
+import { makeLuaBudget } from "./budget.ts";
+import { evalStatement } from "./compiler/compile.ts";
+import { parseBlock as parseLua } from "./parse.ts";
 import {
   LuaBuiltinFunction,
   LuaEnv,
@@ -13,8 +16,6 @@ import {
   LuaTable,
   luaTypeOf,
 } from "./runtime.ts";
-import { parseBlock as parseLua } from "./parse.ts";
-import { makeLuaBudget } from "./budget.ts";
 
 const LOOP = 100000;
 const SMALL = 20000;
@@ -45,7 +46,7 @@ function makeEnv(withBudget = false): { global: LuaEnv; sf: LuaStackFrame } {
 async function run(ast: any, withBudget = false) {
   const { global, sf } = makeEnv(withBudget);
   try {
-    const r = evalStatement(ast, global, sf, false);
+    const r = evalStatement(ast, global, sf);
     if (r instanceof Promise) {
       await r;
     }

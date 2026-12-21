@@ -154,6 +154,7 @@ fn runtime_error_response(e: RuntimeError) -> Response {
         RuntimeError::Eval(_) => (StatusCode::INTERNAL_SERVER_ERROR, "script_error"),
         RuntimeError::SelectorNotFound(_) => (StatusCode::NOT_FOUND, "selector_not_found"),
         RuntimeError::InvalidSelector(_) => (StatusCode::BAD_REQUEST, "invalid_selector"),
+        RuntimeError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
     };
     (
         status,

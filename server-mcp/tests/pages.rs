@@ -615,3 +615,38 @@ async fn read_several_pages_in_one_call() {
         .await;
     assert!(is_error(&sliced), "{sliced}");
 }
+
+#[tokio::test]
+async fn read_ranges_merge_overlaps_and_isolate_missing_pages() {
+    let env = env();
+    env.write("Notes", "skip\nsecond\nthird\nfourth\nskip\nsixth")
+        .await;
+    env.write("Other", "first\nskip").await;
+    let ranges = json!([
+        {"page":"Notes","offset":3,"limit":2},
+        {"page":"Other","offset":1,"limit":1},
+        {"page":"Notes","offset":2,"limit":2},
+        {"page":"Notes","offset":6,"limit":2},
+        {"page":"Missing","offset":1,"limit":1}
+    ]);
+    let r = env.call("read", json!({"ranges":ranges})).await;
+    assert!(!is_error(&r), "{r}");
+    assert_eq!(text(&r).matches("third").count(), 1);
+    assert!(!text(&r).contains("skip"));
+    let pages = &r["structuredContent"]["pages"];
+    assert_eq!(
+        pages[0]["text"],
+        "    2\tsecond\n    3\tthird\n    4\tfourth"
+    );
+    assert_eq!(pages[1]["text"], "    1\tfirst");
+    assert_eq!(pages[2]["text"], "    6\tsixth");
+    assert!(pages[3]["error"].is_string());
+    for bad in [
+        json!({"ranges":ranges,"page":"Other"}),
+        json!({"ranges":ranges,"outline":true}),
+        json!({"ranges":[]}),
+        json!({"ranges":[{"page":"Notes","offset":0,"limit":1}]}),
+    ] {
+        assert!(is_error(&env.call("read", bad).await));
+    }
+}

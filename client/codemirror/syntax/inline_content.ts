@@ -12,6 +12,7 @@ import {
   resolveTransclusionUrl,
 } from "@silverbulletmd/silverbullet/lib/transclusion";
 import type { Client } from "../../client.ts";
+import { aliasIndex } from "../../lib/page_meta.ts";
 import { parse } from "../../markdown_parser/parse_tree.ts";
 import { buildExtendedMarkdownLanguage } from "../../markdown_parser/parser.ts";
 import { renderMarkdown } from "../../markdown_renderer/compose.ts";
@@ -59,6 +60,7 @@ export function inlineContentPlugin(client: Client) {
             transclusion,
             client.currentPath(),
             client.clientSystem.allKnownFiles,
+            aliasIndex(client.ui.viewState.allPages),
           );
 
           const renderingSyntax =

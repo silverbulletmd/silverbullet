@@ -89,10 +89,10 @@ hostnameTest(
     );
     await page.getByLabel("Path", { exact: true }).fill("/work");
     await page.getByRole("button", { name: "Create", exact: true }).click();
-    // Entered from the spaces list, so creating returns there
-    await expect(page).toHaveURL(/\/\.dashboard\/?$/);
     await expect(page.getByRole("status")).toHaveText("Space created.");
     const workId = await spaceIdNamed(page, sbServer, "Work");
+    // Creating opens the new space's settings
+    await expect(page).toHaveURL(new RegExp(`/\\.dashboard/${workId}$`));
     await adminApi(page, sbServer, "PATCH", `spaces/${workId}`, {
       access: "write",
     });
@@ -115,13 +115,13 @@ hostnameTest(
       .selectOption(`host:team.localhost:${sbServer.port}`);
     await page.getByLabel("Path", { exact: true }).fill("/wiki");
     await page.getByRole("button", { name: "Create", exact: true }).click();
-    await expect(page).toHaveURL(/\/\.dashboard\/?$/);
     const wikiId = await spaceIdNamed(page, sbServer, "Wiki");
+    await expect(page).toHaveURL(new RegExp(`/\\.dashboard/${wikiId}$`));
     await adminApi(page, sbServer, "PATCH", `spaces/${wikiId}`, {
       access: "write",
     });
 
-    // Opened directly rather than from the list, so saving stays here
+    // Saving stays on the space's settings
     await page.goto(`${sbServer.url}/.dashboard/${encodeURIComponent(wikiId)}`);
     await page.getByLabel("Path", { exact: true }).fill("/docs");
     await page

@@ -17,6 +17,7 @@ test.use({
   spaceFiles: {
     "Draft.md": "# Draft\n",
     "Topic.md": "# Topic\n\nA topic page.\n",
+    "Outline.md": "* Planning for [[Topic]]\n  * a child detail\n",
     "Concepts.md": conceptIndex,
     "Widgets.md": [
       "Intro.",
@@ -63,6 +64,8 @@ test("editing a tagged, linked note updates queries and backlinks", async ({
   const topic = page.locator("#sb-editor .cm-content");
   await expect(topic).toContainText("Linked Mentions", { timeout: 20_000 });
   await expect(topic).toContainText("Research connects the idea");
+  // A mention's child bullets show nested under it
+  await expect(topic).toContainText("a child detail");
 });
 
 test("widgets compose inside tables, transclusions and emphasis", async ({

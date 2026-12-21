@@ -223,20 +223,14 @@ async fn lua_runtime_disabled_is_actionable_error() {
 
 #[tokio::test]
 async fn lua_maps_runtime_failures_to_actionable_text() {
-    for (error, expected) in [
-        (
-            RuntimeError::NotReady,
-            "runtime is starting or unavailable; retry shortly",
-        ),
-        (
-            RuntimeError::Timeout,
-            "timed out after 60s; narrow the query or add a limit",
-        ),
+    let env = env_answering(vec![
+        Err(RuntimeError::NotReady),
+        Err(RuntimeError::Timeout),
+    ]);
+    for expected in [
+        "runtime is starting or unavailable; retry shortly",
+        "timed out after 60s; narrow the query or add a limit",
     ] {
-        let error = std::sync::Mutex::new(Some(error));
-        let env = env(Script::new(move |_, _, _| {
-            Err(error.lock().unwrap().take().unwrap())
-        }));
         let r = env.lua("1").await;
         assert!(is_error(&r));
         assert!(
@@ -263,9 +257,11 @@ async fn lua_result_truncated() {
 
 #[tokio::test]
 async fn lua_list_result_starts_with_its_count() {
-    let env = env(Script::new(|_, _, _| {
-        ok(json!([{"name": "A"}, {"name": "B"}, {"name": "C"}]))
-    }));
+    let env = env_answering(vec![
+        ok(json!([{"name": "A"}, {"name": "B"}, {"name": "C"}])),
+        ok(json!([{"name": "A"}])),
+        ok(json!([])),
+    ]);
     let r = env.lua("query[[from p = index.pages()]]").await;
     assert!(!is_error(&r), "{r}");
     let t = text(&r);
@@ -282,14 +278,21 @@ async fn lua_list_result_starts_with_its_count() {
     assert_eq!(r["structuredContent"]["count"], 3);
     assert_eq!(r["structuredContent"]["result"][2]["name"], "C");
 
-    let env = env_with(json!([{"name": "A"}]));
     assert!(text(&env.lua("x()").await).starts_with("1 result\n\n["));
-    let env = env_with(json!([]));
     assert_eq!(text(&env.lua("x()").await), "0 results\n\n[]");
 }
 
 fn env_with(value: Value) -> Env {
     env(Script::new(move |_, _, _| ok(value.clone())))
+}
+
+/// One environment whose runtime answers each call with the next of
+/// `answers`: a space boot costs about a second.
+fn env_answering(answers: Vec<Result<Value, RuntimeError>>) -> Env {
+    let answers = std::sync::Mutex::new(std::collections::VecDeque::from(answers));
+    env(Script::new(move |_, _, _| {
+        answers.lock().unwrap().pop_front().expect("an answer left")
+    }))
 }
 
 #[tokio::test]
@@ -346,8 +349,9 @@ async fn lua_list_cut_by_the_runtime_counts_the_rows_it_left_out() {
 
 #[tokio::test]
 async fn lua_non_list_result_has_no_count() {
-    for value in [json!({"a": 1}), json!("text"), json!(2), json!(null)] {
-        let env = env_with(value.clone());
+    let values = [json!({"a": 1}), json!("text"), json!(2), json!(null)];
+    let env = env_answering(values.iter().cloned().map(ok).collect());
+    for value in values {
         let r = env.lua("x()").await;
         assert_eq!(text(&r), serde_json::to_string_pretty(&value).unwrap());
         assert!(r["structuredContent"].get("count").is_none(), "{r}");
@@ -721,36 +725,6 @@ async fn search_semantic_maps_to_natural() {
     assert!(!t.contains("natural"));
 }
 
-#[tokio::test]
-async fn search_returns_page_and_passage() {
-    let env = env(Script::new(|_, _, _| ok(Value::Null)));
-    env.call(
-        "write",
-        json!({"page": "Garden/Ferns", "content": "# Ferns\n\nWater the ferns weekly.\n"}),
-    )
-    .await;
-    // The index catches up on its own schedule.
-    let mut found = Value::Null;
-    for _ in 0..40 {
-        let r = env.call("search", json!({"text": "ferns weekly"})).await;
-        assert!(!is_error(&r), "{r}");
-        if r["structuredContent"]["items"]
-            .as_array()
-            .is_some_and(|items| !items.is_empty())
-        {
-            found = r;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    assert!(!found.is_null(), "page never became searchable");
-    assert!(text(&found).contains("Garden/Ferns — "));
-    assert_eq!(
-        found["structuredContent"]["items"][0]["page"],
-        "Garden/Ferns"
-    );
-}
-
 /// Search asks the space to let its index catch up first, so it sees a
 /// write made just before, with no retrying.
 #[tokio::test(flavor = "multi_thread")]
@@ -758,7 +732,7 @@ async fn search_right_after_a_write_sees_it() {
     let env = env(Script::new(|_, _, _| ok(Value::Null)));
     let mut revision = Value::Null;
     for word in ["fiddlehead", "bracken", "maidenhair"] {
-        let content = format!("# Ferns\n\nWater the {word} weekly.\n");
+        let content = format!("# Ferns\n\n🌿 Water the {word} weekly.\n");
         let mut args = json!({"page": "Garden/Ferns", "content": content});
         if !revision.is_null() {
             args["ifRevision"] = revision;
@@ -772,6 +746,11 @@ async fn search_right_after_a_write_sees_it() {
             r["structuredContent"]["items"][0]["page"], "Garden/Ferns",
             "{word}: {r}"
         );
+        assert_eq!(
+            r["structuredContent"]["items"][0]["sourceRef"],
+            "Garden/Ferns@22"
+        );
+        assert!(text(&r).contains("[[Garden/Ferns@22]]"), "{word}: {r}");
         assert_eq!(r["content"].as_array().unwrap().len(), 1, "a note: {r}");
     }
 }
@@ -783,9 +762,83 @@ async fn search_rejects_bad_arguments() {
         json!({}),
         json!({"text": "  "}),
         json!({"text": "a", "mode": "fuzzy"}),
+        json!({"text": "a", "scope": "unknown"}),
+        json!({"text": "a", "alternatives": [" "]}),
+        json!({"text": "a", "alternatives": ["b", "c", "d"]}),
+        json!({"text": "a", "mode": "related", "alternatives": ["b"]}),
+        json!({"text": "a", "mode": "related", "include": ["b"]}),
         json!({"text": "a", "limit": 0}),
     ] {
         let r = env.call("search", args.clone()).await;
         assert!(is_error(&r), "{args}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_interleaves_filtered_pages_and_tracks_the_queries_for_each_passage() {
+    let env = env(Script::new(|_, _, _| ok(Value::Null)));
+    for (page, content) in [
+        (
+            "Orchard",
+            "# Changes\nPear harvest\nPear harvest\nPear harvest",
+        ),
+        ("Meadow", "Wildflower planting"),
+        ("Hill", "Pear harvest"),
+        ("Library/Harvest", "Wildflower planting"),
+        ("Lake", "Wildflower planting"),
+    ] {
+        let r = env
+            .call("write", json!({"page":page,"content":content}))
+            .await;
+        assert!(!is_error(&r), "{r}");
+    }
+    let r = env
+        .call_as(
+            "runtime-off",
+            "search",
+            json!({
+                "text":"pear","alternatives":["wildflower","harvest"],"mode":"phrase",
+                "scope":"pages","include":["Orchard","Hill","Library/Harvest","Meadow"],
+                "exclude":["Hill"],"limit":2
+            }),
+        )
+        .await;
+    assert!(!is_error(&r), "{r}");
+    let items = r["structuredContent"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4, "{r}");
+    assert_eq!(items[0]["page"], "Orchard");
+    assert_eq!(items[0]["queries"], json!([1, 3]));
+    assert_eq!(items[0]["sourceRef"], "Orchard@10");
+    assert_eq!(items[3]["page"], "Meadow");
+    assert_eq!(items[3]["queries"], json!([2]));
+    assert!(
+        text(&r).contains("Changes") && text(&r).contains("L2"),
+        "{r}"
+    );
+    let r = env
+        .call(
+            "search",
+            json!({"text":"pear missingterm","mode":"words","limit":1}),
+        )
+        .await;
+    assert_eq!(r["structuredContent"]["items"][0]["relaxed"], true, "{r}");
+    assert!(
+        text(&r).contains("relaxed") && text(&r).contains("1 of 2"),
+        "{r}"
+    );
+    let r = env
+        .call("search", json!({"text":"Orchard","mode":"phrase"}))
+        .await;
+    assert_eq!(r["structuredContent"]["items"][0]["nameOnly"], true, "{r}");
+    assert_eq!(r["structuredContent"]["items"][0]["sourceRef"], "Orchard");
+    assert!(text(&r).contains("[[Orchard]]"), "{r}");
+    assert!(!text(&r).contains("L1"), "{r}");
+    let r = env
+        .call(
+            "search",
+            json!({"text":"pear","alternatives":["wildflower"],"mode":"phrase","limit":1}),
+        )
+        .await;
+    assert_eq!(r["structuredContent"]["totalIsLowerBound"], true, "{r}");
+    assert!(text(&r).contains("1 of at least"), "{r}");
 }

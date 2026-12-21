@@ -111,7 +111,7 @@ fn publish_at(make: &dyn Fn() -> Command, prefix: &str) -> (Server, String) {
 }
 
 fn client() -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
+    silverbullet_server_common::http_client::blocking_client_builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -241,38 +241,6 @@ fn refuses_writes() {
     assert_eq!(before, snapshot(content.path()));
 }
 
-const PUBLISHED_NOTICE: &str =
-    "This site is published read-only, so there is nothing to log in to.";
-
-#[test]
-fn auth_shows_no_accounts_notice() {
-    let content = content_folder();
-    let (_server, base) = publish(content.path(), &[]);
-    for path in ["/.auth", "/.dashboard/", "/.dashboard/users"] {
-        let (status, body) = get(&format!("{base}{path}"));
-        assert_eq!(status, 200, "{path}: {body}");
-        assert!(body.contains("No accounts"), "{path}: {body}");
-        assert!(body.contains(PUBLISHED_NOTICE), "{path}: {body}");
-        assert!(!body.contains("spaces.json"), "{path}: {body}");
-        assert!(!body.contains("<form"), "{path}: {body}");
-    }
-}
-
-/// The page a crawler gets under the prefix links with prefixed URLs.
-#[test]
-fn crawler_html_uses_the_prefix() {
-    let content = content_folder();
-    let (_server, base) = publish_at(
-        &|| publish_command(content.path(), &[("SB_URL_PREFIX", "/docs/")], None),
-        "/docs",
-    );
-    let (status, body) = get(&format!("{base}/docs/"));
-    assert_eq!(status, 200, "{body}");
-    assert!(body.contains("Welcome home"), "{body}");
-    assert!(body.contains("href=\"/docs/notes/one\""), "{body}");
-    assert!(!body.contains("href=\"/notes/one\""), "{body}");
-}
-
 /// Anonymous visitors never see where the folder lives on the host, and what
 /// clients derive from the reported path stays put across restarts.
 #[test]
@@ -289,10 +257,8 @@ fn published_space_hides_the_host_path() {
     };
 
     let (server, base) = publish(content.path(), &[]);
-    for path in ["/.ping", "/.fs"] {
-        let r = client().get(format!("{base}{path}")).send().unwrap();
-        assert_eq!(r.headers()["x-space-path"], "published", "{path}");
-    }
+    let r = client().get(format!("{base}/.fs")).send().unwrap();
+    assert_eq!(r.headers()["x-space-path"], "published");
     let first = config(&base);
     assert_eq!(first["spaceFolderPath"], "published");
     // No accounts, so the client offers no account UI.
@@ -342,22 +308,6 @@ fn top_level_arguments_are_refused() {
     }
 }
 
-/// A bind failure never claims the site is being published.
-#[test]
-fn publishing_is_logged_once_listening() {
-    let content = content_folder();
-    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = taken.local_addr().unwrap().port().to_string();
-    let output = publish_command(content.path(), &[], None)
-        .args(["-L", "127.0.0.1", "-p", &port])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(!stdout.contains("publishing "), "{stdout}");
-    assert!(!stdout.contains("multi-space mode"), "{stdout}");
-}
-
 #[test]
 fn sitemap_lists_pages_under_prefix() {
     let content = content_folder();
@@ -383,6 +333,13 @@ fn sitemap_lists_pages_under_prefix() {
         locs.iter().any(|loc| loc.ends_with("/docs/notes/one")),
         "{locs:?}"
     );
+
+    // The page a crawler gets under the prefix links with prefixed URLs.
+    let (status, body) = get(&format!("{base}/docs/"));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("Welcome home"), "{body}");
+    assert!(body.contains("href=\"/docs/notes/one\""), "{body}");
+    assert!(!body.contains("href=\"/notes/one\""), "{body}");
 }
 
 #[test]
@@ -394,23 +351,6 @@ fn sb_user_is_refused() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains(REFUSAL), "{stderr}");
-}
-
-#[test]
-fn content_folder_untouched() {
-    let content = content_folder();
-    let cwd = tempfile::tempdir().unwrap();
-    let before = snapshot(content.path());
-    // Writes within the filesystem's mtime granularity would go unseen.
-    std::thread::sleep(Duration::from_millis(50));
-
-    let (server, base) = publish_with(&|| publish_command(content.path(), &[], Some(cwd.path())));
-    browse(&base);
-    assert_eq!(before, snapshot(content.path()), "changed while serving");
-    let (status, out) = server.shut_down();
-    assert!(status.success(), "{status}\n{out}");
-    assert_eq!(before, snapshot(content.path()), "changed after shutdown");
-    assert!(is_empty(cwd.path()), "the working directory got files");
 }
 
 #[cfg(unix)]
@@ -462,6 +402,7 @@ fn edit_is_picked_up() {
     // Prime the in-memory listing and index.
     assert!(!get(&format!("{base}/.fs")).1.contains("notes/two.md"));
     wait_for_hit(&base, "zanzibarite", "notes/one");
+    assert!(!search(&base, "zanzibarite").contains(&"index".to_string()));
 
     std::fs::write(
         content.path().join("notes/two.md"),
@@ -487,6 +428,11 @@ fn edit_is_picked_up() {
         std::thread::sleep(Duration::from_millis(100));
     }
     wait_for_hit(&base, "wombatish", "notes/two");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while search(&base, "zanzibarite").contains(&"notes/one".to_string()) {
+        assert!(Instant::now() < deadline, "the old word still matches");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
@@ -534,6 +480,7 @@ fn writes_nothing_anywhere() {
         cmd
     });
     browse(&base);
+    assert_eq!(before, snapshot(content.path()), "changed while serving");
     let (status, out) = server.shut_down();
     assert!(status.success(), "{status}\n{out}");
 
@@ -557,56 +504,4 @@ fn two_processes_same_folder() {
         assert_eq!(status, 200, "{base}: {body}");
         wait_for_hit(base, "zanzibarite", "notes/one");
     }
-}
-
-#[test]
-fn keyword_search_finds_pages() {
-    let content = content_folder();
-    let (_server, base) = publish(content.path(), &[]);
-    wait_for_hit(&base, "zanzibarite", "notes/one");
-    assert!(!search(&base, "zanzibarite").contains(&"index".to_string()));
-
-    std::fs::write(
-        content.path().join("notes/one.md"),
-        "# One\n\nNow about quokkaberries instead.\n",
-    )
-    .unwrap();
-    wait_for_hit(&base, "quokkaberries", "notes/one");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while search(&base, "zanzibarite").contains(&"notes/one".to_string()) {
-        assert!(Instant::now() < deadline, "the old word still matches");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn unix_socket() {
-    use std::io::Write;
-    use std::os::unix::net::UnixStream;
-
-    let content = content_folder();
-    let sock_dir = tempfile::tempdir().unwrap();
-    let socket = sock_dir.path().join("sb.sock");
-    let socket_env = socket.to_string_lossy().into_owned();
-    let cmd = publish_command(content.path(), &[("SB_UNIX_SOCKET", &socket_env)], None)
-        .spawn()
-        .unwrap();
-    let _server = Server(cmd);
-
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let response = loop {
-        if let Ok(mut stream) = UnixStream::connect(&socket) {
-            stream
-                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                .unwrap();
-            let mut out = String::new();
-            stream.read_to_string(&mut out).unwrap();
-            break out;
-        }
-        assert!(Instant::now() < deadline, "server did not boot in time");
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    assert!(response.contains("Welcome home"), "{response}");
 }

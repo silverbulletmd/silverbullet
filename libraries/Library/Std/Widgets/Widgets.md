@@ -19,6 +19,7 @@ To set where a view docks space-wide — and whether it starts open, folded, or 
 ## Buttons
 ```space-lua
 -- priority: 10
+-- lazy: true
 --- Renders a button that runs `callback` when clicked; `text` is shown literally.
 --- @param text string the button label
 --- @param callback function run on click
@@ -77,28 +78,8 @@ end
 ## Table of contents
 ```space-lua
 -- priority: 10
+-- lazy: true
 widgets = widgets or {}
-
-config.defineCategory {
-  name = "Widgets",
-  description = "Enable and configure built-in widgets (table of contents, linked mentions, etc.)",
-  priority = 45,
-}
-
--- The Table of Contents view has no `enabled` key -- it remembers its own dock
--- and open state -- but it does have a floor: a page with fewer headers than
--- this has no outline worth showing, so the view renders nothing at all there.
-config.define("std.widgets.toc", {
-  type = "object",
-  properties = {
-    minHeaders = {
-      type = "number",
-      default = 3,
-      description = "Minimum number of headers required before rendering a table of contents at all.",
-      ui = { category = "Widgets", label = "Minimum headers for TOC", priority = 3 },
-    },
-  }
-})
 
 -- Returns ATX headings as {name, pos, level}; defaults to the current page.
 function widgets.tocHeaders(text)
@@ -247,12 +228,40 @@ local function mentionSource(r)
   }
 end
 
+-- A snippet line below the mention (a child bullet) as a nested list item.
+-- Tasks stay real tasks: the snippet gave each a page@pos ref, kept as a
+-- small link so the checkbox writes back to its source page.
+local function mentionChild(line, sourcePage)
+  -- The snippet's marker for lines cut off past its limit
+  if line == "..." then return "  * …" end
+  local indent, body = line:match("^(%s+)(.*)$")
+  if not indent then return nil end
+  body = body:gsub("^[%*%-%+]%s+", ""):gsub("^%d+[%.%)]%s+", "")
+  local state, rest = body:match("^%[([^%]]+)%]%s+(.*)$")
+  if state then
+    local ref
+    ref, rest = rest:match("^%[%[([^%]|]+@%d+)%]%]%s*(.*)$")
+    if ref then
+      local summary = widget.markdownSummary(rest, { sourcePage = sourcePage })
+      return indent .. "* [" .. state .. "] " .. summary .. " " .. markdown.link(ref, "↗")
+    end
+  end
+  local summary = widget.markdownSummary(body, { sourcePage = sourcePage })
+  if summary.html == "" then return nil end
+  return indent .. "* " .. summary
+end
+
 local function linkedMentionsSummary(pageName)
   local rows = {}
   for _, r in ipairs(mentions(pageName)) do
-    local line = (r.snippet or ""):match("^[^\n]*")
+    local snippet = r.snippet or ""
+    local line = snippet:match("^[^\n]*")
     local summary = widget.markdownSummary(line, { sourcePage = r.page })
     table.insert(rows, "* " .. mentionSource(r) .. " — " .. summary)
+    for child in snippet:gmatch("\n([^\n]*)") do
+      local item = mentionChild(child, r.page)
+      if item then table.insert(rows, item) end
+    end
   end
   return table.concat(rows, "\n")
 end
@@ -301,6 +310,7 @@ view.define {
 ## Linked tasks
 ```space-lua
 -- priority: 10
+-- lazy: true
 
 -- Linked tasks as Markdown without a heading, or "" when empty.
 -- taskItemFull includes page@pos refs so checkboxes write back to their

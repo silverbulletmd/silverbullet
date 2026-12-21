@@ -18,8 +18,11 @@ import type {
   LuaPropField,
   LuaUnaryExpression,
 } from "./ast.ts";
-import { evalExpression, luaOp } from "./eval.ts";
+import { evalExpression } from "./compiler/compile.ts";
 import { isWidgetValue } from "./fragment.ts";
+import { RowEnv } from "./query_env.ts";
+import { luaOp } from "./operators.ts";
+import { isPromise } from "./rp.ts";
 import {
   jsToLuaValue,
   LuaEnv,
@@ -135,6 +138,96 @@ function buildItemEnvLocal(
 
 export { buildItemEnvLocal as buildItemEnv };
 
+/**
+ * Per-row environments for evaluating `exprs`. One env is reused row after
+ * row unless an expression could keep it beyond its row (a closure or a
+ * nested query might) or an earlier row is still evaluating; such rows get
+ * a fresh env.
+ */
+class RowEnvs {
+  private readonly shared?: RowEnv;
+  private busy = false;
+
+  constructor(
+    private readonly objectVariable: string | undefined,
+    private readonly parent: LuaEnv,
+    private readonly sf: LuaStackFrame,
+    exprs: LuaExpression[],
+  ) {
+    if (!exprs.some(mayCaptureEnv)) {
+      this.shared = new RowEnv(parent, sf, objectVariable);
+    }
+  }
+
+  /** An env for `row`, for loops that are done with each row before the next. */
+  envFor(row: any): LuaEnv {
+    return this.shared && !this.busy
+      ? this.shared.rebind(row)
+      : new RowEnv(this.parent, this.sf, this.objectVariable, row);
+  }
+
+  /** Runs `fn` with an env for `row`; a promise result holds it until settled. */
+  with<T>(row: any, fn: (env: LuaEnv) => T): T {
+    const shared = this.shared;
+    if (!shared || this.busy) return fn(this.envFor(row));
+    this.busy = true;
+    let result: T;
+    try {
+      result = fn(shared.rebind(row));
+    } catch (e) {
+      this.busy = false;
+      throw e;
+    }
+    if (isPromise(result)) {
+      return (result as Promise<unknown>).finally(() => {
+        this.busy = false;
+      }) as T;
+    }
+    this.busy = false;
+    return result;
+  }
+}
+
+/** Whether evaluating `expr` could keep a reference to its environment. */
+function mayCaptureEnv(expr: LuaExpression | undefined): boolean {
+  if (!expr) return false;
+  switch (expr.type) {
+    case "FunctionDefinition":
+    case "Query":
+      return true;
+    case "Parenthesized":
+    case "Memo":
+      return mayCaptureEnv(expr.expression);
+    case "Unary":
+      return mayCaptureEnv(expr.argument);
+    case "Binary":
+      return mayCaptureEnv(expr.left) || mayCaptureEnv(expr.right);
+    case "FunctionCall":
+      return mayCaptureEnv(expr.prefix) || expr.args.some(mayCaptureEnv);
+    case "FilteredCall":
+      return mayCaptureEnv(expr.call) || mayCaptureEnv(expr.filter);
+    case "AggregateCall":
+      return (
+        mayCaptureEnv(expr.call) ||
+        expr.orderBy.some(
+          (o) => typeof o.using === "object" || mayCaptureEnv(o.expression),
+        )
+      );
+    case "PropertyAccess":
+      return mayCaptureEnv(expr.object);
+    case "TableAccess":
+      return mayCaptureEnv(expr.object) || mayCaptureEnv(expr.key);
+    case "TableConstructor":
+      return expr.fields.some(
+        (f) =>
+          mayCaptureEnv(f.value) ||
+          (f.type === "DynamicField" && mayCaptureEnv(f.key)),
+      );
+    default:
+      return false;
+  }
+}
+
 export type LuaOrderBy = {
   expr: LuaExpression;
   desc: boolean;
@@ -202,17 +295,23 @@ export function leadingRowsNeeded(
   query: LuaCollectionQuery,
   config?: Config,
 ): number | undefined {
-  if (
-    query.limit === undefined ||
-    query.where ||
+  if (query.limit === undefined || query.where || !rowWise(query, config)) {
+    return undefined;
+  }
+  return (query.offset ?? 0) + query.limit;
+}
+
+/**
+ * Whether each row's part of the result follows from that row alone: no
+ * sort, grouping, `having` or aggregate looks across rows.
+ */
+function rowWise(query: LuaCollectionQuery, config?: Config): boolean {
+  return !(
     query.orderBy?.length ||
     query.groupBy ||
     query.having ||
     (query.select && containsAggregate(query.select, config))
-  ) {
-    return undefined;
-  }
-  return (query.offset ?? 0) + query.limit;
+  );
 }
 
 function containsAggregate(expr: LuaExpression, config?: Config): boolean {
@@ -450,23 +549,37 @@ export async function evalExpressionWithAggregates(
 
 /**
  * Collect the canonical key order from an array of select results.
- * Finds the first LuaTable that has the maximum number of string keys
- * and returns its keys in insertion order.  This represents the
- * "complete" column set in the order the user wrote in `select { ... }`.
+ * Starts from the first LuaTable with the maximum number of string keys (preserving
+ * the user-written column order for homogeneous `select { ... }` projections) and
+ * appends any additional string keys present in other rows so heterogeneous rows
+ * never lose fields during normalization.
  */
 function collectCanonicalKeyOrder(results: any[]): string[] | null {
   let best: string[] | null = null;
+  const allRowKeys: string[][] = [];
   for (const item of results) {
     if (item instanceof LuaTable) {
       const keys = luaKeys(item).filter(
         (k): k is string => typeof k === "string",
       );
+      allRowKeys.push(keys);
       if (!best || keys.length > best.length) {
         best = keys;
       }
     }
   }
-  return best;
+  if (!best) return null;
+  const seen = new Set(best);
+  const canonical = [...best];
+  for (const keys of allRowKeys) {
+    for (const k of keys) {
+      if (!seen.has(k)) {
+        seen.add(k);
+        canonical.push(k);
+      }
+    }
+  }
+  return canonical;
 }
 
 function normalizeSelectResults(results: any[]): any[] {
@@ -562,9 +675,21 @@ async function precomputeSortKeys(
   config: Config,
 ): Promise<any[][]> {
   const allKeys: any[][] = new Array(results.length);
+  // Grouped rows and rows carrying select results need the richer env
+  const rows =
+    !grouped && !selectResults
+      ? new RowEnvs(
+          objectVariable,
+          env,
+          sf,
+          orderBy.map((o) => o.expr),
+        )
+      : undefined;
   for (let i = 0; i < results.length; i++) {
     const item = results[i];
-    const itemEnv = mkEnv(objectVariable, item, env, sf);
+    const itemEnv = rows
+      ? rows.envFor(item)
+      : mkEnv(objectVariable, item, env, sf);
     if (selectResults) {
       const row = selectResults[i];
       if (row) {
@@ -588,7 +713,9 @@ async function precomputeSortKeys(
           config,
         );
       } else {
-        keys[j] = await evalExpression(orderBy[j].expr, itemEnv, sf);
+        let key = evalExpression(orderBy[j].expr, itemEnv, sf);
+        if (isPromise(key)) key = await key;
+        keys[j] = key;
       }
     }
     allKeys[i] = keys;
@@ -596,67 +723,89 @@ async function precomputeSortKeys(
   return allKeys;
 }
 
+/** Null ordering of two keys, or undefined when neither is null. */
+function compareNulls(
+  aVal: any,
+  bVal: any,
+  desc: boolean,
+  nulls: "first" | "last" | undefined,
+): number | undefined {
+  const aIsNull = aVal === null || aVal === undefined || isSqlNull(aVal);
+  const bIsNull = bVal === null || bVal === undefined || isSqlNull(bVal);
+  if (!aIsNull && !bIsNull) return undefined;
+  if (aIsNull && bIsNull) return 0;
+  // Default: nulls last for asc, nulls first for desc
+  const nullsLast = nulls === "last" || (nulls === undefined && !desc);
+  if (aIsNull) return nullsLast ? 1 : -1;
+  return nullsLast ? -1 : 1;
+}
+
+/** What sortKeyCompare needs besides the two items. */
+type SortContext = {
+  orderBy: LuaOrderBy[];
+  collation: QueryCollationConfig | undefined;
+  collator: Intl.Collator;
+  resolvedUsing: (LuaValue | null)[];
+  violated: boolean[];
+  sf: LuaStackFrame;
+};
+
 /**
- * Compare two items by their pre-computed sort keys without Lua
- * expressions evaluation.
+ * Compares two items by their pre-computed sort keys, from column `from` on.
+ * Synchronous up to the first `using` column, so an `order by` without
+ * `using` functions costs no microtask per comparison.
  */
-async function sortKeyCompare(
+function sortKeyCompare(
   a: { val: any; idx: number },
   b: { val: any; idx: number },
-  orderBy: LuaOrderBy[],
   aKeys: any[],
   bKeys: any[],
-  collation: QueryCollationConfig | undefined,
-  collator: Intl.Collator,
-  resolvedUsing: (LuaValue | null)[],
-  violated: boolean[],
-  sf: LuaStackFrame,
-): Promise<number> {
-  for (let idx = 0; idx < orderBy.length; idx++) {
-    const { desc, nulls } = orderBy[idx];
+  c: SortContext,
+  from = 0,
+): number | Promise<number> {
+  for (let idx = from; idx < c.orderBy.length; idx++) {
+    const { desc, nulls } = c.orderBy[idx];
     const aVal = aKeys[idx];
     const bVal = bKeys[idx];
-
-    const aIsNull = aVal === null || aVal === undefined || isSqlNull(aVal);
-    const bIsNull = bVal === null || bVal === undefined || isSqlNull(bVal);
-    if (aIsNull || bIsNull) {
-      if (aIsNull && bIsNull) continue;
-      // Default: nulls last for asc, nulls first for desc
-      const nullsLast = nulls === "last" || (nulls === undefined && !desc);
-      if (aIsNull) return nullsLast ? 1 : -1;
-      return nullsLast ? -1 : 1;
+    const n = compareNulls(aVal, bVal, !!desc, nulls);
+    if (n !== undefined) {
+      if (n === 0) continue;
+      return n;
     }
-
-    const usingFn = resolvedUsing[idx];
+    const usingFn = c.resolvedUsing[idx];
     if (usingFn) {
-      const cmp = await usingCompare(
+      return usingCompare(
         usingFn,
         aVal,
         bVal,
         a.idx,
         b.idx,
         desc,
-        sf,
-        violated,
+        c.sf,
+        c.violated,
         idx,
+      ).then((cmp) =>
+        cmp !== 0 ? cmp : sortKeyCompare(a, b, aKeys, bKeys, c, idx + 1),
       );
-      if (cmp !== 0) return cmp;
-    } else {
-      const order = compareCollated(aVal, bVal, collation, collator);
-      if (order !== 0) {
-        return desc ? -order : order;
-      }
     }
+    const order = compareCollated(aVal, bVal, c.collation, c.collator);
+    if (order !== 0) return desc ? -order : order;
   }
   return 0;
 }
 
-async function evalSelectExpression(
+function evalSelectExpression(
   selectExpr: LuaExpression,
   itemEnv: LuaEnv,
   sf: LuaStackFrame,
-): Promise<LuaValue> {
-  const result = await evalExpression(selectExpr, itemEnv, sf);
+): LuaValue | Promise<LuaValue> {
+  const result = evalExpression(selectExpr, itemEnv, sf);
+  return isPromise(result)
+    ? result.then(nullsToSqlNull)
+    : nullsToSqlNull(result);
+}
+
+function nullsToSqlNull(result: LuaValue): LuaValue {
   if (!(result instanceof LuaTable)) return result;
   for (const k of luaKeys(result)) {
     const v = result.rawGet(k);
@@ -667,16 +816,53 @@ async function evalSelectExpression(
   return result;
 }
 
-/** Whether `value` passes the query's `where`, as `applyQuery` filters it. */
-export async function matchesWhere(
-  value: any,
+/**
+ * A query split for a caller that reads rows one at a time: `matches` is its
+ * `where`, `select` (only when it works row by row) maps each matching row,
+ * and `finish` does the rest over the rows kept, in order.
+ */
+export type QueryPlan = {
+  matches(value: any): boolean | Promise<boolean>;
+  select?: (value: any) => Promise<LuaValue>;
+  finish(rows: any[]): Promise<any[]>;
+};
+
+export function planQuery(
   query: LuaCollectionQuery,
   env: LuaEnv,
   sf: LuaStackFrame,
-): Promise<boolean> {
-  if (!query.where) return true;
-  const itemEnv = buildItemEnvLocal(query.objectVariable, value, env, sf);
-  return !!(await evalExpression(query.where, itemEnv, sf));
+  config: Config = new Config(),
+): QueryPlan {
+  const { objectVariable, where } = query;
+  const select = rowWise(query, config) ? query.select : undefined;
+  const rest = select ? { ...query, select: undefined } : query;
+  // Each clause evaluated per row, in an env reused across rows when safe
+  const perRow = (
+    expr: LuaExpression,
+    evaluate: typeof evalExpression,
+  ): ((value: any) => LuaValue | Promise<LuaValue>) => {
+    const rows = new RowEnvs(objectVariable, env, sf, [expr]);
+    return (value) => rows.with(value, (e) => evaluate(expr, e, sf));
+  };
+  const whereOf = where && perRow(where, evalExpression);
+  return {
+    // Awaited only when a row's result is a promise: a scan whose
+    // clauses are synchronous then costs no microtask per row
+    matches: (value) => {
+      if (!whereOf) return true;
+      const r = whereOf(value);
+      return isPromise(r) ? r.then((v) => !!v) : !!r;
+    },
+    select: select && perRow(select, evalSelectExpression),
+    finish: (rows) =>
+      finishQuery(
+        select ? normalizeSelectResults(rows) : rows,
+        rest,
+        env,
+        sf,
+        config,
+      ),
+  };
 }
 
 export async function applyQuery(
@@ -686,17 +872,30 @@ export async function applyQuery(
   sf: LuaStackFrame,
   config: Config = new Config(),
 ): Promise<any[]> {
-  results = results.slice();
+  const plan = planQuery(query, env, sf, config);
+  let rows = results.slice();
   if (query.where) {
-    const filteredResults = [];
+    rows = [];
     for (const value of results) {
-      if (await matchesWhere(value, query, env, sf)) {
-        filteredResults.push(value);
-      }
+      let ok = plan.matches(value);
+      if (isPromise(ok)) ok = await ok;
+      if (ok) rows.push(value);
     }
-    results = filteredResults;
   }
+  if (plan.select) {
+    for (let i = 0; i < rows.length; i++) rows[i] = await plan.select(rows[i]);
+  }
+  return plan.finish(rows);
+}
 
+/** Everything in `applyQuery` after the per-row stages. */
+async function finishQuery(
+  results: any[],
+  query: LuaCollectionQuery,
+  env: LuaEnv,
+  sf: LuaStackFrame,
+  config: Config,
+): Promise<any[]> {
   // Implicit single group
   if (
     !query.groupBy &&
@@ -723,9 +922,15 @@ export async function applyQuery(
       .filter(Boolean);
 
     const groups = new Map<string | symbol, { key: any; items: any[] }>();
+    const rows = new RowEnvs(
+      query.objectVariable,
+      env,
+      sf,
+      groupByEntries.map((e) => e.expr),
+    );
 
     for (const item of results) {
-      const itemEnv = buildItemEnvLocal(query.objectVariable, item, env, sf);
+      const itemEnv = rows.envFor(item);
 
       const keyParts: any[] = [];
       const keyRecord: Record<string, any> = {};
@@ -883,19 +1088,16 @@ export async function applyQuery(
 
     const tagged = results.map((val, idx) => ({ val, idx }));
 
+    const sortContext: SortContext = {
+      orderBy: query.orderBy,
+      collation,
+      collator,
+      resolvedUsing,
+      violated,
+      sf,
+    };
     await asyncMergeSort(tagged, (a, b) =>
-      sortKeyCompare(
-        a,
-        b,
-        query.orderBy!,
-        sortKeys[a.idx],
-        sortKeys[b.idx],
-        collation,
-        collator,
-        resolvedUsing,
-        violated,
-        sf,
-      ),
+      sortKeyCompare(a, b, sortKeys[a.idx], sortKeys[b.idx], sortContext),
     );
 
     for (let i = 0; i < violated.length; i++) {
@@ -943,7 +1145,9 @@ export async function applyQuery(
             ),
           );
         } else {
-          newResult.push(await evalSelectExpression(query.select, itemEnv, sf));
+          let selected = evalSelectExpression(query.select, itemEnv, sf);
+          if (isPromise(selected)) selected = await selected;
+          newResult.push(selected);
         }
       }
       results = newResult;

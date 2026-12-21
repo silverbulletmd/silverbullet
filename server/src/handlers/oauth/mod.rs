@@ -82,6 +82,31 @@ fn session_username(
         .username
 }
 
+/// Where a signed-out browser signs in, coming back to `from` after.
+fn sign_in_location(login: &LoginManager, from: &str) -> String {
+    format!("{}/.auth?from={}", login.host_url_prefix(), enc(from))
+}
+
+/// "Use a different account" on a consent page: signs the browser out, then
+/// sends it to `sign_in` to sign in again. Callers check the page's CSRF
+/// token first, so another site can't sign the user out.
+pub(crate) fn switch_account(login: &LoginManager, headers: &HeaderMap, sign_in: &str) -> Response {
+    match login.end_browser_session(headers) {
+        Ok(clear) => (
+            StatusCode::FOUND,
+            [
+                (axum::http::header::LOCATION, sign_in.to_string()),
+                (axum::http::header::SET_COOKIE, clear),
+            ],
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::error!("could not revoke browser session: {error}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Could not sign out").into_response()
+        }
+    }
+}
+
 fn session_cookie(headers: &HeaderMap, login: &LoginManager) -> String {
     let name = crate::auth::scoped_auth_cookie_name(
         &crate::auth::request_host(headers),

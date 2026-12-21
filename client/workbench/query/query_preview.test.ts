@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { LuaTable } from "../../space_lua/runtime.ts";
+import { emptyModel, type QueryModel } from "./query_model.ts";
 import {
   firstRows,
   fullCounts,
@@ -7,10 +8,13 @@ import {
   leadingCounts,
   PREVIEW_ROWS,
   previewDelay,
+  previewPlan,
   previewSlice,
+  readFirst,
   resultsHeading,
   rowCount,
 } from "./query_preview.ts";
+import { generateQuery } from "./query_text.ts";
 
 describe("previewSlice", () => {
   test("cuts a long array to the first 200 rows", () => {
@@ -95,7 +99,7 @@ describe("preview counts", () => {
   test("the heading says what is known so far", () => {
     const h = (count: number | null, matched: number | null, grouped = false) =>
       resultsHeading({ count, matched }, grouped);
-    expect(h(null, null)).toBe(`${PREVIEW_ROWS}+ results`);
+    expect(h(null, null)).toBe("Counting results…");
     expect(h(5, null)).toBe(`5 of ${PREVIEW_ROWS}+ results`);
     expect(h(5, 900)).toBe("5 of 900 results");
     expect(h(1, 1)).toBe("1 result");
@@ -112,5 +116,73 @@ describe("preview counts", () => {
     expect(resultsHeading({ count: 3, matched: 3 }, false, 3)).toBe(
       "3 results",
     );
+  });
+});
+
+describe("previewPlan", () => {
+  const base = emptyModel({ root: "page", tag: "issue", by: "root" }, []);
+  const withLimit = { ...base, limit: 5 };
+  const text = (m: QueryModel) => generateQuery(m, [], { wrap: false });
+  const counting = text({
+    ...withLimit,
+    limit: null,
+    select: { mode: "table", columns: [] },
+  });
+
+  test("a widget previews the whole call, read-only and unsliced", () => {
+    const m: QueryModel = {
+      ...withLimit,
+      select: {
+        mode: "widget",
+        widget: "board",
+        call: "widgets.board",
+        options: {},
+      },
+    };
+    const p = previewPlan(m, []);
+    expect(p.first.startsWith("widgets.board(")).toBe(true);
+    expect(p.first).toContain("readOnly = true");
+    expect(p.first).toContain("limit 5");
+    expect(p).toMatchObject({ read: "widget", count: counting, sliced: false });
+  });
+
+  test("unsorted, it reads the leading rows first, then counts", () => {
+    expect(previewPlan(withLimit, [])).toEqual({
+      first: text({ ...withLimit, limit: LEADING_ROWS }),
+      read: "leading",
+      count: counting,
+      sliced: true,
+    });
+  });
+
+  test("sorted, it reads everything without the limit", () => {
+    const sorted: QueryModel = {
+      ...withLimit,
+      sorts: [{ by: { kind: "attribute", attribute: "name" }, desc: false }],
+    };
+    expect(previewPlan(sorted, [])).toEqual({
+      first: text({ ...sorted, limit: null }),
+      read: "all",
+      count: null,
+      sliced: true,
+    });
+  });
+});
+
+describe("readFirst", () => {
+  test("a widget's result is shown whole, uncounted", () => {
+    expect(readFirst("widget", [1, 2, 3], 2)).toEqual({
+      value: [1, 2, 3],
+      count: null,
+      matched: null,
+    });
+  });
+
+  test("other results are cut to the limit and counted", () => {
+    expect(readFirst("all", [1, 2, 3], 2)).toEqual({
+      value: [1, 2],
+      count: 2,
+      matched: 3,
+    });
   });
 });

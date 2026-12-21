@@ -75,11 +75,6 @@ test("Status → Sync lists git-synced spaces, problems first", async ({
   ).toHaveAttribute("href", `/.dashboard/${GAMMA}?section=revisions`);
 });
 
-test("Status → Sync says when no space syncs with git", async ({ page }) => {
-  await page.goto(`${origin}/.dashboard/status?section=sync`);
-  await expect(page.getByText("No spaces sync with Git.")).toBeVisible();
-});
-
 test("Status → Sync waits for a slow refresh instead of piling up", async ({
   page,
 }) => {

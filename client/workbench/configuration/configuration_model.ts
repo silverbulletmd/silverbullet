@@ -12,6 +12,7 @@ import {
   parseManagedBlock,
 } from "../../config_management/managed_lua.ts";
 import { ReloadingStore } from "../shared/reloading_store.ts";
+import type { WriteAccess } from "../shared/write_access.ts";
 import {
   allActiveBindings,
   type Commands,
@@ -37,7 +38,8 @@ export type ConfigurationSource = SchemaSource & {
   commands: Commands;
   configText: string;
   isMac: boolean;
-  writable: boolean;
+  /** The config page's write access */
+  access: WriteAccess;
 };
 
 export type ConfigurationDeps = {
@@ -271,7 +273,8 @@ export class ConfigurationModel extends ReloadingStore<ConfigurationSource> {
       if (!this.ready) {
         throw new Error(this.loadError ?? "Couldn't load the configuration");
       }
-      if (!this.source?.writable) throw new Error("This space is read-only");
+      if (!this.source?.access.writable)
+        throw new Error("This space is read-only");
       if (this.managedBlockError) throw new Error(this.managedBlockError);
       const value = await compute(this.valueOf(path));
       this.committing = true;
@@ -354,7 +357,7 @@ export class ConfigurationModel extends ReloadingStore<ConfigurationSource> {
   }
 
   private edit<T>(edits: Edits<T>, key: string, value: T | typeof RESET) {
-    if (!this.source?.writable) return;
+    if (!this.source?.access.writable) return;
     edits.set(key, value);
     this.update();
   }

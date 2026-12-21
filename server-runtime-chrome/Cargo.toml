@@ -19,3 +19,6 @@ futures = "0.3"
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true }

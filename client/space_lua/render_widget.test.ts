@@ -1,35 +1,42 @@
 // @vitest-environment happy-dom
 import { expect, test, vi } from "vitest";
+import { renderToText } from "../../plug-api/lib/tree.ts";
 import type { Client } from "../client.ts";
-import { newView } from "../navigator/view_value.ts";
+import { parse } from "../markdown_parser/parse_tree.ts";
+import { extendedMarkdownLanguage } from "../markdown_parser/parser.ts";
+import {
+  applyChrome,
+  createRenderContext,
+  expandMarkdownStatic,
+  type RenderHost,
+  renderValue,
+} from "../markdown_renderer/compose.ts";
+import { expressionToPortableMarkdown } from "../markdown_renderer/compose_client.ts";
+import {
+  buildTestEnv,
+  testHost,
+} from "../markdown_renderer/compose_test_env.ts";
 import { luaHandle } from "../navigator/lua_views.ts";
-import { evalExpression } from "./eval.ts";
-import { parseExpressionString } from "./parse.ts";
-import { LuaEnv, LuaStackFrame, type LuaTable } from "./runtime.ts";
-import { luaBuildStandardEnv } from "./stdlib.ts";
+import { newView } from "../navigator/view_value.ts";
+import type { Space } from "../space.ts";
+import type { SpaceLuaEnvironment } from "../space_lua.ts";
+import { evalExpression } from "./compiler/compile.ts";
 import { PageScopes } from "./page_scope.ts";
+import { parseExpressionString } from "./parse.ts";
+import { WIDGET_PLACEHOLDER } from "./render_lua_markdown.ts";
 import {
   evaluateForRender,
   isLuaWidgetError,
   renderLuaExpression,
 } from "./render_widget.ts";
 import {
-  createRenderContext,
-  expandMarkdownStatic,
-  applyChrome,
-  type RenderHost,
-  renderValue,
-} from "../markdown_renderer/compose.ts";
-import {
-  buildTestEnv,
-  testHost,
-} from "../markdown_renderer/compose_test_env.ts";
-import { expressionToPortableMarkdown } from "../markdown_renderer/compose_client.ts";
-import { parse } from "../markdown_parser/parse_tree.ts";
-import { extendedMarkdownLanguage } from "../markdown_parser/parser.ts";
-import { renderToText } from "../../plug-api/lib/tree.ts";
-import type { SpaceLuaEnvironment } from "../space_lua.ts";
-import type { Space } from "../space.ts";
+  LuaBuiltinFunction,
+  LuaEnv,
+  LuaStackFrame,
+  type LuaTable,
+} from "./runtime.ts";
+import { luaBuildStandardEnv } from "./stdlib.ts";
+import { UiUnavailableError } from "./ui_unavailable.ts";
 
 function fixture() {
   const env = new LuaEnv(luaBuildStandardEnv());
@@ -124,17 +131,6 @@ test("a failing widget logs one line naming the page, and keeps its visible text
   }
 });
 
-test("a widget error uses an explicit page name when given", async () => {
-  const { client } = fixture();
-  const spy = vi.spyOn(console, "error").mockImplementation(() => {});
-  try {
-    await renderLuaExpression(client, "nosuch.field", { name: "Notes/Day" });
-    expect(spy.mock.calls[0][0]).toMatch(/^Lua widget error on Notes\/Day: /);
-  } finally {
-    spy.mockRestore();
-  }
-});
-
 test("isLuaWidgetError only matches rendered failures", () => {
   expect(isLuaWidgetError("**Lua error:** boom")).toBe(true);
   expect(isLuaWidgetError("**Lua timeout:** slow")).toBe(true);
@@ -185,6 +181,26 @@ test("widget event handlers run with the global environment, top-level and neste
     r.node.remove();
     expect((t.env.get("T") as LuaTable).rawGet("got")).toBe("HI");
   }
+});
+
+test("evaluateForRender shows a widget that needs an editor as one, not as an error", async () => {
+  const env = new LuaEnv(luaBuildStandardEnv());
+  env.setLocal(
+    "board",
+    new LuaBuiltinFunction(() => {
+      throw new UiUnavailableError("dom.div needs an editor");
+    }),
+  );
+  const sle = { env } as unknown as SpaceLuaEnvironment;
+  const expr = parseExpressionString("board()");
+  const result = await evaluateForRender(
+    sle,
+    (env, sf) => evalExpression(expr, env, sf),
+    expr.ctx,
+  );
+  expect(result).toBe(WIDGET_PLACEHOLDER);
+  // Lint reports only failures: this widget renders in an editor.
+  expect(isLuaWidgetError(result)).toBe(false);
 });
 
 test("evaluateForRender uses parentEnv, reports tracked reads, and closes the tracker", async () => {

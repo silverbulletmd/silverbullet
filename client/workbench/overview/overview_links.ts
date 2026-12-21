@@ -11,6 +11,7 @@ import { type QuerySource, sourceFor } from "../query/query_from.ts";
 import { withOperator } from "../query/query_ops.ts";
 import { parseQuery, querySource } from "../query/query_parse.ts";
 import { loadAttributes } from "../query/query_source.ts";
+import { loadQueryWidgets } from "../query/query_widgets.ts";
 import { openRef } from "../shared/action.ts";
 import { openWorkbench, type WorkbenchTarget } from "../workbench_target.ts";
 
@@ -73,7 +74,11 @@ export async function followOverviewLink(
       const source = querySource(link.expr);
       if (!source) return;
       const { attributes } = await loadAttributes(client, source);
-      const parsed = parseQuery(link.expr, attributes);
+      const parsed = parseQuery(
+        link.expr,
+        attributes,
+        loadQueryWidgets(client),
+      );
       if (!parsed.ok) return;
       builder.openModel(parsed.model, attributes);
       return openWorkbench(SHOW_QUERY);

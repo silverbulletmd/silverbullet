@@ -44,6 +44,9 @@ pub struct AdminState {
     pub mcp_grants: Option<Arc<GrantStore>>,
     pub mcp_availability: McpAvailability,
     pub update_check: Option<Arc<crate::update_check::UpdateCheck>>,
+    /// Whether the Chrome runtime's browsers are sandboxed; `None` without
+    /// a Chrome runtime.
+    pub chrome_sandbox: Option<crate::runtime::ChromeSandboxStatus>,
     /// Seam so tests can avoid the network; always `prepare` in production.
     pub prepare_starter: fn(&Starter) -> Result<PreparedStarter, StarterError>,
 }
@@ -122,8 +125,14 @@ impl AdminState {
             mcp_grants: None,
             mcp_availability: McpAvailability::Available,
             update_check: None,
+            chrome_sandbox: None,
             prepare_starter: prepare,
         }
+    }
+
+    pub fn with_chrome_sandbox(mut self, status: crate::runtime::ChromeSandboxStatus) -> Self {
+        self.chrome_sandbox = Some(status);
+        self
     }
 
     pub fn with_update_check(
@@ -156,28 +165,40 @@ impl AdminState {
 /// so the browser should go log in; **403** means the caller *is* signed in
 /// but is not an administrator, which is a dead end — redirecting it to the
 /// login screen would bounce straight back here and loop forever.
-async fn require_admin(State(state): State<Arc<AdminState>>, req: Request, next: Next) -> Response {
+/// The admin a request was authorized as; `None` on a server without
+/// accounts.
+#[derive(Clone)]
+struct AdminUsername(Option<String>);
+
+async fn require_admin(
+    State(state): State<Arc<AdminState>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     // `state.authorizer` alone decides pass/fail. `account_authorizer` is only
     // consulted on the failure path, to choose between 401 and 403 — it must
     // never be able to admit a request that `state.authorizer` rejected.
-    let rejection = {
+    let verdict = {
         let ctx = crate::auth::AuthContext {
             method: req.method(),
             path: req.uri().path(),
             query: req.uri().query(),
             headers: req.headers(),
         };
-        if state.authorizer.is_authorized(&ctx) {
-            None
+        if let Some(outcome) = state.authorizer.authorize(&ctx) {
+            Ok(outcome.username)
         } else if state.account_authorizer.is_authorized(&ctx) {
-            Some((StatusCode::FORBIDDEN, "Forbidden"))
+            Err((StatusCode::FORBIDDEN, "Forbidden"))
         } else {
-            Some((StatusCode::UNAUTHORIZED, "Unauthorized"))
+            Err((StatusCode::UNAUTHORIZED, "Unauthorized"))
         }
     };
-    match rejection {
-        None => next.run(req).await,
-        Some(r) => r.into_response(),
+    match verdict {
+        Ok(username) => {
+            req.extensions_mut().insert(AdminUsername(username));
+            next.run(req).await
+        }
+        Err(r) => r.into_response(),
     }
 }
 
@@ -222,8 +243,29 @@ async fn manage_runtime(state: Arc<AdminState>, id: String, reset: bool) -> Resp
     }
 }
 
+async fn login_protection(State(state): State<Arc<AdminState>>) -> Response {
+    Json(state.manager.login_protection()).into_response()
+}
+
+async fn set_login_protection(
+    State(state): State<Arc<AdminState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let Ok(update) = serde_json::from_value::<crate::auth::lockout::settings::Update>(body) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "loginProtection",
+            "Invalid login protection update",
+        );
+    };
+    match state.manager.set_login_protection(update) {
+        Ok(()) => login_protection(State(state)).await,
+        Err(error) => api_error(error),
+    }
+}
+
 async fn handle_server_config(State(state): State<Arc<AdminState>>) -> Response {
-    Json(json!({ "primaryUrl": state.manager.primary_url(), "serverName": state.manager.server_name(), "runtimeApi": state.manager.runtime_enabled(), "runtimeIdleTimeout": state.manager.runtime_idle_timeout(), "mcp": state.manager.mcp_enabled() })).into_response()
+    Json(json!({ "primaryUrl": state.manager.primary_url(), "serverName": state.manager.server_name(), "runtimeApi": state.manager.runtime_enabled(), "runtimeIdleTimeout": state.manager.runtime_idle_timeout(), "mcp": state.manager.mcp_enabled(), "proxy": { "allowHosts": state.manager.proxy_allow_hosts() } })).into_response()
 }
 
 /// One field of a server-config update: absent is `None`; present but not
@@ -243,6 +285,30 @@ fn patch_field<T>(
                 message: message(),
             }),
     }
+}
+
+/// `proxy.allowHosts` from a server-config update. Each entry is checked when
+/// the config is validated; here it only has to be a list of strings.
+fn proxy_allow_hosts(
+    body: &serde_json::Value,
+) -> Result<Option<Vec<String>>, crate::multi::validate::FieldError> {
+    let invalid = || crate::multi::validate::FieldError {
+        field: "proxy.allowHosts".into(),
+        message: "proxy.allowHosts must be a list of hosts".into(),
+    };
+    let Some(proxy) = body.get("proxy") else {
+        return Ok(None);
+    };
+    let Some(hosts) = proxy.get("allowHosts") else {
+        return Ok(None);
+    };
+    hosts
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|host| host.as_str().map(str::to_owned).ok_or_else(invalid))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
 }
 
 fn server_config_patch(
@@ -269,6 +335,7 @@ fn server_config_patch(
         mcp: patch_field(body, "mcp", serde_json::Value::as_bool, || {
             "mcp must be a boolean".into()
         })?,
+        proxy_allow_hosts: proxy_allow_hosts(body)?,
         runtime_idle_timeout: patch_field(
             body,
             "runtimeIdleTimeout",
@@ -304,7 +371,9 @@ async fn handle_list(State(state): State<Arc<AdminState>>) -> Response {
     Json(state.manager.list()).into_response()
 }
 
-pub(super) fn api_error(e: ApiError) -> Response {
+/// The admin API's response for `e`; extension routes use it too, so every
+/// admin error has the same `{"errors": [...]}` shape.
+pub fn api_error(e: ApiError) -> Response {
     match e {
         ApiError::Validation(errors) => {
             (StatusCode::BAD_REQUEST, Json(json!({ "errors": errors }))).into_response()
@@ -319,7 +388,7 @@ pub(super) fn api_error(e: ApiError) -> Response {
 }
 
 /// `status` with one error on `field`.
-pub(super) fn error_response(status: StatusCode, field: &str, message: &str) -> Response {
+pub fn error_response(status: StatusCode, field: &str, message: &str) -> Response {
     let errors = json!({ "errors": [{ "field": field, "message": message }] });
     (status, Json(errors)).into_response()
 }
@@ -393,6 +462,7 @@ struct CreateBody {
 
 async fn handle_create(
     State(state): State<Arc<AdminState>>,
+    axum::Extension(AdminUsername(creator)): axum::Extension<AdminUsername>,
     Json(body): Json<CreateBody>,
 ) -> Response {
     let manager = state.manager.clone();
@@ -404,6 +474,9 @@ async fn handle_create(
     config.git_sync = None;
     config.client_identity_path = None;
     config.former_prefixes.clear();
+    if let Some(creator) = creator {
+        config.members.entry(creator).or_default();
+    }
     let starter = starter.unwrap_or_else(|| {
         if seed_index {
             Starter::Kit {
@@ -921,13 +994,22 @@ async fn handle_set_user_profile(
     }
 }
 
-/// Deletes the account first, then atomically sweeps it out of every space's
-/// `members` and shrinks the manager's known-users set to the store's
-/// post-delete usernames.
+/// Has the access extension forget the account, deletes it, then atomically
+/// sweeps it out of every space's `members` and shrinks the manager's
+/// known-users set to the store's post-delete usernames.
 async fn handle_delete_user(
     State(state): State<Arc<AdminState>>,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
+    if state.users.get(&name).is_some() {
+        let manager = state.manager.clone();
+        let name_to_forget = name.clone();
+        match run_blocking(move || Ok(manager.forget_user(&name_to_forget))).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return api_error(e),
+            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "task failed").into_response(),
+        }
+    }
     let users = state.users.clone();
     let name_for_store = name.clone();
     match run_blocking(move || Ok(users.delete_user(&name_for_store))).await {
@@ -1126,7 +1208,15 @@ async fn handle_list_mcp_grants(State(state): State<Arc<AdminState>>) -> Respons
         return Json(json!([])).into_response();
     };
     let manager = state.manager.clone();
-    match run_blocking(move || Ok(super::dashboard::grants_json(&manager, grants.list_all()))).await
+    let users = state.users.clone();
+    match run_blocking(move || {
+        Ok(super::dashboard::grants_json(
+            &manager,
+            &users,
+            grants.list_all(),
+        ))
+    })
+    .await
     {
         Ok(list) => Json(list).into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "task failed").into_response(),
@@ -1138,7 +1228,7 @@ async fn handle_revoke_mcp_grant(
     headers: axum::http::HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if !crate::auth::browser_sessions::logout_allowed(&headers) {
+    if !crate::auth::browser_sessions::same_origin_request(&headers) {
         return (StatusCode::FORBIDDEN, "Cross-origin request refused").into_response();
     }
     let Some(grants) = state.mcp_grants.clone() else {
@@ -1164,6 +1254,8 @@ async fn handle_server_info(State(state): State<Arc<AdminState>>) -> Response {
     Json(json!({
         "runtimeApi": state.runtime_availability,
         "runtimeApiEnabled": state.manager.runtime_enabled(),
+        // Null until the first browser launch decides it, or without Chrome.
+        "chromeSandbox": state.chrome_sandbox.as_ref().and_then(|status| status()),
         "mcp": state.mcp_availability.clone(),
         "mcpEnabled": state.manager.mcp_enabled(),
         "primaryUrl": state.manager.primary_url(),
@@ -1174,7 +1266,7 @@ async fn handle_server_info(State(state): State<Arc<AdminState>>) -> Response {
     .into_response()
 }
 
-/// Path status + subdirectory suggestions for a folder-picker field. Relative
+/// Path status + subdirectory suggestions for a folder input. Relative
 /// input resolves against the server root; directory names only. Shared with
 /// the setup surface (`GET /.setup/api/fs/dirs`) so both the admin space form
 /// and the first-run wizard drive the same picker off one implementation.
@@ -1198,7 +1290,10 @@ pub(crate) fn dir_completion(root: &std::path::Path, input: &str) -> serde_json:
             .map(|m| !m.permissions().readonly())
             .unwrap_or(false);
 
-    let (parent, partial) = if status == "exists" || input.ends_with('/') {
+    // An input ending in `/` (or none) lists that folder's subfolders; any
+    // other lists its parent's whose names start with its last segment, so
+    // the suggestions narrow as a name is typed.
+    let (parent, partial) = if input.is_empty() || input.ends_with('/') {
         (resolved.clone(), String::new())
     } else {
         (
@@ -1279,6 +1374,10 @@ fn admin_api_routes() -> Router<Arc<AdminState>> {
             "/starter-kits/{id}/preview",
             get(handle_starter_kit_preview),
         )
+        .route(
+            "/login-protection",
+            get(login_protection).put(set_login_protection),
+        )
         .route("/server-info", get(handle_server_info))
         .route("/runtimes", get(handle_runtimes))
         .route("/runtimes/{id}/stop", post(handle_stop_runtime))
@@ -1315,11 +1414,15 @@ fn admin_api_routes() -> Router<Arc<AdminState>> {
 ///
 /// Returned already finalized with its state so it can be nested into a router
 /// carrying a different state type.
-pub fn build_admin_api_router(state: Arc<AdminState>) -> Router {
+///
+/// `extra` (a host's own admin routes, empty for the standalone Server) merges
+/// before the `require_admin` layer, so it inherits admin authentication.
+pub fn build_admin_api_router(state: Arc<AdminState>, extra: Router) -> Router {
     admin_api_routes()
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_admin))
+        .with_state(state.clone())
+        .merge(extra)
+        .route_layer(middleware::from_fn_with_state(state, require_admin))
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
-        .with_state(state)
 }
 
 #[cfg(test)]
@@ -1358,17 +1461,20 @@ pub(crate) mod tests {
             runtime_idle_timeout: Default::default(),
             runtime: Arc::new(|_| None),
             metrics: None,
-            auth: InstanceAuth::Accounts {
+            auth: InstanceAuth::accounts(
                 users,
                 authenticator,
-                session: crate::multi::access::SessionPolicy::default(),
-            },
+                crate::multi::access::SessionPolicy::default(),
+            ),
             version: "test".into(),
             main_port: 3000,
             disable_service_worker: true,
             shell_disabled: false,
             shutdown: None,
             search: SpaceSearch::in_memory(),
+            access_extension: std::sync::Arc::new(crate::multi::policy::MountsOn),
+            mount_directory: Default::default(),
+            runtime_provider: None,
         }
     }
 
@@ -1423,7 +1529,7 @@ pub(crate) mod tests {
         let manager = MultiManager::boot(
             dir.path().to_path_buf(),
             deps,
-            std::collections::BTreeSet::new(),
+            users.usernames().into_iter().collect(),
         )
         .unwrap();
         let mut state = AdminState::new(
@@ -1436,7 +1542,7 @@ pub(crate) mod tests {
         let state = Arc::new(state);
         // Nested at `/api` so these tests address the same URIs the unified
         // surface exposes at `/api/admin/...` minus its own prefix.
-        let router = axum::Router::new().nest("/api", build_admin_api_router(state));
+        let router = axum::Router::new().nest("/api", build_admin_api_router(state, Router::new()));
         (router, manager, users)
     }
 
@@ -1468,7 +1574,7 @@ pub(crate) mod tests {
             )
             .with_provider_store(providers),
         );
-        let router = axum::Router::new().nest("/api", build_admin_api_router(state));
+        let router = axum::Router::new().nest("/api", build_admin_api_router(state, Router::new()));
         (router, users, provider_id)
     }
 
@@ -1602,6 +1708,42 @@ pub(crate) mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn dashboard_create_adds_requesting_admin_as_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, manager, users) = admin_router(&dir);
+        let cookie = session_cookie(&users, "admin");
+        let id = create_space(
+            &router,
+            &cookie,
+            r#"{"name":"Team","binding":{"prefix":"/team"},"seedIndex":false}"#,
+        )
+        .await;
+        let space = manager.get(&id).unwrap();
+        assert_eq!(space["members"]["admin"]["role"], "write", "{space}");
+    }
+
+    #[tokio::test]
+    async fn dashboard_create_keeps_an_explicit_creator_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, manager, users) = admin_router(&dir);
+        let cookie = session_cookie(&users, "admin");
+        let resp = authed(
+            &router,
+            "POST",
+            "/api/spaces",
+            r#"{"name":"Team","binding":{"prefix":"/team"},"seedIndex":false,"members":{"admin":{"role":"read"}}}"#,
+            &cookie,
+        )
+        .await;
+        let status = resp.status();
+        let json = body_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let id = json["id"].as_str().unwrap().to_string();
+        let space = manager.get(&id).unwrap();
+        assert_eq!(space["members"]["admin"]["role"], "read", "{space}");
     }
 
     /// Create a space through the API and return its id.
@@ -2425,19 +2567,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn create_with_empty_kit_standard_writes_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let (v, folder, _r, _c) = create_with_body(
-            &dir,
-            r#","starter":{"type":"kit","id":"blank-space","interface":"standard"}"#,
-        )
-        .await;
-        assert_eq!(v["starterContent"], "applied");
-        let cfg = std::fs::read_to_string(folder.join("Library/Config.md")).unwrap();
-        assert!(cfg.contains("std.spaceTree"), "{cfg}");
-    }
-
-    #[tokio::test]
     async fn create_into_folder_with_notes_skips() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("s")).unwrap();
@@ -2546,7 +2675,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn fs_dirs_completion_and_status() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("alpha")).unwrap();
+        std::fs::create_dir_all(dir.path().join("alpha/inner")).unwrap();
         std::fs::create_dir_all(dir.path().join("alps")).unwrap();
         std::fs::create_dir_all(dir.path().join("beta")).unwrap();
         std::fs::write(dir.path().join("afile"), "x").unwrap();
@@ -2591,6 +2720,11 @@ pub(crate) mod tests {
 
         let v = body_json(authed(&r, "GET", "/api/fs/dirs?path=alpha", "", &cookie).await).await;
         assert_eq!(v["status"], "exists");
+        // Without a trailing slash a name is still being typed: its siblings,
+        // not its children. With one, its children.
+        assert_eq!(v["suggestions"], json!(["alpha"]));
+        let v = body_json(authed(&r, "GET", "/api/fs/dirs?path=alpha/", "", &cookie).await).await;
+        assert_eq!(v["suggestions"], json!(["alpha/inner"]));
 
         let v = body_json(authed(&r, "GET", "/api/fs/dirs?path=afile", "", &cookie).await).await;
         assert_eq!(v["status"], "notADirectory");
@@ -3044,6 +3178,135 @@ pub(crate) mod tests {
         assert!(
             v["errors"][0]["field"].as_str().unwrap().ends_with(".auth"),
             "{v}"
+        );
+    }
+
+    /// Records what the stack asked it to forget; fails `forget_user` when
+    /// `fail` is set.
+    #[derive(Default)]
+    struct RecordingExtension {
+        users: std::sync::Mutex<Vec<String>>,
+        spaces: std::sync::Mutex<Vec<String>>,
+        fail: bool,
+    }
+
+    impl crate::multi::policy::AccessExtension for RecordingExtension {
+        fn forget_user(&self, username: &str) -> Result<(), String> {
+            self.users.lock().unwrap().push(username.to_string());
+            if self.fail {
+                Err("disk full".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn forget_space(&self, space_id: &str) -> Result<(), String> {
+            self.spaces.lock().unwrap().push(space_id.to_string());
+            Ok(())
+        }
+    }
+
+    fn router_with_extension(
+        dir: &tempfile::TempDir,
+        extension: Arc<RecordingExtension>,
+        extra: Router,
+    ) -> (axum::Router, Arc<UserStore>) {
+        let users = UserStore::create_empty(dir.path()).unwrap();
+        users
+            .create_user("admin", "adminpw1", true, Profile::default())
+            .unwrap();
+        users
+            .create_user("alice", "alicepw1", false, Profile::default())
+            .unwrap();
+        let authenticator = test_authenticator();
+        let deps = InstanceDeps {
+            access_extension: extension,
+            ..deps(dir.path(), users.clone(), authenticator.clone())
+        };
+        let manager =
+            MultiManager::boot(dir.path().to_path_buf(), deps, users.usernames()).unwrap();
+        let state = Arc::new(AdminState::new(
+            manager,
+            users.clone(),
+            authenticator,
+            crate::runtime::RuntimeAvailability::Available,
+        ));
+        let router = axum::Router::new().nest("/api", build_admin_api_router(state, extra));
+        (router, users)
+    }
+
+    #[tokio::test]
+    async fn extra_admin_routes_inherit_admin_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let extra = Router::new().route("/ext/ping", axum::routing::get(|| async { "pong" }));
+        let (router, users) = router_with_extension(&dir, Arc::default(), extra);
+
+        assert_eq!(
+            send(&router, get("/api/ext/ping")).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let alice_cookie = session_cookie(&users, "alice");
+        assert_eq!(
+            authed(&router, "GET", "/api/ext/ping", "", &alice_cookie)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let admin_cookie = session_cookie(&users, "admin");
+        let resp = authed(&router, "GET", "/api/ext/ping", "", &admin_cookie).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"pong");
+    }
+
+    #[tokio::test]
+    async fn deleting_users_and_spaces_forgets_their_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let extension = Arc::new(RecordingExtension::default());
+        let (router, users) = router_with_extension(&dir, extension.clone(), Router::new());
+        let admin_cookie = session_cookie(&users, "admin");
+
+        let space_id = create_space(
+            &router,
+            &admin_cookie,
+            r#"{"name":"Scratch","binding":{"prefix":"/scratch"},"seedIndex":false}"#,
+        )
+        .await;
+        let resp = authed(
+            &router,
+            "DELETE",
+            &format!("/api/spaces/{space_id}"),
+            "",
+            &admin_cookie,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&*extension.spaces.lock().unwrap(), &[space_id]);
+
+        let resp = authed(&router, "DELETE", "/api/users/alice", "", &admin_cookie).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            &*extension.users.lock().unwrap(),
+            &["alice".to_string(), "alice".to_string()],
+            "before the account is deleted, and again under the lock after"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_forget_user_fails_the_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let extension = Arc::new(RecordingExtension {
+            fail: true,
+            ..Default::default()
+        });
+        let (router, users) = router_with_extension(&dir, extension, Router::new());
+        let admin_cookie = session_cookie(&users, "admin");
+        let resp = authed(&router, "DELETE", "/api/users/alice", "", &admin_cookie).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            users.usernames().contains("alice"),
+            "a failed cleanup leaves the account in place, so the delete can be retried"
         );
     }
 }

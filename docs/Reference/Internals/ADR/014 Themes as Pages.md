@@ -7,7 +7,7 @@ owner: "[[Zef Hemel]]"
 lastReviewed: "2026-11-13"
 related:
   - "[[ADR/005 Space Lua]]"
-  - "[[ADR/012 Tooling Lives in Library]]"
+  - "[[ADR/012 Space Lua and Style Lives in Library]]"
 references:
 - plug-api/lib/themes.ts
 - client/space_theme.ts

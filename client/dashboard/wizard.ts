@@ -4,6 +4,7 @@ import {
   slugify,
 } from "@silverbulletmd/silverbullet/ui";
 import { bindingPrefix, validHostAuthority } from "./binding_fields.ts";
+import { trimFolderSlashes } from "./FolderInput.tsx";
 import { starterFor } from "./starter_kits.ts";
 import type { Binding, FieldError, RevisionsMode } from "./types.ts";
 
@@ -57,13 +58,6 @@ export function defaultFolder(root: string, name: string): string {
   const slug = slugify(name);
   const base = root.replace(/\/+$/, "");
   return `${base}/spaces/${slug}`;
-}
-
-/** Parent directory of an absolute path, falling back to "/". */
-export function parentDir(path: string): string {
-  const trimmed = path.replace(/\/+$/, "");
-  const idx = trimmed.lastIndexOf("/");
-  return idx <= 0 ? "/" : trimmed.slice(0, idx);
 }
 
 /**
@@ -134,7 +128,7 @@ export function spacePayload({
     name,
     ...(binding.host === undefined ? {} : { host: binding.host.trim() }),
     prefix: bindingPrefix(binding),
-    folder,
+    folder: trimFolderSlashes(folder),
     revisions,
     starter: wizardStarter(starter),
   };

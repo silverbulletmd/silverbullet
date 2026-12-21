@@ -1,13 +1,12 @@
-import { lezerToParseTree } from "../../client/markdown_parser/parse_tree.ts";
+import { indentNodeProp, LRLanguage } from "@codemirror/language";
 import type { SyntaxNode } from "@lezer/common";
+import { styleTags, tags as t } from "@lezer/highlight";
 import {
   type ParseTree,
   renderToText,
 } from "@silverbulletmd/silverbullet/lib/tree";
-// @ts-expect-error - Local generated JavaScript file without type definitions
-import { parser } from "./parse-lua.js";
-import { styleTags, tags as t } from "@lezer/highlight";
-import { indentNodeProp, LRLanguage } from "@codemirror/language";
+import { lezerToParseTree } from "../../client/markdown_parser/parse_tree.ts";
+import type { LuaFunctionDocumentation } from "../../plug-api/types/index.ts";
 import type {
   ASTCtx,
   LuaAttName,
@@ -18,7 +17,6 @@ import type {
   LuaFunctionCallExpression,
   LuaFunctionCallStatement,
   LuaFunctionName,
-  LuaIfStatement,
   LuaLValue,
   LuaOrderBy,
   LuaPrefixExpression,
@@ -26,11 +24,14 @@ import type {
   LuaStatement,
   LuaTableField,
 } from "./ast.ts";
-import type { LuaFunctionDocumentation } from "../../plug-api/types/index.ts";
 import { LuaAttribute } from "./ast.ts";
 import { syntaxHint } from "./error_hints.ts";
 import { getBlockGotoMeta } from "./labels.ts";
+import { decimalFitsInt64 } from "./tonumber.ts";
+// @ts-expect-error - Local generated JavaScript file without type definitions
+import { parser } from "./parse-lua.js";
 import { LuaRuntimeError, LuaStackFrame } from "./runtime.ts";
+import { recordLuaSource } from "./source_registry.ts";
 
 const luaStyleTags = styleTags({
   Name: t.variableName,
@@ -211,83 +212,59 @@ function parseFunctionDocumentation(
   return Object.keys(docs).length ? docs : undefined;
 }
 
-function attachFunctionDocumentation(
-  root: LuaBlock,
-  comments: LuaComment[],
-  source: string,
-): void {
-  // What the comments document: a function's body, or the statement that
-  // assigns some other single value
-  type Documented = { documentation?: LuaFunctionDocumentation };
-  const candidates: { from: number; target: Documented }[] = [];
-  const seen = new WeakSet<object>();
-  const claimed = new WeakSet<Documented>();
+/**
+ * `---` doc comments of the source being parsed, by end position, so a node
+ * can look up the comments directly above it while it is built (docsAt).
+ * Set only during parseBlock.
+ */
+let docComments:
+  | { source: string; byEnd: Map<number, LuaComment>; order: LuaComment[] }
+  | undefined;
 
-  const addCandidate = (from: number | undefined, target: Documented) => {
-    if (from === undefined || claimed.has(target)) return;
-    claimed.add(target);
-    candidates.push({ from, target });
-  };
-
-  const visit = (value: unknown, key?: string) => {
-    if (!value || typeof value !== "object" || key === "ctx") return;
-    if (seen.has(value)) return;
-    seen.add(value);
-    const node = value as Record<string, any>;
-    if (node.type === "Function" || node.type === "LocalFunction") {
-      addCandidate(node.ctx?.from, node.body);
-    } else if (
-      (node.type === "Local" || node.type === "Assignment") &&
-      node.expressions?.length === 1 &&
-      node.expressions[0]?.type === "FunctionDefinition"
-    ) {
-      addCandidate(node.ctx?.from, node.expressions[0].body);
-    } else if (
-      (node.type === "Local" || node.type === "Assignment") &&
-      node.expressions?.length === 1
-    ) {
-      addCandidate(node.ctx?.from, node);
-    } else if (node.type === "FunctionDefinition") {
-      addCandidate(node.ctx?.from, node.body);
-    }
-    for (const [childKey, child] of Object.entries(node)) {
-      if (
-        childKey !== "ctx" &&
-        childKey !== "comments" &&
-        childKey !== "documentation"
-      ) {
-        visit(child, childKey);
-      }
-    }
-  };
-  visit(root);
-
-  const docComments = comments.filter(
+function indexDocComments(comments: LuaComment[], source: string) {
+  const order = comments.filter(
     (comment) => comment.kind === "line" && comment.text.startsWith("---"),
   );
-  for (const candidate of candidates) {
-    const group: LuaComment[] = [];
-    let boundary = candidate.from;
-    for (let i = docComments.length - 1; i >= 0; i--) {
-      const comment = docComments[i];
-      const from = comment.ctx.from ?? 0;
-      const to = comment.ctx.to ?? from;
-      if (to > boundary) continue;
-      const gap = source.slice(to, boundary);
-      const lineStart = source.lastIndexOf("\n", from - 1) + 1;
-      if (
-        gap.trim() ||
-        /\r?\n[ \t]*\r?\n/.test(gap) ||
-        source.slice(lineStart, from).trim()
-      ) {
-        break;
-      }
-      group.unshift(comment);
-      boundary = from;
+  if (order.length === 0) return undefined;
+  const byEnd = new Map<number, LuaComment>();
+  for (const comment of order) byEnd.set(comment.ctx.to ?? 0, comment);
+  return { source, byEnd, order };
+}
+
+/**
+ * Documentation from the `---` comments directly above position `from`: a
+ * run of doc comment lines, each alone on its line, with no blank line
+ * between them or before the node.
+ */
+function docsAt(
+  from: number | undefined,
+): LuaFunctionDocumentation | undefined {
+  if (!docComments || from === undefined) return undefined;
+  const { source, byEnd } = docComments;
+  const group: LuaComment[] = [];
+  let boundary = from;
+  for (;;) {
+    // The nearest doc comment ending in the whitespace before `boundary`
+    let comment: LuaComment | undefined;
+    for (let p = boundary; p >= 0; p--) {
+      comment = byEnd.get(p);
+      if (comment) break;
+      if (p > 0 && !/\s/.test(source[p - 1])) break;
     }
-    const documentation = parseFunctionDocumentation(group);
-    if (documentation) candidate.target.documentation = documentation;
+    if (!comment) break;
+    const commentFrom = comment.ctx.from ?? 0;
+    const gap = source.slice(comment.ctx.to ?? commentFrom, boundary);
+    const lineStart = source.lastIndexOf("\n", commentFrom - 1) + 1;
+    if (
+      /\r?\n[ \t]*\r?\n/.test(gap) ||
+      source.slice(lineStart, commentFrom).trim()
+    ) {
+      break;
+    }
+    group.unshift(comment);
+    boundary = commentFrom;
   }
+  return group.length ? parseFunctionDocumentation(group) : undefined;
 }
 
 function hasCloseLocal(names: LuaAttName[] | undefined): boolean {
@@ -302,556 +279,6 @@ function hasCloseLocal(names: LuaAttName[] | undefined): boolean {
   return false;
 }
 
-function expressionHasFunctionDef(e: LuaExpression): boolean {
-  if (!e) return false;
-  switch (e.type) {
-    case "FunctionDefinition":
-      return true;
-    case "FunctionCall":
-      if (expressionHasFunctionDef(e.prefix)) return true;
-      for (let i = 0; i < e.args.length; i++) {
-        if (expressionHasFunctionDef(e.args[i])) return true;
-      }
-      return false;
-    case "Binary":
-      return (
-        expressionHasFunctionDef(e.left) || expressionHasFunctionDef(e.right)
-      );
-    case "Unary":
-      return expressionHasFunctionDef(e.argument);
-    case "Parenthesized":
-      return expressionHasFunctionDef(e.expression);
-    case "TableConstructor":
-      for (let i = 0; i < e.fields.length; i++) {
-        const f = e.fields[i];
-        switch (f.type) {
-          case "DynamicField":
-            if (expressionHasFunctionDef(f.key)) return true;
-            if (expressionHasFunctionDef(f.value)) return true;
-            break;
-          case "PropField":
-          case "ExpressionField":
-            if (expressionHasFunctionDef(f.value)) return true;
-            break;
-        }
-      }
-      return false;
-    case "TableAccess":
-      return (
-        expressionHasFunctionDef(e.object) || expressionHasFunctionDef(e.key)
-      );
-    case "PropertyAccess":
-      return expressionHasFunctionDef(e.object);
-    case "Query":
-      for (let i = 0; i < e.clauses.length; i++) {
-        const c = e.clauses[i];
-        switch (c.type) {
-          case "From":
-          case "Select":
-          case "GroupBy":
-            for (const f of c.fields) {
-              switch (f.type) {
-                case "DynamicField":
-                  if (expressionHasFunctionDef(f.key)) return true;
-                  if (expressionHasFunctionDef(f.value)) return true;
-                  break;
-                case "PropField":
-                case "ExpressionField":
-                  if (expressionHasFunctionDef(f.value)) return true;
-                  break;
-              }
-            }
-            break;
-          case "Where":
-          case "Having":
-            if (expressionHasFunctionDef(c.expression)) return true;
-            break;
-          case "Limit":
-            if (expressionHasFunctionDef(c.limit)) return true;
-            if (c.offset && expressionHasFunctionDef(c.offset)) return true;
-            break;
-          case "OrderBy":
-            for (let j = 0; j < c.orderBy.length; j++) {
-              if (expressionHasFunctionDef(c.orderBy[j].expression)) {
-                return true;
-              }
-              if (
-                c.orderBy[j].using &&
-                typeof c.orderBy[j].using !== "string"
-              ) {
-                return true;
-              }
-            }
-            break;
-        }
-      }
-      return false;
-    case "FilteredCall":
-      return (
-        expressionHasFunctionDef(e.call) || expressionHasFunctionDef(e.filter)
-      );
-    case "AggregateCall":
-      return (
-        expressionHasFunctionDef((e as any).call) ||
-        ((e as any).orderBy as LuaOrderBy[]).some(
-          (ob) =>
-            expressionHasFunctionDef(ob.expression) ||
-            (ob.using && typeof ob.using !== "string"),
-        )
-      );
-    default:
-      return false;
-  }
-}
-
-function expressionsHaveFunctionDef(
-  exprs: LuaExpression[] | undefined,
-): boolean {
-  if (!exprs) return false;
-  for (let i = 0; i < exprs.length; i++) {
-    if (expressionHasFunctionDef(exprs[i])) return true;
-  }
-  return false;
-}
-
-// Does the expression reference any of `names`?
-// Note: It DOES NOT descend into `FunctionDefinition`.
-function exprReferencesNames(e: LuaExpression, names: Set<string>): boolean {
-  if (!e) return false;
-  switch (e.type) {
-    case "Variable":
-      return names.has(e.name);
-    case "Binary":
-      return (
-        exprReferencesNames(e.left, names) ||
-        exprReferencesNames(e.right, names)
-      );
-    case "Unary":
-      return exprReferencesNames(e.argument, names);
-    case "Parenthesized":
-      return exprReferencesNames(e.expression, names);
-    case "FunctionCall":
-      if (exprReferencesNames(e.prefix, names)) return true;
-      for (let i = 0; i < e.args.length; i++) {
-        if (exprReferencesNames(e.args[i], names)) return true;
-      }
-      return false;
-    case "TableAccess":
-      return (
-        exprReferencesNames(e.object, names) ||
-        exprReferencesNames(e.key, names)
-      );
-    case "PropertyAccess":
-      return exprReferencesNames(e.object, names);
-    case "TableConstructor":
-      for (let i = 0; i < e.fields.length; i++) {
-        const f = e.fields[i];
-        switch (f.type) {
-          case "DynamicField":
-            if (exprReferencesNames(f.key, names)) return true;
-            if (exprReferencesNames(f.value, names)) return true;
-            break;
-          case "PropField":
-          case "ExpressionField":
-            if (exprReferencesNames(f.value, names)) return true;
-            break;
-        }
-      }
-      return false;
-    case "FunctionDefinition":
-      return false;
-    case "Query":
-      for (let i = 0; i < e.clauses.length; i++) {
-        const c = e.clauses[i];
-        switch (c.type) {
-          case "From":
-          case "Select":
-          case "GroupBy":
-            for (const f of c.fields) {
-              switch (f.type) {
-                case "DynamicField":
-                  if (exprReferencesNames(f.key, names)) return true;
-                  if (exprReferencesNames(f.value, names)) return true;
-                  break;
-                case "PropField":
-                case "ExpressionField":
-                  if (exprReferencesNames(f.value, names)) return true;
-                  break;
-              }
-            }
-            break;
-          case "Where":
-          case "Having":
-            if (exprReferencesNames(c.expression, names)) return true;
-            break;
-          case "Limit":
-            if (exprReferencesNames(c.limit, names)) return true;
-            if (c.offset && exprReferencesNames(c.offset, names)) return true;
-            break;
-          case "OrderBy":
-            for (let j = 0; j < c.orderBy.length; j++) {
-              if (exprReferencesNames(c.orderBy[j].expression, names)) {
-                return true;
-              }
-              if (
-                typeof c.orderBy[j].using === "string" &&
-                names.has(c.orderBy[j].using as string)
-              ) {
-                return true;
-              }
-            }
-            break;
-        }
-      }
-      return false;
-    case "FilteredCall":
-      return (
-        exprReferencesNames(e.call, names) ||
-        exprReferencesNames(e.filter, names)
-      );
-    case "AggregateCall": {
-      const ac = e as any;
-      if (exprReferencesNames(ac.call, names)) return true;
-      for (const ob of ac.orderBy as LuaOrderBy[]) {
-        if (exprReferencesNames(ob.expression, names)) return true;
-        if (typeof ob.using === "string" && names.has(ob.using)) return true;
-      }
-      return false;
-    }
-    default:
-      return false;
-  }
-}
-
-function lvalueReferencesNames(lv: LuaLValue, names: Set<string>): boolean {
-  switch (lv.type) {
-    case "Variable":
-      return names.has(lv.name);
-    case "PropertyAccess":
-      return exprReferencesNames(lv.object as LuaExpression, names);
-    case "TableAccess":
-      return (
-        exprReferencesNames(lv.object as LuaExpression, names) ||
-        exprReferencesNames(lv.key, names)
-      );
-  }
-}
-
-// Does a function body reference any of `names` NOT shadowed by its
-// parameters?
-function functionBodyCapturesNames(
-  body: LuaFunctionBody,
-  names: Set<string>,
-): boolean {
-  let unshadowed: Set<string> | null = null;
-  for (let i = 0; i < body.parameters.length; i++) {
-    if (names.has(body.parameters[i])) {
-      if (!unshadowed) unshadowed = new Set(names);
-      unshadowed.delete(body.parameters[i]);
-    }
-  }
-  const check = unshadowed ?? names;
-  if (check.size === 0) return false;
-  return blockReferencesNames(body.block, check);
-}
-
-function blockReferencesNames(block: LuaBlock, names: Set<string>): boolean {
-  for (let i = 0; i < block.statements.length; i++) {
-    if (statementReferencesNames(block.statements[i], names)) return true;
-  }
-  return false;
-}
-
-function statementReferencesNames(
-  s: LuaStatement,
-  names: Set<string>,
-): boolean {
-  switch (s.type) {
-    case "Local": {
-      const exprs = (s as any).expressions as LuaExpression[] | undefined;
-      if (exprs) {
-        for (let i = 0; i < exprs.length; i++) {
-          if (exprReferencesNames(exprs[i], names)) return true;
-        }
-      }
-      return false;
-    }
-    case "LocalFunction": {
-      const lf = s as any;
-      return functionBodyCapturesNames(lf.body as LuaFunctionBody, names);
-    }
-    case "Function": {
-      const fn = s as any;
-      return functionBodyCapturesNames(fn.body as LuaFunctionBody, names);
-    }
-    case "FunctionCallStatement": {
-      const call = (s as any).call as LuaFunctionCallExpression;
-      if (exprReferencesNames(call.prefix, names)) return true;
-      for (let i = 0; i < call.args.length; i++) {
-        if (exprReferencesNames(call.args[i], names)) return true;
-      }
-      return false;
-    }
-    case "Assignment": {
-      const a = s as any;
-      const vars = a.variables as LuaLValue[];
-      if (vars) {
-        for (let i = 0; i < vars.length; i++) {
-          if (lvalueReferencesNames(vars[i], names)) return true;
-        }
-      }
-      const exprs = a.expressions as LuaExpression[];
-      for (let i = 0; i < exprs.length; i++) {
-        if (exprReferencesNames(exprs[i], names)) return true;
-      }
-      return false;
-    }
-    case "Return": {
-      const exprs = (s as any).expressions as LuaExpression[];
-      for (let i = 0; i < exprs.length; i++) {
-        if (exprReferencesNames(exprs[i], names)) return true;
-      }
-      return false;
-    }
-    case "Block":
-      return blockReferencesNames(s as LuaBlock, names);
-    case "If": {
-      const iff = s as LuaIfStatement;
-      for (const c of iff.conditions) {
-        if (exprReferencesNames(c.condition, names)) return true;
-        if (blockReferencesNames(c.block, names)) return true;
-      }
-      if (iff.elseBlock && blockReferencesNames(iff.elseBlock, names)) {
-        return true;
-      }
-      return false;
-    }
-    case "While": {
-      const w = s as any;
-      if (exprReferencesNames(w.condition, names)) return true;
-      return blockReferencesNames(w.block as LuaBlock, names);
-    }
-    case "Repeat": {
-      const r = s as any;
-      if (blockReferencesNames(r.block as LuaBlock, names)) return true;
-      if (exprReferencesNames(r.condition, names)) return true;
-      return false;
-    }
-    case "For": {
-      const fr = s as any;
-      if (exprReferencesNames(fr.start, names)) return true;
-      if (exprReferencesNames(fr.end, names)) return true;
-      if (fr.step && exprReferencesNames(fr.step, names)) return true;
-      return blockReferencesNames(fr.block as LuaBlock, names);
-    }
-    case "ForIn": {
-      const fi = s as any;
-      const exprs = fi.expressions as LuaExpression[];
-      for (let i = 0; i < exprs.length; i++) {
-        if (exprReferencesNames(exprs[i], names)) return true;
-      }
-      return blockReferencesNames(fi.block as LuaBlock, names);
-    }
-    default:
-      return false;
-  }
-}
-
-function blockCapturesNames(block: LuaBlock, names: Set<string>): boolean {
-  for (let i = 0; i < block.statements.length; i++) {
-    if (statementCapturesNames(block.statements[i], names)) return true;
-  }
-  return false;
-}
-
-function statementCapturesNames(s: LuaStatement, names: Set<string>): boolean {
-  switch (s.type) {
-    case "Local": {
-      const exprs = (s as any).expressions as LuaExpression[] | undefined;
-      if (exprs) {
-        for (let i = 0; i < exprs.length; i++) {
-          if (exprCapturesNames(exprs[i], names)) return true;
-        }
-      }
-      return false;
-    }
-    case "LocalFunction": {
-      const lf = s as any;
-      return functionBodyCapturesNames(lf.body as LuaFunctionBody, names);
-    }
-    case "Function": {
-      const fn = s as any;
-      return functionBodyCapturesNames(fn.body as LuaFunctionBody, names);
-    }
-    case "FunctionCallStatement": {
-      const call = (s as any).call as LuaFunctionCallExpression;
-      if (exprCapturesNames(call.prefix, names)) return true;
-      for (let i = 0; i < call.args.length; i++) {
-        if (exprCapturesNames(call.args[i], names)) return true;
-      }
-      return false;
-    }
-    case "Assignment": {
-      const exprs = (s as any).expressions as LuaExpression[];
-      for (let i = 0; i < exprs.length; i++) {
-        if (exprCapturesNames(exprs[i], names)) return true;
-      }
-      return false;
-    }
-    case "Return": {
-      const exprs = (s as any).expressions as LuaExpression[];
-      for (let i = 0; i < exprs.length; i++) {
-        if (exprCapturesNames(exprs[i], names)) return true;
-      }
-      return false;
-    }
-    case "Block":
-      return blockCapturesNames(s as LuaBlock, names);
-    case "If": {
-      const iff = s as LuaIfStatement;
-      for (const c of iff.conditions) {
-        if (exprCapturesNames(c.condition, names)) return true;
-        if (blockCapturesNames(c.block, names)) return true;
-      }
-      if (iff.elseBlock && blockCapturesNames(iff.elseBlock, names)) {
-        return true;
-      }
-      return false;
-    }
-    case "While": {
-      const w = s as any;
-      if (exprCapturesNames(w.condition, names)) return true;
-      return blockCapturesNames(w.block as LuaBlock, names);
-    }
-    case "Repeat": {
-      const r = s as any;
-      if (blockCapturesNames(r.block as LuaBlock, names)) return true;
-      if (exprCapturesNames(r.condition, names)) return true;
-      return false;
-    }
-    case "For": {
-      const fr = s as any;
-      if (exprCapturesNames(fr.start, names)) return true;
-      if (exprCapturesNames(fr.end, names)) return true;
-      if (fr.step && exprCapturesNames(fr.step, names)) return true;
-      return blockCapturesNames(fr.block as LuaBlock, names);
-    }
-    case "ForIn": {
-      const fi = s as any;
-      const exprs = fi.expressions as LuaExpression[];
-      for (let i = 0; i < exprs.length; i++) {
-        if (exprCapturesNames(exprs[i], names)) return true;
-      }
-      return blockCapturesNames(fi.block as LuaBlock, names);
-    }
-    default:
-      return false;
-  }
-}
-
-function exprCapturesNames(e: LuaExpression, names: Set<string>): boolean {
-  if (!e) return false;
-  switch (e.type) {
-    case "FunctionDefinition":
-      return functionBodyCapturesNames(e.body, names);
-    case "Binary":
-      return (
-        exprCapturesNames(e.left, names) || exprCapturesNames(e.right, names)
-      );
-    case "Unary":
-      return exprCapturesNames(e.argument, names);
-    case "Parenthesized":
-      return exprCapturesNames(e.expression, names);
-    case "FunctionCall":
-      if (exprCapturesNames(e.prefix, names)) return true;
-      for (let i = 0; i < e.args.length; i++) {
-        if (exprCapturesNames(e.args[i], names)) return true;
-      }
-      return false;
-    case "TableAccess":
-      return (
-        exprCapturesNames(e.object, names) || exprCapturesNames(e.key, names)
-      );
-    case "PropertyAccess":
-      return exprCapturesNames(e.object, names);
-    case "TableConstructor":
-      for (let i = 0; i < e.fields.length; i++) {
-        const f = e.fields[i];
-        switch (f.type) {
-          case "DynamicField":
-            if (exprCapturesNames(f.key, names)) return true;
-            if (exprCapturesNames(f.value, names)) return true;
-            break;
-          case "PropField":
-          case "ExpressionField":
-            if (exprCapturesNames(f.value, names)) return true;
-            break;
-        }
-      }
-      return false;
-    case "Query":
-      for (let i = 0; i < e.clauses.length; i++) {
-        const c = e.clauses[i];
-        switch (c.type) {
-          case "From":
-          case "Select":
-          case "GroupBy":
-            for (const f of c.fields) {
-              switch (f.type) {
-                case "DynamicField":
-                  if (exprCapturesNames(f.key, names)) return true;
-                  if (exprCapturesNames(f.value, names)) return true;
-                  break;
-                case "PropField":
-                case "ExpressionField":
-                  if (exprCapturesNames(f.value, names)) return true;
-                  break;
-              }
-            }
-            break;
-          case "Where":
-          case "Having":
-            if (exprCapturesNames(c.expression, names)) return true;
-            break;
-          case "Limit":
-            if (exprCapturesNames(c.limit, names)) return true;
-            if (c.offset && exprCapturesNames(c.offset, names)) return true;
-            break;
-          case "OrderBy":
-            for (let j = 0; j < c.orderBy.length; j++) {
-              if (exprCapturesNames(c.orderBy[j].expression, names)) {
-                return true;
-              }
-              const u = c.orderBy[j].using;
-              if (u && typeof u !== "string") {
-                if (functionBodyCapturesNames(u, names)) return true;
-              }
-            }
-            break;
-        }
-      }
-      return false;
-    case "FilteredCall":
-      return (
-        exprCapturesNames(e.call, names) || exprCapturesNames(e.filter, names)
-      );
-    case "AggregateCall": {
-      const ac = e as any;
-      if (exprCapturesNames(ac.call, names)) return true;
-      for (const ob of ac.orderBy as LuaOrderBy[]) {
-        if (exprCapturesNames(ob.expression, names)) return true;
-        const u = ob.using;
-        if (u && typeof u !== "string") {
-          if (functionBodyCapturesNames(u, names)) return true;
-        }
-      }
-      return false;
-    }
-    default:
-      return false;
-  }
-}
-
 function parseBlockNode(t: ParseTree, ctx: ASTCtx): LuaBlock {
   if (t.type !== "Block") {
     throw new Error(`Expected Block, got ${t.type}`);
@@ -860,178 +287,66 @@ function parseBlockNode(t: ParseTree, ctx: ASTCtx): LuaBlock {
   const statements = stmtNodes.map((s) => parseStatement(s, ctx));
   const block: LuaBlock = { type: "Block", statements, ctx: context(t, ctx) };
 
-  let hasLabel = false;
-  let hasGoto = false;
-  let hasLocalDecl = false;
+  // What the compiler needs: duplicate labels (an error when the block runs)
+  // and whether this block declares a `<close>` local (nested blocks and
+  // generic `for` loops close their own values)
   let dup: { name: string; ctx: ASTCtx } | undefined;
-  let hasLabelHere = false;
-  let hasCloseHere = false;
-  let hasFunctionDef = false;
-
+  let hasClose = false;
   const seen = new Set<string>();
-
   for (const s of statements) {
     switch (s.type) {
       case "Label": {
-        hasLabel = true;
-        hasLabelHere = true;
-        const name = (s as any).name as string;
+        const name = s.name;
         if (!dup) {
           if (seen.has(name)) {
-            dup = { name, ctx: (s as any).ctx as ASTCtx };
+            dup = { name, ctx: s.ctx };
           } else {
             seen.add(name);
           }
         }
         break;
       }
-      case "Goto": {
-        hasGoto = true;
+      case "Local":
+        hasClose ||= hasCloseLocal(s.names);
         break;
-      }
-      case "Local": {
-        hasLocalDecl = true;
-        if (!hasCloseHere) {
-          hasCloseHere = hasCloseLocal((s as any).names as LuaAttName[]);
-        }
-        if (!hasFunctionDef) {
-          hasFunctionDef = expressionsHaveFunctionDef(
-            (s as any).expressions as LuaExpression[] | undefined,
-          );
-        }
-        break;
-      }
-      case "LocalFunction": {
-        hasLocalDecl = true;
-        hasFunctionDef = true;
-        break;
-      }
-      case "Function": {
-        hasFunctionDef = true;
-        break;
-      }
-      case "FunctionCallStatement": {
-        if (!hasFunctionDef) {
-          const call = (s as any).call as LuaFunctionCallExpression;
-          hasFunctionDef =
-            expressionHasFunctionDef(call.prefix) ||
-            expressionsHaveFunctionDef(call.args);
-        }
-        break;
-      }
-      case "Assignment": {
-        if (!hasFunctionDef) {
-          hasFunctionDef = expressionsHaveFunctionDef(
-            (s as any).expressions as LuaExpression[],
-          );
-        }
-        break;
-      }
-      case "Return": {
-        if (!hasFunctionDef) {
-          hasFunctionDef = expressionsHaveFunctionDef(
-            (s as any).expressions as LuaExpression[],
-          );
-        }
-        break;
-      }
-      case "Block": {
-        const child = s as LuaBlock;
-        hasLabel = hasLabel || !!child.hasLabel;
-        hasGoto = hasGoto || !!child.hasGoto;
-        hasCloseHere = hasCloseHere || !!child.hasCloseHere;
-        hasFunctionDef = hasFunctionDef || !!child.hasFunctionDef;
-        break;
-      }
-      case "If": {
-        const iff = s as LuaIfStatement;
-        for (const c of iff.conditions) {
-          hasLabel = hasLabel || !!c.block.hasLabel;
-          hasGoto = hasGoto || !!c.block.hasGoto;
-          hasCloseHere = hasCloseHere || !!c.block.hasCloseHere;
-          hasFunctionDef = hasFunctionDef || !!c.block.hasFunctionDef;
-          if (!hasFunctionDef) {
-            hasFunctionDef = expressionHasFunctionDef(c.condition);
-          }
-        }
-        if (iff.elseBlock) {
-          hasLabel = hasLabel || !!iff.elseBlock.hasLabel;
-          hasGoto = hasGoto || !!iff.elseBlock.hasGoto;
-          hasCloseHere = hasCloseHere || !!iff.elseBlock.hasCloseHere;
-          hasFunctionDef = hasFunctionDef || !!iff.elseBlock.hasFunctionDef;
-        }
-        break;
-      }
-      case "While":
-      case "Repeat": {
-        const child = (s as any).block as LuaBlock;
-        hasLabel = hasLabel || !!child.hasLabel;
-        hasGoto = hasGoto || !!child.hasGoto;
-        hasCloseHere = hasCloseHere || !!child.hasCloseHere;
-        hasFunctionDef = hasFunctionDef || !!child.hasFunctionDef;
-        if (!hasFunctionDef) {
-          hasFunctionDef = expressionHasFunctionDef((s as any).condition);
-        }
-        break;
-      }
-      case "For": {
-        const child = (s as any).block as LuaBlock;
-        hasLabel = hasLabel || !!child.hasLabel;
-        hasGoto = hasGoto || !!child.hasGoto;
-        hasCloseHere = hasCloseHere || !!child.hasCloseHere;
-        hasFunctionDef = hasFunctionDef || !!child.hasFunctionDef;
-        if (!hasFunctionDef) {
-          hasFunctionDef =
-            expressionHasFunctionDef((s as any).start) ||
-            expressionHasFunctionDef((s as any).end) ||
-            ((s as any).step
-              ? expressionHasFunctionDef((s as any).step)
-              : false);
-        }
-        break;
-      }
-      case "ForIn": {
-        const child = (s as any).block as LuaBlock;
-        hasLabel = hasLabel || !!child.hasLabel;
-        hasGoto = hasGoto || !!child.hasGoto;
-        hasCloseHere = true;
-        hasFunctionDef = hasFunctionDef || !!child.hasFunctionDef;
-        if (!hasFunctionDef) {
-          hasFunctionDef = expressionsHaveFunctionDef(
-            (s as any).expressions as LuaExpression[],
-          );
-        }
-        break;
-      }
-      default: {
-        break;
-      }
     }
   }
-
-  if (hasLabel) {
-    block.hasLabel = true;
-  }
-  if (hasGoto) {
-    block.hasGoto = true;
-  }
-  if (dup) {
-    block.dupLabelError = dup;
-  }
-  if (hasLocalDecl) {
-    block.needsEnv = true;
-  }
-  if (hasLabelHere) {
-    block.hasLabelHere = true;
-  }
-  if (hasCloseHere) {
-    block.hasCloseHere = true;
-  }
-  if (hasFunctionDef) {
-    block.hasFunctionDef = true;
-  }
+  if (dup) block.dupLabelError = dup;
+  if (hasClose) block.hasClose = true;
 
   return block;
+}
+
+/** `--- …` above `function f()` / `local function f()` documents the body. */
+function withBodyDocs<T extends { body: LuaFunctionBody; ctx: ASTCtx }>(
+  node: T,
+): T {
+  const documentation = docsAt(node.ctx.from);
+  if (documentation) node.body.documentation ??= documentation;
+  return node;
+}
+
+/**
+ * `--- …` above `x = …` / `local x = …` with one value: documents the
+ * function it defines, or else the statement (describing the value).
+ */
+function withValueDocs<
+  T extends {
+    expressions?: LuaExpression[];
+    ctx: ASTCtx;
+    documentation?: LuaFunctionDocumentation;
+  },
+>(node: T): T {
+  if (node.expressions?.length !== 1) return node;
+  const documentation = docsAt(node.ctx.from);
+  if (!documentation) return node;
+  const value = node.expressions[0];
+  if (value.type === "FunctionDefinition") {
+    value.body.documentation ??= documentation;
+  } else {
+    node.documentation ??= documentation;
+  }
+  return node;
 }
 
 function parseStatement(t: ParseTree, ctx: ASTCtx): LuaStatement {
@@ -1130,10 +445,6 @@ function parseStatement(t: ParseTree, ctx: ASTCtx): LuaStatement {
           block,
           ctx: context(t, ctx),
         };
-        if (block.hasFunctionDef) {
-          const names = new Set([name]);
-          (node as any).capturesLoopVar = blockCapturesNames(block, names);
-        }
         return node;
       }
       const forGeneric = t.children![1];
@@ -1146,26 +457,22 @@ function parseStatement(t: ParseTree, ctx: ASTCtx): LuaStatement {
         block,
         ctx: context(t, ctx),
       };
-      if (block.hasFunctionDef) {
-        const nameSet = new Set(names);
-        (node as any).capturesLoopVar = blockCapturesNames(block, nameSet);
-      }
       return node;
     }
     case "Function":
-      return {
-        type: "Function",
+      return withBodyDocs({
+        type: "Function" as const,
         name: parseFunctionName(t.children![1], ctx),
         body: parseFunctionBody(t.children![2], ctx),
         ctx: context(t, ctx),
-      };
+      });
     case "LocalFunction":
-      return {
-        type: "LocalFunction",
+      return withBodyDocs({
+        type: "LocalFunction" as const,
         name: t.children![2].children![0].text!,
         body: parseFunctionBody(t.children![3], ctx),
         ctx: context(t, ctx),
-      };
+      });
     case "FunctionCall":
       return {
         type: "FunctionCallStatement",
@@ -1173,14 +480,14 @@ function parseStatement(t: ParseTree, ctx: ASTCtx): LuaStatement {
         ctx: context(t, ctx),
       };
     case "Assign":
-      return {
+      return withValueDocs({
         type: "Assignment",
         variables: t
           .children![0].children!.filter((c) => c.type && c.type !== ",")
           .map((lvalue) => parseLValue(lvalue, ctx)),
         expressions: parseExpList(t.children![2], ctx),
         ctx: context(t, ctx),
-      };
+      });
     case "Local": {
       const names = parseAttNames(t.children![1], ctx);
 
@@ -1194,12 +501,12 @@ function parseStatement(t: ParseTree, ctx: ASTCtx): LuaStatement {
         }
       }
 
-      return {
+      return withValueDocs({
         type: "Local",
         names,
         expressions: t.children![3] ? parseExpList(t.children![3], ctx) : [],
         ctx: context(t, ctx),
-      };
+      });
     }
     case "ReturnStatement": {
       const expressions = t.children![1]
@@ -1378,7 +685,7 @@ function parseString(s: string): string {
   return s
     .slice(1, -1)
     .replace(
-      /\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|[abfnrtv\\'"n])/g,
+      /\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|[0-9]{1,3}|z\s*|[abfnrtv\\'"n])/g,
       (match, capture) => {
         switch (capture) {
           case "a":
@@ -1409,6 +716,12 @@ function parseString(s: string): string {
               const codePoint = parseInt(capture.slice(2, -1), 16);
               return String.fromCodePoint(codePoint);
             }
+            if (capture[0] === "z") {
+              return ""; // \z skips the whitespace that follows
+            }
+            if (capture[0] >= "0" && capture[0] <= "9") {
+              return String.fromCharCode(Number(capture)); // \ddd
+            }
             return match; // return the original match if nothing fits
         }
       },
@@ -1430,11 +743,18 @@ function parseExpression(t: ParseTree, ctx: ASTCtx): LuaExpression {
     }
     case "Number": {
       const text = t.children![0].text!.toLowerCase();
+      const isHex = text.includes("x");
+      // biome-ignore lint/correctness/useParseIntRadix: hex strings need auto-detect radix
+      const value = isHex ? parseInt(text) : parseFloat(text);
       return {
         type: "Number",
-        // biome-ignore lint/correctness/useParseIntRadix: hex strings need auto-detect radix
-        value: text.includes("x") ? parseInt(text) : parseFloat(text),
-        numericType: /[.eEpP]/.test(text) ? "float" : "int",
+        value,
+        // A decimal integer literal that does not fit in 64 bits is a
+        // float in Lua.
+        numericType:
+          /[.eEpP]/.test(text) || (!isHex && !decimalFitsInt64(text, false))
+            ? "float"
+            : "int",
         ctx: context(t, ctx),
       };
     }
@@ -1487,6 +807,8 @@ function parseExpression(t: ParseTree, ctx: ASTCtx): LuaExpression {
     }
     case "FunctionDef": {
       const body = parseFunctionBody(t.children![1], ctx);
+      const documentation = docsAt(t.from);
+      if (documentation) body.documentation ??= documentation;
       return {
         type: "FunctionDefinition",
         body,
@@ -1794,14 +1116,34 @@ function parseTableField(t: ParseTree, ctx: ASTCtx): LuaTableField {
   }
 }
 
-export function parseBlock(s: string, ctx: ASTCtx = {}): LuaBlock {
+/**
+ * Parses a Space Lua chunk. `comments: true` also attaches every comment to
+ * the block that owns it (`block.comments`), for pretty printing; code that
+ * only runs doesn't need them. The code is recorded as `ctx.ref`'s source
+ * (source_registry.ts) unless `record: false`, for re-parses of code that may
+ * no longer be current.
+ */
+export function parseBlock(
+  s: string,
+  ctx: ASTCtx = {},
+  opts: { comments?: boolean; record?: boolean } = {},
+): LuaBlock {
+  if (typeof ctx.ref === "string" && opts.record !== false) {
+    recordLuaSource(ctx.ref, s);
+  }
   try {
     const concreteTree = parseToAST(s);
     const comments = collectLuaComments(concreteTree, ctx);
-    const result = parseChunk(withoutComments(concreteTree), ctx);
-    assignCommentsToBlocks(result, comments, s);
-    attachFunctionDocumentation(result, comments, s);
-    getBlockGotoMeta(result);
+    docComments = indexDocComments(comments, s);
+    let result: LuaBlock;
+    try {
+      result = parseChunk(withoutComments(concreteTree), ctx);
+    } finally {
+      docComments = undefined;
+    }
+    if (opts.comments) assignCommentsToBlocks(result, comments, s);
+    // Label validation (reported at parse time) only matters with labels
+    if (s.includes("::") || s.includes("goto")) getBlockGotoMeta(result);
     return result;
   } catch (e: any) {
     if (e && typeof e === "object" && "astCtx" in e) {

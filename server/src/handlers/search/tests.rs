@@ -157,6 +157,8 @@ fn one_match() -> Result<QueryResult, SearchError> {
             heading: None,
             excerpt: "stub".into(),
             highlights: vec![],
+            relaxed: false,
+            name_only: false,
         }],
         total: 1,
         partial: false,
@@ -725,7 +727,11 @@ async fn semantic_state(dir: &std::path::Path, grant: Grant) -> crate::ServerSta
         matcher,
         crate::search::Location::Memory,
         tokio::sync::broadcast::channel(1).1,
-        Some((service.clone(), "test")),
+        Some((
+            service.clone(),
+            "test",
+            silverbullet_server_search::semantic::size::SEMANTIC_MAX_PAGES,
+        )),
     );
     state.space_folder_path = folder.clone();
     state.boot_config.space_folder_path = folder;
@@ -832,6 +838,7 @@ fn actor(level: AccessLevel, username: Option<&str>) -> crate::auth::Actor {
         full_name: None,
         email: None,
         level,
+        agent: None,
     }
 }
 

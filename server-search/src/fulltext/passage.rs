@@ -69,7 +69,7 @@ pub enum Matcher<'a> {
 
 /// Whether `a` and `b` are at most one edit apart (insertion, deletion,
 /// substitution or transposition of adjacent characters). Allocation-free.
-fn within_one(a: &str, b: &str) -> bool {
+pub(crate) fn within_one(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
@@ -537,7 +537,7 @@ fn line_ranges(text: &str) -> Vec<Range<usize>> {
 /// relative to `line`, sorted), and the highlights as UTF-16 offsets into it.
 /// With `lead`, the window starts up to `LEAD_CHARS` before the first hit,
 /// otherwise at the start of `line`.
-fn excerpt(line: &str, hits: &[Range<usize>], lead: bool) -> (String, Vec<[u32; 2]>) {
+pub(crate) fn excerpt(line: &str, hits: &[Range<usize>], lead: bool) -> (String, Vec<[u32; 2]>) {
     let first = hits.first().map_or(0, |r| r.start).min(line.len());
     let start = if lead {
         line[..first]
@@ -572,6 +572,13 @@ fn excerpt(line: &str, hits: &[Range<usize>], lead: bool) -> (String, Vec<[u32; 
 ///
 /// `lang` is the page's language as indexed (the document's `lang`).
 pub fn passages(page: &str, text: &str, lang: Lang, m: &Matcher) -> Vec<Match> {
+    let relaxed = matches!(
+        m,
+        Matcher::Words {
+            tier: Tier::Similar,
+            ..
+        }
+    );
     let hits = m.hits(text, lang, false);
     if hits.is_empty() {
         let name: String = page.chars().take(EXCERPT_CHARS).collect();
@@ -588,6 +595,8 @@ pub fn passages(page: &str, text: &str, lang: Lang, m: &Matcher) -> Vec<Match> {
             heading: None,
             excerpt,
             highlights,
+            relaxed,
+            name_only: true,
         }];
     }
     let lines = line_ranges(text);
@@ -633,6 +642,8 @@ pub fn passages(page: &str, text: &str, lang: Lang, m: &Matcher) -> Vec<Match> {
                 heading,
                 excerpt,
                 highlights,
+                relaxed,
+                name_only: false,
             }
         })
         .collect()

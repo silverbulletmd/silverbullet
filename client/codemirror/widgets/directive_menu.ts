@@ -6,6 +6,7 @@ import type { PopupEntry } from "../../components/popup_menu.ts";
 import type { RenderContext } from "../../markdown_renderer/compose.ts";
 import { evaluateExpression } from "../../markdown_renderer/compose_client.ts";
 import { EDIT_QUERY_COMMAND } from "../../navigator/views/workbench.ts";
+import { queryWidgetCalls } from "../../workbench/query/query_widgets.ts";
 import {
   blockDirectiveAt,
   showBlockDirectiveResult,
@@ -51,9 +52,7 @@ export function directiveMenuEntries(
         (mode === "rendered"
           ? widgetMenuItem("edit", "Edit source")
           : widgetMenuItem("show", "Show result")),
-      caps.edit &&
-        caps.query &&
-        widgetMenuItem("query", "Edit in query builder"),
+      caps.edit && caps.query && widgetMenuItem("query", "Edit in Workbench"),
     ]),
     group([
       caps.edit && caps.bake && widgetMenuItem("bake", "Bake into page"),
@@ -66,7 +65,7 @@ export function directiveMenuEntries(
 
 /** What the menu can do with the `${…}` `directive`, besides the shown value */
 export function directiveMenuCaps(
-  client: Pick<Client, "isReadOnlyMode">,
+  client: Pick<Client, "isReadOnlyMode" | "config">,
   directive: Pick<DirectiveTarget, "expr" | "assignmentName">,
   shown: { copy: boolean; bake: boolean },
 ): DirectiveMenuCaps {
@@ -74,7 +73,9 @@ export function directiveMenuCaps(
   const assignment = !!directive.assignmentName;
   return {
     edit: !client.isReadOnlyMode(),
-    query: !assignment && isQueryExpression(directive.expr),
+    query:
+      !assignment &&
+      isQueryExpression(directive.expr, queryWidgetCalls(client)),
     bake: !assignment && shown.bake,
     copy: shown.copy,
   };

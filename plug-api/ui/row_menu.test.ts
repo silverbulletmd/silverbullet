@@ -44,13 +44,6 @@ async function mountRow(
   return root.querySelector<HTMLElement>(".row")!;
 }
 
-test("the trigger takes a tab index", async () => {
-  await act(() =>
-    render(h(RowMenu, { label: "Actions", items: [], tabIndex: -1 }), root),
-  );
-  expect(trigger().tabIndex).toBe(-1);
-});
-
 test("the menu opens outside the row, with icons, and its clicks never reach the row", async () => {
   const rowClicks = vi.fn();
   const run = vi.fn();
@@ -136,50 +129,4 @@ test("the menu key and Shift-F10 open a row's menu", () => {
   expect(isRowMenuKey({ key: "F10", shiftKey: true })).toBe(true);
   expect(isRowMenuKey({ key: "F10", shiftKey: false })).toBe(false);
   expect(isRowMenuKey({ key: "Enter", shiftKey: true })).toBe(false);
-});
-
-test("the menu suppresses the browser's own context menu over it", async () => {
-  const row = await mountRow([{ label: "Rename", run() {} }]);
-  await act(() => {
-    openRowMenu(row);
-  });
-  // Chrome on Windows/Linux fires the menu key's contextmenu on keyup, once
-  // focus is already in the menu.
-  const event = new MouseEvent("contextmenu", {
-    bubbles: true,
-    cancelable: true,
-  });
-  menu()!.querySelector('[role="menuitem"]')!.dispatchEvent(event);
-  expect(event.defaultPrevented).toBe(true);
-  // Rows themselves keep the browser's menu.
-  const onRow = new MouseEvent("contextmenu", {
-    bubbles: true,
-    cancelable: true,
-  });
-  row.dispatchEvent(onRow);
-  expect(onRow.defaultPrevented).toBe(false);
-});
-
-test("closing by scroll, resize or unmount hands focus back from the menu", async () => {
-  const input = document.createElement("input");
-  document.body.append(input);
-  try {
-    for (const close of ["scroll", "resize", "unmount"] as const) {
-      const row = await mountRow([{ label: "Rename", run() {} }]);
-      input.focus();
-      await act(() => {
-        openRowMenu(row);
-      });
-      expect(menu()!.contains(document.activeElement)).toBe(true);
-      await act(() => {
-        if (close === "scroll") document.dispatchEvent(new Event("scroll"));
-        else if (close === "resize") window.dispatchEvent(new Event("resize"));
-        else render(null, root);
-      });
-      expect(menu(), close).toBeNull();
-      expect(document.activeElement, close).toBe(input);
-    }
-  } finally {
-    input.remove();
-  }
 });

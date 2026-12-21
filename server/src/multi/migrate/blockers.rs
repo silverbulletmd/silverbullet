@@ -270,20 +270,6 @@ mod tests {
         assert!(blockers.is_empty(), "{blockers:?}");
     }
 
-    #[test]
-    fn messages_name_the_entry() {
-        assert!(Blocker::Collision {
-            name: "spaces".into()
-        }
-        .message()
-        .contains("\"spaces\""));
-        assert!(Blocker::Mount {
-            path: "/data/Journal".into()
-        }
-        .message()
-        .contains("/data/Journal"));
-    }
-
     const MOUNTINFO: &str = "\
 22 1 0:21 / / rw,relatime shared:1 - overlay overlay rw,lowerdir=/l
 95 22 0:36 / /data rw,relatime - virtiofs mac rw

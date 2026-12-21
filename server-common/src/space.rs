@@ -8,6 +8,7 @@ pub mod embed;
 pub mod http;
 pub mod legacy_repositories;
 pub mod readonly;
+pub mod windows_names;
 
 pub use conditional::{ConditionalSpacePrimitives, WritePrecondition};
 pub use config_migration::{migrate_config_page, ConfigMigration};
@@ -19,6 +20,7 @@ pub use embed::{
 pub use http::HttpSpacePrimitives;
 pub use legacy_repositories::remove_legacy_repository_pages;
 pub use readonly::ReadOnlySpacePrimitives;
+pub use windows_names::windows_unsafe_component;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod memory;

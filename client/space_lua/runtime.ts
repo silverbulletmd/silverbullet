@@ -1,16 +1,14 @@
-import type { ASTCtx, LuaFunctionBody, NumericType } from "./ast.ts";
-import type { LuaBudget } from "./budget.ts";
-import { openTracker, type Tracker } from "./dependencies.ts";
-import { evalStatement } from "./eval.ts";
-import { asyncQuickSort } from "./util.ts";
-import { isPromise, rpAll } from "./rp.ts";
-import { isNegativeZero, isTaggedFloat } from "./numeric.ts";
-import { isSqlNull } from "./sliq_null.ts";
-import { luaFormat } from "./stdlib/format.ts";
 import type {
   LuaFunctionDocumentation,
   LuaFunctionInfo,
 } from "../../plug-api/types/index.ts";
+import type { ASTCtx, LuaFunctionBody, NumericType } from "./ast.ts";
+import { type LuaBudget, LuaBudgetStopped } from "./budget.ts";
+import { openTracker, type Tracker } from "./dependencies.ts";
+import { isNegativeZero, isTaggedFloat } from "./numeric.ts";
+import { isPromise, rpAll, rpRun } from "./rp.ts";
+import { isSqlNull } from "./sliq_null.ts";
+import { luaFormat } from "./stdlib/format.ts";
 
 let boundaryBudgetFactory: (() => LuaBudget) | undefined;
 export const luaFunctionInfo = Symbol("luaFunctionInfo");
@@ -67,6 +65,13 @@ export function isILuaFunction(v: unknown): v is ILuaFunction {
   return !!v && typeof (v as any).call === "function";
 }
 
+/**
+ * Set to `true` on an ILuaFunction (such as a lazy block's placeholder) that
+ * luaValueToJS converts to a JS function, as it does LuaFunction. Its `info`
+ * travels with it.
+ */
+export const convertsToJSFunction = Symbol("convertsToJSFunction");
+
 export function isLuaTable(v: unknown): v is LuaTable {
   return v instanceof LuaTable;
 }
@@ -100,7 +105,73 @@ type LuaThreadState = {
   pageScope?: PageScopeFrame;
   // Told what the evaluation's reads depend on (render evaluations only)
   track?: Tracker;
+  // Deferred compiled call frames: flat [ctxTable, ctxIndex, callee] triples
+  callStack?: any[];
+  // Active frame snapshot during an async generator resumption step
+  resumedFrame?: LuaStackFrame;
 };
+
+/** Materializes deferred compiled call frames onto a real LuaStackFrame chain. */
+export function materializeFrame(sf: LuaStackFrame): LuaStackFrame {
+  const ts = sf.threadState;
+  const cs = ts.callStack;
+  const csLen = cs?.length ?? 0;
+  if (sf.materialized) {
+    if (csLen <= sf.csDepth) return sf;
+    let cur = sf;
+    for (let k = sf.csDepth; k < csLen; k += 3) {
+      const q = cs![k];
+      const idx = cs![k + 1];
+      const ctx: ASTCtx = Array.isArray(q) ? q[idx] : q.ctx(idx);
+      cur = new LuaStackFrame(
+        cur.threadLocal,
+        ctx,
+        cur,
+        cs![k + 2],
+        ts,
+        k + 3,
+        true,
+      );
+    }
+    return cur;
+  }
+  const resumed = ts.resumedFrame;
+  if (csLen === 0 && !resumed) return sf;
+  let cur = resumed ?? sf;
+  for (let k = 0; k < csLen; k += 3) {
+    const q = cs![k];
+    const idx = cs![k + 1];
+    const ctx: ASTCtx = Array.isArray(q) ? q[idx] : q.ctx(idx);
+    cur = new LuaStackFrame(
+      cur.threadLocal,
+      ctx,
+      cur,
+      cs![k + 2],
+      ts,
+      k + 3,
+      true,
+    );
+  }
+  return cur;
+}
+
+export function topCtx(sf: LuaStackFrame): ASTCtx | null {
+  const ts = sf.threadState;
+  const cs = ts.callStack;
+  if (cs && cs.length > 0) {
+    const q = cs[cs.length - 3];
+    const idx = cs[cs.length - 2];
+    return Array.isArray(q) ? q[idx] : q.ctx(idx);
+  }
+  return ts.resumedFrame?.astCtx ?? sf.astCtx;
+}
+
+export function topFn(sf: LuaStackFrame): LuaFunction | undefined {
+  const ts = sf.threadState;
+  const cs = ts.callStack;
+  if (cs && cs.length > 0) return cs[cs.length - 1];
+  return ts.resumedFrame?.currentFunction ?? sf.currentFunction;
+}
 
 /** What `pageVars.get` and `pageVars.all` need from the evaluation calling them. */
 export type PageScopeFrame = {
@@ -295,8 +366,9 @@ export class LuaEnv implements ILuaSettable, ILuaGettable {
   variables = new Map<string, LuaValue>();
   readonly boundary: boolean;
 
-  private readonly consts = new Set<string>();
-  private readonly numericTypes = new Map<string, NumericType>();
+  // Per-row query environments rarely need either collection.
+  private consts?: Set<string>;
+  private numericTypes?: Map<string, NumericType>;
 
   constructor(
     public parent?: LuaEnv,
@@ -305,23 +377,22 @@ export class LuaEnv implements ILuaSettable, ILuaGettable {
     this.boundary = !!opts?.boundary;
   }
 
-  setLocal(name: string, value: LuaValue, numType?: NumericType) {
+  private store(name: string, value: LuaValue, numType?: NumericType) {
     this.variables.set(name, value);
     if (numType) {
-      this.numericTypes.set(name, numType);
-    } else if (this.numericTypes.size > 0) {
-      this.numericTypes.delete(name);
+      (this.numericTypes ??= new Map()).set(name, numType);
+    } else {
+      this.numericTypes?.delete(name);
     }
   }
 
+  setLocal(name: string, value: LuaValue, numType?: NumericType) {
+    this.store(name, value, numType);
+  }
+
   setLocalConst(name: string, value: LuaValue, numType?: NumericType) {
-    this.variables.set(name, value);
-    this.consts.add(name);
-    if (numType) {
-      this.numericTypes.set(name, numType);
-    } else if (this.numericTypes.size > 0) {
-      this.numericTypes.delete(name);
-    }
+    this.store(name, value, numType);
+    (this.consts ??= new Set()).add(name);
   }
 
   set(
@@ -331,31 +402,20 @@ export class LuaEnv implements ILuaSettable, ILuaGettable {
     numType?: NumericType,
   ): void {
     if (this.variables.has(key) || !this.parent || this.boundary) {
-      if (this.consts.has(key)) {
+      if (this.consts?.has(key)) {
         throw new LuaRuntimeError(
           `attempt to assign to const variable '${key}'`,
           sf || LuaStackFrame.lostFrame,
         );
       }
-      this.variables.set(key, value);
-      if (numType) {
-        this.numericTypes.set(key, numType);
-      } else if (this.numericTypes.size > 0) {
-        this.numericTypes.delete(key);
-      }
+      this.store(key, value, numType);
     } else {
       this.parent.set(key, value, sf, numType);
     }
   }
 
   getNumericType(name: string): NumericType | undefined {
-    if (this.numericTypes.has(name)) {
-      return this.numericTypes.get(name);
-    }
-    if (this.parent) {
-      return this.parent.getNumericType(name);
-    }
-    return undefined;
+    return this.numericTypes?.get(name) ?? this.parent?.getNumericType(name);
   }
 
   has(key: string): boolean {
@@ -417,6 +477,8 @@ export class LuaStackFrame {
     readonly parent?: LuaStackFrame,
     readonly currentFunction?: LuaFunction,
     readonly threadState: LuaThreadState = { closeStack: undefined },
+    readonly csDepth: number = 0,
+    readonly materialized: boolean = false,
   ) {}
 
   static createWithGlobalEnv(
@@ -431,22 +493,30 @@ export class LuaStackFrame {
   }
 
   withCtx(ctx: ASTCtx): LuaStackFrame {
+    const base = materializeFrame(this);
+    const csLen = base.threadState.callStack?.length ?? 0;
     return new LuaStackFrame(
-      this.threadLocal,
+      base.threadLocal,
       ctx,
-      this,
-      this.currentFunction,
-      this.threadState,
+      base,
+      base.currentFunction,
+      base.threadState,
+      csLen,
+      true,
     );
   }
 
   withFunction(fn: LuaFunction): LuaStackFrame {
+    const base = materializeFrame(this);
+    const csLen = base.threadState.callStack?.length ?? 0;
     return new LuaStackFrame(
-      this.threadLocal,
-      this.astCtx,
-      this.parent,
+      base.threadLocal,
+      base.astCtx,
+      base.parent,
       fn,
-      this.threadState,
+      base.threadState,
+      csLen,
+      true,
     );
   }
 }
@@ -469,11 +539,15 @@ export class LuaMultiRes {
     return this.values[0];
   }
 
-  // Takes an array of either LuaMultiRes or LuaValue and flattens them into a single LuaMultiRes
+  // Consumers only read the values. Most results are already flat, including iterator pairs.
   flatten(): LuaMultiRes {
-    const result: any[] = [];
-
-    for (const value of this.values) {
+    let i = 0;
+    while (i < this.values.length && !(this.values[i] instanceof LuaMultiRes))
+      i++;
+    if (i === this.values.length) return this;
+    const result = this.values.slice(0, i);
+    for (; i < this.values.length; i++) {
+      const value = this.values[i];
       if (value instanceof LuaMultiRes) {
         result.push(...value.values);
       } else {
@@ -485,106 +559,153 @@ export class LuaMultiRes {
   }
 }
 
+/**
+ * No values: what a Lua function returns from a bare `return` or by running
+ * off its end, and what `print`/`table.insert`/`table.sort` return. It
+ * expands to nothing where results expand (arguments, table constructors,
+ * `return f()`) and is nil where one value is taken. JS sees `undefined`
+ * (luaValueToJS).
+ */
+export const LUA_NONE: LuaMultiRes = new LuaMultiRes(
+  Object.freeze([]) as unknown as LuaValue[],
+);
+
 export function singleResult(value: any): any {
-  if (value instanceof LuaMultiRes) {
+  // The typeof guard keeps the common non-object values off the instanceof
+  // check, which costs most of this function on hot call and index paths
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    value instanceof LuaMultiRes
+  ) {
     return value.unwrap();
   }
   return value;
 }
 
+/** How Lua functions compile and run (compiler/compile.ts). */
+export type LuaCompiler = {
+  compile(fn: LuaFunction): CompiledLuaBody;
+  run(
+    fn: LuaFunction,
+    body: CompiledLuaBody,
+    sf: LuaStackFrame,
+    args: LuaValue[],
+  ): LuaValue | Promise<LuaValue>;
+};
+
+const compilerMissing = (): never => {
+  throw new Error("Space Lua compiler not loaded (import compiler/compile.ts)");
+};
+let luaCompiler: LuaCompiler = {
+  compile: compilerMissing,
+  run: compilerMissing,
+};
+
+/**
+ * Installed by compiler/compile.ts when it loads; late-bound so runtime.ts
+ * does not import the compiler (import cycle).
+ */
+export function installLuaCompiler(compiler: LuaCompiler): void {
+  luaCompiler = compiler;
+}
+
+export type CompiledLuaExpr = (
+  env: LuaEnv,
+  sf: LuaStackFrame,
+) => LuaValue | Promise<LuaValue>;
+
+export type CompiledLuaGenerator = (
+  sf: LuaStackFrame,
+  ...args: LuaValue[]
+) => Generator<Promise<LuaValue>, LuaValue, LuaValue>;
+
+export type CompiledLuaBody =
+  | CompiledLuaGenerator
+  | {
+      direct: (sf: LuaStackFrame, ...args: LuaValue[]) => LuaValue;
+    };
+
 export class LuaFunction implements ILuaFunction {
-  private capturedEnv: LuaEnv;
-  funcHasGotos?: boolean;
-  info: LuaFunctionInfo;
+  capturedEnv: LuaEnv;
+  private _info?: LuaFunctionInfo;
+  private _name?: string;
+  private _doc?: LuaFunctionDocumentation;
+  private _initInfo?: Partial<LuaFunctionInfo>;
+  /**
+   * Compiled body. Functions created by compiled code have it from the
+   * start (and `body` holds only their signature); others compile on their
+   * first call.
+   */
+  compiled?: CompiledLuaBody;
 
   constructor(
     readonly body: LuaFunctionBody,
     closure: LuaEnv,
-    info: Partial<LuaFunctionInfo> = {},
+    info?: Partial<LuaFunctionInfo>,
   ) {
     this.capturedEnv = closure;
-    const documentation = body.documentation ?? {};
-    this.info = {
-      kind: "lua",
-      source: { ...body.ctx },
-      ...documentation,
-      ...info,
-      parameters:
-        info.parameters ??
-        documentation.parameters ??
-        body.parameters.map((name) => ({ name })),
-    };
+    this._initInfo = info;
+    this._name = info?.name;
+  }
+
+  get info(): LuaFunctionInfo {
+    let info = this._info;
+    if (info === undefined) {
+      const documentation = this.body.documentation ?? {};
+      const init = this._initInfo ?? {};
+      info = {
+        kind: "lua",
+        source: { ...this.body.ctx },
+        ...documentation,
+        ...init,
+        parameters:
+          init.parameters ??
+          documentation.parameters ??
+          this.body.parameters.map((name) => ({ name })),
+      };
+      if (this._name !== undefined) info.name ??= this._name;
+      if (this._doc && !info.description) {
+        info = { ...info, ...this._doc };
+      }
+      this._info = info;
+    }
+    return info;
+  }
+
+  set info(v: LuaFunctionInfo) {
+    this._info = v;
+  }
+
+  getName(): string | undefined {
+    return this._info ? this._info.name : (this._name ?? this._initInfo?.name);
+  }
+
+  setNameAndDoc(key: LuaValue, doc?: LuaFunctionDocumentation): void {
+    const info = this._info;
+    if (info) {
+      if (typeof key === "string") info.name ??= key;
+      if (doc && !info.description) this._info = { ...info, ...doc };
+      return;
+    }
+    if (typeof key === "string" && this._name === undefined) {
+      this._name = key;
+    }
+    if (doc && !this._doc && !this.body.documentation?.description) {
+      this._doc = doc;
+    }
   }
 
   call(sf: LuaStackFrame, ...args: LuaValue[]): Promise<LuaValue> | LuaValue {
-    const env = new LuaEnv(this.capturedEnv);
-    env.setLocal("_CTX", sf.threadLocal);
-
-    const sfWithFn = sf.currentFunction === this ? sf : sf.withFunction(this);
-
-    const params = this.body.parameters;
-    const hasVarargs = params.length > 0 && params[params.length - 1] === "...";
-
+    // Compiled on the first call
+    this.compiled ??= luaCompiler.compile(this);
+    const compiled = this.compiled;
+    const sfWithFn = topFn(sf) === this ? sf : sf.withFunction(this);
     const argsRP = rpAll(args as any[]);
-    const resolveArgs = (resolvedArgs: any[]) => {
-      if (hasVarargs) {
-        const varargStart = params.length - 1;
-        for (let i = 0; i < varargStart; i++) {
-          env.setLocal(params[i], resolvedArgs[i] ?? null);
-        }
-        env.setLocal("...", new LuaMultiRes(resolvedArgs.slice(varargStart)));
-      } else {
-        for (let i = 0; i < params.length; i++) {
-          env.setLocal(params[i], resolvedArgs[i] ?? null);
-        }
-      }
-
-      const r = evalStatement(this.body.block, env, sfWithFn, true);
-
-      if (!isPromise(r)) {
-        if (r === undefined) return;
-        if (r && typeof r === "object" && r.ctrl === "return") {
-          return mapFunctionReturnValue(r.values);
-        }
-        if (r && typeof r === "object" && r.ctrl === "break") {
-          throw new LuaRuntimeError(
-            "break outside loop",
-            sfWithFn.withCtx(this.body.block.ctx),
-          );
-        }
-        if (r && typeof r === "object" && r.ctrl === "goto") {
-          throw new LuaRuntimeError(
-            "unexpected goto signal",
-            sfWithFn.withCtx(this.body.block.ctx),
-          );
-        }
-        return;
-      }
-
-      return r.then((val: any) => {
-        if (val === undefined) return;
-        if (val && typeof val === "object" && val.ctrl === "return") {
-          return mapFunctionReturnValue(val.values);
-        }
-        if (val && typeof val === "object" && val.ctrl === "break") {
-          throw new LuaRuntimeError(
-            "break outside loop",
-            sfWithFn.withCtx(this.body.block.ctx),
-          );
-        }
-        if (val && typeof val === "object" && val.ctrl === "goto") {
-          throw new LuaRuntimeError(
-            "unexpected goto signal",
-            sfWithFn.withCtx(this.body.block.ctx),
-          );
-        }
-      });
-    };
-
     if (isPromise(argsRP)) {
-      return argsRP.then(resolveArgs);
+      return argsRP.then((a) => luaCompiler.run(this, compiled, sfWithFn, a));
     }
-    return resolveArgs(argsRP);
+    return luaCompiler.run(this, compiled, sfWithFn, argsRP);
   }
 
   asString(): string {
@@ -596,40 +717,90 @@ export class LuaFunction implements ILuaFunction {
   }
 }
 
-function mapFunctionReturnValue(values: any[]): any {
-  if (values.length === 0) {
-    return;
-  }
-
-  if (values.length === 1) {
-    return values[0];
-  }
-
-  return new LuaMultiRes(values);
-}
-
 /** Called with a native function's converted arguments before it runs. */
 export type NativeCallObserver = (sf: LuaStackFrame, args: JSValue[]) => void;
+
+type RegisteredSyscallRef = {
+  callback: (...args: any[]) => any;
+  dependsOn?: (...args: any[]) => string[];
+};
+
+export type SyscallDispatch = {
+  readonly system: {
+    readonly syscallVersion: number;
+    readonly registeredSyscalls: Map<string, RegisteredSyscallRef>;
+  };
+  readonly name: string;
+  readonly cleanName: string;
+  reg: RegisteredSyscallRef;
+  ver: number;
+  readonly stringParams: readonly number[];
+  readonly ctx: Record<string, unknown>;
+  readonly checkWidgetArg: (v: unknown) => void;
+};
+
+const EMPTY_ARGS: any[] = [];
+
+export function isFastJSArg(v: any): boolean {
+  const t = typeof v;
+  return (
+    t === "string" ||
+    t === "number" ||
+    t === "boolean" ||
+    v === null ||
+    v === undefined
+  );
+}
+
+function refreshSyscall(d: SyscallDispatch): RegisteredSyscallRef {
+  if (d.system.syscallVersion !== d.ver) {
+    const reg = d.system.registeredSyscalls.get(d.name);
+    if (!reg) {
+      throw new Error(`Unregistered syscall ${d.name}`);
+    }
+    d.reg = reg;
+    d.ver = d.system.syscallVersion;
+  }
+  return d.reg;
+}
+
+function runSyscallDependsOn(
+  d: SyscallDispatch,
+  dependsOn: (...args: any[]) => string[],
+  sf: LuaStackFrame,
+  args: any[],
+): void {
+  const track = sf.threadState.track;
+  if (!track) return;
+  try {
+    for (const event of dependsOn(...args)) track(event);
+  } catch (e) {
+    console.error(`dependsOn of ${d.cleanName} failed`, e);
+  }
+}
 
 export class LuaNativeJSFunction implements ILuaFunction {
   readonly fn: (...args: JSValue[]) => JSValue;
   public info: LuaFunctionInfo;
   private readonly observe?: NativeCallObserver;
+  private readonly syscall?: SyscallDispatch;
 
   constructor(
     definition:
       | ((...args: JSValue[]) => JSValue)
       | (LuaFunctionDefinition<(...args: JSValue[]) => JSValue> & {
           observe?: NativeCallObserver;
+          syscall?: SyscallDispatch;
         }),
   ) {
     if (typeof definition === "function") {
       this.fn = definition;
       this.info = { kind: "builtin" };
     } else {
-      const { callback, observe, ...info } = definition;
+      const { callback, observe, syscall, ...info } = definition;
       this.fn = callback;
       this.observe = observe;
+      this.syscall = syscall;
       this.info = {
         kind: "builtin",
         ...info,
@@ -637,26 +808,189 @@ export class LuaNativeJSFunction implements ILuaFunction {
     }
   }
 
+  call0(sf: LuaStackFrame): Promise<LuaValue> | LuaValue {
+    const d = this.syscall;
+    if (d) {
+      const reg = refreshSyscall(d);
+      if (reg.dependsOn && sf.threadState.track) {
+        runSyscallDependsOn(d, reg.dependsOn, sf, EMPTY_ARGS);
+      }
+      return reg.callback(d.ctx);
+    }
+    this.observe?.(sf, EMPTY_ARGS);
+    return this.fn();
+  }
+
+  call1(sf: LuaStackFrame, a0: LuaValue): Promise<LuaValue> | LuaValue {
+    const fast0 = isFastJSArg(a0);
+    const j0 = fast0 ? a0 : luaValueToJS(a0, sf);
+    if (!fast0 && isPromise(j0)) {
+      return (j0 as Promise<any>).then((r0) =>
+        this.invokeResolved1(sf, r0, false),
+      );
+    }
+    return this.invokeResolved1(sf, j0, fast0);
+  }
+
+  private invokeResolved1(
+    sf: LuaStackFrame,
+    j0: JSValue,
+    allFast: boolean,
+  ): Promise<LuaValue> | LuaValue {
+    const d = this.syscall;
+    if (d) {
+      if (!allFast && d.stringParams.length > 0) {
+        for (let i = 0; i < d.stringParams.length; i++) {
+          if (d.stringParams[i] === 0) d.checkWidgetArg(j0);
+        }
+      }
+      const reg = refreshSyscall(d);
+      if (reg.dependsOn && sf.threadState.track) {
+        runSyscallDependsOn(d, reg.dependsOn, sf, [j0]);
+      }
+      return reg.callback(d.ctx, j0);
+    }
+    if (this.observe) this.observe(sf, [j0]);
+    return this.fn(j0);
+  }
+
+  call2(
+    sf: LuaStackFrame,
+    a0: LuaValue,
+    a1: LuaValue,
+  ): Promise<LuaValue> | LuaValue {
+    const fast0 = isFastJSArg(a0);
+    const fast1 = isFastJSArg(a1);
+    const j0 = fast0 ? a0 : luaValueToJS(a0, sf);
+    const j1 = fast1 ? a1 : luaValueToJS(a1, sf);
+    if ((!fast0 && isPromise(j0)) || (!fast1 && isPromise(j1))) {
+      return Promise.all([j0, j1]).then(([r0, r1]) =>
+        this.invokeResolved2(sf, r0, r1, false),
+      );
+    }
+    return this.invokeResolved2(sf, j0, j1, fast0 && fast1);
+  }
+
+  private invokeResolved2(
+    sf: LuaStackFrame,
+    j0: JSValue,
+    j1: JSValue,
+    allFast: boolean,
+  ): Promise<LuaValue> | LuaValue {
+    const d = this.syscall;
+    if (d) {
+      if (!allFast && d.stringParams.length > 0) {
+        for (let i = 0; i < d.stringParams.length; i++) {
+          const idx = d.stringParams[i];
+          if (idx === 0) d.checkWidgetArg(j0);
+          else if (idx === 1) d.checkWidgetArg(j1);
+        }
+      }
+      const reg = refreshSyscall(d);
+      if (reg.dependsOn && sf.threadState.track) {
+        runSyscallDependsOn(d, reg.dependsOn, sf, [j0, j1]);
+      }
+      return reg.callback(d.ctx, j0, j1);
+    }
+    if (this.observe) this.observe(sf, [j0, j1]);
+    return this.fn(j0, j1);
+  }
+
+  call3(
+    sf: LuaStackFrame,
+    a0: LuaValue,
+    a1: LuaValue,
+    a2: LuaValue,
+  ): Promise<LuaValue> | LuaValue {
+    const fast0 = isFastJSArg(a0);
+    const fast1 = isFastJSArg(a1);
+    const fast2 = isFastJSArg(a2);
+    const j0 = fast0 ? a0 : luaValueToJS(a0, sf);
+    const j1 = fast1 ? a1 : luaValueToJS(a1, sf);
+    const j2 = fast2 ? a2 : luaValueToJS(a2, sf);
+    if (
+      (!fast0 && isPromise(j0)) ||
+      (!fast1 && isPromise(j1)) ||
+      (!fast2 && isPromise(j2))
+    ) {
+      return Promise.all([j0, j1, j2]).then(([r0, r1, r2]) =>
+        this.invokeResolved3(sf, r0, r1, r2, false),
+      );
+    }
+    return this.invokeResolved3(sf, j0, j1, j2, fast0 && fast1 && fast2);
+  }
+
+  private invokeResolved3(
+    sf: LuaStackFrame,
+    j0: JSValue,
+    j1: JSValue,
+    j2: JSValue,
+    allFast: boolean,
+  ): Promise<LuaValue> | LuaValue {
+    const d = this.syscall;
+    if (d) {
+      if (!allFast && d.stringParams.length > 0) {
+        for (let i = 0; i < d.stringParams.length; i++) {
+          const idx = d.stringParams[i];
+          if (idx === 0) d.checkWidgetArg(j0);
+          else if (idx === 1) d.checkWidgetArg(j1);
+          else if (idx === 2) d.checkWidgetArg(j2);
+        }
+      }
+      const reg = refreshSyscall(d);
+      if (reg.dependsOn && sf.threadState.track) {
+        runSyscallDependsOn(d, reg.dependsOn, sf, [j0, j1, j2]);
+      }
+      return reg.callback(d.ctx, j0, j1, j2);
+    }
+    if (this.observe) this.observe(sf, [j0, j1, j2]);
+    return this.fn(j0, j1, j2);
+  }
+
   // Performs automatic conversion between Lua and JS values for arguments, but not for return values
   call(sf: LuaStackFrame, ...args: LuaValue[]): Promise<LuaValue> | LuaValue {
     // Avoid .map() allocation: convert in-place and check for promises
     const len = args.length;
     let hasAsync = false;
+    let allFast = true;
     for (let i = 0; i < len; i++) {
-      const converted = luaValueToJS(args[i], sf);
+      const a = args[i];
+      if (isFastJSArg(a)) continue;
+      allFast = false;
+      const converted = luaValueToJS(a, sf);
       args[i] = converted;
       if (!hasAsync && isPromise(converted)) {
         hasAsync = true;
       }
     }
     if (hasAsync) {
-      return Promise.all(args).then((jsArgs) => {
-        this.observe?.(sf, jsArgs);
-        return this.fn(...jsArgs);
-      });
+      return Promise.all(args).then((jsArgs) =>
+        this.invokeResolvedArgs(sf, jsArgs, false),
+      );
     }
-    this.observe?.(sf, args);
-    return this.fn(...args);
+    return this.invokeResolvedArgs(sf, args, allFast);
+  }
+
+  private invokeResolvedArgs(
+    sf: LuaStackFrame,
+    jsArgs: JSValue[],
+    allFast: boolean,
+  ): Promise<LuaValue> | LuaValue {
+    const d = this.syscall;
+    if (d) {
+      if (!allFast && d.stringParams.length > 0) {
+        for (let i = 0; i < d.stringParams.length; i++) {
+          d.checkWidgetArg(jsArgs[d.stringParams[i]]);
+        }
+      }
+      const reg = refreshSyscall(d);
+      if (reg.dependsOn && sf.threadState.track) {
+        runSyscallDependsOn(d, reg.dependsOn, sf, jsArgs);
+      }
+      return reg.callback(d.ctx, ...jsArgs);
+    }
+    this.observe?.(sf, jsArgs);
+    return this.fn(...jsArgs);
   }
 
   asString(): string {
@@ -706,34 +1040,72 @@ export class LuaBuiltinFunction implements ILuaFunction {
   }
 }
 
+/** A compiled loop owns its result buffer. Calls from Lua must return independent results. */
+export class LuaPairIterator extends LuaBuiltinFunction {
+  constructor(
+    readonly next: (
+      sf: LuaStackFrame,
+      state: LuaValue,
+      control: LuaValue,
+      out: LuaMultiRes,
+    ) => LuaValue,
+  ) {
+    super((sf, state, control) =>
+      next(sf, state, control, new LuaMultiRes([null, null])),
+    );
+  }
+}
+
+/**
+ * Storage for a table's string keys: a plain object whose prototype chain
+ * ends in null, so JS's Object.prototype names (`constructor`, `toString`,
+ * `__proto__`) are not table keys, while V8 keeps it a fast-mode object
+ * (`Object.create(null)` objects are dictionaries: slower and 3x the size).
+ */
+type StringKeys = Record<string, any>;
+const STRING_KEYS_PROTO = Object.freeze(Object.create(null));
+// Object.create: 4 in-object fields, unlike `new F()`, whose size V8 picks
+// from the first instances (the stdlib's big API tables)
+const newStringKeys = (): StringKeys => Object.create(STRING_KEYS_PROTO);
+
+// Shared stand-ins until a table's first string key / array element: an
+// empty table is just the LuaTable object. Written only through the
+// `=== NO_…` checks in the setters (both are frozen).
+const NO_STRING_KEYS: StringKeys = Object.freeze(newStringKeys());
+const NO_ARRAY = Object.freeze([]) as unknown as any[];
+
+/** `init` as string-key storage, without nil values. */
+function toStringKeys(init: Record<string, any>): StringKeys {
+  if (Object.getPrototypeOf(init) === STRING_KEYS_PROTO) return init;
+  let keys: StringKeys = NO_STRING_KEYS;
+  for (const k of Object.keys(init)) {
+    const v = init[k];
+    if (v === null || v === undefined) continue;
+    if (keys === NO_STRING_KEYS) keys = newStringKeys();
+    keys[k] = v;
+  }
+  return keys;
+}
+
 export class LuaTable implements ILuaSettable, ILuaGettable {
-  public metatable: LuaTable | null;
+  public metatable: LuaTable | null = null;
 
-  private stringKeys: Record<string, any>;
-  private otherKeys: Map<any, any> | null;
+  // Integer keys 1..n with n = arrayPart.length; a constructor can leave
+  // nils (null) inside it
   private arrayPart: any[];
-
-  // Numeric type metadata at storage boundaries (lazily allocated)
-  private stringKeyTypes: Map<string, NumericType> | null = null;
-  private otherKeyTypes: Map<any, NumericType> | null = null;
-  private arrayTypes: (NumericType | undefined)[] | null = null;
+  private stringKeys: StringKeys;
+  // Everything else: sparse integers, floats, booleans, tables, functions.
+  // Never holds arrayPart.length + 1 (it is promoted when the array reaches it)
+  private otherKeys: Map<any, any> | null = null;
 
   constructor(init?: any[] | Record<string, any>) {
-    // For efficiency and performance reasons we pre-allocate these (modern JS engines are very good at optimizing this)
-    this.arrayPart = Array.isArray(init) ? init : [];
-    this.stringKeys = init && !Array.isArray(init) ? init : {};
-    this.otherKeys = null;
-    this.metatable = null;
-  }
-
-  private static numKeyValue(key: any): number | null {
-    if (isTaggedFloat(key)) {
-      return key.value;
+    if (Array.isArray(init)) {
+      this.arrayPart = init;
+      this.stringKeys = NO_STRING_KEYS;
+    } else {
+      this.arrayPart = NO_ARRAY;
+      this.stringKeys = init ? toStringKeys(init) : NO_STRING_KEYS;
     }
-    if (typeof key === "number") {
-      return key;
-    }
-    return null;
   }
 
   // Normalize numeric keys for table indexing:
@@ -741,32 +1113,9 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
   // * integer-valued floats become plain integers,
   // * non-integer floats stay as-is.
   static normalizeNumericKey(key: any): any {
-    if (typeof key === "string") {
-      return key;
-    }
-
-    const numVal = LuaTable.numKeyValue(key);
-    if (numVal !== null) {
-      if (isNegativeZero(numVal)) {
-        return 0;
-      }
-      if (Number.isInteger(numVal)) {
-        return numVal;
-      }
-      return numVal;
-    }
+    if (isTaggedFloat(key)) key = key.value;
+    if (typeof key === "number" && isNegativeZero(key)) return 0;
     return key;
-  }
-
-  private static isIntegerKey(key: any): boolean {
-    const norm = LuaTable.normalizeNumericKey(key);
-    return typeof norm === "number" && Number.isInteger(norm) && norm >= 1;
-  }
-
-  private static toIndex(key: any): number {
-    const norm = LuaTable.normalizeNumericKey(key);
-    const k = typeof norm === "number" ? norm : (norm as number);
-    return k - 1;
   }
 
   get rawLength(): number {
@@ -774,263 +1123,142 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
   }
 
   get length(): number {
-    let n = this.arrayPart.length;
-    while (n > 0) {
-      const v = this.arrayPart[n - 1];
-      if (v === null || v === undefined) {
-        n--;
-        continue;
-      }
-      break;
-    }
+    const arr = this.arrayPart;
+    let n = arr.length;
+    while (n > 0 && (arr[n - 1] === null || arr[n - 1] === undefined)) n--;
     return n;
   }
 
   keys(): any[] {
     const keys: any[] = [];
-    for (const k in this.stringKeys) {
-      if (Object.hasOwn(this.stringKeys, k)) {
-        keys.push(k);
-      }
-    }
-    for (let i = 0; i < this.arrayPart.length; i++) {
-      keys.push(i + 1);
+    for (const k in this.stringKeys) keys.push(k);
+    const arr = this.arrayPart;
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i] !== null && arr[i] !== undefined) keys.push(i + 1);
     }
     if (this.otherKeys) {
-      for (const key of this.otherKeys.keys()) {
-        keys.push(key);
-      }
+      for (const key of this.otherKeys.keys()) keys.push(key);
     }
     return keys;
   }
 
-  empty(): boolean {
-    for (const k in this.stringKeys) {
-      if (Object.hasOwn(this.stringKeys, k)) {
-        return false;
-      }
-    }
-    if (this.arrayPart.length !== 0) {
-      return false;
-    }
-    if (this.otherKeys && this.otherKeys.size !== 0) {
-      return false;
-    }
-    return true;
-  }
-
-  has(key: LuaValue) {
-    if (typeof key === "string") {
-      return this.stringKeys[key] !== undefined;
-    }
-
-    if (typeof key === "number") {
-      if (key >= 1 && (key | 0) === key) {
-        if (this.arrayPart[key - 1] !== undefined) return true;
-        return this.otherKeys ? this.otherKeys.has(key) : false;
-      }
-      return this.otherKeys ? this.otherKeys.has(key) : false;
-    }
-
-    const normalizedKey = LuaTable.normalizeNumericKey(key);
-
-    if (
-      typeof normalizedKey === "number" &&
-      Number.isInteger(normalizedKey) &&
-      normalizedKey >= 1
-    ) {
-      const idx = normalizedKey - 1;
-      const v = this.arrayPart[idx];
-      if (v !== undefined) {
-        return true;
-      }
-      return this.otherKeys ? this.otherKeys.has(normalizedKey) : false;
-    }
-    if (typeof normalizedKey === "string") {
-      return this.stringKeys[normalizedKey] !== undefined;
+  /** `keys()[0]` without building the list (`next(t)`); undefined if empty */
+  firstKey(): LuaValue | undefined {
+    for (const k in this.stringKeys) return k;
+    const arr = this.arrayPart;
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i] !== null && arr[i] !== undefined) return i + 1;
     }
     if (this.otherKeys) {
-      return this.otherKeys.has(normalizedKey);
+      for (const key of this.otherKeys.keys()) return key;
     }
+    return undefined;
+  }
 
-    return false;
+  empty(): boolean {
+    for (const _ in this.stringKeys) return false;
+    return (
+      this.arrayPart.length === 0 &&
+      (this.otherKeys === null || this.otherKeys.size === 0)
+    );
+  }
+
+  has(key: LuaValue): boolean {
+    const v = this.rawGet(key);
+    return v !== undefined && v !== null;
   }
 
   // Used by table constructors to preserve positional semantics
   // including nils and ensure the array part grows to the final
   // constructor size.
-  rawSetArrayIndex(
-    index1: number,
-    value: LuaValue,
-    numType?: NumericType,
-  ): void {
-    const idx = index1 - 1;
+  rawSetArrayIndex(index1: number, value: LuaValue): void {
+    if (this.arrayPart === NO_ARRAY) this.arrayPart = [];
+    this.arrayPart[index1 - 1] = value;
+  }
 
-    this.arrayPart[idx] = value;
-    if (isLuaNumber(value) && numType) {
-      if (!this.arrayTypes) this.arrayTypes = [];
-      this.arrayTypes[idx] = numType;
-    } else if (this.arrayTypes) {
-      this.arrayTypes[idx] = undefined;
+  rawSet(key: LuaValue, value: LuaValue): void | Promise<void> {
+    if (typeof key === "string") {
+      if (isPromise(value)) return value.then((v) => this.rawSet(key, v));
+      this.setString(key, value);
+      return;
     }
+    if (isPromise(key)) {
+      return key.then((key) => this.rawSet(key, value));
+    }
+    if (isPromise(value)) {
+      return value.then((v) => this.rawSet(key, v));
+    }
+    if (typeof key !== "number") {
+      key = LuaTable.normalizeNumericKey(key);
+      if (typeof key === "string") {
+        this.setString(key, value);
+        return;
+      }
+    }
+    if (typeof key === "number" && key >= 1 && Number.isInteger(key)) {
+      this.setInteger(key, value);
+      return;
+    }
+    // Map keys compare -0 and 0 as equal (SameValueZero) and store 0
+    this.setOther(key, value);
+  }
+
+  private setString(key: string, value: LuaValue): void {
+    if (value === null || value === undefined) {
+      if (this.stringKeys !== NO_STRING_KEYS) delete this.stringKeys[key];
+      return;
+    }
+    if (this.stringKeys === NO_STRING_KEYS) this.stringKeys = newStringKeys();
+    this.stringKeys[key] = value;
+  }
+
+  private setInteger(key: number, value: LuaValue): void {
+    const arr = this.arrayPart;
+    const idx = key - 1;
+    const isNil = value === null || value === undefined;
+    if (idx < arr.length) {
+      arr[idx] = value;
+      // Dropping the last element: drop the nils before it too, so `#t`
+      // never ends in a hole
+      if (isNil && idx === arr.length - 1) {
+        let n = idx;
+        while (n > 0 && (arr[n - 1] === null || arr[n - 1] === undefined)) {
+          n--;
+        }
+        arr.length = n;
+      }
+      return;
+    }
+    if (idx === arr.length) {
+      if (isNil) return; // not in otherKeys either (see otherKeys)
+      if (arr === NO_ARRAY) this.arrayPart = [value];
+      else arr.push(value);
+      if (this.otherKeys !== null) this.promoteIntegerKeysFromHash();
+      return;
+    }
+    // Sparse writes (e.g. `a[7]=4` when length is 3) go to the hash
+    // part so that `#a` does not jump across holes.
+    this.setOther(key, value);
+  }
+
+  private setOther(key: LuaValue, value: LuaValue): void {
+    if (value === null || value === undefined) {
+      if (this.otherKeys !== null) this.otherKeys.delete(key);
+      return;
+    }
+    if (this.otherKeys === null) this.otherKeys = new Map();
+    this.otherKeys.set(key, value);
   }
 
   private promoteIntegerKeysFromHash(): void {
-    if (!this.otherKeys) return;
-
-    while (true) {
-      const nextIndex1 = this.arrayPart.length + 1;
-      if (!this.otherKeys.has(nextIndex1)) {
-        break;
-      }
-
-      const v = this.otherKeys.get(nextIndex1);
-      const nt = this.otherKeyTypes
-        ? this.otherKeyTypes.get(nextIndex1)
-        : undefined;
-
-      this.otherKeys.delete(nextIndex1);
-      if (this.otherKeyTypes) {
-        this.otherKeyTypes.delete(nextIndex1);
-      }
-
-      this.arrayPart.push(v);
-      if (nt) {
-        if (!this.arrayTypes) this.arrayTypes = [];
-        this.arrayTypes.push(nt);
-      } else if (this.arrayTypes) {
-        this.arrayTypes.push(undefined);
-      }
-    }
-  }
-
-  rawSet(
-    key: LuaValue,
-    value: LuaValue,
-    numType?: NumericType,
-  ): void | Promise<void> {
-    if (isPromise(key)) {
-      return key.then((key) => this.rawSet(key, value, numType));
-    }
-    if (isPromise(value)) {
-      return value.then((v) => this.rawSet(key, v, numType));
-    }
-
-    if (typeof key === "string") {
-      if (value === null || value === undefined) {
-        delete this.stringKeys[key];
-        if (this.stringKeyTypes) this.stringKeyTypes.delete(key);
-      } else {
-        this.stringKeys[key] = value;
-        if (numType) {
-          if (!this.stringKeyTypes) this.stringKeyTypes = new Map();
-          this.stringKeyTypes.set(key, numType);
-        } else if (this.stringKeyTypes) {
-          this.stringKeyTypes.delete(key);
-        }
-      }
-      return;
-    }
-
-    const normalizedKey = LuaTable.normalizeNumericKey(key);
-
-    if (typeof normalizedKey === "string") {
-      if (value === null || value === undefined) {
-        delete this.stringKeys[normalizedKey];
-        if (this.stringKeyTypes) this.stringKeyTypes.delete(normalizedKey);
-      } else {
-        this.stringKeys[normalizedKey] = value;
-        if (isLuaNumber(value) && numType) {
-          if (!this.stringKeyTypes) this.stringKeyTypes = new Map();
-          this.stringKeyTypes.set(normalizedKey, numType);
-        } else if (this.stringKeyTypes) {
-          this.stringKeyTypes.delete(normalizedKey);
-        }
-      }
-      return;
-    }
-
-    if (
-      typeof normalizedKey === "number" &&
-      Number.isInteger(normalizedKey) &&
-      normalizedKey >= 1
-    ) {
-      const idx = normalizedKey - 1;
-
-      // Sparse writes (e.g. `a[7]=4` when length is 3) go to the hash
-      // part so that `#a` does not jump across holes.
-      if (idx <= this.arrayPart.length) {
-        this.arrayPart[idx] = value;
-        if (isLuaNumber(value) && numType) {
-          if (!this.arrayTypes) this.arrayTypes = [];
-          this.arrayTypes[idx] = numType;
-        } else if (this.arrayTypes) {
-          this.arrayTypes[idx] = undefined;
-        }
-
-        // If we extended the array by appending, we may now be able to
-        // promote subsequent integer keys from the hash part.
-        if (idx === this.arrayPart.length - 1) {
-          this.promoteIntegerKeysFromHash();
-        }
-
-        if (value === null || value === undefined) {
-          let n = this.arrayPart.length;
-          while (n > 0) {
-            const v = this.arrayPart[n - 1];
-            if (v === null || v === undefined) {
-              n--;
-              continue;
-            }
-            break;
-          }
-          if (n !== this.arrayPart.length) {
-            this.arrayPart.length = n;
-            if (this.arrayTypes) this.arrayTypes.length = n;
-          }
-        }
-
-        return;
-      }
-
-      if (!this.otherKeys) {
-        this.otherKeys = new Map();
-      }
-      if (!this.otherKeyTypes) {
-        this.otherKeyTypes = new Map();
-      }
-
-      if (value === null || value === undefined) {
-        this.otherKeys.delete(normalizedKey);
-        this.otherKeyTypes.delete(normalizedKey);
-      } else {
-        this.otherKeys.set(normalizedKey, value);
-        if (isLuaNumber(value) && numType) {
-          this.otherKeyTypes.set(normalizedKey, numType);
-        } else {
-          this.otherKeyTypes.delete(normalizedKey);
-        }
-      }
-      return;
-    }
-
-    if (!this.otherKeys) {
-      this.otherKeys = new Map();
-    }
-    if (!this.otherKeyTypes) {
-      this.otherKeyTypes = new Map();
-    }
-
-    if (value === null || value === undefined) {
-      this.otherKeys.delete(normalizedKey);
-      this.otherKeyTypes.delete(normalizedKey);
-    } else {
-      this.otherKeys.set(normalizedKey, value);
-      if (isLuaNumber(value) && numType) {
-        this.otherKeyTypes.set(normalizedKey, numType);
-      } else {
-        this.otherKeyTypes.delete(normalizedKey);
-      }
+    const other = this.otherKeys!;
+    const arr = this.arrayPart;
+    while (other.size > 0) {
+      const next = arr.length + 1;
+      const v = other.get(next);
+      if (v === undefined) break;
+      other.delete(next);
+      arr.push(v);
     }
   }
 
@@ -1038,7 +1266,6 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
     key: LuaValue,
     value: LuaValue,
     sf?: LuaStackFrame,
-    numType?: NumericType,
   ): Promise<void> | void {
     if (key === null || key === undefined) {
       throw new LuaRuntimeError(
@@ -1055,24 +1282,23 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
     }
 
     if (this.metatable === null) {
-      return this.rawSet(key, value, numType);
+      return this.rawSet(key, value);
     }
 
     if (this.has(key)) {
-      return this.rawSet(key, value, numType);
+      return this.rawSet(key, value);
     }
 
     const newIndexMM = this.metatable.rawGet("__newindex");
 
     if (newIndexMM === undefined || newIndexMM === null) {
-      return this.rawSet(key, value, numType);
+      return this.rawSet(key, value);
     }
 
     const errSf = sf || LuaStackFrame.lostFrame;
-    const ctx = sf?.astCtx ?? EMPTY_CTX;
+    const ctx = sf ? (topCtx(sf) ?? EMPTY_CTX) : EMPTY_CTX;
     const k: LuaValue = key;
     const v: LuaValue = value;
-    const nt: NumericType | undefined = numType;
 
     let target: LuaValue | null = null;
 
@@ -1081,19 +1307,19 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
 
       if (t instanceof LuaTable) {
         if (t.has(k)) {
-          return t.rawSet(k, v, nt);
+          return t.rawSet(k, v);
         }
 
         const mt = t.metatable;
         if (!mt) {
-          return t.rawSet(k, v, nt);
+          return t.rawSet(k, v);
         }
 
         const mm = mt.rawGet("__newindex");
         const hasMM = !(mm === undefined || mm === null);
 
         if (!hasMM) {
-          return t.rawSet(k, v, nt);
+          return t.rawSet(k, v);
         }
 
         if (typeof mm === "function" || isILuaFunction(mm)) {
@@ -1125,73 +1351,44 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
     );
   }
 
-  getNumericType(key: LuaValue): NumericType | undefined {
-    if (typeof key === "string") {
-      return this.stringKeyTypes ? this.stringKeyTypes.get(key) : undefined;
-    }
-    if (typeof key === "number") {
-      if (key >= 1 && (key | 0) === key) {
-        return this.arrayTypes ? this.arrayTypes[key - 1] : undefined;
-      }
-      return this.otherKeyTypes ? this.otherKeyTypes.get(key) : undefined;
-    }
-    if (LuaTable.isIntegerKey(key)) {
-      return this.arrayTypes
-        ? this.arrayTypes[LuaTable.toIndex(key)]
-        : undefined;
-    }
-    if (this.otherKeyTypes) {
-      return this.otherKeyTypes.get(key);
-    }
-    return undefined;
+  rawGetString(key: string): LuaValue | undefined {
+    return this.stringKeys[key];
+  }
+
+  /** Plain-table string property read (normalizes missing and SLIQ_NULL to null). */
+  gs(key: string): LuaValue {
+    const v = this.stringKeys[key];
+    return v === undefined || isSqlNull(v) ? null : v;
+  }
+
+  /** Plain-table dynamic key read (normalizes nil key, missing, and SLIQ_NULL to null). */
+  g(key: LuaValue): LuaValue {
+    if (key === null || key === undefined) return null;
+    const v = this.rawGet(key);
+    return v === undefined || isSqlNull(v) ? null : v;
   }
 
   rawGet(key: LuaValue): LuaValue | null {
     if (typeof key === "string") {
       return this.stringKeys[key];
     }
-
-    if (typeof key === "number") {
-      if (key >= 1 && (key | 0) === key) {
-        const v = this.arrayPart[key - 1];
-        if (v !== undefined) return v;
-        if (this.otherKeys) return this.otherKeys.get(key);
-        return undefined;
-      }
-      if (this.otherKeys) return this.otherKeys.get(key);
-      return undefined;
+    if (typeof key !== "number") {
+      key = LuaTable.normalizeNumericKey(key);
+      if (typeof key === "string") return this.stringKeys[key];
     }
-
-    const normalizedKey = LuaTable.normalizeNumericKey(key);
-
-    if (typeof normalizedKey === "string") {
-      return this.stringKeys[normalizedKey];
+    if (typeof key === "number" && key >= 1) {
+      const v = this.arrayPart[key - 1];
+      if (v !== undefined) return v;
     }
-
-    if (
-      typeof normalizedKey === "number" &&
-      Number.isInteger(normalizedKey) &&
-      normalizedKey >= 1
-    ) {
-      const idx = normalizedKey - 1;
-      const v = this.arrayPart[idx];
-      if (v !== undefined) {
-        return v;
-      }
-      // Sparse integer keys can live in the hash part.
-      if (this.otherKeys) {
-        return this.otherKeys.get(normalizedKey);
-      }
-      return undefined;
-    }
-
-    if (this.otherKeys) {
-      return this.otherKeys.get(normalizedKey);
-    }
+    return this.otherKeys === null ? undefined : this.otherKeys.get(key);
   }
 
   get(key: LuaValue, sf?: LuaStackFrame): LuaValue | Promise<LuaValue> | null {
     if (this.metatable === null) {
+      if (typeof key === "string") {
+        const v = this.stringKeys[key];
+        return v !== undefined ? v : null;
+      }
       const raw = this.rawGet(key);
       return raw !== undefined ? raw : null;
     }
@@ -1199,30 +1396,19 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
   }
 
   insert(value: LuaValue, pos: number) {
+    if (this.arrayPart === NO_ARRAY) this.arrayPart = [];
     this.arrayPart.splice(pos - 1, 0, value);
   }
 
   remove(pos: number) {
+    if (this.arrayPart.length === 0) return;
     this.arrayPart.splice(pos - 1, 1);
-  }
-
-  async sort(fn?: ILuaFunction, sf?: LuaStackFrame) {
-    if (fn && sf) {
-      this.arrayPart = await asyncQuickSort(this.arrayPart, async (a, b) => {
-        return (await fn.call(sf, a, b)) ? -1 : 1;
-      });
-    } else {
-      this.arrayPart.sort();
-    }
   }
 
   toJSObject(sf = LuaStackFrame.lostFrame): Record<string, any> {
     const result: Record<string, any> = {};
-    // Direct access to stringKeys avoids keys() allocation and get() metatable checks
     for (const k in this.stringKeys) {
-      if (Object.hasOwn(this.stringKeys, k)) {
-        result[k] = luaValueToJS(this.stringKeys[k], sf);
-      }
+      result[k] = luaValueToJS(this.stringKeys[k], sf);
     }
     for (let i = 0; i < this.arrayPart.length; i++) {
       result[i + 1] = luaValueToJS(this.arrayPart[i], sf);
@@ -1246,7 +1432,15 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
     return this.toJSObject(sf);
   }
 
+  /** The table as text, always as a Promise (luaToString is sync-first) */
   async toStringAsync(): Promise<string> {
+    return await rpRun(this.toStringBody());
+  }
+
+  // Written like an async function, for rpRun (`P(v) ? yield v : v` is
+  // `await v`): synchronous unless __tostring or an element's text is a
+  // Promise
+  *toStringBody(): Generator<unknown, string, any> {
     const metatable = getMetatable(this);
     if (metatable) {
       const mm = metatable.rawGet("__tostring");
@@ -1255,7 +1449,7 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
         const sf = LuaStackFrame.lostFrame.withCtx(ctx);
 
         const r = luaCall(mm, [this], ctx, sf);
-        const v = isPromise(r) ? await r : r;
+        const v = isPromise(r) ? yield r : r;
 
         const s = singleResult(v);
         if (typeof s !== "string") {
@@ -1274,7 +1468,8 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
         result += ", ";
       }
       if (typeof key === "number") {
-        result += await luaToString(this.get(key));
+        const s = luaToString(this.get(key));
+        result += isPromise(s) ? yield s : s;
         continue;
       }
       if (typeof key === "string") {
@@ -1282,7 +1477,8 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
       } else {
         result += `[${key}]`;
       }
-      result += ` = ${await luaToString(this.get(key))}`;
+      const s = luaToString(this.get(key));
+      result += ` = ${isPromise(s) ? yield s : s}`;
     }
     result += "}";
     return result;
@@ -1290,12 +1486,14 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
 }
 
 /**
- * Lookup a key in a table or a metatable
+ * Lookup a key in a table or a metatable. `skipInitialRaw` avoids a second
+ * `rawGet` when the caller already checked `value.rawGet(key)` and missed.
  */
 export function luaIndexValue(
   value: LuaValue,
   key: LuaValue,
   sf?: LuaStackFrame,
+  skipInitialRaw = false,
 ): LuaValue | Promise<LuaValue> | null {
   // `nil` handling is done by luaGet() which has better context;
   // keep this defensive for direct callers.
@@ -1304,23 +1502,28 @@ export function luaIndexValue(
   }
 
   const errSf = sf || LuaStackFrame.lostFrame;
-  const ctx = sf?.astCtx ?? EMPTY_CTX;
+  const ctx = sf ? (topCtx(sf) ?? EMPTY_CTX) : EMPTY_CTX;
 
   let t: LuaValue = value;
 
   for (let loop = 0; loop < MAX_TAG_LOOP; loop++) {
+    let mt: LuaTable | null;
     if (t instanceof LuaTable) {
-      const raw = t.rawGet(key);
-      if (raw !== undefined) {
-        if (isSqlNull(raw)) return null;
-        return raw;
+      if (!(skipInitialRaw && loop === 0)) {
+        const raw = t.rawGet(key);
+        if (raw !== undefined && raw !== null) {
+          if (isSqlNull(raw)) return null;
+          return raw;
+        }
       }
-      if (t.metatable === null) {
+      mt = t.metatable;
+      if (mt === null) {
         return null;
       }
+    } else {
+      mt = getMetatable(t, errSf);
     }
 
-    const mt = getMetatable(t, errSf);
     const mm = mt ? mt.rawGet("__index") : null;
 
     if (mm === undefined || mm === null) {
@@ -1337,7 +1540,9 @@ export function luaIndexValue(
     }
 
     if (typeof mm === "function" || isILuaFunction(mm)) {
-      return luaCall(mm, [t, key], ctx, errSf);
+      // One value, as in Lua (none is nil)
+      const r = luaCall(mm, [t, key], ctx, errSf);
+      return isPromise(r) ? r.then(singleResult) : singleResult(r);
     }
 
     if (mm instanceof LuaTable || mm instanceof LuaEnv) {
@@ -1367,8 +1572,16 @@ export function luaSet(
   sf: LuaStackFrame,
   numType?: NumericType,
 ): void | Promise<void> {
-  if (!obj) {
-    throw new LuaRuntimeError(`Not a settable object: nil`, sf);
+  if (
+    obj === null ||
+    obj === undefined ||
+    typeof obj !== "object" ||
+    isTaggedFloat(obj)
+  ) {
+    throw new LuaRuntimeError(
+      `attempt to index a ${luaTypeName(obj)} value`,
+      sf,
+    );
   }
 
   const normKey = isTaggedFloat(key) ? key.value : key;
@@ -1400,13 +1613,30 @@ export function luaGet(
     );
   }
 
+  if (obj instanceof LuaTable || obj instanceof LuaEnv) {
+    if (key === null || key === undefined) return null;
+    return obj.get(key, sf);
+  }
+  const ot = typeof obj;
+  if (ot === "string") {
+    // Through the string metatable: ("abc").len is string.len, ("abc")[1]
+    // is nil (not a character)
+    const idx = getMetatable(obj, sf)?.rawGet("__index");
+    if (idx instanceof LuaTable && key !== null && key !== undefined) {
+      return idx.get(key, sf);
+    }
+    return null;
+  }
+  if (ot === "number" || ot === "boolean" || isTaggedFloat(obj)) {
+    throw new LuaRuntimeError(
+      `attempt to index a ${ot === "boolean" ? "boolean" : "number"} value`,
+      ctx ? sf.withCtx(ctx) : sf,
+    );
+  }
+
   // In Lua reading with a nil key returns nil silently
   if (key === null || key === undefined) {
     return null;
-  }
-
-  if (obj instanceof LuaTable || obj instanceof LuaEnv) {
-    return obj.get(key, sf);
   }
   // Native JS array access: normalize undefined → null (Lua nil).
   // Without this, accessing an out-of-bounds index on a JS array
@@ -1445,7 +1675,12 @@ export function luaLen(
       const mt = getMetatable(obj, sf || LuaStackFrame.lostFrame);
       const mm = mt ? mt.rawGet("__len") : null;
       if (mm !== undefined && mm !== null) {
-        const r = luaCall(mm, [obj], (sf?.astCtx ?? {}) as ASTCtx, sf);
+        const r = luaCall(
+          mm,
+          [obj],
+          (sf ? topCtx(sf) : null) ?? ({} as ASTCtx),
+          sf,
+        );
         if (isPromise(r)) {
           return (r as Promise<any>).then((v: any) => Number(singleResult(v)));
         }
@@ -1609,12 +1844,14 @@ export function luaTypeOf(val: any): LuaType | Promise<LuaType> {
 }
 
 export class LuaRuntimeError extends Error {
+  public sf: LuaStackFrame;
   constructor(
     override readonly message: string,
-    public sf: LuaStackFrame,
+    sf: LuaStackFrame,
     cause?: Error,
   ) {
-    super(message, cause);
+    super(message, cause ? { cause } : undefined);
+    this.sf = materializeFrame(sf);
   }
 
   toPrettyString(code: string): string {
@@ -1702,6 +1939,14 @@ export function luaToString(
   if (typeof value === "object" && visited.has(value)) {
     return "<circular reference>";
   }
+  if (value instanceof LuaTable) {
+    visited.add(value);
+    try {
+      return rpRun(value.toStringBody());
+    } catch (e) {
+      return luaRejection(e);
+    }
+  }
   if ((value as any).toStringAsync) {
     visited.add(value);
     return (value as any).toStringAsync();
@@ -1716,47 +1961,76 @@ export function luaToString(
   }
   if (typeof value === "object") {
     visited.add(value);
-    return (async () => {
-      let result = "{";
-      let first = true;
-
-      if (Array.isArray(value)) {
-        for (const val of value) {
-          if (first) {
-            first = false;
-          } else {
-            result += ", ";
-          }
-          const strVal = await luaToString(val, visited);
-          result += strVal;
-        }
-        return `${result}}`;
-      }
-
-      for (const [key, val] of Object.entries(value)) {
-        if (first) {
-          first = false;
-        } else {
-          result += ", ";
-        }
-        if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(key)) {
-          result += `${key} = `;
-        } else {
-          result += `["${key}"] = `;
-        }
-        const strVal = await luaToString(val, visited);
-        result += strVal;
-      }
-      result += "}";
-      return result;
-    })();
+    try {
+      return rpRun(objectToStringBody(value, visited));
+    } catch (e) {
+      return luaRejection(e);
+    }
   }
   return String(value);
 }
 
+// luaToString of a JS array or object. Written like an async function, for
+// rpRun (`P(v) ? yield v : v` is `await v`).
+function* objectToStringBody(
+  value: any,
+  visited: Set<any>,
+): Generator<unknown, string, any> {
+  let result = "{";
+  let first = true;
+
+  if (Array.isArray(value)) {
+    for (const val of value) {
+      if (first) {
+        first = false;
+      } else {
+        result += ", ";
+      }
+      const s = luaToString(val, visited);
+      const strVal = isPromise(s) ? yield s : s;
+      result += strVal;
+    }
+    return `${result}}`;
+  }
+
+  for (const [key, val] of Object.entries(value)) {
+    if (first) {
+      first = false;
+    } else {
+      result += ", ";
+    }
+    if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(key)) {
+      result += `${key} = `;
+    } else {
+      result += `["${key}"] = `;
+    }
+    const s = luaToString(val, visited);
+    const strVal = isPromise(s) ? yield s : s;
+    result += strVal;
+  }
+  result += "}";
+  return result;
+}
+
+/**
+ * What a builtin that runs synchronously until something it calls returns a
+ * Promise (instead of being an async function) does with an error thrown
+ * synchronously. Lua errors and budget stops are rethrown: they come out of
+ * a call unchanged either way. Anything else (a plain JS Error) is returned
+ * as a rejected Promise, as the async function returned it, because compiled
+ * code positions the two differently: a throw from a call at the call
+ * (rt.call), a rejection at the enclosing function (rt.wrapError).
+ */
+export function luaRejection(e: unknown): Promise<never> {
+  if (e instanceof LuaRuntimeError || e instanceof LuaBudgetStopped) throw e;
+  return Promise.reject(e);
+}
+
 export function luaFormatNumber(n: number, kind?: "int" | "float"): string {
   if (kind !== "float" && Number.isInteger(n) && Number.isFinite(n)) {
-    return String(n);
+    // Beyond 2^53 JS prints the shortest round-trip digits
+    // (4611686016279904256 → "4611686016279904000"); Lua prints them all
+    return n < 2 ** 53 && n > -(2 ** 53) ? String(n) : BigInt(n).toString();
   }
   if (n !== n) return "-nan";
   if (n === Infinity) return "inf";
@@ -1838,9 +2112,10 @@ export function jsToLuaValue(value: any): any {
     return new LuaTable(converted);
   }
   if (typeof value === "object") {
-    const converted: Record<string, any> = {};
+    const converted = newStringKeys();
     for (const key in value) {
-      converted[key] = jsToLuaValue((value as any)[key]);
+      const v = jsToLuaValue((value as any)[key]);
+      if (v !== null && v !== undefined) converted[key] = v;
     }
     return new LuaTable(converted);
   }
@@ -1850,10 +2125,75 @@ export function jsToLuaValue(value: any): any {
   return value;
 }
 
-const trackedCalls = new WeakMap<
+const convertedFunctions = new WeakMap<
   (...args: any[]) => any,
-  (track: Tracker | undefined, args: any[]) => any
+  { value: ILuaFunction; sf: LuaStackFrame }
 >();
+
+function invokeConvertedLua(
+  value: ILuaFunction,
+  sf: LuaStackFrame,
+  track: Tracker | undefined,
+  overridden: boolean,
+  args: any[],
+): any {
+  // A converted closure captures one frame forever; without a fresh
+  // thread state per call, every invocation would share one budget.
+  const boundaryBudget = boundaryBudgetFactory?.();
+  const callSf =
+    boundaryBudget === undefined && !overridden
+      ? sf
+      : new LuaStackFrame(sf.threadLocal, sf.astCtx, undefined, undefined, {
+          closeStack: undefined,
+          budget: boundaryBudget ?? sf.threadState.budget,
+          pageScope: sf.threadState.pageScope,
+          track: overridden ? track : sf.threadState.track,
+        });
+  // Marks this call's own budget (if any) done, so a Stop click that
+  // arrives after the call has already returned is a no-op rather than
+  // quarantining/disabling something that isn't running anymore.
+  const markFinished = () => {
+    if (boundaryBudget !== undefined) {
+      boundaryBudget.finished = true;
+    }
+  };
+  try {
+    const jsArgs = rpAll(args.map((v) => luaValueToJS(v, callSf)));
+    if (isPromise(jsArgs)) {
+      return luaValueToJS(
+        jsArgs
+          .then((jsArgs) => value.call(callSf, ...jsArgs))
+          .finally(markFinished),
+        callSf,
+      );
+    }
+    const result = value.call(callSf, ...jsArgs);
+    if (isPromise(result)) {
+      return luaValueToJS(
+        (result as Promise<any>).finally(markFinished),
+        callSf,
+      );
+    }
+    markFinished();
+    return luaValueToJS(result, callSf);
+  } catch (e) {
+    markFinished();
+    throw e;
+  }
+}
+
+export function getLuaFunctionInfo(fn: unknown): LuaFunctionInfo | undefined {
+  if (fn instanceof LuaFunction) return fn.info;
+  if (typeof fn === "function") {
+    const direct = (fn as { [luaFunctionInfo]?: LuaFunctionInfo })[
+      luaFunctionInfo
+    ];
+    if (direct) return direct;
+    const entry = convertedFunctions.get(fn as (...args: any[]) => any);
+    if (entry?.value instanceof LuaFunction) return entry.value.info;
+  }
+  return undefined;
+}
 
 /**
  * Calls `fn` with `track` as its thread's tracker when it is a converted Lua
@@ -1864,13 +2204,19 @@ export function callWithTracking(
   track: Tracker | undefined,
   ...args: any[]
 ): any {
-  const tracked = trackedCalls.get(fn);
-  if (!tracked) return fn(...args);
+  const entry = convertedFunctions.get(fn);
+  if (!entry) return fn(...args);
   // Closed once the call settles: closures it returns (event handlers) run
   // later on the same frame and must not report
   const tracker = openTracker(track);
   try {
-    const result = tracked(tracker.track, args);
+    const result = invokeConvertedLua(
+      entry.value,
+      entry.sf,
+      tracker.track,
+      true,
+      args,
+    );
     if (isPromise(result)) return result.finally(tracker.close);
     tracker.close();
     return result;
@@ -1890,63 +2236,16 @@ export function luaValueToJS(value: any, sf: LuaStackFrame): any {
   if (
     value instanceof LuaNativeJSFunction ||
     value instanceof LuaFunction ||
-    value instanceof LuaBuiltinFunction
+    value instanceof LuaBuiltinFunction ||
+    value?.[convertsToJSFunction] === true
   ) {
-    const invoke = (
-      track: Tracker | undefined,
-      overridden: boolean,
-      args: any[],
-    ) => {
-      // A converted closure captures one frame forever; without a fresh
-      // thread state per call, every invocation would share one budget.
-      const boundaryBudget = boundaryBudgetFactory?.();
-      const callSf =
-        boundaryBudget === undefined && !overridden
-          ? sf
-          : new LuaStackFrame(sf.threadLocal, sf.astCtx, undefined, undefined, {
-              closeStack: undefined,
-              budget: boundaryBudget ?? sf.threadState.budget,
-              pageScope: sf.threadState.pageScope,
-              track: overridden ? track : sf.threadState.track,
-            });
-      // Marks this call's own budget (if any) done, so a Stop click that
-      // arrives after the call has already returned is a no-op rather than
-      // quarantining/disabling something that isn't running anymore.
-      const markFinished = () => {
-        if (boundaryBudget !== undefined) {
-          boundaryBudget.finished = true;
-        }
-      };
-      try {
-        const jsArgs = rpAll(args.map((v) => luaValueToJS(v, callSf)));
-        if (isPromise(jsArgs)) {
-          return luaValueToJS(
-            jsArgs
-              .then((jsArgs) => (value as ILuaFunction).call(callSf, ...jsArgs))
-              .finally(markFinished),
-            callSf,
-          );
-        }
-        const result = (value as ILuaFunction).call(callSf, ...jsArgs);
-        if (isPromise(result)) {
-          return luaValueToJS(
-            (result as Promise<any>).finally(markFinished),
-            callSf,
-          );
-        }
-        markFinished();
-        return luaValueToJS(result, callSf);
-      } catch (e) {
-        markFinished();
-        throw e;
-      }
-    };
-    const fn = (...args: any[]) => invoke(undefined, false, args);
-    trackedCalls.set(fn, (track, args) => invoke(track, true, args));
-    if (value instanceof LuaFunction) {
-      (fn as typeof fn & { [luaFunctionInfo]: LuaFunctionInfo })[
-        luaFunctionInfo
-      ] = value.info;
+    const fn = (...args: any[]) =>
+      invokeConvertedLua(value, sf, undefined, false, args);
+    convertedFunctions.set(fn, { value, sf });
+    if (value[convertsToJSFunction] === true) {
+      // Read on use: such a function's info may change (a lazy placeholder
+      // describes its real function once called)
+      Object.defineProperty(fn, luaFunctionInfo, { get: () => value.info });
     }
     return fn;
   }
@@ -1955,6 +2254,9 @@ export function luaValueToJS(value: any, sf: LuaStackFrame): any {
   }
   if (isSqlNull(value)) {
     return null;
+  }
+  if (value === LUA_NONE) {
+    return undefined;
   }
   return value;
 }

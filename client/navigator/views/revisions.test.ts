@@ -109,6 +109,53 @@ test("only the first page carries the banner -- loading more does not repeat it"
   expect(second.filter((r) => (r as any).sync === "header")).toHaveLength(1);
 });
 
+test("loading more passes the previous page's cursor as before", async () => {
+  const rev = "a".repeat(40);
+  const commit = { rev, timestamp: 1, author: "a", message: "m", files: [] };
+  space.getSpaceLog.mockResolvedValueOnce(
+    log({ commits: [commit], more: true, cursor: "eyJsb2dzIjp7fX0" }),
+  );
+  const first = await spaceLogView.source({ phrase: "" } as any);
+  space.getSpaceLog.mockResolvedValueOnce(
+    log({ commits: [{ ...commit, rev: "b".repeat(40) }], more: true }),
+  );
+  await spaceLogView.onSelect(first.find((r) => r.name === "@more")!, {});
+  expect(space.getSpaceLog).toHaveBeenLastCalledWith(
+    "eyJsb2dzIjp7fX0",
+    undefined,
+  );
+
+  // Without a cursor (an older server), the last commit's rev.
+  const second = await spaceLogView.source({ phrase: "" } as any);
+  space.getSpaceLog.mockResolvedValueOnce(log({}));
+  await spaceLogView.onSelect(second.find((r) => r.name === "@more")!, {});
+  expect(space.getSpaceLog).toHaveBeenLastCalledWith("b".repeat(40), undefined);
+  // Settles the pager, so the next test starts from a first page.
+  await spaceLogView.source({ phrase: "" } as any);
+});
+
+test("a merged log labels each commit with its space", async () => {
+  space.getSpaceLog.mockResolvedValueOnce(
+    log({
+      commits: [
+        {
+          rev: "c".repeat(40),
+          timestamp: 1,
+          author: "alice",
+          message: "edit",
+          files: [],
+          space: "Team Library",
+        },
+      ],
+    }),
+  );
+  const rows = await spaceLogView.source({ phrase: "" } as any);
+  expect(spaceLogView.row.decorations!(rows[0])).toContainEqual({
+    text: "Team Library",
+    position: "right",
+  });
+});
+
 test("selecting the header row is a no-op -- it has no preview or expansion of its own", async () => {
   space.getSpaceLog.mockResolvedValueOnce(
     log({ sync: { state: "conflicted", paths: ["a.md"] } }),

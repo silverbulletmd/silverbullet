@@ -183,10 +183,20 @@ local function definePageTemplateCommands()
   end
 end
 
-definePageTemplateCommands()
+local defined = false
+local function ensurePageTemplateCommands()
+  if defined then return end
+  defined = true
+  definePageTemplateCommands()
+end
+
+event.listen {
+  name = "index:scriptsLoaded",
+  run = ensurePageTemplateCommands
+}
 event.listen {
   name = "index:ready",
-  run = definePageTemplateCommands
+  run = ensurePageTemplateCommands
 }
 
 local function cleanName(path)

@@ -126,6 +126,12 @@ textarea,
   padding-right: 1.2em;
 }
 
+textarea.sb-input {
+  display: block;
+  line-height: 1.5;
+  resize: vertical;
+}
+
 .sb-input:focus-visible,
 .sb-select:focus-visible,
 .sb-url-input:focus-within {
@@ -400,6 +406,12 @@ textarea,
   width: 100%;
   height: 100%;
   display: block;
+}
+
+.sb-segment-chevron {
+  display: flex;
+  margin-left: -2px;
+  opacity: 0.7;
 }
 
 .sb-segment-badge {
@@ -740,7 +752,8 @@ a.sb-tab.sb-active { color: var(--ui-accent-text-color); }
 
 .sb-section-select { position: relative; }
 .sb-section-select .sb-select { width: 100%; padding-right: 2.25rem; }
-.sb-section-select > svg { position: absolute; right: 0.75rem; top: 50%; transform: translateY(-50%); pointer-events: none; }
+// <Icon> wraps its svg in a span
+.sb-section-select > .sb-icon-wrap { position: absolute; right: 0.75rem; top: 50%; transform: translateY(-50%); display: flex; pointer-events: none; }
 @media (max-width: 640px) {
   .sb-section-nav:not(.sb-section-nav-responsive) .sb-section-links { display: flex; flex-wrap: wrap; gap: 4px; }
 }

@@ -5,6 +5,7 @@ Optimistic overlay state, rank ordering and planning, and `overlay.commit`, whic
 
 ```space-lua
 -- priority: 30
+-- lazy: true
 dataKit = dataKit or {}
 
 -- Gap between ranks when seeding a list or extending past either end

@@ -1,3 +1,4 @@
+import { indentMoreWithBlockquote } from "./codemirror/editing/blockquote_indent.ts";
 import {
   acceptCompletion,
   closeCompletion,
@@ -27,7 +28,6 @@ import {
   deleteLineBoundaryBackward,
   deleteLineBoundaryForward,
   indentLess,
-  indentMore,
   insertNewlineAndIndent,
   redo,
   selectAll,
@@ -48,7 +48,6 @@ import {
   transposeChars,
   undo,
 } from "@codemirror/commands";
-import { openSearchPanel } from "@codemirror/search";
 import { EditorSelection } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import type { FilterOption } from "@silverbulletmd/silverbullet/type/client";
@@ -57,6 +56,7 @@ import {
   updateBakedSections,
 } from "./baked_sections/bake.ts";
 import type { Client } from "./client.ts";
+import { openSearchPanelLazy } from "./codemirror/search_loader.ts";
 import { reloadAllWidgets } from "./codemirror/widgets/code_widget.ts";
 import {
   bakeDirective,
@@ -502,7 +502,7 @@ export function registerEditorCommands(
     run: async () => {
       const v = view();
       if (acceptCompletion(v)) return true;
-      return indentMore({ state: v.state, dispatch: v.dispatch });
+      return indentMoreWithBlockquote({ state: v.state, dispatch: v.dispatch });
     },
   });
   hook.registerCommand({
@@ -639,7 +639,7 @@ export function registerEditorCommands(
       label: "Find in Page...",
     },
     run: async () => {
-      openSearchPanel(view());
+      await openSearchPanelLazy(view());
       return false; // keep focus on search panel, not the editor
     },
   });

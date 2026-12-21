@@ -5,6 +5,7 @@ The table widget's rows and columns apart from the DOM: sorting and filtering, a
 
 ```space-lua
 -- priority: 25
+-- lazy: true
 tableKit = tableKit or {}
 
 local function normalize(v, column)

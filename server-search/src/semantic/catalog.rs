@@ -43,7 +43,8 @@ pub struct Thresholds {
     /// The RRF weight of full-text hits from the similar tier (pages with
     /// some of the words, or close spellings), which answers only when no
     /// page has every word: each adds `similar_weight / (k + rank)`. Exact
-    /// tier and vector hits weigh 1; 0 leaves similar pages out of Natural.
+    /// tier, a lone similar hit and vector hits weigh 1 for short queries.
+    /// Longer questions put meaning matches ahead of text-only hits.
     pub similar_weight: f32,
     pub calibrated: bool,
 }
@@ -127,7 +128,7 @@ const E5_SMALL_THRESHOLDS: Thresholds = Thresholds {
     calibrated: true,
 };
 
-/// The recommended model: first in the catalog, the one pickers list first.
+/// The dashboards enable the first catalog entry on new installations.
 pub const DEFAULT_MODEL: &str = "granite-embedding-97m-multilingual-r2";
 
 fn build_catalog() -> Vec<ModelSpec> {
@@ -164,8 +165,8 @@ fn granite_97m() -> ModelSpec {
         // config_sentence_transformers.json: empty query and document prompts.
         query_prefix: "",
         passage_prefix: "",
-        // The model takes 32,768 tokens; kept at e5-small's 512 so the
-        // chunking and windows are the same.
+        // Wider windows cost more attention memory without consistent
+        // improvements in page ranking and passage previews.
         max_tokens: 512,
         // <|endoftext|>; the attention mask makes the value irrelevant.
         pad_token_id: 179_935,

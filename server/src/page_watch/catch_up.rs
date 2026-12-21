@@ -84,6 +84,7 @@ mod tests {
         FsEvent {
             name: name.into(),
             action: FsAction::Change,
+            rename: None,
             last_modified: 1,
             revision: None,
             origin: None,

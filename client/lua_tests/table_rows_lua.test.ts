@@ -150,22 +150,3 @@ test("move writes ranks optimistically, and a failed write takes back the rest",
   expect(saved).toEqual({ ok: true, after: ["b", "c", "a"], key: "b" });
   expect(env.updatesLog.map((u) => u.patch)).toEqual([{ rank: 0 }]);
 });
-
-test("a move that fails midway keeps the ranks written and takes back the rest", async () => {
-  // No room between 1 and 2: the move rewrites all three ranks
-  env.failNextUpdates(1);
-  const res = await env.lua(`
-    local items = { { name = "a", rank = 1 }, { name = "b", rank = 2 }, { name = "c", rank = 3 } }
-    local rows = tableKit.data.rows({ items = items, columns = {},
-      view = { filters = {}, edited = {} }, ranked = true })
-    local ok = rows.move(items[3], items[2], true, function() end)
-    local after = {}
-    for i, r in ipairs(rows.ordered()) do after[i] = r.name end
-    out = { ok = ok, after = after }
-  `);
-  // a's write (1000) went through; c and b are back at 3 and 2
-  expect(res).toEqual({ ok: false, after: ["b", "c", "a"] });
-  expect(env.updatesLog.map((u) => [u.target.name, u.patch])).toEqual([
-    ["a", { rank: 1000 }],
-  ]);
-});

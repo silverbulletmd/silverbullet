@@ -2,7 +2,7 @@ import type { SysCallMapping } from "../system.ts";
 import type { EventHookI } from "../eventhook.ts";
 import type { EventSubscription } from "@silverbulletmd/silverbullet/type/event";
 import { LuaStackFrame, luaValueToJS } from "../../space_lua/runtime.ts";
-import type { Client } from "../../client.ts";
+import type { ClientCore } from "../../client_core.ts";
 import { luaDefinitionRef } from "../../space_lua.ts";
 import type { Ref } from "@silverbulletmd/silverbullet/lib/ref";
 
@@ -11,7 +11,7 @@ export type DefinedListener = Function & { [listenerDefinition]?: Ref | null };
 
 export function eventSyscalls(
   eventHook: EventHookI,
-  client: Client,
+  client: ClientCore,
 ): SysCallMapping {
   return {
     "event.dispatch": {

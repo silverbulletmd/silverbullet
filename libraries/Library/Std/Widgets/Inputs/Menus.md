@@ -5,6 +5,7 @@ Input dropdowns and context menu interaction. Internal implementation of [[Libra
 
 ```space-lua
 -- priority: 45
+-- lazy: true
 widgets = widgets or {}
 local function preventDefault(e) e.preventDefault() end
 -- A list of options under an element: show/hide, keyboard selection, pick

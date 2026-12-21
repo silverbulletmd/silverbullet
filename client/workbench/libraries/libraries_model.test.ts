@@ -4,6 +4,7 @@ import {
   openWorkbench,
   takeWorkbenchTarget,
 } from "../workbench_target.ts";
+import { inReadOnlyFolder } from "../../spaces/read_only_folders.ts";
 import type { LibrariesViewModel } from "./libraries_backend.ts";
 import {
   confirmThen,
@@ -17,13 +18,18 @@ import {
   type LibraryRow,
   librariesReducer,
   libraryLists,
+  pageTarget,
   removeMessage,
   rowActions,
+  rowTarget,
   runTask,
   toolbar,
   updateAllLibraries,
   whileShowing,
 } from "./libraries_model.ts";
+
+/** Every library and repository writable. */
+const writeAll = () => true;
 
 /** Runs `run` against a reducer, returning the state it ends in. */
 async function drive(
@@ -183,10 +189,16 @@ describe("update checks", () => {
   });
 
   test("rows carry their check", () => {
-    const { installed, repositories } = libraryLists(sample, "", {
-      "Library/Acme/Tools": { state: "remoteChanged" },
-      "Library/Repository/Acme": { state: "upToDate" },
-    });
+    const { installed, repositories } = libraryLists(
+      sample,
+      "",
+      {
+        "Library/Acme/Tools": { state: "remoteChanged" },
+        "Library/Repository/Acme": { state: "upToDate" },
+      },
+      [],
+      writeAll,
+    );
     expect(installed[1].check).toEqual({ state: "remoteChanged" });
     expect(installed[0].check).toBeUndefined();
     expect(repositories[1].check).toEqual({ state: "upToDate" });
@@ -195,9 +207,13 @@ describe("update checks", () => {
 
 describe("lists", () => {
   test("rows get their badge and what they allow", () => {
-    const { installed, repositories } = libraryLists(sample, "", {}, [
-      "Library/Repository/Std",
-    ]);
+    const { installed, repositories } = libraryLists(
+      sample,
+      "",
+      {},
+      ["Library/Repository/Std"],
+      writeAll,
+    );
     expect(installed.map((r) => [r.name, r.badge])).toEqual([
       ["Library/Std/Core", "built-in"],
       ["Library/Acme/Tools", "installed"],
@@ -233,6 +249,7 @@ describe("lists", () => {
       "",
       {},
       ["Library/Repository/SilverBulletMD"],
+      writeAll,
     );
     expect(
       repositories.map((r) => [r.badge, r.updatable, r.removable]),
@@ -250,6 +267,9 @@ describe("lists", () => {
         ],
       },
       "",
+      {},
+      [],
+      writeAll,
     );
     const rows = lists.installed.filter((r) => r.kind === "library");
     expect(lists.updatable).toBe(rows.filter((r) => r.updatable).length);
@@ -257,20 +277,25 @@ describe("lists", () => {
   });
 
   test("available libraries group by repository, bundled ones first", () => {
-    const { groups } = libraryLists(sample, "", {}, ["Library/Repository/Std"]);
+    const { groups } = libraryLists(
+      sample,
+      "",
+      {},
+      ["Library/Repository/Std"],
+      writeAll,
+    );
     expect(groups.map((g) => [g.repo, g.label, g.libraries.length])).toEqual([
       ["Library/Repository/Std", "Std", 1],
       ["Library/Repository/Acme", "Acme", 1],
     ]);
     // Without a bundled list everything sorts alphabetically
-    expect(libraryLists(sample, "").groups.map((g) => g.label)).toEqual([
-      "Acme",
-      "Std",
-    ]);
+    expect(
+      libraryLists(sample, "", {}, [], writeAll).groups.map((g) => g.label),
+    ).toEqual(["Acme", "Std"]);
   });
 
   test("the filter narrows installed and available, not repositories", () => {
-    const lists = libraryLists(sample, "acme");
+    const lists = libraryLists(sample, "acme", {}, [], writeAll);
     expect(lists.installed.map((r) => r.name)).toEqual(["Library/Acme/Tools"]);
     expect(lists.groups.map((g) => g.repo)).toEqual([
       "Library/Repository/Acme",
@@ -312,7 +337,7 @@ describe("requirements", () => {
   };
 
   test("an installed library lists what it requires, installed or not, by name", () => {
-    const [lora, paper] = libraryLists(data, "").installed;
+    const [lora, paper] = libraryLists(data, "", {}, [], writeAll).installed;
     expect(paper.requires).toEqual([
       { uri: LORA, label: "Lora", installed: true },
       // Not installed: named as its repository offers it, else from its URI
@@ -327,7 +352,7 @@ describe("requirements", () => {
   });
 
   test("an installed library others require says which, and offers Remove disabled, saying why", () => {
-    const [lora, paper] = libraryLists(data, "").installed;
+    const [lora, paper] = libraryLists(data, "", {}, [], writeAll).installed;
     expect(lora.requiredBy).toEqual(["Library/acme/Themes/Paper"]);
     expect(paper.requiredBy).toEqual([]);
     const remove = (row: LibraryRow) =>
@@ -352,7 +377,7 @@ describe("requirements", () => {
         { ...data.installed[1], displayName: "Paper Themes" },
       ],
     };
-    const [lora, paper] = libraryLists(named, "").installed;
+    const [lora, paper] = libraryLists(named, "", {}, [], writeAll).installed;
     expect(paper.requires?.[0].label).toBe("Lora Serif");
     expect(lora.removeBlocked).toBe(
       "Paper Themes requires Lora Serif. Remove Paper Themes first.",
@@ -376,7 +401,7 @@ describe("requirements", () => {
   });
 
   test("an available library lists its requirements, as its repository gives them", () => {
-    const ink = libraryLists(data, "").groups[0].libraries[1];
+    const ink = libraryLists(data, "", {}, [], writeAll).groups[0].libraries[1];
     expect(ink.requirements).toEqual([
       {
         uri: "https://github.com/acme/libs/blob/main/Fonts/Lora.md",
@@ -398,7 +423,7 @@ describe("row actions", () => {
   });
 
   test("an installed library can be updated, opened, copied and removed", () => {
-    const row = libraryLists(sample, "").installed[1];
+    const row = libraryLists(sample, "", {}, [], writeAll).installed[1];
     expect(rowActions(row, true, deps()).map((a) => a.label)).toEqual([
       "Update",
       "Open page",
@@ -408,9 +433,15 @@ describe("row actions", () => {
   });
 
   test("a library changed locally offers Revert in place of Update", () => {
-    const row = libraryLists(sample, "", {
-      "Library/Acme/Tools": { state: "localChanged" },
-    }).installed[1];
+    const row = libraryLists(
+      sample,
+      "",
+      {
+        "Library/Acme/Tools": { state: "localChanged" },
+      },
+      [],
+      writeAll,
+    ).installed[1];
     expect(rowActions(row, true, deps()).map((a) => a.label)).toEqual([
       "Revert",
       "Open page",
@@ -420,10 +451,16 @@ describe("row actions", () => {
   });
 
   test("other states keep Update, and repositories never get Revert", () => {
-    const lists = libraryLists(sample, "", {
-      "Library/Acme/Tools": { state: "bothChanged" },
-      "Library/Repository/Acme": { state: "localChanged" },
-    });
+    const lists = libraryLists(
+      sample,
+      "",
+      {
+        "Library/Acme/Tools": { state: "bothChanged" },
+        "Library/Repository/Acme": { state: "localChanged" },
+      },
+      [],
+      writeAll,
+    );
     expect(
       rowActions(lists.installed[1], true, deps()).map((a) => a.label),
     ).toContain("Update");
@@ -437,7 +474,13 @@ describe("row actions", () => {
   });
 
   test("a built-in library only opens; a stray plug only goes", () => {
-    const [builtin, , , plug] = libraryLists(sample, "").installed;
+    const [builtin, , , plug] = libraryLists(
+      sample,
+      "",
+      {},
+      [],
+      writeAll,
+    ).installed;
     expect(rowActions(builtin, true, deps()).map((a) => a.label)).toEqual([
       "Open page",
     ]);
@@ -457,7 +500,7 @@ describe("read-only spaces", () => {
   });
 
   test("rows only open and copy", () => {
-    const rows = libraryLists(sample, "").installed;
+    const rows = libraryLists(sample, "", {}, [], writeAll).installed;
     for (const row of rows) {
       const labels = rowActions(row, false, deps()).map((a) => a.label);
       expect(labels).not.toContain("Update");
@@ -483,6 +526,128 @@ describe("read-only spaces", () => {
       updateAll: false,
     });
     expect(toolbar({ writable: true, updatable: 2 }).updateAll).toBe(true);
+  });
+});
+
+describe("read-only folders", () => {
+  const deps = () => ({
+    update: vi.fn(async () => {}),
+    revert: vi.fn(async () => {}),
+    remove: vi.fn(async () => {}),
+    open: vi.fn(async () => {}),
+    copy: vi.fn(async () => {}),
+  });
+  // Only Library/Acme is read-only, as the server reports it
+  const writable = (path: string) => !inReadOnlyFolder(path, ["Library/Acme"]);
+
+  test("a row in a read-only folder only opens and copies", () => {
+    const lists = libraryLists(sample, "", {}, [], writeAll);
+    const acme = lists.installed.find((r) => r.name === "Library/Acme/Tools")!;
+    expect(rowTarget(acme)).toBe("Library/Acme/");
+    expect(rowActions(acme, true, deps()).map((a) => a.label)).toEqual([
+      "Update",
+      "Open page",
+      "Copy URI",
+      "Remove",
+    ]);
+    expect(
+      rowActions(acme, writable(rowTarget(acme)), deps()).map((a) => a.label),
+    ).toEqual(["Open page", "Copy URI"]);
+    expect(toolbar({ writable: writable("Library/"), updatable: 1 })).toEqual({
+      install: true,
+      addRepository: true,
+      check: true,
+      updateAll: true,
+    });
+  });
+
+  test("a lookalike folder keeps its actions", () => {
+    const row = libraryLists(
+      {
+        ...sample,
+        installed: [
+          {
+            name: "Library/AcmeTools/Kit",
+            uri: "github:acme/kit/Kit.md",
+            mode: "pull",
+          },
+        ],
+      },
+      "",
+      {},
+      [],
+      writeAll,
+    ).installed[0];
+    expect(rowTarget(row)).toBe("Library/AcmeTools/");
+    expect(
+      rowActions(row, writable(rowTarget(row)), deps()).map((a) => a.label),
+    ).toEqual(["Update", "Open page", "Copy URI", "Remove"]);
+  });
+
+  test("Update all counts and updates only what it can write", async () => {
+    const data: LibrariesViewModel = {
+      ...sample,
+      installed: [
+        ...sample.installed,
+        {
+          name: "Library/Beta/Kit",
+          uri: "github:beta/kit/Kit.md",
+          mode: "pull",
+        },
+      ],
+      repositories: [
+        ...sample.repositories,
+        {
+          name: "Library/Acme/Repo",
+          uri: "https://example.com/acme-repo.md",
+          mode: "pull",
+        },
+      ],
+    };
+    const lists = libraryLists(data, "", {}, [], (name) =>
+      writable(pageTarget(name)),
+    );
+    expect(lists.updatable).toBe(1);
+    expect(lists.updatableRepositories).toBe(1);
+    expect(libraryLists(data, "", {}, [], writeAll).updatable).toBe(2);
+    expect(libraryLists(data, "", {}, [], writeAll).updatableRepositories).toBe(
+      2,
+    );
+
+    const update = vi.fn(async () => ({
+      ok: true as const,
+      data: { changed: true },
+    }));
+    await updateAllLibraries(
+      {
+        ensureLoaded: async () => data,
+        update,
+        canWriteLibrary: (name) => writable(pageTarget(name)),
+        dispatch: vi.fn(),
+        setError: vi.fn(),
+        setInfo: vi.fn(),
+      },
+      { running: false },
+    );
+    expect(update.mock.calls).toEqual([
+      [{ name: "Library/Beta/Kit", uri: "github:beta/kit/Kit.md" }],
+    ]);
+  });
+
+  test("a plug's target is its own file, a top-level page's its page", () => {
+    const plug = libraryLists(sample, "", {}, [], writeAll).installed.find(
+      (r) => r.kind === "plug",
+    )!;
+    expect(rowTarget(plug)).toBe("_plug/stray.plug.js");
+    expect(
+      rowTarget({
+        kind: "library",
+        name: "Gadgets",
+        updatable: true,
+        removable: true,
+        openable: true,
+      }),
+    ).toBe("Gadgets.md");
   });
 });
 
@@ -519,6 +684,7 @@ describe("update all", () => {
     const deps = {
       ensureLoaded: async () => sample,
       update,
+      canWriteLibrary: writeAll,
       dispatch: vi.fn(),
       setError: vi.fn(),
       setInfo: vi.fn(),
@@ -543,7 +709,7 @@ describe("update all", () => {
 
 describe("confirming", () => {
   test("a failing confirm dialog shows in the row's section, and nothing happens", async () => {
-    const repo = libraryLists(sample, "").repositories[1];
+    const repo = libraryLists(sample, "", {}, [], writeAll).repositories[1];
     const act = vi.fn(async () => {});
     const setError = vi.fn();
     await confirmThen(repo, removeMessage(repo), act, {
@@ -557,7 +723,7 @@ describe("confirming", () => {
   });
 
   test("acts only once confirmed", async () => {
-    const lib = libraryLists(sample, "").installed[1];
+    const lib = libraryLists(sample, "", {}, [], writeAll).installed[1];
     const act = vi.fn(async () => {});
     const confirm = vi.fn(async () => false);
     await confirmThen(lib, "Sure?", act, { confirm, setError: vi.fn() });

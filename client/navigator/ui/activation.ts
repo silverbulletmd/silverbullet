@@ -21,7 +21,8 @@ export type ActivationDeps = {
   publish: () => void;
   syncReadOnly: () => Promise<void>;
   applyReveal: (name: string, active?: ActiveView) => void;
-  focusInput: (select: boolean) => void;
+  /** `value`: the phrase the panel arrives with, written ahead of its render so `select` covers it. */
+  focusInput: (select: boolean, value?: string) => void;
   // Called when a paint effect won't fire to signal readiness itself — a reopen of the already-displayed view, which shows already-settled content.
   signalReady: (token: number) => void;
 };
@@ -107,15 +108,25 @@ export function createActivate(deps: ActivationDeps) {
     }
     handledToken.current = token;
     returnTo.current = from;
+    if (!passive) {
+      const arriving =
+        carried ??
+        (isModal ? (engine.rememberedPhrase(name) ?? "") : undefined);
+      if (arriving !== undefined) setPhrase(arriving);
+      // Focus before any await: until the input holds focus, keystrokes typed
+      // right after the open shortcut still go to the editor behind the panel.
+      if (focus !== false) {
+        focusInput(
+          carried === undefined && (isModal || phraseRef.current.trim() !== ""),
+          arriving,
+        );
+      }
+    }
     // This await between claiming the token and claiming displayed is the one place a newer open could overtake us — re-check handledToken after it or our tail could clobber that newer activation.
     if (displayed.current === name) {
       const redefined = await engine.dropIfRedefined(name);
       if (handledToken.current !== token) return;
       if (redefined) displayed.current = undefined;
-    }
-    if (!passive) {
-      if (carried !== undefined) setPhrase(carried);
-      else if (isModal) setPhrase(engine.rememberedPhrase(name) ?? "");
     }
     if (displayed.current !== name) {
       // A pick that loses the slot to a new activation is never unmounted (the panel stays up, showing the newcomer) — this is the only place that supersede is caught.
@@ -270,13 +281,6 @@ export function createActivate(deps: ActivationDeps) {
         setSelectedIndex(0);
         // A reveal may already have landed for this view -- resetting the selection would clobber it.
         if (revealedFor.current !== name) setSelectedPath(undefined);
-      }
-      // `focus = false` skips only the focus grab: everything else about a
-      // user-asked open (refresh, phrase/selection reset) happened above.
-      if (focus !== false) {
-        focusInput(
-          carried === undefined && (isModal || phraseRef.current.trim() !== ""),
-        );
       }
     }
     if (

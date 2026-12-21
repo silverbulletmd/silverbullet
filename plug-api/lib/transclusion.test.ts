@@ -1,5 +1,8 @@
 import type { Path } from "@silverbulletmd/silverbullet/lib/ref";
-import { BasenameIndex } from "@silverbulletmd/silverbullet/lib/resolve_path";
+import {
+  AliasIndex,
+  BasenameIndex,
+} from "@silverbulletmd/silverbullet/lib/resolve_path";
 import {
   parseDimensionFromAlias,
   parseTransclusion,
@@ -108,4 +111,17 @@ test("an ambiguous embed resolves to the ranking winner", () => {
     index("docs/Note.md", "sibling/Note.md"),
   );
   expect(t.url).toEqual("docs/Note");
+});
+
+test("resolveTransclusionUrl follows an alias", () => {
+  const t = transclude("![[Old Plan#Goals]]");
+  resolveTransclusionUrl(
+    t,
+    "Home.md",
+    index("Projects/Plan.md", "Home.md"),
+    new AliasIndex([
+      { alias: "Old Plan.md" as Path, page: "Projects/Plan.md" as Path },
+    ]),
+  );
+  expect(t.url).toEqual("Projects/Plan#Goals");
 });

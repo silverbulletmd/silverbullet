@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 
 pub use server_space_tools::help::TagSummary;
 
+use crate::link_resolve::{normalize_path, split_ref, AliasIndex};
 use crate::search::PageSource;
 
 /// Full rescan interval, for on-disk changes the events missed.
@@ -28,6 +29,8 @@ struct Pages {
     stamps: HashMap<String, FileStamp>,
     skills: HashMap<String, Skill>,
     data: HashMap<String, PageData>,
+    /// The alias index built from `data`, until a page's aliases change.
+    aliases: Option<Arc<AliasIndex>>,
 }
 
 /// What one read of a page yields.
@@ -43,11 +46,59 @@ impl Pages {
             Some(skill) => self.skills.insert(path.clone(), skill),
             None => self.skills.remove(&path),
         };
-        match scanned.data {
-            Some(data) => self.data.insert(path, data),
+        let before = match scanned.data {
+            Some(data) => self.data.insert(path.clone(), data),
             None => self.data.remove(&path),
         };
+        if alias_part(before.as_ref()) != alias_part(self.data.get(&path)) {
+            self.aliases = None;
+        }
     }
+
+    /// Drops every page `keep` rejects.
+    fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.stamps.retain(|path, _| keep(path));
+        self.skills.retain(|path, _| keep(path));
+        if self
+            .data
+            .iter()
+            .any(|(path, data)| !keep(path) && alias_part(Some(data)).is_some())
+        {
+            self.aliases = None;
+        }
+        self.data.retain(|path, _| keep(path));
+    }
+
+    /// The aliases the space's non-meta pages answer to as link targets.
+    /// Meta pages are left out: slash templates share trigger words as
+    /// aliases, and `[[callout]]` must not turn ambiguous because of them.
+    fn alias_index(&mut self) -> Arc<AliasIndex> {
+        let data = &self.data;
+        self.aliases
+            .get_or_insert_with(|| {
+                Arc::new(AliasIndex::from_entries(data.iter().flat_map(
+                    |(path, data)| {
+                        alias_part(Some(data))
+                            .into_iter()
+                            .flatten()
+                            .filter_map(move |alias| {
+                                // Like `parseToRef(alias).path` on the client: a
+                                // `#header` or `@pos` suffix is not part of the name.
+                                let (name, _) = split_ref(alias)?;
+                                let alias = normalize_path(name);
+                                (!alias.is_empty()).then(|| (alias, path.clone()))
+                            })
+                    },
+                )))
+            })
+            .clone()
+    }
+}
+
+/// The aliases a page contributes to link resolution: none for a meta page.
+fn alias_part(data: Option<&PageData>) -> Option<&[String]> {
+    data.filter(|data| !data.meta && !data.aliases.is_empty())
+        .map(|data| data.aliases.as_slice())
 }
 
 pub struct PageCatalog {
@@ -162,6 +213,19 @@ impl PageCatalog {
         Some(summaries)
     }
 
+    /// The aliases the space's non-meta pages answer to as link targets, as
+    /// `(normalize_path(alias), page path)` entries; `None` until scanned.
+    /// Built once and kept until some page's aliases change.
+    pub async fn aliases(&self, wait: Duration) -> Option<Arc<AliasIndex>> {
+        self.wait_scanned(wait).await?;
+        Some(
+            self.pages
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .alias_index(),
+        )
+    }
+
     async fn wait_scanned(&self, wait: Duration) -> Option<()> {
         let mut scanned = self.scanned.clone();
         tokio::time::timeout(wait, scanned.wait_for(|done| *done))
@@ -225,9 +289,7 @@ async fn rescan(view: &Arc<dyn SpaceView>, pages: &Arc<Mutex<Pages>>) -> bool {
             })
             .collect();
         let mut pages = pages.lock().unwrap_or_else(|e| e.into_inner());
-        pages.stamps.retain(|path, _| listing.contains_key(path));
-        pages.skills.retain(|path, _| listing.contains_key(path));
-        pages.data.retain(|path, _| listing.contains_key(path));
+        pages.retain(|path| listing.contains_key(path));
         for (path, stamp, scanned) in read {
             pages.stamps.insert(path.clone(), stamp);
             pages.store(path, scanned);
@@ -254,4 +316,47 @@ async fn refresh(view: &Arc<dyn SpaceView>, pages: &Arc<Mutex<Pages>>, path: Str
     // Its stamp is unknown until the next listing, which re-reads it.
     pages.stamps.remove(&path);
     pages.store(path, scanned);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data(aliases: &[&str], meta: bool) -> Scanned {
+        Scanned {
+            skill: None,
+            data: Some(PageData {
+                tags: Vec::new(),
+                attributes: Vec::new(),
+                aliases: aliases.iter().map(|a| a.to_string()).collect(),
+                meta,
+            }),
+        }
+    }
+
+    #[test]
+    fn alias_index_is_rebuilt_only_when_aliases_change() {
+        let mut pages = Pages::default();
+        pages.store("Plan.md".into(), data(&["Old Plan"], false));
+        let first = pages.alias_index();
+        assert!(Arc::ptr_eq(&first, &pages.alias_index()));
+
+        // Same aliases, other content: the cached index stays
+        pages.store("Plan.md".into(), data(&["Old Plan"], false));
+        pages.store("Other.md".into(), data(&[], false));
+        assert!(Arc::ptr_eq(&first, &pages.alias_index()));
+
+        pages.store("Plan.md".into(), data(&["Older Plan"], false));
+        let second = pages.alias_index();
+        assert!(!Arc::ptr_eq(&first, &second));
+
+        // Turning meta drops its aliases from resolution
+        pages.store("Plan.md".into(), data(&["Older Plan"], true));
+        assert!(pages.alias_index().is_empty());
+
+        pages.store("Plan.md".into(), data(&["Older Plan"], false));
+        assert!(!pages.alias_index().is_empty());
+        pages.retain(|path| path != "Plan.md");
+        assert!(pages.alias_index().is_empty());
+    }
 }

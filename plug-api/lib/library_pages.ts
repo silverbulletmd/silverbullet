@@ -97,6 +97,28 @@ export function hasBootMarker(code: string): boolean {
   return /^\s*--\s*boot:\s*true\s*$/m.test(code);
 }
 
+/** The line that makes a `space-lua` block load on first use instead of at boot */
+export const LAZY_MARKER = "-- lazy: true";
+
+/** Where the lazy marker line's text is in `code`; undefined when it has none */
+export function lazyMarkerRange(
+  code: string,
+): { from: number; to: number } | undefined {
+  const m = /^\s*--\s*lazy:\s*true\s*$/m.exec(code);
+  if (!m) return undefined;
+  const from = m.index + m[0].indexOf("-");
+  return { from, to: from + m[0].trim().length };
+}
+
+export function hasLazyMarker(code: string): boolean {
+  return lazyMarkerRange(code) !== undefined;
+}
+
+/** Whether a `space-lua` block is lazy. Boot blocks always run at boot, so never. */
+export function isLazyScript(page: string, code: string): boolean {
+  return hasLazyMarker(code) && !isBootScript(page, code);
+}
+
 /** The page's frontmatter as an object; `{}` when absent or not valid YAML. */
 export function findFrontmatter(tree: ParseTree): Record<string, unknown> {
   const node = findNodeOfType(tree, "FrontMatterCode");

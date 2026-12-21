@@ -10,6 +10,7 @@ import type { InsertTarget, QueryBuilder } from "./query_builder.ts";
 import { parseQuery, querySource } from "./query_parse.ts";
 import { loadAttributes } from "./query_source.ts";
 import { followTarget } from "./query_target.ts";
+import { loadQueryWidgets } from "./query_widgets.ts";
 
 /** Shows the query editor, bound to `target` on the open page */
 export async function showQueryEditor(
@@ -43,12 +44,13 @@ export async function openQuery(
   if (!found) return fail("Put the cursor in a ${query[[…]]} to edit it");
   if (client.isReadOnlyMode()) return fail("This page is read-only");
   const source = querySource(found.expr);
+  const widgets = loadQueryWidgets(client);
   if (!source) {
-    const parsed = parseQuery(found.expr, []);
+    const parsed = parseQuery(found.expr, [], widgets);
     return fail(parsed.ok ? "This isn't a query over a tag" : parsed.reason);
   }
   const { attributes } = await loadAttributes(client, source);
-  const parsed = parseQuery(found.expr, attributes);
+  const parsed = parseQuery(found.expr, attributes, widgets);
   if (!parsed.ok) return fail(`Can't edit this query: ${parsed.reason}`);
   builder.openModel(parsed.model, attributes);
   await showQueryEditor(client, builder, {

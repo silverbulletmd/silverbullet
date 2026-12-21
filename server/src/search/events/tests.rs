@@ -4,6 +4,7 @@ fn event(name: &str, action: FsAction) -> FsEvent {
     FsEvent {
         name: name.into(),
         action,
+        rename: None,
         last_modified: 1,
         revision: None,
         origin: None,

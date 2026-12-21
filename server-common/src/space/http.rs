@@ -15,6 +15,18 @@ pub enum AuthCredential {
     Cookie(String),
 }
 
+impl AuthCredential {
+    /// The header that carries this credential on a request to the remote.
+    pub fn header(&self) -> (reqwest::header::HeaderName, String) {
+        match self {
+            AuthCredential::Bearer(token) => {
+                (reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+            }
+            AuthCredential::Cookie(cookie) => (reqwest::header::COOKIE, cookie.clone()),
+        }
+    }
+}
+
 /// Slugify one component of the auth cookie name: every non-word character
 /// becomes `_`. Mirrors the server's `\W` regex replacement (word chars are
 /// Unicode alphanumerics plus `_`).
@@ -121,10 +133,16 @@ impl HttpSpacePrimitives {
         self
     }
 
+    /// The headers a change carries: which client and kind of writer sent it,
+    /// and the agent that made it, when one did.
     fn apply_client_headers(
         &self,
         mut req: reqwest::blocking::RequestBuilder,
+        agent: Option<&str>,
     ) -> reqwest::blocking::RequestBuilder {
+        if let Some(agent) = agent {
+            req = req.header(crate::AGENT_HEADER, agent);
+        }
         if let Some(client_id) = &self.client_id {
             req = req.header("X-Client-Id", client_id);
         }
@@ -171,19 +189,9 @@ impl HttpSpacePrimitives {
         tracing::debug!("[http] {method} {url}");
         let mut req = self.client.request(method, &url);
         req = req.header("X-Sync-Mode", "true");
-        let cred = self.credential.read().unwrap();
-        match cred.as_ref() {
-            Some(AuthCredential::Bearer(token)) => {
-                req = req.header("Authorization", format!("Bearer {token}"));
-            }
-            Some(AuthCredential::Cookie(cookie)) => {
-                tracing::debug!(
-                    "[http] Sending Cookie header: {}=<jwt>",
-                    cookie.split('=').next().unwrap_or("?")
-                );
-                req = req.header("Cookie", cookie);
-            }
-            None => {}
+        if let Some(credential) = self.credential.read().unwrap().as_ref() {
+            let (name, value) = credential.header();
+            req = req.header(name, value);
         }
         req
     }
@@ -520,12 +528,12 @@ impl SpacePrimitives for HttpSpacePrimitives {
         data: &[u8],
         meta: Option<&FileMeta>,
     ) -> Result<FileMeta, SpaceError> {
-        self.write_file_conditional(path, data, meta, None)
+        self.write_file_conditional(path, data, meta, None, None)
             .map(|(meta, _hash)| meta)
     }
 
     fn delete_file(&self, path: &str) -> Result<(), SpaceError> {
-        self.delete_file_conditional(path, None)
+        self.delete_file_conditional(path, None, None)
     }
 
     /// One request for files and folders. A server without folder support
@@ -544,6 +552,7 @@ impl SpacePrimitives for HttpSpacePrimitives {
             return Ok(Listing {
                 files: serde_json::from_value(body).map_err(parse_error)?,
                 folders: None,
+                ..Default::default()
             });
         }
         let listing: Listing = serde_json::from_value(body).map_err(parse_error)?;
@@ -556,7 +565,7 @@ impl SpacePrimitives for HttpSpacePrimitives {
     fn create_folder(&self, path: &str) -> Result<(), SpaceError> {
         let folder = format!("{path}/");
         self.send_checked("create_folder", &folder, None, |this| {
-            this.apply_client_headers(this.request(reqwest::Method::PUT, &folder))
+            this.apply_client_headers(this.request(reqwest::Method::PUT, &folder), None)
         })?;
         Ok(())
     }
@@ -576,7 +585,7 @@ impl SpacePrimitives for HttpSpacePrimitives {
                 } else {
                     request
                 };
-                this.apply_client_headers(request)
+                this.apply_client_headers(request, None)
             },
         )?;
         Ok(())
@@ -590,6 +599,7 @@ impl ConditionalSpacePrimitives for HttpSpacePrimitives {
         data: &[u8],
         meta: Option<&FileMeta>,
         precondition: Option<WritePrecondition>,
+        agent: Option<&str>,
     ) -> Result<(FileMeta, Option<String>), SpaceError> {
         let build_req = |this: &Self| {
             let mut req = this
@@ -601,7 +611,7 @@ impl ConditionalSpacePrimitives for HttpSpacePrimitives {
                     .header("X-Last-Modified", m.last_modified.to_string())
                     .header("X-Perm", &m.perm);
             }
-            req = this.apply_client_headers(req);
+            req = this.apply_client_headers(req, agent);
             match &precondition {
                 Some(WritePrecondition::MatchesHash(hash)) => {
                     req.header("If-Match", etag_for_hash(hash))
@@ -634,9 +644,10 @@ impl ConditionalSpacePrimitives for HttpSpacePrimitives {
         &self,
         path: &str,
         expected_hash: Option<&str>,
+        agent: Option<&str>,
     ) -> Result<(), SpaceError> {
         let build_req = |this: &Self| {
-            let req = this.apply_client_headers(this.request(reqwest::Method::DELETE, path));
+            let req = this.apply_client_headers(this.request(reqwest::Method::DELETE, path), agent);
             match expected_hash {
                 Some(hash) => req.header("If-Match", etag_for_hash(hash)),
                 None => req,
@@ -694,6 +705,7 @@ impl ConditionalSpacePrimitives for HttpSpacePrimitives {
         &self,
         path: &str,
         request: &ReconcileRequest,
+        agent: Option<&str>,
     ) -> Result<Option<ReconcileResponse>, SpaceError> {
         let body =
             serde_json::to_vec(request).map_err(|e| SpaceError::WriteError(e.to_string()))?;
@@ -701,7 +713,7 @@ impl ConditionalSpacePrimitives for HttpSpacePrimitives {
             let req = this
                 .request(reqwest::Method::POST, path)
                 .header("Content-Type", "application/json");
-            this.apply_client_headers(req)
+            this.apply_client_headers(req, agent)
         };
         let resp = build_req(self)
             .body(body.clone())
@@ -811,6 +823,17 @@ mod tests {
         assert_eq!(listing.folders.unwrap(), ["Empty", "Notes"]);
         assert_eq!(listing.files[0].name, "Notes/a.md");
         assert!(request.join().unwrap().starts_with("GET /?folders=1 "));
+    }
+
+    #[test]
+    fn listing_reads_read_only_folders() {
+        let body = r#"{"files":[],"folders":["Shared"],"readOnlyFolders":["Shared"]}"#;
+        let (base_url, request) = serve_once(response("200 OK", body));
+        let listing = HttpSpacePrimitives::new(&base_url, None)
+            .fetch_listing()
+            .unwrap();
+        assert_eq!(listing.read_only_folders, vec!["Shared".to_string()]);
+        request.join().unwrap();
     }
 
     #[test]
@@ -1002,5 +1025,20 @@ mod tests {
             auth_cookie_header("https://sb.zef.pub/space", "the.jwt.value"),
             "auth_sb_zef_pub_space=the.jwt.value; auth_sb_zef_pub=the.jwt.value"
         );
+    }
+}
+
+#[cfg(test)]
+mod auth_credential_tests {
+    use super::*;
+
+    #[test]
+    fn auth_credential_header_bearer_and_cookie() {
+        let (name, value) = AuthCredential::Bearer("t0k".into()).header();
+        assert_eq!(name, reqwest::header::AUTHORIZATION);
+        assert_eq!(value, "Bearer t0k");
+        let (name, value) = AuthCredential::Cookie("sb_auth=jwt".into()).header();
+        assert_eq!(name, reqwest::header::COOKIE);
+        assert_eq!(value, "sb_auth=jwt");
     }
 }

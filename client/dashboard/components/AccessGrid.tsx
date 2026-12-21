@@ -1,10 +1,23 @@
 import { Badge, Checkbox } from "@silverbulletmd/silverbullet/ui";
-import type {
-  MemberEntry,
-  MemberRole,
-  SpaceAccess,
-  UserInfo,
-} from "../types.ts";
+import {
+  changeMemberAccess,
+  changeMemberEntry,
+  effectiveEntry,
+} from "../member_entry.ts";
+import type { MemberEntry, MemberRole, SpaceAccess } from "../types.ts";
+
+/** One grantee in the grid. */
+export type AccessGridRow = {
+  id: string;
+  label: string;
+  note?: string;
+  badge?: string;
+  /**
+   * An admin: without an entry the row has full access, so giving up access
+   * stores `{ role: "none" }` instead of removing the entry.
+   */
+  implicitFull?: boolean;
+};
 
 const PERMISSIONS: {
   role: MemberRole;
@@ -15,58 +28,74 @@ const PERMISSIONS: {
   { role: "write", label: "Write", requiresWrite: true },
 ];
 
+/** Read, Write, Runtime API and Listed checkboxes per row; edits arrive as entries. */
 export function AccessGrid({
-  users,
+  heading,
+  rows,
   members,
   frozen,
-  onChange,
   runtimeAvailable,
-  onRuntimeChange,
+  onChange,
 }: {
-  users: Record<string, UserInfo>;
+  /** The first column's title, e.g. "User". */
+  heading: string;
+  rows: AccessGridRow[];
   members: Record<string, MemberEntry>;
-  runtimeAvailable: boolean;
-  onRuntimeChange: (username: string, enabled: boolean) => void;
   frozen: boolean;
-  onChange: (username: string, role: SpaceAccess) => void;
+  runtimeAvailable: boolean;
+  onChange: (id: string, entry: MemberEntry | undefined) => void;
 }) {
   return (
     <div class="sb-access-grid-scroll">
-      <table class="sb-access-grid" aria-label="User permissions">
+      <table class="sb-access-grid" aria-label={`${heading} permissions`}>
         <thead>
           <tr>
-            <th scope="col">User</th>
+            <th scope="col">{heading}</th>
             {PERMISSIONS.map(({ role, label }) => (
               <th scope="col" key={role}>
                 {label}
               </th>
             ))}
             <th scope="col">Runtime API</th>
+            <th scope="col" title="Show the space in this grantee's space list">
+              Listed
+            </th>
           </tr>
         </thead>
         <tbody>
-          {Object.entries(users)
-            .sort(([a], [b]) => a.localeCompare(b))
-            .map(([username, user]) => {
-              const level = user.admin
-                ? PERMISSIONS.length - 1
-                : PERMISSIONS.findIndex(
-                    ({ role }) => role === members[username]?.role,
-                  );
+          {rows.map(
+            ({ id, label: name, note, badge, implicitFull = false }) => {
+              const member = effectiveEntry(members[id], implicitFull);
+              const setRole = (role: SpaceAccess) =>
+                onChange(
+                  id,
+                  changeMemberAccess(members[id], role, implicitFull),
+                );
+              const change = (entry: Partial<MemberEntry>) =>
+                onChange(
+                  id,
+                  changeMemberEntry(members[id], entry, implicitFull),
+                );
+              const level = PERMISSIONS.findIndex(
+                ({ role }) => role === member?.role,
+              );
               return (
-                <tr key={username}>
+                <tr key={id}>
                   <th scope="row">
-                    {username} {user.admin && <Badge>Admin</Badge>}
+                    {name} {badge && <Badge>{badge}</Badge>}
+                    {note && <span class="sb-help-text">{note}</span>}
+                    {implicitFull && !members[id] && (
+                      <span class="sb-help-text">Full access by default</span>
+                    )}
                   </th>
                   {PERMISSIONS.map(({ role, label, requiresWrite }, index) => (
                     <td key={role}>
                       <Checkbox
-                        aria-label={`${username}: ${label}`}
+                        aria-label={`${name}: ${label}`}
                         checked={level >= index}
-                        disabled={user.admin || (frozen && requiresWrite)}
+                        disabled={frozen && requiresWrite}
                         onChange={(event) =>
-                          onChange(
-                            username,
+                          setRole(
                             event.currentTarget.checked
                               ? role
                               : (PERMISSIONS[index - 1]?.role ?? "none"),
@@ -77,23 +106,33 @@ export function AccessGrid({
                   ))}
                   <td>
                     <Checkbox
-                      aria-label={`${username}: Runtime API`}
+                      aria-label={`${name}: Runtime API`}
                       checked={
-                        !frozen &&
-                        level >= 1 &&
-                        (user.admin || (members[username]?.runtimeApi ?? true))
+                        !frozen && level >= 1 && (member?.runtimeApi ?? true)
                       }
-                      disabled={
-                        user.admin || frozen || level < 1 || !runtimeAvailable
-                      }
+                      disabled={frozen || level < 1 || !runtimeAvailable}
                       onChange={(event) =>
-                        onRuntimeChange(username, event.currentTarget.checked)
+                        change({ runtimeApi: event.currentTarget.checked })
+                      }
+                    />
+                  </td>
+                  <td>
+                    {/* Only hides the space from lists, so a frozen space can
+                      still be unlisted; rows without an entry have nothing
+                      to unlist. */}
+                    <Checkbox
+                      aria-label={`${name}: Listed`}
+                      checked={level >= 0 && (member?.listed ?? true)}
+                      disabled={level < 0}
+                      onChange={(event) =>
+                        change({ listed: event.currentTarget.checked })
                       }
                     />
                   </td>
                 </tr>
               );
-            })}
+            },
+          )}
         </tbody>
       </table>
     </div>

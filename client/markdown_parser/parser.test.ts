@@ -164,6 +164,18 @@ test("Test hashtag false-positive rejection", () => {
   expect(anchoredMatch("#123")).toBeUndefined();
 });
 
+test("Hashtag does not swallow the closing bracket of a link", () => {
+  expect(anchoredMatch("#697]")).toBeUndefined();
+  expect(anchoredMatch("#tag]")).toEqual("#tag");
+  const tree = parseMarkdown(
+    "[org/repo#697](https://example.com/697) and [see #mytag](https://example.com)",
+  );
+  const links = collectNodesOfType(tree, "Link");
+  expect(links.length).toEqual(2);
+  const hashtags = collectNodesOfType(tree, "Hashtag");
+  expect(hashtags.map((h) => h.children![0].text)).toEqual(["#mytag"]);
+});
+
 test("Test hashtag anchor still accepts legit hyphenated tags", () => {
   // ASCII hyphen anchor: still fine when real content follows the hyphen
   expect(anchoredMatch("#1-5")).toEqual("#1-5");

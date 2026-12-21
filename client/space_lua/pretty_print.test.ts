@@ -7,7 +7,7 @@ function fmtExpr(code: string, opts?: PrintOptions): string {
   return prettyPrintExpression(parseExpressionString(code), opts);
 }
 function fmtBlock(code: string, opts?: PrintOptions): string {
-  return prettyPrintBlock(parseBlock(code), opts);
+  return prettyPrintBlock(parseBlock(code, {}, { comments: true }), opts);
 }
 
 test("literals", () => {
@@ -264,8 +264,8 @@ end`,
     "local t = {a = 1, b = {c = 2, d = 3}}",
   ];
   for (const code of samples) {
-    const once = prettyPrintBlock(parseBlock(code));
-    const twice = prettyPrintBlock(parseBlock(once));
+    const once = prettyPrintBlock(parseBlock(code, {}, { comments: true }));
+    const twice = prettyPrintBlock(parseBlock(once, {}, { comments: true }));
     expect(twice).toBe(once);
   }
 });

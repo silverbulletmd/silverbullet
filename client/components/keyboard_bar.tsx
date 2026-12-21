@@ -1,5 +1,6 @@
 import { EditorView } from "@codemirror/view";
 import { useEffect, useLayoutEffect, useState } from "preact/hooks";
+import { toggleTouchMode } from "../codemirror/editing/touch_mode.ts";
 import type { Client } from "../client.ts";
 import {
   KEYBOARD_PRESENT_INSET,
@@ -139,7 +140,7 @@ export function KeyboardBar({
         className="sb-keyboard-bar-dismiss"
         title="Hide keyboard"
         aria-label="Hide keyboard"
-        onClick={() => client.editorView.contentDOM.blur()}
+        onClick={() => toggleTouchMode(client)}
       >
         <Icon name="chevron-down" size={20} />
       </button>

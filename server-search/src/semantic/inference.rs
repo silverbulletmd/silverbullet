@@ -39,6 +39,12 @@ struct QueryJob {
     reply: oneshot::Sender<Result<Vec<f32>, String>>,
 }
 
+pub(crate) struct QueryEmbedding {
+    worker: Arc<Shared>,
+    text: String,
+    vector: Vec<f32>,
+}
+
 #[derive(Default)]
 struct Queue {
     queries: VecDeque<QueryJob>,
@@ -231,6 +237,11 @@ impl Inference {
         if cx.cancel.is_cancelled() {
             return Err(SearchError::Canceled);
         }
+        if let Some(hit) = cx.embedding.as_ref().and_then(|cell| cell.get()) {
+            if Arc::ptr_eq(&hit.worker, &self.shared) && hit.text == text {
+                return Ok(hit.vector.clone());
+            }
+        }
         let (reply, answer) = oneshot::channel();
         let cancel = cx.cancel.child_token();
         {
@@ -256,7 +267,16 @@ impl Inference {
             biased;
             _ = cx.cancel.cancelled() => Err(SearchError::Canceled),
             answer = answer => match answer {
-                Ok(Ok(vector)) => Ok(vector),
+                Ok(Ok(vector)) => {
+                    if let Some(cell) = &cx.embedding {
+                        cell.get_or_init(|| QueryEmbedding {
+                            worker: self.shared.clone(),
+                            text: text.to_string(),
+                            vector: vector.clone(),
+                        });
+                    }
+                    Ok(vector)
+                }
                 Ok(Err(message)) => Err(SearchError::Unavailable(message)),
                 // The job panicked: its reply was dropped by the unwind.
                 Err(_) => Err(SearchError::Unavailable(JOB_FAILED.into())),

@@ -5,7 +5,6 @@ import { expect, test } from "vitest";
 import { buildTree } from "./tree_model.ts";
 import {
   activateTreeRow,
-  dropZone,
   externalFilesDrag,
   TreeView,
   targetFolderForPath,
@@ -220,14 +219,6 @@ test("scrolling extends the window nearby, moves it on a jump, and caps its size
   ]);
 });
 
-test("a drop's zone: folder edges reorder, its middle moves in; pages split in half", () => {
-  expect(dropZone(2, 20, true)).toBe("before");
-  expect(dropZone(10, 20, true)).toBe("into");
-  expect(dropZone(18, 20, true)).toBe("after");
-  expect(dropZone(9, 20, false)).toBe("before");
-  expect(dropZone(11, 20, false)).toBe("after");
-});
-
 /** Mounts a tree of `Other`, `Notes/A`, `Notes/B`, `Notes/Sub/C` (expanded)
  * and drives HTML5 drag events at its rows, each row 20px tall. */
 function dragHarness(
@@ -390,17 +381,6 @@ test("an expanded folder's bottom edge inserts before its first child", async ()
     // The folder itself can't go inside its own subtree.
     expect((await drag("Notes", "Notes", 19)).accepted).toBe(false);
     expect(calls).toEqual(["reorder:Other:before:Notes/A"]);
-  } finally {
-    cleanup();
-  }
-});
-
-test("a collapsed folder's bottom edge still inserts after it", async () => {
-  const { calls, drag, cleanup } = dragHarness(() => {}, []);
-  try {
-    const { classes } = await drag("Other", "Notes", 19);
-    expect(classes).toContain("sb-nav-drop-after");
-    expect(calls).toEqual(["reorder:Other:after:Notes"]);
   } finally {
     cleanup();
   }

@@ -29,6 +29,10 @@ pub enum RuntimeError {
     SelectorNotFound(String),
     #[error("{0}")]
     InvalidSelector(String),
+    /// The runtime refuses every call for a reason an administrator can
+    /// act on (e.g. a weak sandbox); the message says which.
+    #[error("{0}")]
+    Unavailable(String),
 }
 
 /// What the router/handlers call. A single primitive: evaluate one client

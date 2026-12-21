@@ -303,5 +303,5 @@ export function removeModelConfirmText(
   stored: StoredModel,
   where: string,
 ): string {
-  return `Remove ${stored.displayName} (${formatBytes(stored.bytes)}) from ${where}? You can download it again later.`;
+  return `Remove ${stored.displayName} (${formatBytes(stored.bytes)}) from ${where}?`;
 }

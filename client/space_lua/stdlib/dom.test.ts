@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { evalStatement } from "../eval.ts";
+import { evalStatement } from "../compiler/compile.ts";
 import { parseBlock } from "../parse.ts";
 import {
   LuaEnv,
@@ -243,6 +243,7 @@ describe("dom.trackPointer and dom.onConnected", () => {
 
   test("dom.onConnected runs immediately when node is already connected, defers until appendChild when disconnected, and respects cancel()", async () => {
     // happy-dom's requestAnimationFrame uses setImmediate (~0ms), burning 60 frames before a 30ms timer
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) =>
       setTimeout(() => cb(performance.now()), 16),
     );
@@ -262,7 +263,7 @@ describe("dom.trackPointer and dom.onConnected", () => {
         ranSync = ran
       `);
       expect(env.get("ranSync")).toBe(0);
-      await flushMicrotasks();
+      await vi.advanceTimersByTimeAsync(0);
       expect(env.get("ran")).toBe(1);
     }
 
@@ -275,11 +276,11 @@ describe("dom.trackPointer and dom.onConnected", () => {
         ran = 0
         dom.onConnected(el, function() ran = ran + 1 end)
       `);
-      await new Promise((r) => setTimeout(r, 30));
+      await vi.advanceTimersByTimeAsync(30);
       expect(env.get("ran")).toBe(0);
 
       document.body.appendChild(el);
-      await new Promise((r) => setTimeout(r, 40));
+      await vi.advanceTimersByTimeAsync(40);
       expect(env.get("ran")).toBe(1);
     }
 
@@ -301,7 +302,7 @@ describe("dom.trackPointer and dom.onConnected", () => {
         c2()
       `);
       document.body.appendChild(disconnectedEl);
-      await new Promise((r) => setTimeout(r, 40));
+      await vi.advanceTimersByTimeAsync(40);
       expect(env.get("ranConnected")).toBe(0);
       expect(env.get("ranDisconnected")).toBe(0);
     }

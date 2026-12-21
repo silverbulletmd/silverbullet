@@ -1,4 +1,5 @@
 import type { ObjectValue } from "@silverbulletmd/silverbullet/type/index";
+import type { Description } from "../../../plug-api/ui/description.ts";
 import type { RowSummary } from "../../../plug-api/ui/tree_types.ts";
 import type {
   Decoration,
@@ -25,7 +26,7 @@ export type RowSpec<T = ObjectValue<Record<string, any>>> = {
   primary?: (obj: T) => string;
   /** Tree mode: what a row reads as in place of its last path segment. */
   label?: (obj: T) => string | undefined;
-  description?: (obj: T) => string | undefined;
+  description?: (obj: T) => Description | undefined;
   summary?: (obj: T) => RowSummary | undefined;
   decorations?: (obj: T) => Decoration[] | undefined;
   cssClass?: (obj: T) => string | undefined;

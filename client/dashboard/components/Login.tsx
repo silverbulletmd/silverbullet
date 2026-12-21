@@ -1,3 +1,4 @@
+import { Loading } from "@silverbulletmd/silverbullet/ui";
 import { AuthHeader } from "./AuthHeader.tsx";
 import { SignedOut } from "./SignedOut.tsx";
 import { redirectToCentral } from "../central_redirect.ts";
@@ -36,7 +37,7 @@ export function Login({
         {signedOut ? (
           <SignedOut onContinue={() => setSignedOut(false)} />
         ) : checking ? (
-          <p role="status">Loading sign-in…</p>
+          <Loading role="status">Loading sign-in…</Loading>
         ) : (
           <LoginForm
             title={title}

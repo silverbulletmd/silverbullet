@@ -8,6 +8,7 @@ use jsonwebtoken::errors::{Error, ErrorKind};
 use jsonwebtoken::{decode, encode, Algorithm, Header, Validation};
 use serde::{Deserialize, Serialize};
 
+use super::grants::{GrantAttribution, GrantSpace};
 use crate::auth::Authenticator;
 
 pub const ACCESS_TTL_SECS: u64 = 3600;
@@ -27,7 +28,8 @@ pub struct McpCodeGrant {
     pub redirect_uri: String,
     pub code_challenge: String,
     pub resource: String,
-    pub spaces: Vec<String>,
+    pub spaces: Vec<GrantSpace>,
+    pub attribution: GrantAttribution,
     /// The user's credential version at consent; the code is refused once
     /// it changes (password, sign out everywhere, disabling).
     pub credential_version: Option<String>,
@@ -180,7 +182,11 @@ mod tests {
             redirect_uri: "http://localhost:53682/callback".into(),
             code_challenge: crate::auth::oauth::challenge_for("verifier"),
             resource: AUD.into(),
-            spaces: vec!["s1".into()],
+            spaces: vec![GrantSpace {
+                id: "s1".into(),
+                access: crate::auth::mcp::grants::GrantAccess::Write,
+            }],
+            attribution: GrantAttribution::default(),
             credential_version: Some("v1".into()),
         }
     }

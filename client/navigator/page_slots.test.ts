@@ -103,6 +103,25 @@ test("names without a resolvable meta are skipped", async () => {
   ]);
 });
 
+test("a higher priority draws first within its slot, ties keep registration order", async () => {
+  METAS.lowFirst = meta("lowFirst", "page-bottom");
+  METAS.high = { ...meta("high", "page-bottom"), priority: 10 };
+  METAS.negative = { ...meta("negative", "page-bottom"), priority: -1 };
+  for (const name of ["lowFirst", "high", "negative"]) OPEN.add(name);
+  registry.allViewNames.mockReturnValue([
+    "negative",
+    "lowFirst",
+    "bottomOpen",
+    "high",
+  ]);
+  expect((await pageSlotViews("page-bottom")).map((v) => v.name)).toEqual([
+    "high",
+    "lowFirst",
+    "bottomOpen",
+    "negative",
+  ]);
+});
+
 test("a minimal view ignores a saved collapsed state", async () => {
   METAS.minimalTop = { ...meta("minimalTop", "page-top"), frame: "minimal" };
   OPEN.add("minimalTop");

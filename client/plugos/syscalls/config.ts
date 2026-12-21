@@ -1,5 +1,5 @@
 import type { Config } from "../../config.ts";
-import { persistConfigValue } from "../../config_management/config_page.ts";
+import { isPromise } from "../../space_lua/rp.ts";
 import { LuaStackFrame, luaValueToJS } from "../../space_lua/runtime.ts";
 import type { SysCallMapping } from "../system.ts";
 import { stripFunctions } from "../util.ts";
@@ -51,14 +51,22 @@ export function configSyscalls(config: Config): SysCallMapping {
       ],
     },
     "lua:config.setLuaValue": {
-      callback: async (
+      callback: (
         _ctx,
         keyOrValues: string | string[] | Record<string, any>,
         value?: any,
       ) => {
         // This is for special cases where we explicitly want to NOT convert a value to a JS value, but maintain its Lua version (mostly for LuaTables) — main use case: metatable
-        keyOrValues = await luaValueToJS(keyOrValues, LuaStackFrame.lostFrame);
-        config.set(keyOrValues as any, value);
+        const jsKeyOrValues = luaValueToJS(
+          keyOrValues,
+          LuaStackFrame.lostFrame,
+        );
+        if (isPromise(jsKeyOrValues)) {
+          return (jsKeyOrValues as Promise<any>).then((k) => {
+            config.set(k as any, value);
+          });
+        }
+        config.set(jsKeyOrValues as any, value);
       },
       description:
         "Sets configuration while preserving the supplied Lua value representation.",
@@ -195,7 +203,10 @@ export function configSyscalls(config: Config): SysCallMapping {
 export function configWriteSyscalls(): SysCallMapping {
   return {
     "config.persist": {
-      callback: (_ctx, path: string, value: any) => {
+      callback: async (_ctx, path: string, value: any) => {
+        const { persistConfigValue } = await import(
+          "../../config_management/config_page.ts"
+        );
         return persistConfigValue(path, value);
       },
       description:

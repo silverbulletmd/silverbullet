@@ -37,7 +37,15 @@ const paper: ThemeInfo = {
 };
 
 function block(page: string, code: string): ToolBlock {
-  return { ref: `${page}@1`, page, pos: 1, code, priority: 0, boot: false };
+  return {
+    ref: `${page}@1`,
+    page,
+    pos: 1,
+    code,
+    priority: 0,
+    boot: false,
+    lazy: false,
+  };
 }
 
 const themeStyles = [

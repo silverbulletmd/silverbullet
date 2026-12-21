@@ -1,15 +1,15 @@
 import { expect, test } from "vitest";
+import type { Client } from "../../client.ts";
+import { evalExpression } from "../../space_lua/compiler/compile.ts";
+import { PageScopes } from "../../space_lua/page_scope.ts";
+import { planPageVarEdit } from "../../space_lua/page_var_edit.ts";
+import { parseExpressionString } from "../../space_lua/parse.ts";
 import {
   LuaEnv,
   LuaStackFrame,
   type LuaTable,
 } from "../../space_lua/runtime.ts";
 import { luaBuildStandardEnv } from "../../space_lua/stdlib.ts";
-import { evalExpression } from "../../space_lua/eval.ts";
-import { parseExpressionString } from "../../space_lua/parse.ts";
-import { PageScopes } from "../../space_lua/page_scope.ts";
-import type { Client } from "../../client.ts";
-import { planPageVarEdit } from "../../space_lua/page_var_edit.ts";
 import { clientPageVarsDeps, pageVarsSyscalls } from "./page_vars.ts";
 
 function setup(pages: Record<string, string>, currentPage?: string) {

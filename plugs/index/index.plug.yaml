@@ -183,6 +183,7 @@ functions:
     path: "./refactor.ts:renamePageCommand"
     command:
       name: "Page: Rename"
+      onUnwritableBacklinks: ask
       menu: { location: file, group: "4_page", order: 1, label: "Rename Page..." }
       page: ""
       requireMode: rw
@@ -191,6 +192,7 @@ functions:
     path: "./refactor.ts:renamePrefixCommand"
     command:
       name: "Page: Batch Rename Prefix"
+      onUnwritableBacklinks: ask
       requireMode: rw
       requireEditor: page
   renameFolderCommand:
@@ -199,6 +201,7 @@ functions:
     path: "./refactor.ts:renamePageLinkCommand"
     command:
       name: "Page: Rename Linked Page"
+      onUnwritableBacklinks: ask
       requireMode: rw
       requireEditor: page
 
@@ -208,6 +211,7 @@ functions:
     path: "./refactor.ts:renameDocumentCommand"
     command:
       name: "Document: Rename Document"
+      onUnwritableBacklinks: ask
       requireMode: rw
       requireEditor: notpage
 
@@ -253,6 +257,11 @@ functions:
 
   lintAnchors:
     path: lint.ts:lintAnchors
+    events:
+      - editor:lint
+
+  lintAliases:
+    path: lint.ts:lintAliases
     events:
       - editor:lint
 

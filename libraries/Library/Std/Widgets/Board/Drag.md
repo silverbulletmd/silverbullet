@@ -5,6 +5,7 @@ description: 2D drag-and-drop controller for cards, lane bodies, and collapsed l
 
 ```space-lua
 -- priority: 25
+-- lazy: true
 boardKit = boardKit or {}
 
 local dragKit = dataKit.drag

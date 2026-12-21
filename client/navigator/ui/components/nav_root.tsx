@@ -323,6 +323,7 @@ export function NavRoot({
       className={
         `sb-nav-root sb-nav-root-${slot}` +
         (hasContent ? " sb-nav-root-content" : "") +
+        (view?.meta.tallRows ? " sb-nav-root-tall" : "") +
         (NativeBody ? " sb-nav-root-native" : "") +
         (showResizer ? " sb-nav-resizable" : "")
       }

@@ -91,3 +91,22 @@ function animationFrame(): Promise<void> {
     setTimeout(resolve, 100);
   });
 }
+
+/** `promise`'s value, or undefined if it isn't in by `deadline` (ms epoch). */
+export async function beforeDeadline<T>(
+  promise: Promise<T>,
+  deadline: number,
+): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<undefined>((resolve) => {
+    timer = setTimeout(
+      () => resolve(undefined),
+      Math.max(0, deadline - Date.now()),
+    );
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}

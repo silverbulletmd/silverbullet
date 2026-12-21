@@ -1,3 +1,4 @@
+import { notFoundError } from "@silverbulletmd/silverbullet/constants";
 import {
   editor,
   index,
@@ -51,7 +52,12 @@ export async function fileSyncComplete(message: {
 }) {
   if (message.operations > 0) {
     // Re-read the specific file's metadata to trigger file:changed event
-    await space.getFileMeta(message.path);
+    try {
+      await space.getFileMeta(message.path);
+    } catch (e: any) {
+      // The sync deleted it: the next listing reports that, not this.
+      if (e.message !== notFoundError.message) throw e;
+    }
   }
 }
 

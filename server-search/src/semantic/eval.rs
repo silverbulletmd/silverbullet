@@ -7,10 +7,10 @@
 use std::collections::HashMap;
 
 use super::backend::{
-    near, rank_natural as rank_hybrid_natural, NaturalCandidates, RELATED_BUILDING,
+    near, rank_natural as rank_hybrid_natural, Gather, NaturalCandidates, RELATED_BUILDING,
 };
 use super::catalog::Thresholds;
-use super::index::{rank_hybrid, Ranked};
+use super::index::{rank_hybrid, Ranked, VectorIndex};
 use super::SemanticBackend;
 use crate::job::{run_blocking, validate_text, JobCx, STARTING};
 use crate::{PageFilter, QueryRequest, RelatedRequest, RequestCx, SearchError};
@@ -23,13 +23,23 @@ pub enum Fusion {
     VectorOnly,
 }
 
+/// Prepare raw candidates for a hybrid sweep once, before varying thresholds.
+pub fn prepare_hybrid(index: &VectorIndex, c: &mut NaturalCandidates) {
+    index.damp_search(&mut c.vector);
+}
+
 /// Natural's ranking of `c` under `th` with `fusion`, pure: production's
 /// ranking for `Hybrid`; for `VectorOnly` the vector hits at least
 /// `search_min` and within `max_gap` of the best alone. The calibration
 /// replays it over a threshold grid.
-pub fn rank_natural(c: &NaturalCandidates, fusion: Fusion, th: &Thresholds) -> Vec<Ranked> {
+pub fn rank_natural(
+    c: &NaturalCandidates,
+    query: &str,
+    fusion: Fusion,
+    th: &Thresholds,
+) -> Vec<Ranked> {
     match fusion {
-        Fusion::Hybrid => rank_hybrid_natural(c, th),
+        Fusion::Hybrid => rank_hybrid_natural(c, query, th),
         Fusion::VectorOnly => rank_hybrid(&[], false, th.similar_weight, &near(c, th)),
     }
 }
@@ -63,14 +73,17 @@ impl SemanticBackend {
         let vector = self.space.inference().embed_query(&text, &cx).await?;
         let slot = cx.query_slot().await?;
         let job = self.job(text, vector, req.filter(), req.limit());
-        let hybrid = fusion == Fusion::Hybrid;
+        let mode = match fusion {
+            Fusion::Hybrid => Gather::Hybrid,
+            Fusion::VectorOnly => Gather::Vector,
+        };
         let finished = run_blocking(
             &cx,
             slot,
             "semantic search",
             move |work: &JobCx<ScoredPages>| {
-                let gathered = job.gather(job.thresholds.search_min, hybrid)?;
-                let ranked = rank_natural(&gathered.candidates, fusion, &job.thresholds);
+                let gathered = job.gather(mode)?;
+                let ranked = rank_natural(&gathered.candidates, &job.text, fusion, &job.thresholds);
                 let cosines: HashMap<String, f32> = gathered
                     .candidates
                     .vector
@@ -99,7 +112,7 @@ impl SemanticBackend {
 
     /// Natural's candidates for `query` before any threshold: the query
     /// embedded, then the full-text ranking (no filter) and the nearest
-    /// pages without a vector minimum. [`rank_natural`] ranks them exactly
+    /// pages without a vector minimum. After [`prepare_hybrid`], [`rank_natural`] ranks them
     /// as Natural mode does. `Unavailable` until both indexes are open,
     /// `Busy` past the deadline.
     pub async fn candidates(
@@ -119,7 +132,7 @@ impl SemanticBackend {
             slot,
             "semantic candidates",
             move |work: &JobCx<Option<NaturalCandidates>>| {
-                let gathered = job.gather(f32::NEG_INFINITY, true)?;
+                let gathered = job.gather(Gather::Raw)?;
                 if gathered.starting {
                     return Err(SearchError::Unavailable(STARTING.into()));
                 }

@@ -85,6 +85,7 @@ export type SpaceSearchSummary = SpaceSearchCore & { name: string };
 export type SearchModelState = {
   /** The model in use; null for none. */
   model: string | null;
+  /** The first entry is the default for new indexes. Older choices remain resolvable. */
   catalog: CatalogModel[];
   /** Its download state; null without a model. */
   download: ModelDownload | null;

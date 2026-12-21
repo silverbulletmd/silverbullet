@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { parseMarkdown } from "../../client/markdown_parser/parser.ts";
 import {
   findFrontmatter,
+  hasLazyMarker,
+  isLazyScript,
   isLibraryPage,
   libraryPageLua,
 } from "./library_pages.ts";
@@ -43,5 +45,32 @@ describe("findFrontmatter", () => {
       tags: "meta/theme",
       scheme: "dark",
     });
+  });
+});
+
+describe("hasLazyMarker", () => {
+  it("accepts a -- lazy: true line", () => {
+    expect(hasLazyMarker("-- lazy: true")).toBe(true);
+    expect(hasLazyMarker("  --lazy:true  ")).toBe(true);
+    expect(hasLazyMarker("x = 1\n-- lazy: true\ny = 2")).toBe(true);
+  });
+
+  it("rejects anything else", () => {
+    expect(hasLazyMarker("-- lazy: false")).toBe(false);
+    expect(hasLazyMarker("x = 1 -- lazy: true")).toBe(false);
+    expect(hasLazyMarker("--[[ lazy: true ]]")).toBe(false);
+  });
+});
+
+describe("isLazyScript", () => {
+  it("is true for a marked non-boot block", () => {
+    expect(isLazyScript("Library/A", "-- lazy: true")).toBe(true);
+  });
+
+  it("is never true for a boot block", () => {
+    expect(isLazyScript("Library/Config", "-- lazy: true")).toBe(false);
+    expect(isLazyScript("Library/A", "-- boot: true\n-- lazy: true")).toBe(
+      false,
+    );
   });
 });

@@ -1,4 +1,10 @@
-import { Alert, Button, Field, Input } from "@silverbulletmd/silverbullet/ui";
+import {
+  Alert,
+  Button,
+  Field,
+  Input,
+  Loading,
+} from "@silverbulletmd/silverbullet/ui";
 import { useEffect, useState } from "preact/hooks";
 import { adminApi, formatApiError } from "../api.ts";
 import { SaveConfirmation, useNotification } from "../notifications.tsx";
@@ -61,7 +67,7 @@ export function ServerSettingsView({
   return (
     <div>
       {error && <Alert variant="error">{error}</Alert>}
-      {!config && !error && <p>Loading…</p>}
+      {!config && !error && <Loading />}
       {config && (
         <form
           onSubmit={(event) => {

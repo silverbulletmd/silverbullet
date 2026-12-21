@@ -1,58 +1,70 @@
-import { isWidgetValue, WIDGET_AS_TEXT_MESSAGE } from "./fragment.ts";
+import { emitRuntimeLog } from "../lib/runtime_log.ts";
 import { LuaBudgetStopped } from "./budget.ts";
+import { evalStatement } from "./compiler/compile.ts";
+import { isWidgetValue, WIDGET_AS_TEXT_MESSAGE } from "./fragment.ts";
+import { isTaggedFloat, makeLuaFloat } from "./numeric.ts";
+import { parseBlock } from "./parse.ts";
+import { isPromise, rpAll, rpRun, rpThen } from "./rp.ts";
 import {
   getMetatable,
   type ILuaFunction,
   isILuaFunction,
   isLuaTable,
+  LUA_NONE,
   LuaBuiltinFunction,
-  luaCall,
-  luaCloseFromMark,
-  luaEnsureCloseStack,
   LuaEnv,
-  luaGet,
-  luaKeys,
-  luaLen,
   LuaMultiRes,
+  LuaPairIterator,
   LuaRuntimeError,
   type LuaStackFrame,
   LuaTable,
+  type LuaValue,
+  luaCall,
+  luaCloseFromMark,
+  luaEnsureCloseStack,
+  luaGet,
+  luaKeys,
+  luaLen,
+  luaRejection,
   luaToString,
   luaTruthy,
   luaTypeOf,
-  type LuaValue,
   singleResult,
+  topCtx,
 } from "./runtime.ts";
-import { stringApi } from "./stdlib/string.ts";
-import { tableApi } from "./stdlib/table.ts";
-import { osApi } from "./stdlib/os.ts";
+import { isSqlNull } from "./sliq_null.ts";
+import { cryptoApi } from "./stdlib/crypto.ts";
 import { dateApi } from "./stdlib/date.ts";
 import { domApi } from "./stdlib/dom.ts";
-import { jsApi } from "./stdlib/js.ts";
-import { spaceluaApi } from "./stdlib/space_lua.ts";
-import { mathApi } from "./stdlib/math.ts";
-import { parseBlock } from "./parse.ts";
-import { evalStatement } from "./eval.ts";
 import { encodingApi } from "./stdlib/encoding.ts";
-import { luaToNumberDetailed } from "./tonumber.ts";
+import { jsApi } from "./stdlib/js.ts";
 import { luaLoad } from "./stdlib/load.ts";
-import { cryptoApi } from "./stdlib/crypto.ts";
-import { netApi } from "./stdlib/net.ts";
-import { isTaggedFloat, makeLuaFloat } from "./numeric.ts";
-import { isPromise } from "./rp.ts";
-import { isSqlNull } from "./sliq_null.ts";
-import { emitRuntimeLog } from "../lib/runtime_log.ts";
+import { mathApi } from "./stdlib/math.ts";
+import { osApi } from "./stdlib/os.ts";
+import { spaceluaApi } from "./stdlib/space_lua.ts";
+import { stringApi } from "./stdlib/string.ts";
+import { tableApi } from "./stdlib/table.ts";
+import { luaToNumberDetailed } from "./tonumber.ts";
 
 const printFunction = new LuaBuiltinFunction({
-  callback: async (sf, ...args) => {
-    const text = (await Promise.all(args.map((v) => luaToString(v)))).join(" ");
-    const ref = sf.astCtx?.ref;
-    emitRuntimeLog({
-      source: "lua",
-      level: "log",
-      text,
-      origin: ref ? { ref, from: sf.astCtx?.from } : undefined,
-    });
+  callback: (sf, ...args) => {
+    try {
+      // Each argument's text is started in turn; a synchronous error stops
+      // the later ones (as in Lua), while async __tostring calls overlap
+      return rpThen(rpAll(args.map((v) => luaToString(v))), (strs) => {
+        const text = strs.join(" ");
+        const ref = topCtx(sf)?.ref;
+        emitRuntimeLog({
+          source: "lua",
+          level: "log",
+          text,
+          origin: ref ? { ref, from: topCtx(sf)?.from } : undefined,
+        });
+        return LUA_NONE;
+      });
+    } catch (e) {
+      return luaRejection(e);
+    }
   },
   description:
     "Prints string representations of its arguments to the runtime log.",
@@ -61,20 +73,53 @@ const printFunction = new LuaBuiltinFunction({
   examples: [{ code: 'print("Hello, world!")' }],
 });
 
+function assertFail(sf: LuaStackFrame, message: LuaValue): never {
+  throw new LuaRuntimeError(
+    message === undefined || message === null ? "assertion failed!" : message,
+    sf,
+  );
+}
+
 const assertFunction = new LuaBuiltinFunction({
   // As in Lua 5.4: only nil and false fail, the message is raised as given,
   // and on success all arguments are returned (`local f = assert(open())`)
-  callback: async (sf, ...args: LuaValue[]) => {
-    const [value, message] = args;
-    if (!luaTruthy(await value)) {
-      throw new LuaRuntimeError(
-        message === undefined || message === null
-          ? "assertion failed!"
-          : await luaToString(message),
-        sf,
-      );
+  callback: (sf, ...args: LuaValue[]) => {
+    try {
+      if (args.length === 0) {
+        throw new LuaRuntimeError(
+          "bad argument #1 to 'assert' (value expected)",
+          sf,
+        );
+      }
+      const value = args[0];
+      if (!isPromise(value)) {
+        if (
+          value !== null &&
+          value !== undefined &&
+          value !== false &&
+          !(
+            typeof value === "object" &&
+            value instanceof LuaMultiRes &&
+            !luaTruthy(value)
+          )
+        ) {
+          return args.length === 1 ? value : new LuaMultiRes(args);
+        }
+        const message = args[1];
+        return isPromise(message)
+          ? message.then((m) => assertFail(sf, m))
+          : assertFail(sf, message);
+      }
+      return value.then((v) => {
+        if (luaTruthy(v)) return new LuaMultiRes(args);
+        const message = args[1];
+        return isPromise(message)
+          ? message.then((m) => assertFail(sf, m))
+          : assertFail(sf, message);
+      });
+    } catch (e) {
+      return luaRejection(e);
     }
-    return new LuaMultiRes(args);
   },
   description:
     "Raises an error when a value is nil or false. Otherwise returns all its arguments.",
@@ -96,26 +141,43 @@ const assertFunction = new LuaBuiltinFunction({
   examples: [{ code: 'assert(user ~= nil, "user is required")' }],
 });
 
+/** ipairs' iterator: `t[i + 1]` and its index, or nil at the first nil */
+const ipairsAux = new LuaPairIterator((sf, t, i, out) => {
+  const n = (isTaggedFloat(i) ? i.value : (i as number)) + 1;
+  const v =
+    t instanceof LuaTable && t.metatable === null
+      ? t.g(n)
+      : luaGet(t, n, topCtx(sf), sf);
+  if (isPromise(v))
+    return v.then((value: LuaValue) => ipairsResult(out, n, value));
+  return ipairsResult(out, n, v);
+});
+
+function ipairsResult(out: LuaMultiRes, n: number, value: LuaValue) {
+  if (value == null) return null;
+  out.values[0] = n;
+  out.values[1] = value;
+  return out;
+}
+
 const ipairsFunction = new LuaBuiltinFunction({
-  callback: (sf, t: LuaTable | any[]) => {
-    let i = 0;
-
-    return async () => {
-      i = i + 1;
-
-      const v = await luaGet(t, i, sf.astCtx ?? null, sf);
-      if (v === null || v === undefined) {
-        return;
-      }
-
-      return new LuaMultiRes([i, v]);
-    };
+  // As in Lua: the iterator, the table and 0, for a generic for
+  callback: (sf, ...args: LuaValue[]) => {
+    if (args.length === 0) {
+      throw new LuaRuntimeError(
+        "bad argument #1 to 'ipairs' (value expected)",
+        sf,
+      );
+    }
+    return new LuaMultiRes([ipairsAux, args[0], 0]);
   },
   description:
     "Returns an iterator over consecutive integer keys starting at 1 and stopping at the first `nil`.",
   parameters: [{ name: "table", type: "table" }],
   returns: [
     { type: "function", description: "Iterator yielding index and value." },
+    { type: "table", description: "The table." },
+    { type: "integer", description: "0, the initial index." },
   ],
   examples: [
     {
@@ -132,7 +194,7 @@ const pairsFunction = new LuaBuiltinFunction({
         const mm = mt.get("__pairs", sf);
         if (mm && (typeof mm === "function" || isILuaFunction(mm))) {
           // __pairs must return (iter, state, control, closing)
-          return luaCall(mm, [t], sf.astCtx ?? {}, sf);
+          return luaCall(mm, [t], topCtx(sf) ?? {}, sf);
         }
       }
     }
@@ -153,14 +215,28 @@ const pairsFunction = new LuaBuiltinFunction({
     let i = 0;
     // Generic for passes the entire table as state on every iteration. Keep
     // the iterator Lua-native so that state is not deep-converted to JS.
-    const iter = new LuaBuiltinFunction(async () => {
+    const iter = new LuaPairIterator((_sf, _state, _control, out) => {
       if (i >= keys.length) {
         return;
       }
       const key = keys[i];
       i++;
-      const value = await luaGet(t, key, sf.astCtx ?? null, sf);
-      return new LuaMultiRes([key, value]);
+      try {
+        const value =
+          t instanceof LuaTable && t.metatable === null
+            ? t.g(key)
+            : luaGet(t, key, topCtx(sf), sf);
+        out.values[0] = key;
+        if (isPromise(value))
+          return value.then((v: LuaValue) => {
+            out.values[1] = v;
+            return out;
+          });
+        out.values[1] = value;
+        return out;
+      } catch (e) {
+        return luaRejection(e);
+      }
     });
 
     // Must return (iter, state, control) for generic for
@@ -186,14 +262,25 @@ export const eachFunction = new LuaBuiltinFunction({
   callback: (sf, ar: LuaTable | any[]) => {
     let i = 1;
     const length = (ar as any).length;
-    return async () => {
+    return new LuaBuiltinFunction(() => {
       if (i > length) {
         return;
       }
-      const result = await luaGet(ar, i, sf.astCtx ?? null, sf);
-      i++;
-      return result;
-    };
+      try {
+        if (ar instanceof LuaTable && ar.metatable === null) return ar.g(i++);
+        const result = luaGet(ar, i, topCtx(sf), sf);
+        if (isPromise(result)) {
+          return result.then((v: LuaValue) => {
+            i++;
+            return v;
+          });
+        }
+        i++;
+        return result;
+      } catch (e) {
+        return luaRejection(e);
+      }
+    });
   },
   description:
     "Returns a Space Lua iterator over array-like values without yielding indices.",
@@ -226,7 +313,7 @@ const tostringFunction = new LuaBuiltinFunction({
     if (mt) {
       const mm = mt.rawGet("__tostring");
       if (mm !== undefined && mm !== null) {
-        const ctx = sf.astCtx ?? {};
+        const ctx = topCtx(sf) ?? {};
         const r = luaCall(mm, [value], ctx as any, sf);
         const unwrap = (v: any): string => {
           const s = singleResult(v);
@@ -304,11 +391,17 @@ const errorFunction = new LuaBuiltinFunction({
   parameters: [{ name: "message", type: "string" }],
 });
 
-async function pcallBoundary(
+type PcallResult =
+  | { ok: true; values: LuaValue[] }
+  | { ok: false; message: string };
+
+// Written like an async function, for rpRun (`P(v) ? yield v : v` is
+// `await v`): synchronous unless the call or a __close returns a Promise
+function* pcallBoundary(
   sf: LuaStackFrame,
   fn: ILuaFunction,
   args: LuaValue[],
-): Promise<{ ok: true; values: LuaValue[] } | { ok: false; message: string }> {
+): Generator<unknown, PcallResult, any> {
   const closeStack = luaEnsureCloseStack(sf);
   const mark = closeStack.length;
 
@@ -316,14 +409,17 @@ async function pcallBoundary(
     e instanceof LuaRuntimeError ? e.message : (e?.message ?? String(e));
 
   try {
-    const r = await luaCall(fn, args, sf.astCtx!, sf);
-    await luaCloseFromMark(sf, mark, null);
+    let r = luaCall(fn, args, topCtx(sf)!, sf);
+    if (isPromise(r)) r = yield r;
+    const c = luaCloseFromMark(sf, mark, null);
+    if (isPromise(c)) yield c;
     const values = r instanceof LuaMultiRes ? r.flatten().values : [r];
     return { ok: true, values };
   } catch (e: any) {
     const msg = errMsgOf(e);
     try {
-      await luaCloseFromMark(sf, mark, msg);
+      const c = luaCloseFromMark(sf, mark, msg);
+      if (isPromise(c)) yield c;
     } catch (closeErr: any) {
       if (!(e instanceof LuaBudgetStopped)) {
         return { ok: false, message: errMsgOf(closeErr) };
@@ -338,15 +434,20 @@ async function pcallBoundary(
 }
 
 const pcallFunction = new LuaBuiltinFunction({
-  callback: async (sf, fn: ILuaFunction, ...args) => {
+  callback: (sf, fn: ILuaFunction, ...args) => {
     // Snapshot the close stack before evaluating the function and arguments,
     // so argument-owned <close> locals stay outside the protected boundary.
     // Do not reassign the frame’s read-only threadState.
-    const res = await pcallBoundary(sf, fn, args);
-    if (res.ok) {
-      return new LuaMultiRes([true, ...res.values]);
+    try {
+      return rpThen(rpRun(pcallBoundary(sf, fn, args)), (res) => {
+        if (res.ok) {
+          return new LuaMultiRes([true, ...res.values]);
+        }
+        return new LuaMultiRes([false, res.message]);
+      });
+    } catch (e) {
+      return luaRejection(e);
     }
-    return new LuaMultiRes([false, res.message]);
   },
   description:
     "Calls a function in protected mode and returns a success flag followed by results or an error message.",
@@ -364,20 +465,29 @@ const pcallFunction = new LuaBuiltinFunction({
   ],
 });
 
+function* xpcallBody(
+  sf: LuaStackFrame,
+  fn: ILuaFunction,
+  errorHandler: ILuaFunction,
+  args: LuaValue[],
+): Generator<unknown, LuaValue, any> {
+  const res = yield* pcallBoundary(sf, fn, args);
+  if (res.ok) {
+    return new LuaMultiRes([true, ...res.values]);
+  }
+  let hr = luaCall(errorHandler, [res.message], topCtx(sf)!, sf);
+  if (isPromise(hr)) hr = yield hr;
+  const outVals = hr instanceof LuaMultiRes ? hr.flatten().values : [hr];
+  return new LuaMultiRes([false, ...outVals]);
+}
+
 const xpcallFunction = new LuaBuiltinFunction({
-  callback: async (
-    sf,
-    fn: ILuaFunction,
-    errorHandler: ILuaFunction,
-    ...args
-  ) => {
-    const res = await pcallBoundary(sf, fn, args);
-    if (res.ok) {
-      return new LuaMultiRes([true, ...res.values]);
+  callback: (sf, fn: ILuaFunction, errorHandler: ILuaFunction, ...args) => {
+    try {
+      return rpRun(xpcallBody(sf, fn, errorHandler, args));
+    } catch (e) {
+      return luaRejection(e);
     }
-    const hr = await luaCall(errorHandler, [res.message], sf.astCtx!, sf);
-    const outVals = hr instanceof LuaMultiRes ? hr.flatten().values : [hr];
-    return new LuaMultiRes([false, ...outVals]);
   },
   description:
     "Calls a function in protected mode and transforms any error with an error handler.",
@@ -615,6 +725,12 @@ const nextFunction = new LuaBuiltinFunction({
     if (!table) {
       return null;
     }
+    if (index === null && table instanceof LuaTable) {
+      // `next(t) == nil` is the emptiness test: no key list for it
+      const key = table.firstKey();
+      if (key === undefined) return null;
+      return new LuaMultiRes([key, luaGet(table, key, sf.astCtx ?? null, sf)]);
+    }
     const keys = luaKeys(table);
 
     if (keys.length === 0) {
@@ -648,18 +764,26 @@ const nextFunction = new LuaBuiltinFunction({
 });
 
 const someFunction = new LuaBuiltinFunction({
-  callback: async (_sf, value: any) => {
-    switch (await luaTypeOf(value)) {
-      case "number":
-        if (!Number.isFinite(value)) return null;
-        break;
-      case "string":
-        if (value.trim() === "") return null;
-        break;
-      case "table":
-        if (luaKeys(value).length === 0) return null;
+  callback: (_sf, value: any) => {
+    const decide = (type: string) => {
+      switch (type) {
+        case "number":
+          if (!Number.isFinite(value)) return null;
+          break;
+        case "string":
+          if (value.trim() === "") return null;
+          break;
+        case "table":
+          if (luaKeys(value).length === 0) return null;
+      }
+      return value;
+    };
+    try {
+      const type = luaTypeOf(value);
+      return isPromise(type) ? type.then(decide) : decide(type);
+    } catch (e) {
+      return luaRejection(e);
     }
-    return value;
   },
   description:
     "Returns `nil` for empty Space Lua values and otherwise returns the value unchanged.",
@@ -751,7 +875,6 @@ export function luaBuildStandardEnv() {
   env.set("spacelua", spaceluaApi);
   env.set("encoding", encodingApi);
   env.set("crypto", cryptoApi);
-  env.set("net", netApi);
   env.set("some", someFunction);
 
   for (const name of env.keys()) {

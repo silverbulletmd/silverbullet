@@ -446,6 +446,16 @@ function frameStyle(spec: ViewSpec): "full" | "minimal" {
   return value;
 }
 
+function viewPriority(spec: ViewSpec): number {
+  const value = field(spec, "priority");
+  if (value === undefined || value === null) return 0;
+  const n = numberOf(value);
+  if (luaType(value) !== "number" || !Number.isFinite(n)) {
+    throw new Error("view.define: priority must be a number");
+  }
+  return n;
+}
+
 function defaultOpen(spec: ViewSpec): boolean {
   const value = field(spec, "defaultOpen");
   if (value === undefined || value === null) {
@@ -636,6 +646,7 @@ export function wireMeta(spec: ViewSpec): ViewMeta {
     openOnStart: field(spec, "openOnStart") === true,
     defaultOpen: defaultOpen(spec),
     frame: frameStyle(spec),
+    priority: viewPriority(spec),
   } as ViewMeta;
 }
 
@@ -678,6 +689,7 @@ export function validateViewSpec(
   supportedDocks(spec);
   defaultOpen(spec);
   frameStyle(spec);
+  viewPriority(spec);
   presentationMode(spec);
   tableColumns(spec);
   hierarchy(spec);
@@ -735,6 +747,7 @@ const PICK_REJECTED_FIELDS = [
   "supportedDocks",
   "defaultOpen",
   "frame",
+  "priority",
   "openOnStart",
   "refreshOn",
   "refreshOnOpen",

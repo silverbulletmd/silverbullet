@@ -6,6 +6,7 @@ The table widget's row controls: each row's leading ⋯ menu (its actions, via [
 
 ```space-lua
 -- priority: 25
+-- lazy: true
 tableKit = tableKit or {}
 
 local function dragController(ctx)

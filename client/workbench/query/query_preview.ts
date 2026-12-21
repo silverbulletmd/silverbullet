@@ -1,4 +1,8 @@
 import { LuaTable } from "../../space_lua/runtime.ts";
+import type { AttributeInfo } from "./query_attributes.ts";
+import { isGrouped } from "./query_edits.ts";
+import type { QueryModel } from "./query_model.ts";
+import { generateQuery } from "./query_text.ts";
 
 /** The preview renders at most this many rows; the exported query is unchanged */
 export const PREVIEW_ROWS = 200;
@@ -32,6 +36,68 @@ export function firstRows(value: unknown, n: number): unknown {
     return new LuaTable(rows);
   }
   return value;
+}
+
+/**
+ * How the preview runs a query: `first` gives what it shows, and when that
+ * leaves the count open, `count` counts every match.
+ * - A widget gets the full result (it pages large lists itself, and a partial
+ *   list would look complete) and `readOnly`, so editing in the preview can't
+ *   write. It renders as a whole (`sliced` false).
+ * - Unsorted and ungrouped, the first rows don't need every object read
+ *   (`leadingRowsNeeded`): read `LEADING_ROWS` of them first.
+ * - Otherwise read it all without the limit, to count "N of M".
+ */
+export type PreviewPlan = {
+  first: string;
+  read: "widget" | "leading" | "all";
+  count: string | null;
+  /** Whether only the first PREVIEW_ROWS rows are rendered */
+  sliced: boolean;
+};
+
+export function previewPlan(
+  m: QueryModel,
+  attributes: AttributeInfo[],
+): PreviewPlan {
+  const text = (q: QueryModel, readOnly = false) =>
+    generateQuery(q, attributes, { wrap: false, readOnly });
+  // The columns don't change how many there are
+  const count = text({
+    ...m,
+    limit: null,
+    select: { mode: "table", columns: [] },
+  });
+  if (m.select.mode === "widget") {
+    return { first: text(m, true), read: "widget", count, sliced: false };
+  }
+  if (!isGrouped(m) && !m.sorts.length) {
+    return {
+      first: text({ ...m, limit: LEADING_ROWS }),
+      read: "leading",
+      count,
+      sliced: true,
+    };
+  }
+  return {
+    first: text({ ...m, limit: null }),
+    read: "all",
+    count: null,
+    sliced: true,
+  };
+}
+
+/** What the preview shows from `first`'s result, and the counts it tells */
+export function readFirst(
+  read: PreviewPlan["read"],
+  result: unknown,
+  limit: number | null,
+): { value: unknown } & PreviewCounts {
+  if (read === "widget") return { value: result, count: null, matched: null };
+  const value = limit === null ? result : firstRows(result, limit);
+  return read === "leading"
+    ? { value, ...leadingCounts(result, limit) }
+    : { value, ...fullCounts(result, limit) };
 }
 
 export function previewSlice(value: unknown): {
@@ -97,7 +163,7 @@ export function resultsHeading(
       return `Showing the first ${shown} of ${resultsHeading(c, grouped)}`;
     }
   }
-  if (c.count === null) return `${PREVIEW_ROWS}+ results`;
+  if (c.count === null) return "Counting results…";
   if (grouped) return `${c.count} group${c.count === 1 ? "" : "s"}`;
   if (c.matched === null) return `${c.count} of ${PREVIEW_ROWS}+ results`;
   return c.count === c.matched

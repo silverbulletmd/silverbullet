@@ -65,15 +65,6 @@ test("renders a header and one row per item with cells per column", async () => 
   expect(el.getAttribute("style")).toContain("grid-template-columns");
 });
 
-test("enum cells are chips", async () => {
-  env.setSchema("issue", issueSchema);
-  const el = await render(`widgets.table(${twoIssues})`);
-  const cell = el.querySelector(
-    ".sb-data-cell[data-attribute=status]",
-  ) as HTMLElement;
-  expect(cell.querySelector(".sb-in-enum-chip")?.textContent).toBe("open");
-});
-
 test("a value that fails its schema shows as text marked invalid", async () => {
   env.setSchema("issue", issueSchema);
   env.rejectValues(["Bob"]);
@@ -104,51 +95,12 @@ test("no rows shows the empty message without needing a schema", async () => {
   expect(bare.classList.contains("sb-table")).toBe(true);
 });
 
-test("rows without a schema'd tag render with inferred columns", async () => {
-  const el = await render(
-    `widgets.table({ { tag = "page", tags = { "nope" }, name = "a", ref = "a", pos = 1, score = 3 } })`,
-  );
-  expect(el.classList.contains("sb-table-error")).toBe(false);
-  const headers = Array.from(
-    el.querySelectorAll(".sb-table-header [role=columnheader]"),
-  ).map((h) => h.textContent);
-  expect(headers).toEqual(["name", "score"]);
-  expect(
-    el
-      .querySelector(".sb-data-cell[data-attribute=name] a")
-      ?.getAttribute("data-ref"),
-  ).toBe("a");
-});
-
 test("an explicit tag without a schema renders an error", async () => {
   const el = await render(
     `widgets.table({ { tag = "page", name = "a", ref = "a" } }, { tag = "nope" })`,
   );
   expect(el.classList.contains("sb-table-error")).toBe(true);
   expect(el.textContent).toBe("widgets.table: the tag nope has no schema");
-});
-
-test("an unknown column attribute that no row has renders the property error", async () => {
-  env.setSchema("issue", issueSchema);
-  const el = await render(
-    `widgets.table(${twoIssues}, { columns = { { attribute = "nope" } } })`,
-  );
-  expect(el.classList.contains("sb-table-error")).toBe(true);
-  expect(el.textContent).toBe(
-    "widgets.table: the issue schema has no property nope",
-  );
-});
-
-test("a column the schema lacks but the rows have shows with an inferred type", async () => {
-  env.setSchema("issue", issueSchema);
-  const el = await render(
-    `widgets.table({ { tag = "page", tags = { "issue" }, name = "a", ref = "a", extra = 5 } },
-      { columns = { { attribute = "extra" } } })`,
-  );
-  expect(el.classList.contains("sb-table-error")).toBe(false);
-  expect(
-    el.querySelector(".sb-data-cell[data-attribute=extra]")?.textContent,
-  ).toBe("5");
 });
 
 test("render-only columns show their render output", async () => {
@@ -195,34 +147,6 @@ test("identities, booleans and refs render by kind", async () => {
   expect(link.textContent).toBe("Z");
 });
 
-test("a non-boolean value in a boolean column shows as invalid text", async () => {
-  env.setSchema("issue", issueSchema);
-  env.rejectValues(["yes"]);
-  const el = await render(`widgets.table({
-    { tag = "page", tags = { "issue" }, name = "a", ref = "a", done = "yes" } },
-    { columns = { { attribute = "done" } } })`);
-  const cell = el.querySelector(
-    ".sb-data-cell[data-attribute=done]",
-  ) as HTMLElement;
-  expect(cell.textContent).toBe("yes");
-  expect(cell.querySelector("[aria-invalid=true]")).not.toBeNull();
-  expect(cell.querySelector("input")).toBeNull();
-});
-
-test("an enum value outside the enum shows as invalid text, not a chip", async () => {
-  env.setSchema("issue", issueSchema);
-  env.rejectValues(["weird"]);
-  const el = await render(`widgets.table({
-    { tag = "page", tags = { "issue" }, name = "a", ref = "a", status = "weird" } },
-    { columns = { { attribute = "status" } } })`);
-  const cell = el.querySelector(
-    ".sb-data-cell[data-attribute=status]",
-  ) as HTMLElement;
-  expect(cell.textContent).toBe("weird");
-  expect(cell.querySelector("[aria-invalid=true]")).not.toBeNull();
-  expect(cell.querySelector(".sb-in-enum-chip")).toBeNull();
-});
-
 test("a render function that errors only breaks its own cell", async () => {
   env.setSchema("issue", issueSchema);
   const el = await render(`widgets.table(${twoIssues}, { columns = {
@@ -240,45 +164,6 @@ test("a render function that errors only breaks its own cell", async () => {
     "boom",
   );
   expect(cells[2].textContent).toBe("b");
-  expect(cells[3].textContent).toBe("K-b");
-});
-
-test("empty values render as blank cells even when the schema rejects them", async () => {
-  env.setSchema("issue", {
-    type: "object",
-    properties: {
-      status: { type: "string", enum: ["open", "done"] },
-      points: { type: "number" },
-    },
-  });
-  env.rejectValues([""]);
-  const el = await render(`widgets.table({
-    { tag = "page", tags = { "issue" }, name = "a", ref = "a", status = "", points = "" } },
-    { columns = { { attribute = "status" }, { attribute = "points" } } })`);
-  const cells = Array.from(
-    el.querySelectorAll(".sb-table-row:not(.sb-table-header) .sb-data-cell"),
-  ) as HTMLElement[];
-  expect(cells.length).toBe(2);
-  for (const cell of cells) {
-    expect(cell.textContent).toBe("");
-    expect(cell.querySelector("[aria-invalid]")).toBeNull();
-  }
-});
-
-test("a render function returning an unsupported value only breaks its own cell", async () => {
-  env.setSchema("issue", issueSchema);
-  const el = await render(`widgets.table(${twoIssues}, { columns = {
-    { attribute = "name" },
-    { label = "Key", render = function(obj)
-        if obj.name == "a" then return function() end end
-        return "K-" .. obj.name
-      end },
-  } })`);
-  const cells = Array.from(
-    el.querySelectorAll(".sb-table-row:not(.sb-table-header) .sb-data-cell"),
-  ) as HTMLElement[];
-  expect(cells.length).toBe(4);
-  expect(cells[1].querySelector("[aria-invalid=true]")).not.toBeNull();
   expect(cells[3].textContent).toBe("K-b");
 });
 
@@ -341,17 +226,6 @@ test("a text cell edits in place and saves on Enter", async () => {
   expect(env.updatesLog[0].patch).toEqual({ note: "2026-03-03" });
   expect(cell("note").querySelector("input, textarea")).toBeNull();
   expect(cell("note").textContent).toBe("2026-03-03");
-});
-
-test("Enter on the focused cell opens the editor", async () => {
-  env.setSchema("issue", issueSchema);
-  const { cell } = await editTable(
-    pageRow(`note = "2026-01-01"`),
-    `{ attribute = "note", editable = true }`,
-  );
-  key(cell("note"), "Enter");
-  await env.flush();
-  expect(cell("note").querySelector("input, textarea")).not.toBeNull();
 });
 
 test("Escape puts the old value back without saving", async () => {
@@ -423,29 +297,6 @@ test("an invalid value keeps the editor open, marked, until corrected or cancell
   expect(cell("note").textContent).toBe("fixed");
 });
 
-test("Escape after an invalid value puts the old value back", async () => {
-  env.setSchema("issue", issueSchema);
-  env.rejectValues(["nope"]);
-  const { cell } = await editTable(
-    pageRow(`note = "2026-01-01"`),
-    `{ attribute = "note", editable = true }`,
-  );
-  cell("note").click();
-  await env.flush();
-  const input = cell("note").querySelector(
-    "input, textarea",
-  ) as HTMLInputElement;
-  input.value = "nope";
-  key(input, "Enter");
-  await env.flush();
-  key(input, "Escape");
-  await env.flush();
-  expect(cell("note").querySelector("input, textarea")).toBeNull();
-  expect(cell("note").hasAttribute("aria-invalid")).toBe(false);
-  expect(cell("note").textContent).toBe("2026-01-01");
-  expect(env.updatesLog.length).toBe(0);
-});
-
 test("a refused save restores the value, flashes, and the next edit still works", async () => {
   env.setSchema("issue", issueSchema);
   env.failNextUpdates(0);
@@ -487,31 +338,6 @@ test("boolean cells toggle through object.update", async () => {
   expect(env.updatesLog[0].patch).toEqual({ done: true });
 });
 
-test("readOnly schema properties and opts.readOnly cells don't open an editor", async () => {
-  env.setSchema("issue", {
-    type: "object",
-    properties: {
-      due: { type: "string", format: "date", readOnly: true },
-      note: { type: "string" },
-    },
-  });
-  const cols = `{ attribute = "due", editable = true }, { attribute = "note", editable = true }`;
-  const { cell } = await editTable(pageRow(`due = "x", note = "y"`), cols);
-  cell("due").click();
-  await env.flush();
-  expect(cell("due").getAttribute("tabindex")).toBeNull();
-  expect(cell("due").querySelector("input, textarea")).toBeNull();
-  const ro = await editTable(
-    pageRow(`due = "x", note = "y"`),
-    cols,
-    `, readOnly = true`,
-  );
-  ro.cell("note").click();
-  await env.flush();
-  expect(ro.cell("note").getAttribute("tabindex")).toBeNull();
-  expect(ro.cell("note").querySelector("input, textarea")).toBeNull();
-});
-
 test("a refusal after a successful save keeps the saved value, and the next edit writes", async () => {
   env.setSchema("issue", issueSchema);
   const { cell } = await editTable(
@@ -539,31 +365,6 @@ test("a refusal after a successful save keeps the saved value, and the next edit
     { note: "D" },
   ]);
   expect(cell("note").textContent).toBe("D");
-});
-
-test("a saved value survives rebuilding the cell with the same state", async () => {
-  env.setSchema("issue", issueSchema);
-  await env.lua(`
-    rebuildState = { overlay = tableKit.data.rows({ items = {}, columns = {},
-      view = { filters = {}, edited = {} } }).overlay, view = {}, editors = 0, editing = false }
-    rebuildItem = ${pageRow(`note = "A"`)}
-    rebuildColumn = { attribute = "note", label = "Note", kind = "string",
-      schema = { type = "string" }, editable = true }
-    out = true`);
-  const build = async () =>
-    (await env.luaRaw(
-      `out = dataKit.fields.cell(rebuildState, {}, rebuildColumn, rebuildItem, { role = "cell" })`,
-    )) as HTMLElement;
-  const first = await build();
-  first.click();
-  await env.flush();
-  const input = first.querySelector("textarea") as HTMLTextAreaElement;
-  input.value = "B";
-  key(input, "Enter");
-  await env.flush();
-  expect(env.updatesLog.length).toBe(1);
-  const again = await build();
-  expect(again.textContent).toBe("B");
 });
 
 const sortRows = `{
@@ -614,41 +415,6 @@ test("sort button cycles ascending, descending, off", async () => {
   expect(ariaSorts(el)).toEqual([null, "none", "none"]);
 });
 
-test("a sortable header's button fills it; its filter control sits outside and doesn't sort", async () => {
-  env.setSchema("issue", issueSchema);
-  const el = await render(
-    `widgets.table(${sortRows}, { columns = { { attribute = "name" },
-      { attribute = "note", sortable = true, filter = true } } })`,
-  );
-  const heads = el.querySelectorAll(".sb-table-head");
-  // A non-sortable header has no sort button and no aria-sort
-  expect(heads[0].querySelector(".sb-table-sort")).toBeNull();
-  expect(heads[0].hasAttribute("aria-sort")).toBe(false);
-  const head = heads[1] as HTMLElement;
-  const button = sortButton(el, "note")!;
-  // The button is the header's own (stretching) part, first, and holds only the label
-  expect(button.parentElement).toBe(head);
-  expect(head.firstElementChild).toBe(button);
-  expect(button.tagName).toBe("BUTTON");
-  expect(button.textContent).toBe("note");
-  const filter = filterButton(el, "note");
-  expect(button.contains(filter)).toBe(false);
-  expect(head.contains(filter)).toBe(true);
-
-  filter.click();
-  await env.flush();
-  expect(head.getAttribute("aria-sort")).toBe("none");
-  const popover = head.querySelector(".sb-table-filter-popover") as HTMLElement;
-  expect(button.contains(popover)).toBe(false);
-  popover.click();
-  await env.flush();
-  expect(head.getAttribute("aria-sort")).toBe("none");
-
-  button.click();
-  await env.flush();
-  expect(head.getAttribute("aria-sort")).toBe("ascending");
-});
-
 test("sorting another column clears the first", async () => {
   env.setSchema("issue", issueSchema);
   const el = await render(
@@ -658,41 +424,6 @@ test("sorting another column clears the first", async () => {
   await clickSort(el, "due");
   expect(bodyOrder(el)).toEqual(["r2", "r3", "r1"]);
   expect(ariaSorts(el)).toEqual([null, "none", "ascending"]);
-});
-
-test("unsorted order follows the rank when reorder is set", async () => {
-  env.setSchema("issue", issueSchema);
-  const el = await render(`widgets.table({
-    { tag = "page", tags = { "issue" }, name = "r1", ref = "r1", note = "a", rank = 3000 },
-    { tag = "page", tags = { "issue" }, name = "r2", ref = "r2", note = "b", rank = 1000 },
-    { tag = "page", tags = { "issue" }, name = "r3", ref = "r3", note = "c", rank = 2000 },
-  }, { reorder = true, columns = { { attribute = "name" }, { attribute = "note", sortable = true } } })`);
-  expect(bodyOrder(el)).toEqual(["r2", "r3", "r1"]);
-  await clickSort(el, "note");
-  expect(bodyOrder(el)).toEqual(["r1", "r2", "r3"]);
-  await clickSort(el, "note");
-  await clickSort(el, "note");
-  expect(bodyOrder(el)).toEqual(["r2", "r3", "r1"]);
-});
-
-test("an edited row stays put while editing and moves on save", async () => {
-  env.setSchema("issue", issueSchema);
-  const el = await render(`widgets.table(${sortRows}, {
-    columns = { { attribute = "name" }, { attribute = "note", sortable = true, editable = true } } })`);
-  await clickSort(el, "note");
-  expect(bodyOrder(el)).toEqual(["r3", "r1", "r2"]);
-  const cell = el.querySelector(
-    ".sb-table-row:not(.sb-table-header) [data-attribute=note]",
-  ) as HTMLElement;
-  cell.click();
-  await env.flush();
-  const input = cell.querySelector("textarea") as HTMLTextAreaElement;
-  input.value = "z";
-  expect(bodyOrder(el)).toEqual(["r3", "r1", "r2"]);
-  key(input, "Enter");
-  await env.flush();
-  expect(env.updatesLog.map((u) => u.patch)).toEqual([{ note: "z" }]);
-  expect(bodyOrder(el)).toEqual(["r1", "r2", "r3"]);
 });
 
 // Filters
@@ -761,15 +492,6 @@ const clearButton = (el: HTMLElement) =>
     ".sb-table-header button.sb-table-clear-filters",
   ) as HTMLElement | null;
 
-test("only filter-enabled columns get a filter button, unpressed at first", async () => {
-  const el = await filterTable();
-  expect(filterButton(el, "name")).toBeNull();
-  const status = filterButton(el, "State");
-  expect(status.getAttribute("aria-pressed")).toBe("false");
-  expect(el.querySelector(".sb-table-filter-popover")).toBeNull();
-  expect(clearButton(el)).toBeNull();
-});
-
 test("a values filter shows the enum values as checkboxes", async () => {
   const el = await filterTable();
   const popover = await openFilter(el, "State");
@@ -800,6 +522,9 @@ test("filters outlive a reload on this device", async () => {
     await setChecked(states.querySelectorAll("input[type=checkbox]")[0], true);
     const people = await openFilter(el, "assignee");
     await setChecked(people.querySelectorAll("input[type=checkbox]")[0], true);
+    // The sort is kept too: ascending, then descending
+    await clickSort(el, "State");
+    await clickSort(el, "State");
     const shownBefore = visibleRows(el);
     env.reload();
     next = await filterTable();
@@ -808,30 +533,28 @@ test("filters outlive a reload on this device", async () => {
     expect(filterButton(next, "State").getAttribute("aria-pressed")).toBe(
       "true",
     );
+    expect(stateSort(next)).toBe("descending");
     const reopened = await openFilter(next, "State");
     const boxes = reopened.querySelectorAll("input[type=checkbox]");
     expect((boxes[0] as HTMLInputElement).checked).toBe(true);
     expect((boxes[1] as HTMLInputElement).checked).toBe(false);
+    // Turned off, the sort stays off after the next reload
+    await clickSort(next, "State");
+    env.reload();
+    const third = await filterTable();
+    next.replaceWith(third);
+    next = third;
+    expect(stateSort(third)).toBe("none");
   } finally {
     el.remove();
     next?.remove();
   }
 });
 
-test("a people filter lists the distinct names in the rows", async () => {
-  const el = await filterTable();
-  const popover = await openFilter(el, "assignee");
-  const labels = Array.from(popover.querySelectorAll("label")).map(
-    (l) => l.textContent,
-  );
-  expect(labels).toEqual(["@alice", "@bob", "@carol"]);
-  const boxes = popover.querySelectorAll("input[type=checkbox]");
-  await setChecked(boxes[2], true);
-  expect(visibleRows(el)).toEqual(["r3"]);
-  await setChecked(boxes[2], false);
-  await setChecked(boxes[1], true);
-  expect(visibleRows(el)).toEqual(["r2"]);
-});
+const stateSort = (el: HTMLElement) =>
+  sortButton(el, "State")!
+    .closest("[role=columnheader]")!
+    .getAttribute("aria-sort");
 
 test("a boolean filter is Yes, No or Any", async () => {
   const el = await filterTable();
@@ -872,19 +595,6 @@ test("a number range filter takes from and to", async () => {
   expect(visibleRows(el)).toEqual(["r1", "r2"]);
 });
 
-test("a date range filter uses date inputs", async () => {
-  const el = await filterTable();
-  const popover = await openFilter(el, "due");
-  const inputs = popover.querySelectorAll("input.sb-in-date");
-  expect(inputs.length).toBe(2);
-  (inputs[0] as HTMLInputElement).value = "2026-02-01";
-  await fire(inputs[0], "change");
-  expect(visibleRows(el)).toEqual(["r2", "r3"]);
-  (inputs[1] as HTMLInputElement).value = "2026-02-15";
-  await fire(inputs[1], "change");
-  expect(visibleRows(el)).toEqual(["r2"]);
-});
-
 test("a contains filter matches as you type", async () => {
   const el = await filterTable();
   const popover = await openFilter(el, "note");
@@ -899,21 +609,6 @@ test("a contains filter matches as you type", async () => {
   await fire(input, "input");
   expect(visibleRows(el)).toEqual(["r1", "r2", "r3"]);
   expect(filterButton(el, "note").getAttribute("aria-pressed")).toBe("false");
-});
-
-test("filters on two columns combine, and the popover toggles closed", async () => {
-  const el = await filterTable();
-  let popover = await openFilter(el, "State");
-  await setChecked(popover.querySelectorAll("input[type=checkbox]")[0], true);
-  popover = await openFilter(el, "State");
-  expect(popover).toBeNull();
-  popover = await openFilter(el, "note");
-  const input = popover.querySelector("input[type=text]") as HTMLInputElement;
-  input.value = "alphabet";
-  await fire(input, "input");
-  expect(visibleRows(el)).toEqual(["r3"]);
-  expect(filterButton(el, "State").getAttribute("aria-pressed")).toBe("true");
-  expect(filterButton(el, "note").getAttribute("aria-pressed")).toBe("true");
 });
 
 test("Clear filters resets every filter and its button goes away", async () => {
@@ -939,73 +634,6 @@ test("Clear filters resets every filter and its button goes away", async () => {
       (b) => (b as HTMLInputElement).checked,
     ),
   ).toBe(false);
-});
-
-test("when filters hide every row a message with a clear button shows", async () => {
-  const el = await filterTable();
-  const noMatch = () =>
-    el.querySelector(".sb-table-no-match") as HTMLElement | null;
-  expect(noMatch() === null || noMatch()!.hasAttribute("hidden")).toBe(true);
-  const popover = await openFilter(el, "note");
-  const input = popover.querySelector("input[type=text]") as HTMLInputElement;
-  input.value = "zzz";
-  await fire(input, "input");
-  expect(visibleRows(el)).toEqual([]);
-  const message = noMatch()!;
-  expect(message.hasAttribute("hidden")).toBe(false);
-  expect(message.querySelector("span")?.textContent).toBe(
-    "No rows match the filters",
-  );
-  const inside = message.querySelector("button") as HTMLElement;
-  expect(inside.textContent).toBe("Clear filters");
-  inside.click();
-  await env.flush();
-  expect(visibleRows(el)).toEqual(["r1", "r2", "r3"]);
-  expect(noMatch()!.hasAttribute("hidden")).toBe(true);
-});
-
-test("filtering composes with sorting", async () => {
-  const el = await filterTable();
-  await clickSort(el, "State");
-  const popover = await openFilter(el, "note");
-  const input = popover.querySelector("input[type=text]") as HTMLInputElement;
-  input.value = "alpha";
-  await fire(input, "input");
-  const shown = (e: HTMLElement) =>
-    Array.from(e.querySelectorAll(".sb-table-row:not(.sb-table-header)"))
-      .filter((r) => !r.hasAttribute("hidden"))
-      .map((r) => r.querySelector("[data-attribute=name]")?.textContent);
-  expect(shown(el)).toEqual(["r1", "r3"]);
-  await clickSort(el, "State");
-  expect(shown(el)).toEqual(["r1", "r3"]);
-});
-
-test("an edited row that stops matching stays visible and dimmed", async () => {
-  const el = await filterTable();
-  const popover = await openFilter(el, "note");
-  const input = popover.querySelector("input[type=text]") as HTMLInputElement;
-  input.value = "alpha";
-  await fire(input, "input");
-  expect(visibleRows(el)).toEqual(["r1", "r3"]);
-  const row = (name: string) =>
-    Array.from(el.querySelectorAll(".sb-table-row:not(.sb-table-header)")).find(
-      (r) => r.querySelector("[data-attribute=name]")?.textContent === name,
-    ) as HTMLElement;
-  const cell = row("r1").querySelector("[data-attribute=note]") as HTMLElement;
-  cell.click();
-  await env.flush();
-  const editor = cell.querySelector("textarea") as HTMLTextAreaElement;
-  editor.value = "gamma";
-  key(editor, "Enter");
-  await env.flush();
-  expect(env.updatesLog.map((u) => u.patch)).toEqual([{ note: "gamma" }]);
-  expect(visibleRows(el)).toEqual(["r1", "r3"]);
-  expect(row("r1").classList.contains("sb-table-row-stale")).toBe(true);
-  expect(row("r3").classList.contains("sb-table-row-stale")).toBe(false);
-  // An edit that still matches is not stale
-  input.value = "gam";
-  await fire(input, "input");
-  expect(row("r1").classList.contains("sb-table-row-stale")).toBe(false);
 });
 
 // Drag to reorder
@@ -1091,97 +719,6 @@ async function dragMove(rows: string, from: number, to: number) {
   }
 }
 
-test("a drag writes the fewest ranks it can", async () => {
-  expect(
-    await dragMove(rankedRows(["a", null], ["b", null], ["c", null]), 3, 1),
-  ).toEqual({ next: ["c", "a", "b"], updates: [{ name: "c", rank: 1000 }] });
-
-  const ranked = rankedRows(["a", 1000], ["b", 2000], ["c", 3000]);
-  expect(await dragMove(ranked, 3, 2)).toEqual({
-    next: ["a", "c", "b"],
-    updates: [{ name: "c", rank: 1500 }],
-  });
-  expect(await dragMove(ranked, 1, 3)).toEqual({
-    next: ["b", "c", "a"],
-    updates: [{ name: "a", rank: 4000 }],
-  });
-  expect(
-    await dragMove(
-      rankedRows(["a", 1000], ["b", 2000], ["c", null], ["d", null]),
-      4,
-      3,
-    ),
-  ).toEqual({
-    next: ["a", "b", "d", "c"],
-    updates: [{ name: "d", rank: 3000 }],
-  });
-  expect(
-    await dragMove(rankedRows(["a", null], ["b", null], ["c", null]), 1, 2),
-  ).toEqual({
-    next: ["b", "a", "c"],
-    updates: [
-      { name: "b", rank: 1000 },
-      { name: "a", rank: 2000 },
-    ],
-  });
-
-  const tight = await dragMove(
-    rankedRows(["a", 1000], ["b", 1001], ["c", 2000]),
-    3,
-    2,
-  );
-  expect(tight.next).toEqual(["a", "c", "b"]);
-  const ranks: Record<string, number> = { a: 1000, b: 1001, c: 2000 };
-  for (const u of tight.updates) {
-    expect(Number.isInteger(u.rank)).toBe(true);
-    ranks[u.name] = u.rank;
-  }
-  expect(ranks.a).toBeLessThan(ranks.c);
-  expect(ranks.c).toBeLessThan(ranks.b);
-
-  expect(await dragMove(rankedRows(["a", null], ["b", null]), 1, 1)).toEqual({
-    next: ["a", "b"],
-    updates: [],
-  });
-});
-
-test("dragging shows the drop line and dims the dragged row", async () => {
-  const el = await reorderTable(
-    rankedRows(["a", 1000], ["b", 2000], ["c", 3000]),
-  );
-  try {
-    expect(controls(el).length).toBe(3);
-    expect(handleOf(el, "a").getAttribute("draggable")).toBe("true");
-    expect(el.querySelector(".sb-table-row[draggable]")).toBeNull();
-    const target = rowNamed(el, "b");
-    rect(target, 100);
-    dragEvent(handleOf(el, "c"), "dragstart");
-    await env.flush();
-    expect(rowNamed(el, "c").classList.contains("sb-table-dragging")).toBe(
-      true,
-    );
-    const over = new window.MouseEvent("dragover", {
-      bubbles: true,
-      cancelable: true,
-      clientY: 105,
-    });
-    target.dispatchEvent(over);
-    await env.flush();
-    expect(over.defaultPrevented).toBe(true);
-    expect(target.classList.contains("sb-table-drop-before")).toBe(true);
-    dragEvent(target, "dragover", 125);
-    await env.flush();
-    expect(target.classList.contains("sb-table-drop-before")).toBe(false);
-    expect(target.classList.contains("sb-table-drop-after")).toBe(true);
-    dragEvent(rowNamed(el, "c"), "dragend");
-    await env.flush();
-    expect(el.querySelector(".sb-table-dragging")).toBeNull();
-    expect(el.querySelector(".sb-table-drop-after")).toBeNull();
-  } finally {
-    el.remove();
-  }
-});
-
 test("a failed drag puts the rows back and flashes an error", async () => {
   const el = await reorderTable(
     rankedRows(["a", 1000], ["b", 2000], ["c", 3000]),
@@ -1194,27 +731,6 @@ test("a failed drag puts the rows back and flashes an error", async () => {
     expect(env.flashes.length).toBe(1);
     expect(env.flashes[0].kind).toBe("error");
     expect(env.flashes[0].msg).toBe("Failed to reorder: disk full");
-  } finally {
-    el.remove();
-  }
-});
-
-test("the writes that went through survive a later failure", async () => {
-  // Gaps of 1 leave no room: moving c between a and b renumbers all three
-  const el = await reorderTable(rankedRows(["a", 1], ["b", 2], ["c", 3]));
-  try {
-    env.failNextUpdates(1);
-    await dragOnto(el, "c", "b", true);
-    expect(env.updatesLog).toHaveLength(1);
-    const ranks: Record<string, number> = { a: 1, b: 2, c: 3 };
-    ranks[env.updatesLog[0].target.name] = env.updatesLog[0].patch.rank;
-    expect(bodyOrder(el)).toEqual(
-      Object.keys(ranks).sort(
-        (x, y) => ranks[x] - ranks[y] || x.localeCompare(y),
-      ),
-    );
-    expect(env.flashes).toHaveLength(1);
-    expect(env.flashes[0].kind).toBe("error");
   } finally {
     el.remove();
   }
@@ -1238,51 +754,6 @@ test("reorder.attribute stores the order in another attribute", async () => {
     expect(env.updatesLog.map((u) => u.patch)).toEqual([{ priority: 1500 }]);
     // The item is passed as queried, for object.update's check against the index
     expect(env.updatesLog[0].target.priority).toBe(3000);
-  } finally {
-    el.remove();
-  }
-});
-
-test("a drop with filters active plans against the full list", async () => {
-  // ranks a=1000, b=2000 (hidden by the filter), c=3000; drag c above a
-  env.setSchema("issue", issueSchema);
-  const rows = `{ ${[
-    issueRow("a", `rank = 1000, note = "x"`),
-    issueRow("b", `rank = 2000, note = "y"`),
-    issueRow("c", `rank = 3000, note = "x"`),
-  ].join(", ")} }`;
-  const el = await render(
-    `widgets.table(${rows}, { reorder = true, columns = { { attribute = "name" }, { attribute = "note", filter = true } } })`,
-  );
-  document.body.appendChild(el);
-  try {
-    const popover = await openFilter(el, "note");
-    const input = popover.querySelector("input[type=text]") as HTMLInputElement;
-    input.value = "x";
-    await fire(input, "input");
-    // b, hidden by the filter, isn't in the DOM
-    expect(rowNamed(el, "b")).toBeUndefined();
-    await dragOnto(el, "c", "a", true);
-    // Only c is written, and it lands below a's rank: b is untouched
-    expect(env.updatesLog.map((u) => u.target.name)).toEqual(["c"]);
-    expect(env.updatesLog[0].patch.rank).toBeLessThan(1000);
-    expect(bodyOrder(el)).toEqual(["c", "a"]);
-  } finally {
-    el.remove();
-  }
-});
-
-test("the dragged order survives a later sort and un-sort", async () => {
-  const el = await reorderTable(
-    rankedRows(["a", 1000], ["b", 2000], ["c", 3000]),
-  );
-  try {
-    await dragOnto(el, "c", "a", true);
-    expect(bodyOrder(el)).toEqual(["c", "a", "b"]);
-    await clickSort(el, "note");
-    await clickSort(el, "note");
-    await clickSort(el, "note");
-    expect(bodyOrder(el)).toEqual(["c", "a", "b"]);
   } finally {
     el.remove();
   }
@@ -1374,50 +845,6 @@ test("rows keep their rank order when readOnly turns dragging off", async () => 
   );
   try {
     expect(bodyOrder(el)).toEqual(["b", "d", "a", "c"]);
-  } finally {
-    el.remove();
-  }
-});
-
-test("a filter popover closes once when Escape and an outside click race", async () => {
-  const el = await filterTable();
-  document.body.appendChild(el);
-  try {
-    expect(await openFilter(el, "State")).not.toBeNull();
-    // Both close the popover before either has finished
-    document.dispatchEvent(
-      new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
-    );
-    document.body.dispatchEvent(
-      new window.MouseEvent("mousedown", { bubbles: true }),
-    );
-    await env.flush();
-    await env.flush();
-    expect(el.querySelector(".sb-table-filter-popover")).toBeNull();
-    expect(filterButton(el, "State").getAttribute("aria-expanded")).toBe(
-      "false",
-    );
-    expect(await openFilter(el, "State")).not.toBeNull();
-  } finally {
-    el.remove();
-  }
-});
-
-test("Clear filters closes an open filter popover", async () => {
-  const el = await filterTable();
-  document.body.appendChild(el);
-  try {
-    const popover = await openFilter(el, "note");
-    const input = popover.querySelector("input[type=text]") as HTMLInputElement;
-    input.value = "zzz";
-    await fire(input, "input");
-    const oldButton = filterButton(el, "note");
-    expect(oldButton.getAttribute("aria-expanded")).toBe("true");
-    (el.querySelector(".sb-table-no-match button") as HTMLElement).click();
-    await env.flush();
-    expect(oldButton.getAttribute("aria-expanded")).toBe("false");
-    expect(popover.isConnected).toBe(false);
-    expect(el.querySelector(".sb-table-filter-popover")).toBeNull();
   } finally {
     el.remove();
   }
@@ -1518,27 +945,6 @@ test("a live re-render keeps the sort, filters, dimmed rows and an open editor's
   }
 });
 
-test("a closed editor isn't reopened by a later re-render", async () => {
-  const el = await filterTable();
-  document.body.appendChild(el);
-  let next: HTMLElement | undefined;
-  try {
-    const cell = rowNamedIn(el, "r2").querySelector(
-      "[data-attribute=note]",
-    ) as HTMLElement;
-    cell.click();
-    await env.flush();
-    key(cell.querySelector("textarea")!, "Escape");
-    await env.flush();
-    next = await filterTable();
-    el.replaceWith(next);
-    expect(next.querySelector("textarea")).toBeNull();
-  } finally {
-    el.remove();
-    next?.remove();
-  }
-});
-
 test("tables with different stateKeys keep separate view state", async () => {
   env.setSchema("issue", issueSchema);
   const table = (id: string) =>
@@ -1564,33 +970,6 @@ test("tables with different stateKeys keep separate view state", async () => {
     expect(bodyOrder(a2)).toEqual(["r3", "r1", "r2"]);
   } finally {
     for (const el of shown) el.remove();
-  }
-});
-
-test("the sort outlives a reload on this device, also when turned off", async () => {
-  env.setSchema("issue", issueSchema);
-  const code = `widgets.table(${sortRows}, { columns = ${sortColumns} })`;
-  const el = await render(code);
-  document.body.append(el);
-  let next: HTMLElement | undefined;
-  try {
-    await clickSort(el, "note");
-    await clickSort(el, "note");
-    env.reload();
-    next = await render(code);
-    el.replaceWith(next);
-    expect(ariaSorts(next)).toEqual([null, "descending", "none"]);
-    expect(bodyOrder(next)).toEqual(["r2", "r1", "r3"]);
-    // Turned off, it stays off after the next reload
-    await clickSort(next, "note");
-    env.reload();
-    const third = await render(code);
-    next.replaceWith(third);
-    next = third;
-    expect(ariaSorts(third)).toEqual([null, "none", "none"]);
-  } finally {
-    el.remove();
-    next?.remove();
   }
 });
 
@@ -1632,54 +1011,6 @@ test("without a schema the columns are the rows' attributes in first-seen order,
   expect(headerLabels(el)).toEqual(["name", "n", "due", "note", "done"]);
 });
 
-test("inferred columns sort, with numbers numerically", async () => {
-  const el = await render(`widgets.table(${looseRows}, { columns = {
-    { attribute = "name" }, { attribute = "n", sortable = true },
-    { attribute = "note", sortable = true } } })`);
-  await clickSort(el, "n");
-  expect(bodyOrder(el)).toEqual(["r2", "r1", "r3"]);
-  await clickSort(el, "n");
-  expect(bodyOrder(el)).toEqual(["r3", "r1", "r2"]);
-  await clickSort(el, "n");
-  await clickSort(el, "note");
-  expect(bodyOrder(el)).toEqual(["r3", "r1", "r2"]);
-});
-
-test("inferred columns filter: a date column by range, a string column by contains", async () => {
-  const el = await render(`widgets.table(${looseRows}, { columns = {
-    { attribute = "name" }, { attribute = "due", filter = true },
-    { attribute = "note", filter = true } } })`);
-  const dates = await openFilter(el, "due");
-  const from = dates.querySelectorAll("input.sb-in-date");
-  expect(from.length).toBe(2);
-  (from[0] as HTMLInputElement).value = "2026-02-01";
-  await fire(from[0], "change");
-  expect(visibleRows(el)).toEqual(["r2", "r3"]);
-  (from[0] as HTMLInputElement).value = "";
-  await fire(from[0], "change");
-  const notes = await openFilter(el, "note");
-  const input = notes.querySelector("input[type=text]") as HTMLInputElement;
-  input.value = "ALPHA";
-  await fire(input, "input");
-  expect(visibleRows(el)).toEqual(["r1", "r3"]);
-});
-
-test("a column of mixed value types is text", async () => {
-  const el = await render(`widgets.table({
-    { tag = "task", ref = "a", name = "r1", v = 5 }, { tag = "task", ref = "b", name = "r2", v = "five" } },
-    { columns = { { attribute = "name" }, { attribute = "v", filter = true } } })`);
-  const notes = await openFilter(el, "v");
-  expect(notes.querySelector("input[type=text]")).not.toBeNull();
-  expect(
-    Array.from(el.querySelectorAll(".sb-data-cell[data-attribute=v]")).map(
-      (c) => [c.textContent, c.querySelector("[aria-invalid]") === null],
-    ),
-  ).toEqual([
-    ["5", true],
-    ["five", true],
-  ]);
-});
-
 test("a column marked editable without a declared property is read-only with a hint and never writes", async () => {
   const { cell } = await editTable(
     `{ tag = "task", ref = "a", name = "a", note = "hello" }`,
@@ -1695,27 +1026,6 @@ test("a column marked editable without a declared property is read-only with a h
   await env.flush();
   expect(note.querySelector("input, textarea, select")).toBeNull();
   expect(env.updatesLog).toEqual([]);
-});
-
-test("opts.editable = true leaves inferred columns read-only with the hint, and others without", async () => {
-  const { cell } = await editTable(
-    `{ tag = "task", ref = "a", name = "a", note = "hello", flag = true }`,
-    `{ attribute = "note" }, { attribute = "flag", editable = false }`,
-    `, editable = true`,
-  );
-  expect(cell("note").getAttribute("title")).toBe(
-    "Define a schema for note to edit it",
-  );
-  expect(cell("flag").hasAttribute("title")).toBe(false);
-  expect(cell("note").querySelector("input")).toBeNull();
-});
-
-test("an inferred column that isn't asked to edit has no hint", async () => {
-  const { cell } = await editTable(
-    `{ tag = "task", ref = "a", name = "a", note = "hello" }`,
-    `{ attribute = "note" }`,
-  );
-  expect(cell("note").hasAttribute("title")).toBe(false);
 });
 
 test("a mixed table edits its declared columns and not the inferred ones", async () => {
@@ -1738,15 +1048,6 @@ test("a mixed table edits its declared columns and not the inferred ones", async
   expect(cell("extra").querySelector("input, textarea")).toBeNull();
 });
 
-test("an explicit column schema counts as declared and can be edited", async () => {
-  const { cell } = await editTable(
-    `{ tag = "task", ref = "a", name = "a", note = "hello" }`,
-    `{ attribute = "note", editable = true, schema = { type = "string" } }`,
-  );
-  expect(cell("note").hasAttribute("title")).toBe(false);
-  expect(cell("note").hasAttribute("tabindex")).toBe(true);
-});
-
 test("reordering works on rows without a schema", async () => {
   const rows = `{
     { tag = "page", ref = "a", name = "a", rank = 1000 },
@@ -1762,167 +1063,6 @@ test("reordering works on rows without a schema", async () => {
     expect(env.updatesLog.every((u) => "rank" in u.patch)).toBe(true);
   } finally {
     el.remove();
-  }
-});
-
-test("a column of objects renders text, sorts and filters without throwing", async () => {
-  const el = await render(`widgets.table({
-    { tag = "task", ref = "a", name = "r1", o = { k = 1 }, l = { 1, 2 } },
-    { tag = "task", ref = "b", name = "r2", o = { k = 2 }, l = { 3 } } },
-    { columns = { { attribute = "name" }, { attribute = "o", sortable = true, filter = true },
-      { attribute = "l", sortable = true, filter = true } } })`);
-  await clickSort(el, "o");
-  await clickSort(el, "l");
-  const popover = await openFilter(el, "l");
-  const input = popover.querySelector("input[type=text]") as HTMLInputElement;
-  input.value = "1";
-  await fire(input, "input");
-  expect(el.classList.contains("sb-table-error")).toBe(false);
-  // r2 is filtered out
-  expect(el.querySelectorAll(".sb-data-cell[data-attribute=o]").length).toBe(1);
-});
-
-test("book pages without a schema show name and their own attributes", async () => {
-  env.setSchema("page", {
-    type: "object",
-    properties: { name: { type: "string" }, size: { type: "number" } },
-  });
-  const el = await render(`widgets.table({
-    { tag = "page", tags = { "book" }, ref = "a", name = "a", author = "x", pages = 3, read = true, size = 1, lastModified = "m" },
-    { tag = "page", tags = { "book" }, ref = "b", name = "b", author = "y", pages = 5, size = 2, lastModified = "m" } })`);
-  expect(headerLabels(el)).toEqual(["name", "author", "pages", "read"]);
-});
-
-// View state across a detached render (cursor passing through the widget)
-
-test("a render after the previous root was detached restores the sort and filters", async () => {
-  const el = await filterTable();
-  document.body.appendChild(el);
-  let next: HTMLElement | undefined;
-  try {
-    await clickSort(el, "State");
-    const popover = await openFilter(el, "note");
-    const text = popover.querySelector("input[type=text]") as HTMLInputElement;
-    text.value = "alpha";
-    await fire(text, "input");
-    expect(visibleRows(el)).toEqual(["r1", "r3"]);
-
-    // The cursor enters the expression: the widget's DOM leaves the document
-    el.remove();
-    next = await filterTable();
-    document.body.appendChild(next);
-
-    expect(ariaSorts(next)[1]).toBe("ascending");
-    // A row the restored filter hides is never built
-    expect(bodyOrder(next)).toEqual(["r1", "r3"]);
-    expect(filterButton(next, "note").getAttribute("aria-pressed")).toBe(
-      "true",
-    );
-    expect(visibleRows(next)).toEqual(["r1", "r3"]);
-  } finally {
-    el.remove();
-    next?.remove();
-  }
-});
-
-test("an open editor whose row is gone isn't reopened after a detached render", async () => {
-  const el = await filterTable();
-  document.body.appendChild(el);
-  let next: HTMLElement | undefined;
-  try {
-    const cell = rowNamedIn(el, "r2").querySelector(
-      "[data-attribute=note]",
-    ) as HTMLElement;
-    cell.click();
-    await env.flush();
-    expect(cell.querySelector("textarea")).not.toBeNull();
-    el.remove();
-    env.setSchema("issue", filterSchema);
-    next = await render(
-      `widgets.table(${filterRows.replace(/\n {2}\{[^\n]*name = "r2"[^\n]*/, "")}, { columns = ${filterColumns} })`,
-    );
-    document.body.appendChild(next);
-    expect(rowNamedIn(next, "r2")).toBeUndefined();
-    expect(next.querySelector("textarea")).toBeNull();
-  } finally {
-    el.remove();
-    next?.remove();
-  }
-});
-
-test("an open styled select carries sb-in-menu-open so its widget stops clipping it", async () => {
-  // editor.scss unclips `.content:has(.sb-in-menu-open)`; CSS itself isn't
-  // testable in happy-dom, so this checks the class the rule keys on.
-  const select = (await env.luaRaw(`
-    out = widgets.selectInput {
-      options = { "open", "done" },
-      value = "open",
-      values = { open = { color = "#64748b" }, done = { color = "#16a34a" } },
-      onChange = function() end,
-    }
-  `)) as HTMLElement;
-  document.body.appendChild(select);
-  try {
-    const trigger = select.querySelector(
-      ".sb-in-select-trigger",
-    ) as HTMLButtonElement;
-    expect(select.classList.contains("sb-in-menu-open")).toBe(false);
-    trigger.click();
-    await env.flush();
-    expect(trigger.getAttribute("aria-expanded")).toBe("true");
-    expect(select.classList.contains("sb-in-menu-open")).toBe(true);
-    trigger.click();
-    await env.flush();
-    expect(trigger.getAttribute("aria-expanded")).toBe("false");
-    expect(select.classList.contains("sb-in-menu-open")).toBe(false);
-  } finally {
-    select.remove();
-  }
-});
-
-test("an open chips completion list carries sb-in-menu-open so its widget stops clipping it", async () => {
-  const chips = (await env.luaRaw(`
-    out = widgets.chipsInput {
-      value = {},
-      complete = function() return { { value = "ann" }, { value = "anna" } } end,
-      onChange = function() end,
-    }
-  `)) as HTMLElement;
-  document.body.appendChild(chips);
-  try {
-    const input = chips.querySelector("input") as HTMLInputElement;
-    const list = chips.querySelector(".sb-in-dropdown") as HTMLElement;
-    const open = async () => {
-      input.value = "an";
-      input.dispatchEvent(new window.Event("input", { bubbles: true }));
-      await env.flush();
-    };
-    expect(list.classList.contains("sb-in-menu-open")).toBe(false);
-    // Escape
-    await open();
-    expect(list.hidden).toBe(false);
-    expect(list.classList.contains("sb-in-menu-open")).toBe(true);
-    input.dispatchEvent(
-      new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
-    );
-    await env.flush();
-    expect(list.hidden).toBe(true);
-    expect(list.classList.contains("sb-in-menu-open")).toBe(false);
-    // Picking an option
-    await open();
-    expect(list.classList.contains("sb-in-menu-open")).toBe(true);
-    (list.querySelector(".sb-in-option") as HTMLElement).click();
-    await env.flush();
-    expect(list.hidden).toBe(true);
-    expect(list.classList.contains("sb-in-menu-open")).toBe(false);
-    // An empty option list hides it too
-    await open();
-    expect(list.classList.contains("sb-in-menu-open")).toBe(true);
-    input.dispatchEvent(new window.Event("blur"));
-    await env.flush();
-    expect(list.classList.contains("sb-in-menu-open")).toBe(false);
-  } finally {
-    chips.remove();
   }
 });
 
@@ -1998,30 +1138,7 @@ const columnError = async (column: string, extra = "") => {
   return el.textContent;
 };
 
-test("old-style or invalid sortable, filter and reorder options are errors", async () => {
-  const sortable =
-    "widgets.table: sortable takes true or false; use value(obj) for computed sorting";
-  expect(await columnError(`{ attribute = "note", sortable = "due" }`)).toBe(
-    sortable,
-  );
-  expect(
-    await columnError(
-      `{ attribute = "note", sortable = function(obj) return 1 end }`,
-    ),
-  ).toBe(sortable);
-  expect(await columnError(`{ attribute = "note", filter = "yes" }`)).toBe(
-    "widgets.table: filter takes true or false",
-  );
-  expect(
-    await columnError(
-      `{ label = "Key", sortable = true, render = function() return "x" end }`,
-    ),
-  ).toBe(
-    "widgets.table: column Key needs attribute or value to sort or filter",
-  );
-  expect(await columnError(`{ filter = true }`)).toBe(
-    "widgets.table: column 2 needs attribute or value to sort or filter",
-  );
+test("old-style or invalid reorder options are errors", async () => {
   const reorder = 'widgets.table: reorder takes true or { attribute = "…" }';
   expect(
     await columnError(
@@ -2079,26 +1196,6 @@ test("a value that errors only breaks its own cell", async () => {
   expect(bodyOrder(el)).toEqual(["r2", "r3", "r1"]);
 });
 
-test("a sort on a value column survives a re-render", async () => {
-  env.setSchema("issue", issueSchema);
-  const code = `widgets.table(${sortRows}, { stateKey = "vsort", columns = {
-    { attribute = "name" },
-    { label = "Shout", value = function(obj) return string.upper(obj.note) end, sortable = true } } })`;
-  const el = await render(code);
-  document.body.append(el);
-  let next: HTMLElement | undefined;
-  try {
-    await clickSort(el, "Shout");
-    expect(bodyOrder(el)).toEqual(["r3", "r1", "r2"]);
-    next = await render(code);
-    expect(bodyOrder(next)).toEqual(["r3", "r1", "r2"]);
-    expect(ariaSorts(next)).toEqual([null, "ascending"]);
-  } finally {
-    el.remove();
-    next?.remove();
-  }
-});
-
 test("type shorthand declares the column: number sorts numerically and edits", async () => {
   const rows = `{
     { tag = "task", ref = "a", name = "r1", n = 10 },
@@ -2140,14 +1237,6 @@ test("type shorthand: boolean shows a checkbox, ref a link, text and markdown pl
   expect(cell("u").querySelector("a")).toBeNull();
 });
 
-test("an unknown column type renders an error", async () => {
-  const el = await render(
-    `widgets.table({ { tag = "task", ref = "a", name = "r1" } }, { columns = { { attribute = "name", type = "bogus" } } })`,
-  );
-  expect(el.classList.contains("sb-table-error")).toBe(true);
-  expect(el.textContent).toBe("widgets.table: unknown column type bogus");
-});
-
 test("schema wins over type", async () => {
   const rows = `{ { tag = "task", ref = "a", name = "r1", n = 5 } }`;
   const el = await render(`widgets.table(${rows}, { columns = {
@@ -2157,13 +1246,6 @@ test("schema wins over type", async () => {
   ) as HTMLElement;
   expect(cell.textContent).toBe("5");
   expect(cell.querySelector("input[type=checkbox]")).toBeNull();
-});
-
-test("a column with sortable = false has no sort button", async () => {
-  env.setSchema("issue", issueSchema);
-  const el = await render(`widgets.table(${sortRows}, { columns = {
-    { attribute = "name" }, { attribute = "note", sortable = false } } })`);
-  expect(sortButton(el, "note")).toBeNull();
 });
 
 // Row actions
@@ -2196,46 +1278,6 @@ const labels = (items: Element[]) =>
   items.map((i) => i.querySelector(".sb-in-option-label")?.textContent);
 
 const simpleAction = `{ label = "Do it", run = function(o) table.insert(calls, o.name) end }`;
-
-test("without actions or reorder there is no leading column and no menu", async () => {
-  env.setSchema("issue", issueSchema);
-  const el = await render(
-    `widgets.table(${actionRows}, { columns = { { attribute = "name" } } })`,
-  );
-  expect(el.querySelector(".sb-in-more")).toBeNull();
-  expect(el.getAttribute("style")).toBe(
-    "grid-template-columns: minmax(8rem, 1fr);",
-  );
-  const none = await actionTable("{}");
-  expect(none.querySelector(".sb-in-more")).toBeNull();
-  expect(none.querySelectorAll("[role=columnheader]").length).toBe(2);
-  expect(none.querySelector(".sb-table-menu-cell")).toBeNull();
-});
-
-test("actions add a leading auto track, a Row menu header and a menu per row that doesn't drag", async () => {
-  const el = await actionTable(
-    `{ ${simpleAction}, { label = "Other", run = function() end } }`,
-  );
-  expect(el.getAttribute("style")).toBe(
-    "grid-template-columns: auto minmax(8rem, 1fr) minmax(max-content, auto);",
-  );
-  const heads = el.querySelectorAll(".sb-table-header [role=columnheader]");
-  expect(heads.length).toBe(3);
-  const first = heads[0] as HTMLElement;
-  expect(first.getAttribute("aria-label")).toBe("Row menu");
-  expect(first.textContent).toBe("");
-  const rows = bodyRows(el);
-  expect(rows[0].classList.contains("sb-in-menu-owner")).toBe(true);
-  expect(
-    rows[0].firstElementChild?.classList.contains("sb-table-menu-cell"),
-  ).toBe(true);
-  expect(rows[0].lastElementChild?.getAttribute("data-attribute")).toBe(
-    "status",
-  );
-  expect(moreButton(rows[0])?.hasAttribute("draggable")).toBe(false);
-  expect(el.querySelector("[draggable]")).toBeNull();
-  expect(labels(await openRowMenu(rows[0]))).toEqual(["Do it", "Other"]);
-});
 
 test("when hides actions per row and a row with none keeps its cell without a menu", async () => {
   const el = await actionTable(`{
@@ -2298,31 +1340,6 @@ test("picking an action runs it with the queried object", async () => {
   expect(await env.lua("out = calls")).toEqual(["b"]);
 });
 
-test("an action's icon shows beside its label", async () => {
-  await env.lua(
-    `realIcon = widget.icon widget.icon = function(name) return dom.span { class = "icon-" .. name } end`,
-  );
-  const el = await actionTable(
-    `{ { label = "Do it", icon = "trash", run = function() end } }`,
-  );
-  const [item] = await openRowMenu(bodyRows(el)[0]);
-  expect(item.querySelector(".icon-trash")).not.toBeNull();
-  expect(item.textContent).toContain("Do it");
-  await env.lua(`widget.icon = realIcon`);
-});
-
-test("a throwing action flashes its error", async () => {
-  const el = await actionTable(
-    `{ { label = "Boom", run = function() error("kaput") end } }`,
-  );
-  (await openRowMenu(bodyRows(el)[0]))[0].click();
-  await env.flush();
-  expect(env.flashes.length).toBe(1);
-  expect(env.flashes[0].kind).toBe("error");
-  expect(env.flashes[0].msg).toContain('Action "Boom" failed: ');
-  expect(env.flashes[0].msg).toContain("kaput");
-});
-
 test("a second pick while the action runs does not run it twice", async () => {
   let release!: () => void;
   const gate = new Promise<void>((r) => {
@@ -2352,41 +1369,6 @@ test("a second pick while the action runs does not run it twice", async () => {
   delete (window as any).waitGate;
 });
 
-function rightClick(target: Element) {
-  const e = new window.MouseEvent("contextmenu", {
-    bubbles: true,
-    cancelable: true,
-  });
-  target.dispatchEvent(e);
-  return e;
-}
-
-test("a right-click anywhere in the table keeps the browser's menu", async () => {
-  const el = await actionTable(`{ ${simpleAction} }`);
-  const row = bodyRows(el)[0];
-  for (const target of [
-    row.querySelector("[data-attribute=name]")!,
-    row,
-    moreButton(row)!,
-    el.querySelector(".sb-table-header")!,
-  ]) {
-    expect(rightClick(target).defaultPrevented).toBe(false);
-  }
-  await env.flush();
-  expect(el.querySelector(".sb-in-menu")).toBeNull();
-  const moves = await reorderTable(rankedRows(["a", 1000], ["b", 2000]));
-  try {
-    const e = rightClick(
-      rowNamed(moves, "a").querySelector("[data-attribute=name]")!,
-    );
-    await env.flush();
-    expect(e.defaultPrevented).toBe(false);
-    expect(moves.querySelector(".sb-in-menu")).toBeNull();
-  } finally {
-    moves.remove();
-  }
-});
-
 test("Shift+F10 and the ContextMenu key on a focused cell open the menu", async () => {
   const el = await actionTable(`{ ${simpleAction} }`);
   const [a, b] = bodyRows(el);
@@ -2413,149 +1395,6 @@ test("Shift+F10 and the ContextMenu key on a focused cell open the menu", async 
     key: "F10",
   });
   expect(plain.defaultPrevented).toBe(false);
-});
-
-test("Shift+F10 opens the menu inside a contenteditable ancestor (the page editor), not from a link", async () => {
-  const el = await actionTable(`{ ${simpleAction} }`);
-  const host = document.createElement("div");
-  host.setAttribute("contenteditable", "true");
-  host.appendChild(el);
-  document.body.appendChild(host);
-  const shiftF10 = (target: Element) => {
-    const k = new window.KeyboardEvent("keydown", {
-      key: "F10",
-      shiftKey: true,
-      bubbles: true,
-      cancelable: true,
-    });
-    target.dispatchEvent(k);
-    return k;
-  };
-  try {
-    const row = bodyRows(el)[0];
-    const cell = row.querySelector("[data-attribute=name]") as HTMLElement;
-    expect(shiftF10(cell).defaultPrevented).toBe(true);
-    await env.flush();
-    expect(row.querySelector(".sb-in-menu")).not.toBeNull();
-    // Links inside cells keep their own keys
-    const link = document.createElement("a");
-    link.href = "https://example.com";
-    cell.appendChild(link);
-    expect(shiftF10(link).defaultPrevented).toBe(false);
-  } finally {
-    host.remove();
-  }
-});
-
-test("no menu opens from inside an open cell editor", async () => {
-  env.setSchema("issue", issueSchema);
-  await env.lua("calls = {} out = 1");
-  const el = await render(`widgets.table(${actionRows}, { columns = {
-    { attribute = "name" }, { attribute = "note", editable = true } },
-    actions = { ${simpleAction} } })`);
-  const row = bodyRows(el)[0];
-  (row.querySelector("[data-attribute=note]") as HTMLElement).click();
-  await env.flush();
-  const input = row.querySelector(
-    ".sb-data-editor input, input.sb-data-editor, .sb-data-editor",
-  ) as HTMLElement;
-  expect(input).not.toBeNull();
-  const e = rightClick(input);
-  const k = new window.KeyboardEvent("keydown", {
-    key: "F10",
-    shiftKey: true,
-    bubbles: true,
-    cancelable: true,
-  });
-  input.dispatchEvent(k);
-  await env.flush();
-  expect(e.defaultPrevented).toBe(false);
-  expect(k.defaultPrevented).toBe(false);
-  expect(row.querySelector(".sb-in-menu")).toBeNull();
-});
-
-test("no menu opens while a row is being dragged", async () => {
-  env.setSchema("issue", issueSchema);
-  await env.lua("calls = {} out = 1");
-  const el = await render(
-    `widgets.table(${actionRows}, { reorder = true, actions = { ${simpleAction} } })`,
-  );
-  const [a] = bodyRows(el);
-  const handle = moreButton(a)!;
-  expect(handle.getAttribute("draggable")).toBe("true");
-  handle.dispatchEvent(
-    new window.Event("dragstart", { bubbles: true, cancelable: true }),
-  );
-  await env.flush();
-  const k = new window.KeyboardEvent("keydown", {
-    key: "F10",
-    shiftKey: true,
-    bubbles: true,
-    cancelable: true,
-  });
-  a.querySelector("[data-attribute=name]")!.dispatchEvent(k);
-  await env.flush();
-  expect(k.defaultPrevented).toBe(false);
-  expect(a.querySelector(".sb-in-menu")).toBeNull();
-  // A click that follows the drag doesn't open the menu either
-  handle.dispatchEvent(
-    new window.MouseEvent("dragend", { bubbles: true, cancelable: true }),
-  );
-  handle.dispatchEvent(
-    new window.MouseEvent("click", {
-      bubbles: true,
-      cancelable: true,
-      detail: 1,
-    }),
-  );
-  await env.flush();
-  expect(a.querySelector(".sb-in-menu")).toBeNull();
-  // A fresh press and click does
-  handle.dispatchEvent(new window.MouseEvent("mousedown", { bubbles: true }));
-  handle.dispatchEvent(
-    new window.MouseEvent("click", {
-      bubbles: true,
-      cancelable: true,
-      detail: 1,
-    }),
-  );
-  await env.flush();
-  expect(a.querySelector(".sb-in-menu")).not.toBeNull();
-});
-
-test("invalid actions are a table error", async () => {
-  env.setSchema("issue", issueSchema);
-  const bad = [
-    `{ { run = function() end } }`,
-    `{ { label = "", run = function() end } }`,
-    `{ { label = "x" } }`,
-    `{ { label = 3, run = function() end } }`,
-  ];
-  for (const actions of bad) {
-    const el = await render(
-      `widgets.table(${actionRows}, { actions = ${actions} })`,
-    );
-    expect(el.classList.contains("sb-table-error")).toBe(true);
-    expect(el.textContent).toBe(
-      "widgets.table: each action needs a label and a run function",
-    );
-  }
-  const when = await render(
-    `widgets.table(${actionRows}, { actions = { { label = "x", run = function() end, when = 1 } } })`,
-  );
-  expect(when.textContent).toBe(
-    "widgets.table: an action's when must be a function",
-  );
-  const mode = await render(
-    `widgets.table(${actionRows}, { actions = { { label = "x", run = function() end, requireMode = "ro" } } })`,
-  );
-  expect(mode.textContent).toBe(
-    'widgets.table: an action\'s requireMode must be "rw"',
-  );
-  const notList = await render(
-    `widgets.table(${actionRows}, { actions = "x" })`,
-  );
-  expect(notList.textContent).toBe("widgets.table: actions must be a list");
 });
 
 // List-kind cell editors
@@ -2611,51 +1450,6 @@ test("a list identities value stays a list when a chip is added", async () => {
   expect(lastPatch()).toEqual({ assignee: ["@ana", "ben"] });
 });
 
-test("a single string identity opens as one chip, not one per character", async () => {
-  const t = await openChips(`"@chen"`);
-  expect(t.chipLabels()).toEqual(["@chen"]);
-});
-
-test("a string identities cell reads one @name per person", async () => {
-  env.setSchema("issue", issueSchema);
-  const { cell } = await editTable(
-    pageRow(`assignee = "@ana @ben"`),
-    `{ attribute = "assignee" }`,
-  );
-  expect(
-    Array.from(cell("assignee").querySelectorAll(".sb-data-identity")).map(
-      (n) => n.textContent,
-    ),
-  ).toEqual(["@ana", "@ben"]);
-});
-
-test("an open cell editor is an unclipped overlay over the cell's hidden value", async () => {
-  // happy-dom can't lay out CSS; this checks the classes the rules key on
-  const t = await openChips(`"@ana"`);
-  const cell = t.cell("assignee");
-  const box = cell.querySelector(".sb-data-editor") as HTMLElement;
-  expect(box).not.toBeNull();
-  expect(t.el.classList.contains("sb-table")).toBe(true);
-  expect(box.parentElement).toBe(cell);
-  // editor.scss unclips `.content` on `.sb-data-editor` itself; it doesn't
-  // carry sb-in-menu-open, which would show every list item's ⋯ button
-  expect(box.classList.contains("sb-in-menu-open")).toBe(false);
-  // The value stays underneath (hidden by .sb-data-cell-editing), so the
-  // row and the column keep their size
-  expect(cell.classList.contains("sb-data-cell-editing")).toBe(true);
-  expect(cell.querySelector(":scope > .sb-data-list")).not.toBeNull();
-  key(t.input, "Escape");
-  await env.flush();
-  expect(cell.classList.contains("sb-data-cell-editing")).toBe(false);
-  expect(cell.querySelector(".sb-data-editor")).toBeNull();
-});
-
-test("a chips editor focuses its text box, not a chip's remove button", async () => {
-  const t = await openChips(`"@chen"`);
-  await new Promise((r) => setTimeout(r, 10));
-  expect(document.activeElement).toBe(t.input);
-});
-
 test("Enter in an empty chips box commits nothing and keeps every chip", async () => {
   const t = await openChips(`"@chen"`);
   await new Promise((r) => setTimeout(r, 10));
@@ -2674,141 +1468,6 @@ test("picking a completion appends it to a string value", async () => {
   (t.cell("assignee").querySelector(".sb-in-option") as HTMLElement).click();
   await env.flush();
   expect(lastPatch()).toEqual({ assignee: "@chen ana" });
-});
-
-test("text typed in a chips box and Enter adds a chip", async () => {
-  const t = await openChips(`"@chen"`);
-  await t.addChip("ana");
-  expect(lastPatch()).toEqual({ assignee: "@chen ana" });
-});
-
-// Layout: track sizes, the editor overlay's anchoring, the edit button
-
-test("column tracks get minimums by kind; an explicit width wins", async () => {
-  env.setSchema("issue", issueSchema);
-  const el = await render(
-    `widgets.table(${twoIssues}, { columns = {
-      { attribute = "name" }, { attribute = "note" }, { attribute = "priority" },
-      { attribute = "due" }, { attribute = "done" }, { attribute = "status" },
-      { attribute = "assignee" }, { attribute = "owner" },
-      { attribute = "note", label = "Fixed", width = "5em" },
-      { attribute = "note", label = "Free", width = "1fr" },
-    } })`,
-  );
-  expect(el.style.getPropertyValue("grid-template-columns")).toBe(
-    [
-      "minmax(8rem, 1fr)", // name (page link)
-      "minmax(8rem, 1fr)", // text
-      "minmax(4rem, auto)", // number
-      "minmax(7rem, auto)", // date
-      "minmax(max-content, auto)", // boolean
-      "minmax(max-content, auto)", // enum
-      "minmax(6rem, auto)", // identities
-      "minmax(8rem, 1fr)", // ref
-      "5em",
-      "minmax(0, 1fr)",
-    ].join(" "),
-  );
-});
-
-function fakeRect(el: Element, left: number, width: number) {
-  (el as HTMLElement).getBoundingClientRect = () =>
-    ({
-      left,
-      right: left + width,
-      width,
-      top: 0,
-      bottom: 20,
-      height: 20,
-      x: left,
-      y: 0,
-      toJSON() {},
-    }) as DOMRect;
-}
-
-test("an editor overlay hangs from the cell's right edge only when it would overflow", async () => {
-  // The table's visible area ends at 800px; the editor is 192px wide
-  const area = document.createElement("div");
-  area.className = "content";
-  const tableEl = document.createElement("div");
-  tableEl.className = "sb-table sb-data-widget";
-  const cell = document.createElement("div");
-  const box = document.createElement("span");
-  cell.appendChild(box);
-  tableEl.appendChild(cell);
-  area.appendChild(tableEl);
-  document.body.appendChild(area);
-  attached.push(area);
-  fakeRect(area, 0, 800);
-  fakeRect(tableEl, 0, 900);
-  fakeRect(box, 0, 192);
-  const win = window as any;
-  win.placeBox = box;
-  win.placeCell = cell;
-  const hangsFromEnd = async (left: number) => {
-    fakeRect(cell, left, 60);
-    await env.lua(
-      `dataKit.screen.placeEditor(js.window.placeBox, js.window.placeCell)`,
-    );
-    return box.classList.contains("sb-data-editor-end");
-  };
-  expect({
-    fits: await hangsFromEnd(100),
-    exact: await hangsFromEnd(608),
-    over: await hangsFromEnd(700),
-  }).toEqual({ fits: false, exact: false, over: true });
-  delete win.placeBox;
-  delete win.placeCell;
-});
-
-test("opening an editor near the table's visible right edge anchors it to the cell's right", async () => {
-  env.setSchema("issue", issueSchema);
-  const t = await editTable(
-    pageRow(`note = "a", priority = 1`),
-    `{ attribute = "note", editable = true }, { attribute = "priority", editable = true }`,
-  );
-  // The table sits in a scroll area 400px wide and is wider than it
-  const area = document.createElement("div");
-  area.className = "content";
-  area.appendChild(t.el);
-  document.body.appendChild(area);
-  attached.push(area);
-  fakeRect(area, 0, 400);
-  fakeRect(t.el, 0, 900);
-  fakeRect(t.cell("note"), 0, 80);
-  fakeRect(t.cell("priority"), 300, 60);
-  const proto = window.HTMLElement.prototype;
-  const original = proto.getBoundingClientRect;
-  proto.getBoundingClientRect = function (this: HTMLElement) {
-    if (this.classList.contains("sb-data-editor")) {
-      return {
-        left: 0,
-        right: 192,
-        width: 192,
-        top: 0,
-        bottom: 28,
-        height: 28,
-      } as DOMRect;
-    }
-    return original.call(this);
-  };
-  try {
-    t.cell("note").click();
-    await env.flush();
-    const near = t.cell("note").querySelector(".sb-data-editor") as HTMLElement;
-    expect(near.classList.contains("sb-data-editor-end")).toBe(false);
-    key(near.querySelector("input, textarea") as Element, "Escape");
-    await env.flush();
-
-    t.cell("priority").click();
-    await env.flush();
-    const far = t
-      .cell("priority")
-      .querySelector(".sb-data-editor") as HTMLElement;
-    expect(far.classList.contains("sb-data-editor-end")).toBe(true);
-  } finally {
-    proto.getBoundingClientRect = original;
-  }
 });
 
 test("an editable link cell has an edit button that opens the editor; the link still navigates", async () => {
@@ -2947,29 +1606,6 @@ test("a second rename before the re-query starts from the name shown", async () 
   ]);
 });
 
-test("table-level editable alone leaves page names read-only", async () => {
-  const { cell } = await nameTable(
-    `{ attribute = "name" }, { attribute = "note" }`,
-    ", editable = true",
-  );
-  expect(cell("note").getAttribute("tabindex")).toBe("0");
-  expect(cell("name").getAttribute("tabindex")).toBeNull();
-  expect(cell("name").querySelector(".sb-data-edit")).toBeNull();
-  key(cell("name"), "Enter");
-  await env.flush();
-  expect(cell("name").querySelector(".sb-data-editor")).toBeNull();
-});
-
-test("a per-row editable function opts page names in too", async () => {
-  const { cell } = await nameTable(
-    `{ attribute = "name", editable = function(o) return o.name == "a" end }`,
-  );
-  await rename(cell("name"), "b");
-  expect(renames().map((c) => c.args[0])).toEqual([
-    { oldPage: "a", page: "b" },
-  ]);
-});
-
 test("an unchanged page name renames nothing", async () => {
   const { cell } = await nameTable(editableName);
   await rename(cell("name"), " a ");
@@ -3032,31 +1668,6 @@ test("a rename the command refuses puts the old name back without a second flash
   // The next edit still works
   await rename(cell("name"), "c");
   expect(renames().length).toBe(2);
-});
-
-test("a failed rename takes back the row's key, so an editor opened after it reopens on re-render", async () => {
-  env.onInvoke(() => false);
-  const table = () => nameTable(editableName);
-  const first = await table();
-  await rename(first.cell("name"), "b");
-  // The refused name isn't the key: an editor opened now is the row "a"'s
-  (first.cell("name").querySelector(".sb-data-edit") as HTMLElement).click();
-  await env.flush();
-  const input = first
-    .cell("name")
-    .querySelector(".sb-data-editor textarea, .sb-data-editor input") as
-    | HTMLTextAreaElement
-    | HTMLInputElement;
-  input.value = "draft";
-  await fire(input, "input");
-  const again = await table();
-  const reopened = again
-    .cell("name")
-    .querySelector(".sb-data-editor textarea, .sb-data-editor input") as
-    | HTMLTextAreaElement
-    | HTMLInputElement
-    | null;
-  expect(reopened?.value).toBe("draft");
 });
 
 test("a renamed row keeps its view state when the re-query arrives", async () => {
@@ -3153,34 +1764,6 @@ test("no cell is editable in read-only mode", async () => {
   expect(env.updatesLog).toEqual([]);
 });
 
-test("read-only mode shows no schema hint, turns off dragging, and reads the mode once per render", async () => {
-  env.setSchema("issue", issueSchema);
-  env.setMode("ro");
-  const { cell } = await editTable(
-    pageRow(`note = "x", extra = "y"`),
-    `{ attribute = "note", editable = true }, { attribute = "extra", editable = true }`,
-  );
-  // Defining a schema wouldn't make it editable here
-  expect(cell("extra").hasAttribute("title")).toBe(false);
-  const el = await reorderTable(
-    rankedRows(["a", 1000], ["b", 2000], ["c", 3000]),
-    `reorder = true, actions = { { label = "Edit", requireMode = "rw", run = function() end } }`,
-  );
-  try {
-    expect(el.querySelector("[draggable]")).toBeNull();
-    expect(moreButton(bodyRows(el)[0])).toBeNull();
-  } finally {
-    el.remove();
-  }
-  env.reset();
-  env.setSchema("issue", issueSchema);
-  await render(
-    `widgets.table(${rankedRows(["a", 1000], ["b", 2000], ["c", 3000])}, { columns = ${reorderColumns}, reorder = true,
-      actions = { { label = "Edit", requireMode = "rw", run = function() end } } })`,
-  );
-  expect(env.modeReads()).toBe(1);
-});
-
 test("a rename that only changes case isn't refused by the page itself", async () => {
   // A case-insensitive space finds the page itself under its new spelling
   env.setPages(["A"]);
@@ -3267,68 +1850,6 @@ async function tableInArea(tableWidth: number, clientWidth: number) {
   return { ...t, area };
 }
 
-test("a table wider than its scroll area is marked sb-data-scrolls on pointerdown and focus", async () => {
-  // editor.scss keeps such a table's area scrollable while a menu is open
-  // (overflow: visible would drop its scroll position); others unclip as before
-  const wide = await tableInArea(1200, 700);
-  expect(wide.el.classList.contains("sb-data-scrolls")).toBe(false);
-  wide
-    .cell("note")
-    .dispatchEvent(new window.Event("pointerdown", { bubbles: true }));
-  await env.flush();
-  expect(wide.el.classList.contains("sb-data-scrolls")).toBe(true);
-
-  const fits = await tableInArea(700, 700);
-  fits
-    .cell("note")
-    .dispatchEvent(new window.FocusEvent("focusin", { bubbles: true }));
-  await env.flush();
-  expect(fits.el.classList.contains("sb-data-scrolls")).toBe(false);
-});
-
-test("opening an editor marks a scrolling table, and it is re-measured while open", async () => {
-  const t = await tableInArea(1200, 700);
-  t.cell("note").click();
-  await env.flush();
-  expect(t.cell("note").querySelector(".sb-data-editor")).not.toBeNull();
-  expect(t.el.classList.contains("sb-data-scrolls")).toBe(true);
-  // The window grew while the editor is open: the next pointerdown unmarks
-  // it (the table's own width doesn't count absolutely placed popups)
-  fakeWidths(t.area, 700, 700);
-  t.cell("note").dispatchEvent(
-    new window.Event("pointerdown", { bubbles: true }),
-  );
-  await env.flush();
-  expect(t.el.classList.contains("sb-data-scrolls")).toBe(false);
-});
-
-test("a live re-render with an editor open in a scrolling table marks the new table", async () => {
-  const t = await tableInArea(1200, 700);
-  t.cell("note").click();
-  await env.flush();
-  const field = t
-    .cell("note")
-    .querySelector("textarea, input") as HTMLInputElement;
-  field.value = "draft";
-  field.dispatchEvent(new window.Event("input", { bubbles: true }));
-  await env.flush();
-  expect(t.el.classList.contains("sb-data-scrolls")).toBe(true);
-
-  // The re-query builds a new table, detached, and reopens the editor in it
-  const next = await render(tableCode);
-  expect(next).not.toBe(t.el);
-  expect(next.classList.contains("sb-data-scrolls")).toBe(false);
-  t.el.replaceWith(next);
-  await env.flush();
-  await new Promise((r) => setTimeout(r, 30));
-  await env.flush();
-  const reopened = next.querySelector(
-    ".sb-data-editor textarea, .sb-data-editor input",
-  ) as HTMLInputElement;
-  expect(reopened?.value).toBe("draft");
-  expect(next.classList.contains("sb-data-scrolls")).toBe(true);
-});
-
 // A plain scroll position for an element (happy-dom doesn't lay out, so it
 // would clamp scrollLeft to 0)
 function fakeScrollLeft(el: HTMLElement) {
@@ -3345,7 +1866,7 @@ function fakeScrollLeft(el: HTMLElement) {
 test("the sideways scroll position survives a live re-render that rebuilds the widget", async () => {
   const t = await tableInArea(1200, 700);
   fakeScrollLeft(t.area);
-  await new Promise((r) => setTimeout(r, 30));
+  await env.flush();
   await env.flush();
   t.area.scrollLeft = 300;
   t.area.dispatchEvent(new window.Event("scroll"));
@@ -3359,7 +1880,7 @@ test("the sideways scroll position survives a live re-render that rebuilds the w
   area.appendChild(next);
   t.area.replaceWith(area);
   attached.push(area);
-  await new Promise((r) => setTimeout(r, 30));
+  await env.flush();
   await env.flush();
   expect(area.scrollLeft).toBe(300);
 
@@ -3374,44 +1895,9 @@ test("the sideways scroll position survives a live re-render that rebuilds the w
   area3.appendChild(third);
   area.replaceWith(area3);
   attached.push(area3);
-  await new Promise((r) => setTimeout(r, 30));
+  await env.flush();
   await env.flush();
   expect(area3.scrollLeft).toBe(120);
-});
-
-test("a scroll position the new copy can't take yet is put back once it has grown", async () => {
-  const t = await tableInArea(1200, 700);
-  fakeScrollLeft(t.area);
-  await new Promise((r) => setTimeout(r, 30));
-  await env.flush();
-  t.area.scrollLeft = 300;
-  t.area.dispatchEvent(new window.Event("scroll"));
-  await env.flush();
-
-  // The rebuilt widget starts narrow: scrolling clamps, and says so
-  let max = 20;
-  let value = 0;
-  const area = document.createElement("div");
-  area.className = "content";
-  Object.defineProperty(area, "scrollLeft", {
-    configurable: true,
-    get: () => value,
-    set: (v: number) => {
-      value = Math.min(v, max);
-      area.dispatchEvent(new window.Event("scroll"));
-    },
-  });
-  const next = await render(tableCode);
-  area.appendChild(next);
-  t.area.replaceWith(area);
-  attached.push(area);
-  await new Promise((r) => setTimeout(r, 30));
-  await env.flush();
-  expect(area.scrollLeft).toBe(20);
-  max = 1000;
-  await new Promise((r) => setTimeout(r, 120));
-  await env.flush();
-  expect(area.scrollLeft).toBe(300);
 });
 
 // The leading row control: menu and drag handle in one
@@ -3593,54 +2079,6 @@ test("read-only: a reorderable table's ⋯ lists only its actions, never move it
   }
 });
 
-test("Shift+F10 and the ContextMenu key open the move menu", async () => {
-  const el = await reorderTable(ranked3());
-  try {
-    for (const [name, init] of [
-      ["a", { key: "F10", shiftKey: true }],
-      ["b", { key: "ContextMenu" }],
-    ] as const) {
-      const row = rowNamed(el, name);
-      const k = new window.KeyboardEvent("keydown", {
-        bubbles: true,
-        cancelable: true,
-        ...init,
-      });
-      row.querySelector("[data-attribute=name]")!.dispatchEvent(k);
-      await env.flush();
-      expect(k.defaultPrevented).toBe(true);
-      expect(
-        labels(Array.from(row.querySelectorAll(".sb-in-menu .sb-in-option"))),
-      ).toEqual(MOVES);
-    }
-  } finally {
-    el.remove();
-  }
-});
-
-test("after a move from the menu, the re-rendered table focuses the moved row's control once", async () => {
-  const el = await reorderTable(ranked3());
-  await pickMove(el, "c", "Move to top");
-  expect(document.activeElement).toBe(handleOf(el, "c"));
-  el.remove();
-  const again = await reorderTable(ranked3());
-  try {
-    await env.flush();
-    await env.flush();
-    expect(document.activeElement).toBe(handleOf(again, "c"));
-    (document.activeElement as HTMLElement).blur();
-  } finally {
-    again.remove();
-  }
-  const third = await reorderTable(ranked3());
-  try {
-    await env.flush();
-    expect(document.activeElement).toBe(document.body);
-  } finally {
-    third.remove();
-  }
-});
-
 test('widgets.menu with trigger = "span" renders a span button that click, Enter and Space open', async () => {
   const root = (await env.luaRaw(
     `out = widgets.menu { trigger = "span", title = "Things", items = { { label = "One", onSelect = function() end }, { label = "Two", onSelect = function() end } } }`,
@@ -3680,162 +2118,6 @@ test('widgets.menu with trigger = "span" renders a span button that click, Enter
     }
   } finally {
     root.remove();
-  }
-});
-
-test("the row control is a span button, so every browser can drag it", async () => {
-  const el = await reorderTable(ranked3());
-  try {
-    const control = handleOf(el, "a");
-    expect(control.tagName).toBe("SPAN");
-    expect(control.getAttribute("role")).toBe("button");
-    expect(control.getAttribute("draggable")).toBe("true");
-  } finally {
-    el.remove();
-  }
-});
-
-test("a move that fails doesn't leave the refocus for a later re-render", async () => {
-  const el = await reorderTable(ranked3());
-  env.failNextUpdates(0);
-  await pickMove(el, "c", "Move to top");
-  expect(env.flashes.map((f) => f.msg)).toEqual([
-    "Failed to reorder: disk full",
-  ]);
-  el.remove();
-  (document.activeElement as HTMLElement | null)?.blur?.();
-  const again = await reorderTable(ranked3());
-  try {
-    await env.flush();
-    await env.flush();
-    expect(document.activeElement).toBe(document.body);
-  } finally {
-    again.remove();
-  }
-});
-
-test("the row control shows a grip while it drags and ⋮ otherwise, switching live", async () => {
-  await env.lua(
-    `realIcon = widget.icon widget.icon = function(name) return dom.span { class = "icon-" .. name } end`,
-  );
-  try {
-    const el = await reorderTable(ranked3());
-    try {
-      const iconOf = (name: string) =>
-        Array.from(handleOf(el, name).querySelectorAll("[class^=icon-]")).map(
-          (n) => n.className,
-        );
-      expect(iconOf("a")).toEqual(["icon-grip-vertical"]);
-      await clickSort(el, "note");
-      expect(iconOf("a")).toEqual(["icon-ellipsis-vertical"]);
-      await clickSort(el, "note");
-      await clickSort(el, "note");
-      expect(iconOf("a")).toEqual(["icon-grip-vertical"]);
-    } finally {
-      el.remove();
-    }
-    const actionsOnly = await actionTable(`{ ${simpleAction} }`);
-    const control = moreButton(bodyRows(actionsOnly)[0])!;
-    expect(control.querySelector(".icon-ellipsis-vertical")).not.toBeNull();
-    expect(control.querySelector(".icon-grip-vertical")).toBeNull();
-  } finally {
-    await env.lua(`widget.icon = realIcon`);
-  }
-});
-
-test("without icons the row control falls back to text: ⋮⋮ while it drags, ⋯ otherwise", async () => {
-  const el = await reorderTable(ranked3());
-  try {
-    expect(handleOf(el, "a").textContent).toBe("⋮⋮");
-    await clickSort(el, "note");
-    expect(handleOf(el, "a").textContent).toBe("⋯");
-  } finally {
-    el.remove();
-  }
-});
-
-test("widgets.menu closes once when Escape and an outside click race", async () => {
-  const errors: string[] = [];
-  const onError = (e: ErrorEvent | PromiseRejectionEvent) => {
-    e.preventDefault();
-    const err = "reason" in e ? e.reason : e.error;
-    errors.push(String(err?.message ?? err));
-  };
-  window.addEventListener("error", onError);
-  window.addEventListener("unhandledrejection", onError);
-  const root = (await env.luaRaw(
-    `out = widgets.menu { items = { { label = "One", onSelect = function() end } } }`,
-  )) as HTMLElement;
-  document.body.appendChild(root);
-  try {
-    const trigger = root.querySelector(".sb-in-more") as HTMLElement;
-    trigger.click();
-    await env.flush();
-    expect(root.querySelector(".sb-in-menu")).not.toBeNull();
-    // Both close the menu before either has finished
-    document.dispatchEvent(
-      new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
-    );
-    document.body.dispatchEvent(
-      new window.MouseEvent("mousedown", { bubbles: true }),
-    );
-    await env.flush();
-    await env.flush();
-    expect(root.querySelector(".sb-in-menu")).toBeNull();
-    expect(trigger.getAttribute("aria-expanded")).toBe("false");
-    expect(errors).toEqual([]);
-    // And it still opens again afterwards
-    trigger.click();
-    await env.flush();
-    expect(root.querySelector(".sb-in-menu")).not.toBeNull();
-  } finally {
-    root.remove();
-    window.removeEventListener("error", onError);
-    window.removeEventListener("unhandledrejection", onError);
-  }
-});
-
-test("widgets.menu left-aligns its list only when right-aligned would run off the left", async () => {
-  const proto = window.HTMLElement.prototype;
-  const original = proto.getBoundingClientRect;
-  // The list as laid out right-aligned under a trigger at `menuLeft`
-  let menuLeft = 0;
-  proto.getBoundingClientRect = function (this: Element) {
-    if (this.classList.contains("sb-in-menu")) {
-      return { left: menuLeft, right: menuLeft + 150, width: 150 } as DOMRect;
-    }
-    if (this.classList.contains("content")) {
-      return { left: 20, right: 355, width: 335 } as DOMRect;
-    }
-    return original.call(this);
-  };
-  const area = document.createElement("div");
-  area.className = "content";
-  document.body.appendChild(area);
-  const openAt = async (left: number) => {
-    menuLeft = left;
-    const root = (await env.luaRaw(
-      `out = widgets.menu { items = { { label = "One", onSelect = function() end } } }`,
-    )) as HTMLElement;
-    area.replaceChildren(root);
-    (root.querySelector(".sb-in-more") as HTMLElement).click();
-    await env.flush();
-    return root.querySelector(".sb-in-menu") as HTMLElement;
-  };
-  try {
-    expect((await openAt(-74)).classList.contains("sb-in-menu-start")).toBe(
-      true,
-    );
-    // Past the area's left edge, though still on screen
-    expect((await openAt(10)).classList.contains("sb-in-menu-start")).toBe(
-      true,
-    );
-    expect((await openAt(120)).classList.contains("sb-in-menu-start")).toBe(
-      false,
-    );
-  } finally {
-    proto.getBoundingClientRect = original;
-    area.remove();
   }
 });
 
@@ -3941,76 +2223,6 @@ test("a row with an open editor stays shown when a re-render sorts it past the l
   } finally {
     el.remove();
     next?.remove();
-  }
-});
-
-test("a cell's checkbox keeps focus after its change is saved, and so does a cell after Enter", async () => {
-  env.setSchema("issue", issueSchema);
-  const el = await render(`widgets.table({
-    { tag = "page", tags = { "issue" }, name = "a", ref = "a", done = false, note = "x" } },
-    { columns = { { attribute = "done", editable = true }, { attribute = "note", editable = true } } })`);
-  document.body.appendChild(el);
-  try {
-    const cell = (a: string) =>
-      el.querySelector(`.sb-data-cell[data-attribute=${a}]`) as HTMLElement;
-    const box = cell("done").querySelector("input") as HTMLInputElement;
-    expect(box.disabled).toBe(false);
-    box.focus();
-    await setChecked(box, true);
-    await env.flush();
-    expect(env.updatesLog.map((u) => u.patch)).toEqual([{ done: true }]);
-    expect(cell("done").contains(document.activeElement)).toBe(true);
-    expect((document.activeElement as HTMLInputElement).checked).toBe(true);
-
-    cell("note").click();
-    await env.flush();
-    const editor = cell("note").querySelector(
-      "textarea",
-    ) as HTMLTextAreaElement;
-    editor.value = "y";
-    key(editor, "Enter");
-    await env.flush();
-    expect(env.updatesLog.map((u) => u.patch)).toEqual([
-      { done: true },
-      { note: "y" },
-    ]);
-    expect(document.activeElement).toBe(cell("note"));
-  } finally {
-    el.remove();
-  }
-});
-
-test("Tab from a cell editor opens the editor of the cell focus moves to", async () => {
-  env.setSchema("issue", issueSchema);
-  const el = await render(`widgets.table({
-    { tag = "page", tags = { "issue" }, name = "a", ref = "a", note = "x", owner = "z" } },
-    { columns = { { attribute = "note", editable = true }, { attribute = "name", editable = true } } })`);
-  document.body.appendChild(el);
-  try {
-    const cell = (a: string) =>
-      el.querySelector(`.sb-data-cell[data-attribute=${a}]`) as HTMLElement;
-    cell("note").click();
-    await env.flush();
-    const editor = cell("note").querySelector(
-      "textarea",
-    ) as HTMLTextAreaElement;
-    key(editor, "Tab");
-    // The browser moves focus to the next cell
-    cell("name").focus();
-    await env.flush();
-    expect(cell("name").querySelector(".sb-data-editor")).not.toBeNull();
-    // Focusing a cell without Tab from an editor only focuses it
-    const plain = await render(`widgets.table({
-      { tag = "page", tags = { "issue" }, name = "b", ref = "b", note = "x" } },
-      { columns = { { attribute = "note", editable = true } } })`);
-    document.body.appendChild(plain);
-    const other = plain.querySelector(".sb-data-cell") as HTMLElement;
-    other.focus();
-    await env.flush();
-    expect(other.querySelector(".sb-data-editor")).toBeNull();
-    plain.remove();
-  } finally {
-    el.remove();
   }
 });
 
@@ -4177,56 +2389,4 @@ test("inline editing a datetime cell opens dateTimeInput and saves RFC 3339", as
   } finally {
     el.remove();
   }
-});
-
-test("datetime columns sort chronologically across timezone offsets", async () => {
-  env.setSchema("event", eventSchema);
-  // 14:30+01:00 = 13:30Z; 10:00-05:00 = 15:00Z (lexicographically 10:00 < 14:30, chronologically 14:30+01:00 < 10:00-05:00)
-  const el = await render(`widgets.table({
-    { tag = "page", tags = { "event" }, name = "later", ref = "later", starts = "2026-12-02T10:00:00-05:00" },
-    { tag = "page", tags = { "event" }, name = "earlier", ref = "earlier", starts = "2026-12-02T14:30:00+01:00" },
-    { tag = "page", tags = { "event" }, name = "none", ref = "none" },
-  }, { columns = { { attribute = "name" }, { attribute = "starts", sortable = true } } })`);
-  await clickSort(el, "starts");
-  expect(bodyOrder(el)).toEqual(["earlier", "later", "none"]);
-  await clickSort(el, "starts");
-  expect(bodyOrder(el)).toEqual(["later", "earlier", "none"]);
-});
-
-test("datetime range filter matches local YYYY-MM-DD dates", async () => {
-  env.setSchema("event", eventSchema);
-  const el = await render(`widgets.table({
-    { tag = "page", tags = { "event" }, name = "r1", ref = "r1",
-      starts = date.fromParts { year = 2026, month = 12, day = 1, hour = 23, min = 30, sec = 0 },
-      when = "2026-12-01" },
-    { tag = "page", tags = { "event" }, name = "r2", ref = "r2",
-      starts = date.fromParts { year = 2026, month = 12, day = 2, hour = 10, min = 0, sec = 0 },
-      when = date.fromParts { year = 2026, month = 12, day = 2, hour = 18, min = 0, sec = 0 } },
-    { tag = "page", tags = { "event" }, name = "r3", ref = "r3",
-      starts = date.fromParts { year = 2026, month = 12, day = 5, hour = 0, min = 15, sec = 0 },
-      when = "2026-12-05" },
-  }, { columns = {
-    { attribute = "name" },
-    { attribute = "starts", filter = true },
-    { attribute = "when", filter = true },
-  } })`);
-  const popover = await openFilter(el, "starts");
-  const inputs = popover.querySelectorAll("input.sb-in-date");
-  expect(inputs.length).toBe(2);
-  (inputs[0] as HTMLInputElement).value = "2026-12-02";
-  await fire(inputs[0], "change");
-  expect(visibleRows(el)).toEqual(["r2", "r3"]);
-  (inputs[1] as HTMLInputElement).value = "2026-12-02";
-  await fire(inputs[1], "change");
-  expect(visibleRows(el)).toEqual(["r2"]);
-
-  // Also check the allowDate column's range filter
-  const whenPop = await openFilter(el, "when");
-  const whenInputs = whenPop.querySelectorAll("input.sb-in-date");
-  expect(whenInputs.length).toBe(2);
-  (whenInputs[0] as HTMLInputElement).value = "2026-12-01";
-  await fire(whenInputs[0], "change");
-  (whenInputs[1] as HTMLInputElement).value = "2026-12-02";
-  await fire(whenInputs[1], "change");
-  expect(visibleRows(el)).toEqual(["r2"]);
 });

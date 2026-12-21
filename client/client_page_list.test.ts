@@ -14,6 +14,7 @@ vi.mock("./navigator/navigator.ts", async (importOriginal) => ({
 
 const { Client } = await import("./client.ts");
 const { ClientSystem } = await import("./client_system.ts");
+const { refreshEditorAfterIndex } = await import("./client_ui_parts.ts");
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -23,7 +24,7 @@ afterEach(() => {
 test("a failed direct page-list fetch keeps the last trustworthy list", async () => {
   const viewDispatch = vi.fn();
   const fetchFileList = vi.fn();
-  const client = {
+  const client = Object.assign(Object.create(Client.prototype), {
     objectIndex: {
       isIndexAvailable: async () => false,
     },
@@ -37,9 +38,9 @@ test("a failed direct page-list fetch keeps the last trustworthy list", async ()
       flashNotification: vi.fn(),
       viewDispatch,
     },
-  };
+  });
 
-  await Client.prototype.updatePageListCache.call(client);
+  await client.updatePageListCache();
 
   expect(viewDispatch).not.toHaveBeenCalled();
   expect(fetchFileList).not.toHaveBeenCalled();
@@ -217,6 +218,7 @@ test("after the index, the decorated page list is adopted before the editor rebu
     client,
     pageScopes: { clear: () => {} },
     refreshAfterIndex: ClientSystem.prototype.refreshAfterIndex,
+    ui: { refreshAfterIndex: () => refreshEditorAfterIndex(client) },
   };
   await ClientSystem.prototype.afterIndexCompleted.call(clientSystem as never);
 

@@ -1,11 +1,19 @@
+import { getNameFromPath } from "@silverbulletmd/silverbullet/lib/ref";
 import type { ParseTree } from "@silverbulletmd/silverbullet/lib/tree";
 import { index, lua } from "@silverbulletmd/silverbullet/syscalls";
 import type {
   ObjectValue,
   PageMeta,
 } from "@silverbulletmd/silverbullet/type/index";
+import {
+  aliasEntriesOf,
+  isInvalidAliasesValue,
+  normalizeAliases,
+} from "../../plug-api/lib/aliases.ts";
+import { pageAliasObjects } from "./alias_index.ts";
 import { isValidAnchorName } from "./anchor.ts";
 import type { FrontMatter } from "./frontmatter.ts";
+import { scheduleAliasInvalidation } from "./invalidate.ts";
 import type { AspiringPageObject } from "./relation.ts";
 import { updateITags } from "./tags.ts";
 
@@ -28,26 +36,48 @@ export async function indexPage(
 
   combinedPageMeta.tag = "page";
 
-  if (combinedPageMeta.aliases && !Array.isArray(combinedPageMeta.aliases)) {
-    console.warn(
-      "Aliases must be an array",
-      combinedPageMeta.aliases,
-      "falling back to empty array",
-    );
-    combinedPageMeta.aliases = [];
+  if (combinedPageMeta.aliases !== undefined) {
+    if (isInvalidAliasesValue(combinedPageMeta.aliases)) {
+      console.warn(
+        "Aliases must be an array",
+        combinedPageMeta.aliases,
+        "falling back to empty array",
+      );
+    }
+    combinedPageMeta.aliases = normalizeAliases(combinedPageMeta.aliases);
   }
 
   updateITags(combinedPageMeta, frontmatter);
 
-  // Make sure this page is no (longer) in the aspiring pages list
+  // The aliases this page answers to as a link target (none for meta pages).
+  const aliasEntries = aliasEntriesOf(combinedPageMeta);
+
+  // Make sure this page and its aliases are no (longer) in the aspiring pages
+  // list
   // TODO: This can possibly done more optimally
+  const aliasNames: Record<string, boolean> = {};
+  for (const entry of aliasEntries) {
+    aliasNames[getNameFromPath(entry.alias)] = true;
+  }
   const aspiringPages = await index.queryLuaObjects<AspiringPageObject>(
     "aspiring-page",
     {
       objectVariable: "_",
-      where: await lua.parseExpression(`_.name == pageRef`),
+      where: await lua.parseExpression(
+        `_.name == pageRef or aliasNames[_.name]`,
+      ),
     },
-    { pageRef: pageMeta.name },
+    { pageRef: pageMeta.name, aliasNames },
+  );
+  // A link these aliases now satisfy still records the alias as its target,
+  // so its page needs re-indexing; with the aspiring record deleted below,
+  // nothing else would find it. The rest of the alias change (links that now
+  // resolve or stop resolving through these aliases) is worked out from the
+  // linking pages' own records once indexing settles.
+  scheduleAliasInvalidation(
+    pageMeta.name,
+    aliasEntries,
+    aspiringPages.filter((a) => a.name !== pageMeta.name).map((a) => a.page),
   );
   await Promise.all(
     aspiringPages.map((aspiringPage) => {
@@ -78,6 +108,8 @@ export async function indexPage(
       pageLastModified: pageMeta.lastModified,
     });
   }
+
+  results.push(...pageAliasObjects(pageMeta.name, aliasEntries));
 
   return results;
 }

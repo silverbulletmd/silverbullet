@@ -28,5 +28,7 @@ export async function pageSlotViews(
       meta.frame === "minimal" ? false : await dockState.isCollapsed(name);
     out.push({ name, meta, collapsed });
   }
+  // Higher priority first; the sort is stable, so ties keep registration order
+  out.sort((a, b) => (b.meta.priority ?? 0) - (a.meta.priority ?? 0));
   return out;
 }

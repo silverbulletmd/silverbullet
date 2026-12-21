@@ -3,16 +3,17 @@
 //! path: validate -> persist (atomic) -> rebuild changed instances -> swap the
 //! routing table.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use silverbullet_server_common::starter_kits::{self, PreparedStarter, StarterResult};
 
-use crate::multi::config::{Binding, MultiConfig, SpaceAccess, SpaceConfig};
+use crate::multi::config::{Binding, MountConfig, MultiConfig, SpaceAccess, SpaceConfig};
 use crate::multi::instance::{
     build_instance, resolve_folder, InstanceDeps, InstanceStatus, SpaceInstance,
 };
+use crate::multi::mounts::validate::introduced_mount_problems;
 use crate::multi::registry::{Registry, RoutingTable};
 use crate::multi::search_policy;
 use crate::multi::server_config::{ServerConfig, ServerConfigPatch};
@@ -24,6 +25,8 @@ use crate::multi::validate::{
 };
 
 mod install;
+#[cfg(test)]
+pub(in crate::multi) use install::retire_services;
 mod search_model;
 
 #[derive(Debug)]
@@ -47,6 +50,13 @@ pub struct VisibleSpace {
     pub name: String,
     pub binding: Binding,
     pub access: SpaceAccess,
+    /// What the space is for, as its settings say; empty when unset. Members
+    /// can see it already: the MCP and public pages show it.
+    pub description: String,
+    pub can_open: bool,
+    /// False when this account's grants unlist the space. Ordinary accounts
+    /// never receive such spaces; admins get them marked, to manage them.
+    pub listed: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -70,6 +80,9 @@ pub struct MultiManager {
     /// Usernames that `members` entries are validated against. Set at boot
     /// and refreshable via `set_known_users` as accounts are added/removed.
     known_users: RwLock<BTreeSet<String>>,
+    /// Relays mounted spaces' change events into their hosts' served events,
+    /// restarted whenever instances are installed.
+    relays: crate::multi::mounts::MountRelays,
 }
 
 struct Inner {
@@ -149,6 +162,9 @@ impl MultiManager {
         deps: InstanceDeps,
         known_users: BTreeSet<String>,
     ) -> Result<Arc<Self>, String> {
+        // A stored allowHosts entry that is no longer valid (a loopback host
+        // without a port) is dropped, not fatal: the server must still start.
+        server_config.drop_invalid_allow_hosts();
         server_config
             .validate(&config)
             .map_err(|errors| format!("invalid server.json: {errors:?}"))?;
@@ -195,17 +211,24 @@ impl MultiManager {
             server_config.runtime_idle_timeout.saturating_mul(60),
             std::sync::atomic::Ordering::SeqCst,
         );
+        crate::multi::egress_policy().set_allow_hosts(&server_config.proxy.allow_hosts);
         // Before any instance opens its index (see `search_policy::boot`).
         let deps = InstanceDeps {
             search: search_policy::boot(deps.search, &server_config, &config, sweep_search),
             ..deps
         };
+        deps.auth
+            .login_limits()
+            .apply(&server_config.login_protection);
         let instances: HashMap<String, Arc<SpaceInstance>> = config
             .spaces
             .iter()
             .map(|(id, cfg)| (id.clone(), Arc::new(build_instance(id, cfg, &deps))))
             .collect();
         publish_prefix_roots(&instances, primary_host.as_deref());
+        deps.mount_directory.publish(&instances);
+        let relays = crate::multi::mounts::MountRelays::default();
+        relays.restart(&instances);
         let table = RoutingTable::build_for_primary(instances.clone(), primary_host.as_deref());
         Ok(Arc::new(Self {
             root,
@@ -218,15 +241,49 @@ impl MultiManager {
             }),
             registry: Registry::new(table),
             known_users: RwLock::new(known_users),
+            relays,
         }))
     }
 
     /// The data folder every configuration change is saved in; an in-memory
     /// server refuses the change.
-    pub(super) fn data_root(&self) -> Result<&Path, ApiError> {
+    pub fn data_root(&self) -> Result<&Path, ApiError> {
         self.root.as_deref().ok_or_else(|| {
             ApiError::Conflict("this server's configuration is fixed when it starts".into())
         })
+    }
+
+    /// The server-wide password sign-in budget, live-configured from
+    /// `server.json`'s `loginProtection`.
+    pub fn login_limits(&self) -> &crate::auth::LockoutTimer {
+        self.deps.auth.login_limits()
+    }
+
+    pub(super) fn login_protection(&self) -> serde_json::Value {
+        self.login_limits().status()
+    }
+
+    pub(super) fn set_login_protection(
+        &self,
+        update: crate::auth::lockout::settings::Update,
+    ) -> Result<(), ApiError> {
+        let root = self.data_root()?;
+        let mut inner = self.state.lock().unwrap();
+        let mut config = inner.server_config.clone();
+        self.login_limits()
+            .update_settings(&mut config.login_protection, update)
+            .map_err(|message| {
+                ApiError::Validation(vec![FieldError {
+                    field: "loginProtection".into(),
+                    message,
+                }])
+            })?;
+        config
+            .save(&root.join("server.json"))
+            .map_err(ApiError::Internal)?;
+        self.login_limits().apply(&config.login_protection);
+        inner.server_config = config;
+        Ok(())
     }
 
     pub fn primary_url(&self) -> Option<String> {
@@ -250,6 +307,16 @@ impl MultiManager {
 
     pub fn mcp_enabled(&self) -> bool {
         self.state.lock().unwrap().server_config.mcp
+    }
+
+    pub fn proxy_allow_hosts(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .server_config
+            .proxy
+            .allow_hosts
+            .clone()
     }
 
     pub fn server_name(&self) -> String {
@@ -298,6 +365,9 @@ impl MultiManager {
             }
             config.runtime_idle_timeout = minutes;
         }
+        if let Some(hosts) = patch.proxy_allow_hosts {
+            config.proxy.allow_hosts = hosts;
+        }
         config
             .validate(&inner.config)
             .map_err(ApiError::Validation)?;
@@ -332,6 +402,7 @@ impl MultiManager {
             config.runtime_idle_timeout * 60,
             std::sync::atomic::Ordering::SeqCst,
         );
+        crate::multi::egress_policy().set_allow_hosts(&config.proxy.allow_hosts);
         if !config.runtime_api {
             for instance in inner.instances.values() {
                 if let Some(runtime) = &instance.runtime {
@@ -427,6 +498,36 @@ impl MultiManager {
         self.state.lock().unwrap().instances.get(id).cloned()
     }
 
+    /// Tells clients of `space_id`, and of every running host that mounts
+    /// it, that who may write where changed: each is sent one resync, after
+    /// which clients re-fetch their listings. Nothing is rebuilt.
+    ///
+    /// Cost: on a watched space `own_events` is the raw watcher channel, so
+    /// the resync also has the revision engine and search rescan the space,
+    /// and a host may get it twice (relayed from its source, and sent here).
+    /// Rule edits are rare admin actions, so that is accepted.
+    pub fn announce_permission_change(&self, space_id: &str) {
+        let inner = self.state.lock().unwrap();
+        let announce = |instance: &SpaceInstance| {
+            let events = match &instance.mounts {
+                Some(mounts) => Some(mounts.served_events()),
+                None => instance.own_events.as_ref(),
+            };
+            if let Some(events) = events {
+                // No receivers is fine: nobody is connected.
+                let _ = events.send(crate::watcher::FsEvent::resync());
+            }
+        };
+        if let Some(instance) = inner.instances.get(space_id) {
+            announce(instance);
+        }
+        for host in inner.config.hosts_mounting(space_id) {
+            if let Some(instance) = inner.instances.get(host) {
+                announce(instance);
+            }
+        }
+    }
+
     /// Replace the set of usernames `members` entries are validated against.
     pub fn set_known_users(&self, users: BTreeSet<String>) {
         *self.known_users.write().unwrap() = users;
@@ -466,6 +567,13 @@ impl MultiManager {
         let mut retired = Retired::default();
         let mut inner = self.state.lock().unwrap();
         *self.known_users.write().unwrap() = new_known_users;
+        // Again under the lock, for a grant made since `forget_user`. The
+        // account is already gone, so the member sweep runs either way.
+        let forgotten = self
+            .deps
+            .access_extension
+            .forget_user(username)
+            .map_err(ApiError::Internal);
         let mut new_config = inner.config.clone();
         let mut changed = false;
         for space in new_config.spaces.values_mut() {
@@ -473,10 +581,52 @@ impl MultiManager {
                 changed = true;
             }
         }
-        if !changed {
-            return Ok(());
+        if changed {
+            self.apply_locked(&mut inner, new_config, &mut retired, None, true)?;
         }
-        self.apply_locked(&mut inner, new_config, &mut retired, None, true)
+        forgotten
+    }
+
+    /// Has the access extension drop what it holds for `username`. Run
+    /// before the account is deleted, so a failure leaves it in place and
+    /// the delete can be retried.
+    pub fn forget_user(&self, username: &str) -> Result<(), ApiError> {
+        let _inner = self.state.lock().unwrap();
+        self.deps
+            .access_extension
+            .forget_user(username)
+            .map_err(ApiError::Internal)
+    }
+
+    /// The access extension's refusals for each space whose mounts go from
+    /// what `current` has (none for a new space) to something else. A mount
+    /// whose source `proposed` no longer has went with that space's delete,
+    /// which the extension can't refuse, so it doesn't count as a change.
+    fn extension_mount_problems(
+        &self,
+        current: &MultiConfig,
+        proposed: &MultiConfig,
+    ) -> Vec<crate::multi::validate::FieldError> {
+        let mut ids: Vec<&String> = proposed.spaces.keys().collect();
+        ids.sort();
+        ids.into_iter()
+            .flat_map(|id| {
+                let had: Vec<MountConfig> = current
+                    .spaces
+                    .get(id)
+                    .map(|s| &s.mounts[..])
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|m| proposed.spaces.contains_key(&m.source))
+                    .cloned()
+                    .collect();
+                let mounts = &proposed.spaces[id].mounts;
+                if had == *mounts {
+                    return Vec::new();
+                }
+                self.deps.access_extension.check_mounts(id, &had, mounts)
+            })
+            .collect()
     }
 
     /// Validate + persist + rebuild + swap. Called with the state lock held by
@@ -539,6 +689,14 @@ impl MultiManager {
             &new_config,
             primary_host.as_deref(),
         );
+        if !errors.is_empty() {
+            return Err(ApiError::Validation(errors));
+        }
+        let errors = self.extension_mount_problems(&inner.config, &new_config);
+        if !errors.is_empty() {
+            return Err(ApiError::Validation(errors));
+        }
+        let errors = introduced_mount_problems(&inner.config, &new_config, root);
         if !errors.is_empty() {
             return Err(ApiError::Validation(errors));
         }
@@ -706,12 +864,22 @@ impl MultiManager {
             };
             let mut new_config = inner.config.clone();
             new_config.spaces.remove(id);
+            // A mount of the deleted space would be left dangling.
+            for space in new_config.spaces.values_mut() {
+                space.mounts.retain(|mount| mount.source != id);
+            }
             self.apply_locked(&mut inner, new_config, &mut retired, None, true)?;
+            // Ids are never reused, so a grant left behind can't come back
+            // to life; the delete has already happened and stands.
+            if let Err(e) = self.deps.access_extension.forget_space(id) {
+                tracing::warn!("space {id} deleted, but forgetting its grants failed: {e}");
+            }
             folder
             // The lock, then the retired instance (its watcher and index
             // worker), drop here, before the folder is deleted.
         };
         self.remove_search_index(id);
+        self.remove_lua_cache(id);
         let warning = folder.filter(|f| f.exists()).and_then(|folder| {
             let error = std::fs::remove_dir_all(&folder).err()?;
             tracing::warn!("could not delete {}: {error}", folder.display());
@@ -731,6 +899,49 @@ impl MultiManager {
         }
     }
 
+    /// Removes a deleted space's compiled Lua cache, unless a space with that
+    /// id exists again. Its instance, which held the cache open, is retired.
+    fn remove_lua_cache(&self, id: &str) {
+        let Some(root) = &self.root else { return };
+        if !self.state.lock().unwrap().config.spaces.contains_key(id) {
+            crate::lua_cache::remove_space_cache(&root.join(crate::lua_cache::LUA_CACHE_DIR), id);
+        }
+    }
+
+    /// Sweeps the compiled Lua caches now and every day after
+    /// (`lua_cache::sweep`), while the manager lives. Needs a tokio runtime.
+    pub fn start_lua_cache_sweeps(self: &Arc<Self>) {
+        let manager = Arc::downgrade(self);
+        crate::lua_cache::spawn_sweeps(move || {
+            let Some(manager) = manager.upgrade() else {
+                return false;
+            };
+            manager.sweep_lua_caches();
+            true
+        });
+    }
+
+    fn sweep_lua_caches(&self) {
+        let Some(root) = &self.root else { return };
+        let live: std::collections::HashSet<String> = self
+            .state
+            .lock()
+            .unwrap()
+            .config
+            .spaces
+            .keys()
+            .cloned()
+            .collect();
+        let codegen =
+            crate::handlers::lua_bundle::read_codegen(&*(self.deps.assets.client_bundle)());
+        crate::lua_cache::sweep(
+            &root.join(crate::lua_cache::LUA_CACHE_DIR),
+            &live,
+            codegen.as_deref(),
+            crate::lua_cache::unix_ms(),
+        );
+    }
+
     /// JSON view for GET /spaces: id -> { config,
     /// status: { state: "running"|"errored", reason? } }.
     pub fn list(&self) -> serde_json::Value {
@@ -745,6 +956,16 @@ impl MultiManager {
         serde_json::Value::Object(out)
     }
 
+    /// Every space's id and display name.
+    pub fn space_names(&self) -> BTreeMap<String, String> {
+        let inner = self.state.lock().unwrap();
+        inner
+            .instances
+            .iter()
+            .map(|(id, inst)| (id.clone(), inst.config.name.clone()))
+            .collect()
+    }
+
     /// User-facing space list. Administrators can reach every space; ordinary
     /// accounts see public spaces and spaces that explicitly list them as a
     /// member. Computed from the live config on every request so access
@@ -752,24 +973,58 @@ impl MultiManager {
     ///
     /// Returns `VisibleSpace`, not the stored config — see that type.
     pub fn list_accessible(&self, username: &str, admin: bool) -> Vec<VisibleSpace> {
+        let mut out = self.list_openable(username, admin);
+        if !admin {
+            out.retain(|space| space.listed);
+        }
+        out
+    }
+
+    /// `list_accessible` without hiding unlisted spaces: for callers that
+    /// decide access (MCP tools, the MCP sign-in screen), not browsing.
+    pub fn list_openable(&self, username: &str, admin: bool) -> Vec<VisibleSpace> {
         let inner = self.state.lock().unwrap();
         let mut out: Vec<VisibleSpace> = inner
             .instances
             .iter()
-            .filter(|(_, inst)| {
-                admin
-                    || inst.config.access() != SpaceAccess::None
-                    || inst.config.members.contains_key(username)
-            })
-            .map(|(id, inst)| VisibleSpace {
-                id: id.clone(),
-                name: inst.config.name.clone(),
-                binding: inst.config.binding.clone(),
-                access: inst.config.access(),
+            .filter_map(|(id, inst)| {
+                let can_open =
+                    crate::auth::AccessPolicy::level_for(&*inst.access_policy, Some(username))
+                        > crate::auth::AccessLevel::None;
+                let listed =
+                    crate::auth::AccessPolicy::listed_for(&*inst.access_policy, Some(username));
+                (admin || can_open).then(|| VisibleSpace {
+                    id: id.clone(),
+                    name: inst.config.name.clone(),
+                    binding: inst.config.binding.clone(),
+                    access: inst.config.access(),
+                    description: inst.config.description.clone(),
+                    can_open,
+                    listed,
+                })
             })
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
+    }
+
+    /// The spaces `username` may put in an MCP grant: each one they can open
+    /// and read now, with their own level there. Consent and the dashboard's
+    /// grant editor both offer exactly these.
+    pub fn grantable(
+        &self,
+        username: &str,
+        admin: bool,
+    ) -> Vec<(VisibleSpace, Arc<SpaceInstance>, crate::auth::AccessLevel)> {
+        self.list_openable(username, admin)
+            .into_iter()
+            .filter_map(|space| {
+                let instance = self.instance(&space.id)?;
+                let level =
+                    crate::auth::AccessPolicy::level_for(&*instance.access_policy, Some(username));
+                (level >= crate::auth::AccessLevel::Read).then_some((space, instance, level))
+            })
+            .collect()
     }
 
     /// JSON view for GET /spaces/{id}; `None` when there is no such space.
@@ -891,7 +1146,7 @@ pub(super) fn kept_folder(old: Option<&SpaceConfig>, new: Option<&SpaceConfig>) 
 
 /// The keys [`space_json`] adds to a space's config: [`MultiManager::patch`]
 /// ignores them.
-const DERIVED_KEYS: [&str; 2] = ["status", "bindingWarning"];
+const DERIVED_KEYS: [&str; 3] = ["status", "bindingWarning", "mountClashes"];
 
 fn space_json(inst: &SpaceInstance, warning: Option<&String>) -> serde_json::Value {
     let mut v = serde_json::to_value(&inst.config).unwrap_or_default();
@@ -906,20 +1161,30 @@ fn space_json(inst: &SpaceInstance, warning: Option<&String>) -> serde_json::Val
     }
     // Present, `null` when it follows the default (its config omits it).
     v["semanticSearch"] = serde_json::json!(inst.config.semantic_search);
+    let clashes = inst
+        .mounts
+        .as_ref()
+        .map(|m| m.hidden_host_files())
+        .unwrap_or_default();
+    if !clashes.is_empty() {
+        v["mountClashes"] = serde_json::json!(clashes);
+    }
     v
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::multi::config::{Binding, MemberEntry, MemberRole, SpaceConfig};
     use crate::multi::instance::{AssetFactories, InstanceAuth, InstanceDeps};
     use silverbullet_server_common::space::MemorySpacePrimitives;
 
     mod in_memory;
+    mod listing;
+    mod mounts;
     mod search;
 
-    fn deps(root: &std::path::Path) -> InstanceDeps {
+    pub(crate) fn deps(root: &std::path::Path) -> InstanceDeps {
         InstanceDeps {
             root: Some(root.to_path_buf()),
             assets: AssetFactories {
@@ -931,20 +1196,23 @@ mod tests {
             runtime_idle_timeout: Default::default(),
             runtime: Arc::new(|_| None),
             metrics: None,
-            auth: InstanceAuth::Accounts {
-                users: crate::multi::users::UserStore::create_empty(root).unwrap(),
-                authenticator: std::sync::Arc::new(crate::auth::Authenticator::from_secret_bytes(
+            auth: InstanceAuth::accounts(
+                crate::multi::users::UserStore::create_empty(root).unwrap(),
+                std::sync::Arc::new(crate::auth::Authenticator::from_secret_bytes(
                     vec![8; 32],
                     "v1".into(),
                 )),
-                session: crate::multi::access::SessionPolicy::default(),
-            },
+                crate::multi::access::SessionPolicy::default(),
+            ),
             version: "test".into(),
             main_port: 3000,
             disable_service_worker: true,
             shell_disabled: false,
             shutdown: None,
             search: crate::search::SpaceSearch::in_memory(),
+            access_extension: std::sync::Arc::new(crate::multi::policy::MountsOn),
+            mount_directory: Default::default(),
+            runtime_provider: None,
         }
     }
 
@@ -952,7 +1220,7 @@ mod tests {
         SpaceConfig::test(name, binding)
     }
 
-    fn boot(root: &std::path::Path) -> std::sync::Arc<MultiManager> {
+    pub(crate) fn boot(root: &std::path::Path) -> std::sync::Arc<MultiManager> {
         MultiManager::boot(root.to_path_buf(), deps(root), BTreeSet::new()).unwrap()
     }
 
@@ -1228,6 +1496,18 @@ mod tests {
         );
         let persisted = ServerConfig::load(&dir.path().join("server.json")).unwrap();
         assert_eq!(persisted.extra["future"], true);
+    }
+
+    #[tokio::test]
+    async fn a_stored_loopback_allow_host_without_a_port_does_not_stop_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("server.json"),
+            r#"{"proxy":{"allowHosts":["localhost","localhost:11434"]}}"#,
+        )
+        .unwrap();
+        let m = boot(dir.path());
+        assert_eq!(m.proxy_allow_hosts(), ["localhost:11434"]);
     }
 
     #[tokio::test]
@@ -1524,6 +1804,82 @@ mod tests {
         assert!(matches!(m.delete(&id), Err(ApiError::NotFound)));
     }
 
+    /// `deps` whose client bundle names codegen `cg1`, so instances open a compiled Lua cache.
+    fn deps_with_codegen(root: &Path) -> InstanceDeps {
+        InstanceDeps {
+            assets: AssetFactories {
+                client_bundle: Box::new(|| {
+                    let bundle = MemorySpacePrimitives::new();
+                    silverbullet_server_common::SpacePrimitives::write_file(
+                        &bundle,
+                        ".client/lua-codegen.json",
+                        br#"{"codegen": "cg1"}"#,
+                        None,
+                    )
+                    .unwrap();
+                    Box::new(bundle)
+                }),
+                base_fs: Box::new(|| Box::new(MemorySpacePrimitives::new())),
+            },
+            ..deps(root)
+        }
+    }
+
+    fn create_at(m: &MultiManager, name: &str, prefix: &str) -> String {
+        m.create(
+            payload(
+                name,
+                Binding::Prefix {
+                    prefix: prefix.into(),
+                },
+            ),
+            PreparedStarter::None,
+        )
+        .unwrap()
+        .0
+    }
+
+    #[tokio::test]
+    async fn delete_removes_the_spaces_compiled_lua_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = MultiManager::boot(
+            dir.path().into(),
+            deps_with_codegen(dir.path()),
+            BTreeSet::new(),
+        )
+        .unwrap();
+        let gone = create_at(&m, "Gone", "/gone");
+        let kept = create_at(&m, "Kept", "/kept");
+        let caches = dir.path().join(crate::lua_cache::LUA_CACHE_DIR);
+        assert!(caches.join(&gone).join("cg1").is_dir());
+        m.delete(&gone).unwrap();
+        assert!(!caches.join(&gone).exists());
+        assert!(caches.join(&kept).join("cg1").is_dir());
+    }
+
+    #[tokio::test]
+    async fn lua_cache_sweep_removes_unknown_spaces_but_not_open_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = MultiManager::boot(
+            dir.path().into(),
+            deps_with_codegen(dir.path()),
+            BTreeSet::new(),
+        )
+        .unwrap();
+        let live = create_at(&m, "Live", "/live");
+        let caches = dir.path().join(crate::lua_cache::LUA_CACHE_DIR);
+        std::fs::create_dir_all(caches.join("ghost/cg1")).unwrap();
+        m.start_lua_cache_sweeps();
+        for _ in 0..200 {
+            if !caches.join("ghost").exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!caches.join("ghost").exists());
+        assert!(caches.join(&live).join("cg1").is_dir());
+    }
+
     #[tokio::test]
     async fn delete_with_files_removes_the_folder_but_refuses_the_data_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -1784,124 +2140,5 @@ mod tests {
             !raw.contains("bindingWarning"),
             "derived key persisted: {raw}"
         );
-    }
-
-    #[tokio::test]
-    async fn visible_space_omits_sensitive_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let m = boot_with_users(dir.path(), &["bob"]);
-        let mut cfg = payload(
-            "Private",
-            Binding::Prefix {
-                prefix: "/priv".into(),
-            },
-        );
-        cfg.access = Some(SpaceAccess::None);
-        cfg.members.insert("bob".into(), Default::default());
-        m.create(cfg, PreparedStarter::None).unwrap();
-
-        let visible = m.list_accessible("bob", false);
-        assert_eq!(visible.len(), 1);
-        let json = serde_json::to_value(&visible[0]).unwrap();
-        let obj = json.as_object().unwrap();
-        let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
-        keys.sort();
-        assert_eq!(keys, vec!["access", "binding", "id", "name"]);
-        // Named explicitly so a regression names the leaked field.
-        for leaked in ["folder", "members", "shell", "runtimeApi", "logPush"] {
-            assert!(!obj.contains_key(leaked), "leaked `{leaked}`");
-        }
-    }
-
-    #[tokio::test]
-    async fn list_accessible_visibility_is_unchanged() {
-        let dir = tempfile::tempdir().unwrap();
-        let m = boot_with_users(dir.path(), &["bob", "carol"]);
-
-        let mut public = payload(
-            "Public",
-            Binding::Prefix {
-                prefix: "/pub".into(),
-            },
-        );
-        public.access = Some(SpaceAccess::Write);
-        m.create(public, PreparedStarter::None).unwrap();
-
-        let mut bobs = payload(
-            "Bobs",
-            Binding::Prefix {
-                prefix: "/bob".into(),
-            },
-        );
-        bobs.access = Some(SpaceAccess::None);
-        bobs.members.insert("bob".into(), Default::default());
-        m.create(bobs, PreparedStarter::None).unwrap();
-
-        let mut carols = payload(
-            "Carols",
-            Binding::Prefix {
-                prefix: "/carol".into(),
-            },
-        );
-        carols.access = Some(SpaceAccess::None);
-        carols.members.insert("carol".into(), Default::default());
-        m.create(carols, PreparedStarter::None).unwrap();
-
-        let names = |v: Vec<VisibleSpace>| {
-            let mut n: Vec<String> = v.into_iter().map(|s| s.name).collect();
-            n.sort();
-            n
-        };
-        assert_eq!(names(m.list_accessible("bob", false)), ["Bobs", "Public"]);
-        assert_eq!(
-            names(m.list_accessible("carol", false)),
-            ["Carols", "Public"]
-        );
-        assert_eq!(
-            names(m.list_accessible("admin", true)),
-            ["Bobs", "Carols", "Public"]
-        );
-    }
-
-    /// One private space (member "zef" only) and one `access: read` space
-    /// open to any account. Returns the `TempDir` guard alongside the
-    /// manager: `boot` writes `spaces.json` under it and `create` seeds index
-    /// pages and starts a live fs watcher per instance, so the directory must
-    /// outlive the caller's use of the manager rather than being dropped here.
-    fn manager_with_private_and_public() -> (tempfile::TempDir, std::sync::Arc<MultiManager>) {
-        let dir = tempfile::tempdir().unwrap();
-        let m = boot_with_users(dir.path(), &["zef"]);
-
-        let mut work = payload(
-            "Work",
-            Binding::Prefix {
-                prefix: "/work".into(),
-            },
-        );
-        work.access = Some(SpaceAccess::None);
-        work.members.insert("zef".into(), Default::default());
-        m.create(work, PreparedStarter::None).unwrap();
-
-        let mut wiki = payload(
-            "Public Wiki",
-            Binding::Prefix {
-                prefix: "/wiki".into(),
-            },
-        );
-        wiki.access = Some(SpaceAccess::Read);
-        m.create(wiki, PreparedStarter::None).unwrap();
-
-        (dir, m)
-    }
-
-    #[tokio::test]
-    async fn a_read_public_space_is_listed_for_every_account() {
-        let (_dir, manager) = manager_with_private_and_public();
-        let names: Vec<_> = manager
-            .list_accessible("sam", false)
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
-        assert_eq!(names, vec!["Public Wiki".to_string()]);
     }
 }

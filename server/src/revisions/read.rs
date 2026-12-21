@@ -1,4 +1,7 @@
 use super::git;
+use super::log::{
+    co_author_names, header_of, is_hex40, next_path, parse_header, raw_record, FORMAT,
+};
 use super::store::RevisionStore;
 use serde::Serialize;
 use std::path::Path;
@@ -46,6 +49,9 @@ pub struct LogCommit {
     pub files: Vec<LogFile>,
     pub added: u64,
     pub removed: u64,
+    /// The name of the space this commit belongs to, on a host's merged log.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
 }
 
 impl From<RevisionEntry> for LogCommit {
@@ -59,6 +65,7 @@ impl From<RevisionEntry> for LogCommit {
             files: Vec::new(),
             added: entry.added,
             removed: entry.removed,
+            space: None,
         }
     }
 }
@@ -72,41 +79,20 @@ pub struct SpaceLog {
     /// What differs from HEAD right now, newest state on disk -- what a
     /// snapshot would capture.
     pub uncommitted: Vec<LogFile>,
-}
-
-const FORMAT: &str =
-    "%H%x1f%ct%x1f%an%x1f%(trailers:key=Co-authored-by,valueonly,separator=%x1d)%x1f%s%x1e";
-
-/// The names in a `%(trailers:key=Co-authored-by,valueonly,separator=%x1d)`
-/// field: each value is `Name <email>`, and only the name is shown.
-fn co_author_names(field: &str) -> impl Iterator<Item = String> + '_ {
-    field
-        .split('\u{1d}')
-        .map(|value| value.split(" <").next().unwrap_or_default().trim())
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
-}
-
-fn is_hex40(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    /// Where the next page starts, while there is one: pass it as `before`.
+    /// A plain log's is its last commit's rev; a merged log's is its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 fn parse_entry(record: &str) -> Option<RevisionEntry> {
-    let mut fields = record.trim_matches(['\n', '\r']).split('\u{1f}');
-    let rev = fields.next()?.trim().to_string();
-    if !is_hex40(&rev) {
-        return None;
-    }
-    let timestamp = fields.next()?.trim().parse::<i64>().ok()? * 1000;
-    let author = fields.next()?.to_string();
-    let co_authors = co_author_names(fields.next().unwrap_or_default()).collect();
-    let message = fields.next().unwrap_or_default().to_string();
+    let header = parse_header(record)?;
     Some(RevisionEntry {
-        rev,
-        timestamp,
-        author,
-        co_authors,
-        message,
+        rev: header.rev,
+        timestamp: header.timestamp * 1000,
+        author: header.author,
+        co_authors: header.co_authors,
+        message: header.message,
         added: 0,
         removed: 0,
     })
@@ -126,24 +112,6 @@ fn parse_numstat(line: &str) -> (u64, u64, &str) {
     let removed = parse_count(fields.next().unwrap_or(""));
     let path = fields.next().unwrap_or("");
     (added, removed, path)
-}
-
-/// A `-z`-delimited chunk is a commit header iff it's wrapped in the format's
-/// leading/trailing `%x1e`; every other chunk is numstat/path data.
-fn header_of(chunk: &str) -> Option<&str> {
-    chunk
-        .strip_prefix('\u{1e}')
-        .and_then(|h| h.strip_suffix('\u{1e}'))
-}
-
-/// Consumes one path chunk, guarded by a peek so a malformed stream that
-/// puts the next commit's header where a path should be can't be swallowed
-/// into this commit.
-fn next_path<'a>(chunks: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> &'a str {
-    if chunks.peek().is_some_and(|c| header_of(c).is_some()) {
-        return "";
-    }
-    chunks.next().unwrap_or("")
 }
 
 /// A rename's empty-path numstat line is followed by its old and new path as
@@ -278,7 +246,7 @@ pub fn file_history(
     validate_space_path(space_path)?;
     let repo = store.repo_root().ok_or("no repository")?;
     let pathspec = format!(":(literal){}", store.rel(space_path));
-    let prefix = space_prefix(store);
+    let prefix = store.space_prefix();
     let (revisions, more) = log_records(
         &repo,
         before,
@@ -403,22 +371,6 @@ fn path_at_rev(
     Ok(Some(source))
 }
 
-fn show_blob(repo: &Path, rev: &str, rel: &str) -> Result<Option<Vec<u8>>, String> {
-    let spec = format!("{rev}:{rel}");
-    match git::run_bytes(repo, &["show", &spec], &[]) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e)
-            if e.contains("does not exist")
-                || e.contains("exists on disk, but not in")
-                || e.contains("bad revision")
-                || e.contains("invalid object name") =>
-        {
-            Ok(None)
-        }
-        Err(e) => Err(e),
-    }
-}
-
 pub fn file_at(
     store: &RevisionStore,
     space_path: &str,
@@ -434,11 +386,11 @@ pub fn file_at(
         return Ok(None);
     };
     let rel = store.rel(space_path);
-    if let Some(bytes) = show_blob(&repo, &rev, &rel)? {
+    if let Some(bytes) = git::show_blob(&repo, &rev, &rel)? {
         return Ok(Some(bytes));
     }
-    match path_at_rev(&repo, &rev, &rel, space_prefix(store).as_deref())? {
-        Some(historical) => show_blob(&repo, &rev, &historical),
+    match path_at_rev(&repo, &rev, &rel, store.space_prefix().as_deref())? {
+        Some(historical) => git::show_blob(&repo, &rev, &historical),
         None => Ok(None),
     }
 }
@@ -493,7 +445,7 @@ pub fn file_diff(
     if let Some(diff) = show_diff(&repo, &rev, &rel)? {
         return Ok(Some(diff));
     }
-    match path_at_rev(&repo, &rev, &rel, space_prefix(store).as_deref())? {
+    match path_at_rev(&repo, &rev, &rel, store.space_prefix().as_deref())? {
         Some(historical) => show_diff(&repo, &rev, &historical),
         None => Ok(None),
     }
@@ -534,28 +486,45 @@ fn range_args(from: &str, to: &RangeEnd) -> Vec<String> {
     }
 }
 
+/// The diff of one file across a range, with `context` lines around each
+/// change. With `renamed_from`, the file's path before a rename within the
+/// range, git pairs the two so only the content change shows rather than
+/// the whole file as added.
 pub fn range_file_diff(
     store: &RevisionStore,
     space_path: &str,
+    renamed_from: Option<&str>,
     from: &str,
     to: &RangeEnd,
+    context: u32,
 ) -> Result<Option<String>, String> {
     validate_space_path(space_path)?;
+    if let Some(old) = renamed_from {
+        validate_space_path(old)?;
+    }
     if !is_hex40(from) {
         return Err("invalid revision".to_string());
     }
     let repo = store.repo_root().ok_or("no repository")?;
     let pathspec = format!(":(literal){}", store.rel(space_path));
+    let old_pathspec = renamed_from.map(|old| format!(":(literal){}", store.rel(old)));
     let range = range_args(from, to);
+    let unified = format!("--unified={context}");
     let mut args: Vec<&str> = vec![
         "diff",
         "--no-color",
-        "--unified=3",
+        &unified,
         "--no-ext-diff",
         "--no-textconv",
     ];
+    if old_pathspec.is_some() {
+        args.push("-M");
+    }
     args.extend(range.iter().map(String::as_str));
     args.push("--");
+    if let Some(old) = &old_pathspec {
+        args.push(old);
+    }
     args.push(&pathspec);
     let diff = git::run_diff(&repo, &args)?;
     Ok(if diff.trim().is_empty() {
@@ -655,7 +624,7 @@ pub fn range_summary(
         return Err("invalid revision".to_string());
     }
     let repo = store.repo_root().ok_or("no repository")?;
-    let prefix = space_prefix(store);
+    let prefix = store.space_prefix();
     let pathspec = prefix.as_ref().map(|p| format!(":(literal){p}"));
     let range = range_args(from, to);
 
@@ -725,24 +694,9 @@ fn status_name(code: &str) -> &'static str {
     }
 }
 
-/// The status letter of a `--raw` record, which numstat lines never match
-/// because they start with a digit or `-` rather than a colon.
-fn raw_status(line: &str) -> Option<&str> {
-    line.strip_prefix(':')?.split_whitespace().last()
-}
-
-fn space_prefix(store: &RevisionStore) -> Option<String> {
-    let full = store.rel("");
-    if full.is_empty() {
-        None
-    } else {
-        Some(full)
-    }
-}
-
 pub fn uncommitted_files(store: &RevisionStore) -> Result<Vec<LogFile>, String> {
     let repo = store.repo_root().ok_or("no repository")?;
-    let prefix = space_prefix(store);
+    let prefix = store.space_prefix();
     let pathspec = prefix.as_ref().map(|p| format!(":(literal){p}"));
     let mut args: Vec<&str> = vec!["status", "--porcelain", "-z", "--untracked-files=all", "--"];
     if let Some(p) = &pathspec {
@@ -900,7 +854,7 @@ fn space_log_records(
         if line.is_empty() {
             continue;
         }
-        if let Some(code) = raw_status(line) {
+        if let Some(code) = raw_record(line).map(|r| r.status) {
             let name = if code.starts_with('R') || code.starts_with('C') {
                 rename_new_path(&mut chunks)
             } else {
@@ -960,7 +914,7 @@ pub fn activity(
     top: usize,
 ) -> Result<Activity, String> {
     let repo = store.repo_root().ok_or("no repository")?;
-    let prefix = space_prefix(store);
+    let prefix = store.space_prefix();
     // `--max-age` takes a raw timestamp; `--since` runs it through approxidate,
     // which misreads small numbers such as 0 as dates relative to now.
     let since_arg = format!("--max-age={since}");
@@ -1049,7 +1003,7 @@ pub fn space_log(
 ) -> Result<SpaceLog, String> {
     let repo = store.repo_root().ok_or("no repository")?;
     let mode = store.mode().as_str().to_string();
-    let prefix = space_prefix(store);
+    let prefix = store.space_prefix();
 
     // Git has no OR between `--grep` and `--author`, so a phrase runs the
     // log twice and the results are unioned by rev. Both invocations share
@@ -1096,15 +1050,18 @@ pub fn space_log(
             commits: Vec::new(),
             more: false,
             uncommitted: Vec::new(),
+            cursor: None,
         });
     };
 
+    let cursor = commits.last().filter(|_| more).map(|c| c.rev.clone());
     Ok(SpaceLog {
         mode,
         commits,
         more,
         // Best effort: a log that lists commits is still useful if this fails.
         uncommitted: uncommitted_files(store).unwrap_or_default(),
+        cursor,
     })
 }
 
@@ -1833,6 +1790,15 @@ mod tests {
             0
         );
         assert_eq!(space_log(&store, None, 50, None).unwrap().commits.len(), 3);
+
+        // Pages by its `cursor` (the last commit's rev) while there is more.
+        let first = space_log(&store, None, 2, None).unwrap();
+        assert!(first.more);
+        assert_eq!(first.cursor.as_deref(), Some(first.commits[1].rev.as_str()));
+        let rest = space_log(&store, first.cursor.as_deref(), 2, None).unwrap();
+        assert_eq!(rest.commits.len(), 1);
+        assert!(!rest.more);
+        assert_eq!(rest.cursor, None);
     }
 
     /// Reaching git as a bare argv token, the phrase is a flag: `git log`
@@ -1947,7 +1913,7 @@ mod tests {
     fn range_file_diff_spans_several_commits() {
         let dir = tempfile::tempdir().unwrap();
         let (store, first) = three_commit_repo(&dir);
-        let diff = range_file_diff(&store, "note.md", &first, &RangeEnd::Head)
+        let diff = range_file_diff(&store, "note.md", None, &first, &RangeEnd::Head, 3)
             .unwrap()
             .unwrap();
         assert!(diff.contains("-one"), "{diff}");
@@ -1960,7 +1926,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (store, first) = three_commit_repo(&dir);
         std::fs::write(dir.path().join("note.md"), b"four\n").unwrap();
-        let diff = range_file_diff(&store, "note.md", &first, &RangeEnd::Working)
+        let diff = range_file_diff(&store, "note.md", None, &first, &RangeEnd::Working, 3)
             .unwrap()
             .unwrap();
         assert!(diff.contains("+four"), "{diff}");

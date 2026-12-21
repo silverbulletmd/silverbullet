@@ -141,20 +141,25 @@ impl Fixture {
             runtime_availability: silverbullet_server::runtime::RuntimeAvailability::Available,
             runtime_idle_timeout: Default::default(),
             metrics: None,
-            auth: InstanceAuth::Accounts {
-                users: users.clone(),
-                authenticator: Arc::new(Authenticator::from_secret_bytes(
+            auth: InstanceAuth::accounts(
+                users.clone(),
+                Arc::new(Authenticator::from_secret_bytes(
                     vec![19; 32],
                     "fixture".into(),
                 )),
-                session: Default::default(),
-            },
+                Default::default(),
+            ),
             version: "fixture".into(),
             main_port: 3000,
             disable_service_worker: true,
             shell_disabled: true,
             shutdown: None,
             search: silverbullet_server::search::SpaceSearch::in_memory(),
+            access_extension: std::sync::Arc::new(
+                silverbullet_server::multi::policy::NoAccessExtension,
+            ),
+            mount_directory: Default::default(),
+            runtime_provider: None,
         };
         let manager = MultiManager::boot(
             dir.path().into(),
@@ -685,12 +690,15 @@ async fn runtime_administration_requires_admin_and_targets_one_runtime() {
     use silverbullet_server::multi::admin_api::{build_admin_api_router, AdminState};
     let f = Fixture::new();
     let space = f.space("/one", false);
-    let admin = build_admin_api_router(Arc::new(AdminState::new(
-        f.manager.clone(),
-        f.users.clone(),
-        Arc::new(Authenticator::from_secret_bytes(vec![9; 32], "v1".into())),
-        silverbullet_server::runtime::RuntimeAvailability::Available,
-    )));
+    let admin = build_admin_api_router(
+        Arc::new(AdminState::new(
+            f.manager.clone(),
+            f.users.clone(),
+            Arc::new(Authenticator::from_secret_bytes(vec![9; 32], "v1".into())),
+            silverbullet_server::runtime::RuntimeAvailability::Available,
+        )),
+        axum::Router::new(),
+    );
     for credential in [None, Some(f.bearer("writer-one"))] {
         let expected = if credential.is_none() {
             StatusCode::UNAUTHORIZED

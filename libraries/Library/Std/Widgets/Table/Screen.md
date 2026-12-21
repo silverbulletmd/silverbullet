@@ -5,6 +5,7 @@ The table widget's view state: what it holds and the key it is kept under, in th
 
 ```space-lua
 -- priority: 25
+-- lazy: true
 tableKit = tableKit or {}
 
 local function viewKey(opts, tag, columns)

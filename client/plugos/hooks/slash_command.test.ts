@@ -1,11 +1,10 @@
-import { readFileSync } from "node:fs";
 import { CompletionContext } from "@codemirror/autocomplete";
 import { EditorState } from "@codemirror/state";
 import type { SyntaxNode } from "@lezer/common";
-import { beforeAll, describe, expect, test } from "vitest";
+import { beforeAll, describe, expect, test, vi } from "vitest";
 import { loadConfig } from "../../boot_config.ts";
 import { buildExtendedMarkdownLanguage } from "../../markdown_parser/parser.ts";
-import { extractSpaceLuaFromPageText } from "../../space_lua_blocks_test_util.ts";
+import { pageSpaceLua } from "../../space_lua_blocks_test_util.ts";
 import type { SlashCommand } from "../../types/command.ts";
 import {
   SLASH_GROUPS,
@@ -15,6 +14,15 @@ import {
   slashMatchScore,
   slashMenuOptions,
 } from "./slash_command.ts";
+
+// Parse the Std Lua once per file, not once per test
+vi.mock(import("../../space_lua/parse.ts"), async (importOriginal) => {
+  const parse = await importOriginal();
+  const { memoizeParseBlock } = await import(
+    "../../space_lua/parse_memo_test_util.ts"
+  );
+  return { ...parse, parseBlock: memoizeParseBlock(parse.parseBlock) };
+});
 
 function stubClient(configured: Record<string, SlashCommand> = {}) {
   return {
@@ -239,7 +247,7 @@ async function stdSlashCommands(): Promise<Record<string, SlashCommand>> {
     "libraries/Library/Std/APIs/Date.md",
     "libraries/Library/Std/Editor/Signature.md",
   ]
-    .map((path) => extractSpaceLuaFromPageText(readFileSync(path, "utf8")))
+    .map(pageSpaceLua)
     .join("\n");
   const config = await loadConfig([{ ref: "std", code: lua }], {}, false);
   return config.get("slashCommands", {});
@@ -389,7 +397,7 @@ describe("running the Std slash commands", () => {
       "libraries/Library/Std/APIs/Command.md",
       "libraries/Library/Std/Slash Commands/Slash.md",
     ]
-      .map((path) => extractSpaceLuaFromPageText(readFileSync(path, "utf8")))
+      .map(pageSpaceLua)
       .join("\n");
     const config = await loadConfig([{ ref: "std", code: lua }], client, false);
     const commands = config.get<Record<string, SlashCommand>>(
@@ -475,7 +483,7 @@ test("a callout template turns the line into a callout (slashCommand.convertLine
     "libraries/Library/Std/Config.md",
     "libraries/Library/Std/APIs/Command.md",
   ]
-    .map((path) => extractSpaceLuaFromPageText(readFileSync(path, "utf8")))
+    .map(pageSpaceLua)
     .join("\n");
   const config = await loadConfig(
     [

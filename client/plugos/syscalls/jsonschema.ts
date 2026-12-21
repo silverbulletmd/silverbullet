@@ -28,6 +28,7 @@ format.identities = (data: string) =>
   (data.match(/\[\[[^\]]*\]\]|[^,\s]+/g) ?? []).every((n) => hasName(n, "@"));
 
 const schemaCache = new Map<string, Validator>();
+const validatorByObject = new WeakMap<object, Validator>();
 
 function formatErrors(errors: OutputUnit[]): string {
   // Filter out "properties" wrapper errors, keep only the specific leaf errors
@@ -46,14 +47,27 @@ function formatErrors(errors: OutputUnit[]): string {
     .join(", ");
 }
 
+/**
+ * The validator for `schema`: looked up by identity first (the same schema
+ * object validates many values), then by content.
+ */
+function validatorFor(schema: any): Validator {
+  const isObject = typeof schema === "object" && schema !== null;
+  let validator = isObject ? validatorByObject.get(schema) : undefined;
+  if (validator) return validator;
+  const schemaKey = JSON.stringify(schema);
+  validator = schemaCache.get(schemaKey);
+  if (!validator) {
+    validator = new Validator(schema, "7");
+    schemaCache.set(schemaKey, validator);
+  }
+  if (isObject) validatorByObject.set(schema, validator);
+  return validator;
+}
+
 export function validateObject(schema: any, object: any): undefined | string {
   try {
-    const schemaKey = JSON.stringify(schema);
-    if (!schemaCache.has(schemaKey)) {
-      const validator = new Validator(schema, "7");
-      schemaCache.set(schemaKey, validator);
-    }
-    const validator = schemaCache.get(schemaKey)!;
+    const validator = validatorFor(schema);
     const result = validator.validate(stripFunctions(object));
     if (result.valid) {
       return;

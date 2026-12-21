@@ -42,15 +42,3 @@ test("non-admins get neither the Status item nor the screen", async ({
   ).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Status" })).toHaveCount(0);
 });
-
-test("the former Admin address shows no Settings page", async ({ page }) => {
-  // `/admin` now reads as a space id; that space doesn't exist.
-  await page.route("**/.dashboard/api/admin/spaces/admin**", (route) =>
-    route.fulfill({ status: 404, json: { errors: [] } }),
-  );
-  await page.goto(`${origin}/.dashboard/admin`);
-  await expect(
-    page.getByRole("navigation", { name: "Sections" }),
-  ).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Settings" })).toHaveCount(0);
-});

@@ -1,23 +1,42 @@
 import {
   iconNames,
   iconSvgOrNull,
+  iconsLoaded,
   loadIcons,
 } from "../../../plug-api/ui/icons/registry.ts";
 import type { SysCallMapping } from "../system.ts";
 
-async function svg(name: unknown): Promise<string | null> {
+function svg(name: unknown): string | null | Promise<string | null> {
   if (typeof name !== "string" || !name) return null;
-  await loadIcons();
-  return iconSvgOrNull(name);
+  const cached = iconSvgOrNull(name);
+  if (cached || iconsLoaded()) return cached;
+  return loadIcons().then(() => iconSvgOrNull(name));
 }
 
-async function resolve(names: unknown): Promise<Record<string, string>> {
-  await loadIcons();
+function resolve(
+  names: unknown,
+): Record<string, string> | Promise<Record<string, string>> {
   const out: Record<string, string> = {};
-  for (const name of Array.isArray(names) ? names : []) {
+  const list = Array.isArray(names) ? names : [];
+  let missing = false;
+  for (const name of list) {
     if (typeof name !== "string") continue;
     const markup = iconSvgOrNull(name);
-    if (markup) out[name] = markup;
+    if (markup) {
+      out[name] = markup;
+    } else {
+      missing = true;
+    }
+  }
+  if (missing && !iconsLoaded()) {
+    return loadIcons().then(() => {
+      for (const name of list) {
+        if (typeof name !== "string" || name in out) continue;
+        const markup = iconSvgOrNull(name);
+        if (markup) out[name] = markup;
+      }
+      return out;
+    });
   }
   return out;
 }
@@ -66,9 +85,9 @@ export function iconSyscalls(): SysCallMapping {
       ],
     },
     "icon.names": {
-      callback: async () => {
-        await loadIcons();
-        return iconNames();
+      callback: () => {
+        if (iconsLoaded()) return iconNames();
+        return loadIcons().then(() => iconNames());
       },
       description: "Lists every available Lucide icon name, sorted.",
       parameters: [],

@@ -7,12 +7,14 @@ import {
   type Range,
   StateEffect,
   StateField,
+  type Text,
   Transaction,
 } from "@codemirror/state";
 import {
   Decoration,
   type DecorationSet,
   EditorView,
+  type Rect,
   showTooltip,
   WidgetType,
 } from "@codemirror/view";
@@ -68,13 +70,17 @@ export const externalPresenceField = StateField.define<PresenceState>({
       const now = Date.now();
       const added: PresenceHunk[] = [];
       tr.changes.iterChanges((_fromA, _toA, fromB, toB, inserted) => {
-        // Ending a line's hunk before its newline keeps local typing at the
-        // end of that line out of it (`to` maps with assoc -1).
+        // Ending a hunk before its trailing newlines keeps local typing at the
+        // end of its last line out of it (`to` maps with assoc -1), and keeps
+        // the blank line after an inserted paragraph from counting as its end.
+        const text = inserted.toString();
+        const trailing = text.length - text.replace(/\n+$/, "").length;
         const end =
-          inserted.length > 1 &&
-          inserted.sliceString(inserted.length - 1) === "\n"
-            ? toB - 1
-            : toB;
+          trailing < text.length
+            ? toB - trailing
+            : text.length > 1
+              ? toB - 1
+              : toB;
         added.push({ from: fromB, to: end, time: now, source });
       });
       if (added.length > 0) {
@@ -266,9 +272,28 @@ class DeletionMarkerWidget extends WidgetType {
 
 const deletionMarkerWidget = new DeletionMarkerWidget();
 
+/**
+ * Where a hunk's caret and label sit: at the end of the text it changed,
+ * never on a line of its own. Trailing newlines are stepped over, and an
+ * anchor that would land at the start of a line (a deleted or newline-only
+ * hunk at a line boundary) moves to the end of the line before it, so the
+ * label never hangs over a blank line or the untouched line that follows.
+ */
+export function presenceAnchor(doc: Text, hunk: PresenceHunk): number {
+  const from = Math.min(Math.max(hunk.from, 0), doc.length);
+  let pos = Math.min(Math.max(hunk.to, from), doc.length);
+  while (pos > from && doc.sliceString(pos - 1, pos) === "\n") {
+    pos--;
+  }
+  if (pos > 0 && doc.lineAt(pos).from === pos) {
+    pos--;
+  }
+  return pos;
+}
+
 // A pure deletion collapses to a zero-width hunk (fromB === toB in
-// tr.changes.iterChanges), so we mark the line it landed on rather than
-// drawing an inline artifact for text that's no longer there.
+// tr.changes.iterChanges), so we mark the line its label anchors to rather
+// than drawing an inline artifact for text that's no longer there.
 function deletedLineStarts(
   state: EditorState,
   hunks: PresenceHunk[],
@@ -278,8 +303,7 @@ function deletedLineStarts(
     if (h.to !== h.from) {
       continue;
     }
-    const pos = Math.min(Math.max(h.from, 0), state.doc.length);
-    starts.add(state.doc.lineAt(pos).from);
+    starts.add(state.doc.lineAt(presenceAnchor(state.doc, h)).from);
   }
   return [...starts];
 }
@@ -316,10 +340,12 @@ function buildDecorations(state: EditorState): DecorationSet {
   // Anonymous writes need only a highlight; their caret label adds no information.
   if (newest && newest.source !== "external") {
     decos.push(
+      // side -1 binds the caret to the text before it, so it stays on that
+      // visual line when the anchor falls on a soft wrap.
       Decoration.widget({
         widget: new GhostCaretWidget(newest.source),
-        side: 1,
-      }).range(newest.to),
+        side: -1,
+      }).range(presenceAnchor(state.doc, newest)),
     );
   }
   return Decoration.set(decos, true);
@@ -355,9 +381,16 @@ export function externalPresence(): Extension {
         return null;
       }
       return {
-        pos: newest.to,
+        pos: presenceAnchor(state.doc, newest),
         above: true,
-        create: () => ({ dom: buildPresenceLabelElement(newest.source) }),
+        create: (view) => ({
+          dom: buildPresenceLabelElement(newest.source),
+          // Measure against the text before the anchor, like the caret, so a
+          // soft wrap there doesn't lift the label onto the next visual line.
+          // CodeMirror hides a tooltip whose coords are null, as it does
+          // for its own coordsAtPos; the type just doesn't say so.
+          getCoords: (pos) => view.coordsAtPos(pos, -1) as Rect,
+        }),
       };
     }),
     presenceExpiry,

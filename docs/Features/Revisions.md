@@ -10,12 +10,23 @@ references:
 SilverBullet can automatically keep a full revision history of your [[Reference/Concepts/Space]] backed by a [Git](https://git-scm.com/) repository.
 
 # Browsing history
-If revisions are enabled, there will be two additional views in the editor:
+If revisions are enabled, there will be three additional views in the editor:
 
 * ${widgets.commandButton("Revision: Page History")} lists the current page’s revisions, newest first. Selecting one opens a preview showing the change as a color-coded diff, switch to **Content** to read the whole page as it was at that point. **Restore** puts that version back into the editor as a single undo step.
 * ${widgets.commandButton("Revision: Space History")} lists commits across the whole space.
+* ${widgets.commandButton("Revision: Recent Changes")} sums up what changed, page by page (see [[#Recent changes]]).
 
-Whatever has changed since the last commit heads both views as an **Uncommitted changes** entry — in the space-wide log it opens up to list every file involved. Selecting it shows the change. There is nothing to restore, since it is what is already on disk.
+Whatever has changed since the last commit heads both history views as an **Uncommitted changes** entry — in the space-wide log it opens up to list every file involved. Selecting it shows the change. There is nothing to restore, since it is what is already on disk.
+
+# Recent changes
+${widgets.commandButton("Revision: Recent Changes")} (`Ctrl-Alt-u`, `Ctrl-Alt-h` on Mac) shows what changed lately, page by page, newest first. Each row names the page, the headings that were touched, a short excerpt of what was added, who made the change, and how many lines were added and removed.
+
+* Edits to the same page less than an hour apart are folded into one row, an editing burst.
+* A renamed page gets its own row, naming the old and new names; edits made under the new name show up as a separate row. A deleted page also gets a row of its own.
+* Only pages are listed, not attachments or anything in `Library/`. A page created and deleted within one editing burst does not show up.
+* Select a row to open the page; on a deleted page's row, this shows what was deleted instead. Press `Space` to preview a row's changes across the whole burst without leaving the list. Use **Load more…** at the end to go further back.
+* It opens as a modal window by default. Use the placement button to dock it in a sidebar instead; SilverBullet remembers your choice.
+* A change appears once it is committed, so there can be a short delay after you edit. Use `Revision: Create snapshot` to commit right away.
 
 # Modes
 The revision mode is configured at a per-space level in [[Dashboard]]:

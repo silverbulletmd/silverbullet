@@ -5,6 +5,7 @@ import {
   Checkbox,
   Input,
   Select,
+  Loading,
 } from "@silverbulletmd/silverbullet/ui";
 import { useEffect, useRef, useState } from "preact/hooks";
 import {
@@ -293,7 +294,9 @@ export function GitSyncPage({
           )}
           {!session ? (
             <>
-              {!status && !statusError && <p>Loading connection…</p>}
+              {!status && !statusError && (
+                <Loading>Loading connection…</Loading>
+              )}
               {status && (
                 <>
                   <Subheading>

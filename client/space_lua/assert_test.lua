@@ -8,7 +8,7 @@ end
 local function raises(expected, ...)
   local ok, err = pcall(assert, ...)
   check(not ok, "expected an error for " .. expected)
-  check(err == expected, "expected error '" .. expected .. "', got '" .. tostring(err) .. "'")
+  check(err == expected, "expected error '" .. tostring(expected) .. "', got '" .. tostring(err) .. "'")
 end
 
 -- Returns all its arguments
@@ -27,7 +27,7 @@ check(assert(t) == t, "a table is truthy")
 raises("assertion failed!", false)
 raises("assertion failed!", nil)
 raises("boom", false, "boom")
-raises("12", nil, 12)
+raises(12, nil, 12) -- a number stays a number
 
 -- A call's results all become arguments
 local function failing() return false, "from call" end

@@ -131,7 +131,7 @@ fn runtime_api_evaluates_lua_against_headless_chrome() {
     let mut server = Server::spawn(&mut cmd, &chrome);
 
     let base = format!("http://127.0.0.1:{port}");
-    let http = reqwest::blocking::Client::builder()
+    let http = silverbullet_server_common::http_client::blocking_client_builder()
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap();
@@ -299,7 +299,7 @@ fn runtime_api_survives_the_client_reloading_its_ui() {
         .env("SB_CHROME_DATA_DIR", &chrome_data);
     let mut server = Server::spawn(&mut cmd, &chrome);
     let base = format!("http://127.0.0.1:{port}");
-    let http = reqwest::blocking::Client::builder()
+    let http = silverbullet_server_common::http_client::blocking_client_builder()
         .timeout(Duration::from_secs(30))
         .build()
         .unwrap();
@@ -379,7 +379,7 @@ fn host_bound_runtime_boots_core_and_reads_its_space() {
         .env("SB_CHROME_DATA_DIR", &chrome_data);
     let mut server = Server::spawn(&mut cmd, &chrome);
     let base = format!("http://127.0.0.1:{port}");
-    let http = reqwest::blocking::Client::builder()
+    let http = silverbullet_server_common::http_client::blocking_client_builder()
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap();

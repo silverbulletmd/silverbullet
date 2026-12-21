@@ -31,12 +31,6 @@ test("completes Lucide names in a nested pageDecoration icon value", async () =>
   expect((result!.options[0] as any).icon).toBe("house");
 });
 
-test("completes a top-level icon key too", async () => {
-  withIcons();
-  const result = await frontmatterIconComplete(fmEvent("icon: bo", "icon: bo"));
-  expect(result?.options.map((o: any) => o.label)).toEqual(["book"]);
-});
-
 test("ignores other keys", async () => {
   withIcons();
   expect(

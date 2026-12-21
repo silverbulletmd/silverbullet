@@ -25,7 +25,7 @@
     {
       "name": "read",
       "title": "Read a page",
-      "description": "Read a page's Markdown and revision. `offset`/`limit` read a numbered slice; `outline` maps a long page first; `rendered` shows it as displayed, with lint problems (needs the runtime); `pages` reads several; a name ending in \"/\" lists the pages under it. Output is capped.",
+      "description": "Read Markdown and revision. Use page (trailing / lists a folder), pages or ranges. Output capped.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -35,21 +35,45 @@
           },
           "page": {
             "type": "string",
-            "description": "Page name, e.g. \"Projects/Garden Plan\". The .md extension is optional, except for a name ending in a dot and letters or digits (\"Notes v1.2\"), which otherwise names a document."
+            "description": "Page name. Add .md for names like Notes v1.2 to distinguish documents."
           },
           "pages": {
             "type": "array",
             "items": {
               "type": "string"
             },
+            "description": "Several whole pages, instead of `page`.",
             "minItems": 1,
-            "maxItems": 20,
-            "description": "Several whole pages, instead of `page`."
+            "maxItems": 20
+          },
+          "ranges": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "page": {
+                  "type": "string"
+                },
+                "offset": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "limit": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "additionalProperties": false,
+              "required": ["page", "offset", "limit"]
+            },
+            "description": "Numbered slices instead of whole pages.",
+            "minItems": 1,
+            "maxItems": 20
           },
           "offset": {
             "type": "integer",
             "minimum": 1,
-            "description": "First line to return (1-based)."
+            "description": "First line (1-based)."
           },
           "limit": {
             "type": "integer",
@@ -58,7 +82,7 @@
           },
           "rendered": {
             "type": "boolean",
-            "description": "Evaluate the page as it displays, and list lint problems."
+            "description": "Evaluate the page's queries (widgets left out), and list lint problems."
           },
           "outline": {
             "type": "boolean",
@@ -85,7 +109,7 @@
           },
           "page": {
             "type": "string",
-            "description": "Page name, e.g. \"Projects/Garden Plan\". The .md extension is optional, except for a name ending in a dot and letters or digits (\"Notes v1.2\"), which otherwise names a document."
+            "description": "Page name. Add .md for names like Notes v1.2 to distinguish documents."
           },
           "content": {
             "type": "string",
@@ -118,11 +142,10 @@
           },
           "page": {
             "type": "string",
-            "description": "Page name, e.g. \"Projects/Garden Plan\". The .md extension is optional, except for a name ending in a dot and letters or digits (\"Notes v1.2\"), which otherwise names a document."
+            "description": "Page name. Add .md for names like Notes v1.2 to distinguish documents."
           },
           "edits": {
             "type": "array",
-            "minItems": 1,
             "items": {
               "type": "object",
               "properties": {
@@ -133,9 +156,10 @@
                   "type": "string"
                 }
               },
-              "required": ["oldText", "newText"],
-              "additionalProperties": false
-            }
+              "additionalProperties": false,
+              "required": ["oldText", "newText"]
+            },
+            "minItems": 1
           },
           "dryRun": {
             "type": "boolean",
@@ -158,7 +182,7 @@
     {
       "name": "search",
       "title": "Search pages",
-      "description": "Full-text search over a space's pages. Modes: \"words\" (default; all words, any order), \"phrase\" (exact phrase) and \"semantic\" (by meaning, where the space has it). Returns matching passages with their page, line and heading.",
+      "description": "Find passages. Default semantic where enabled, else words (all, then relaxed). Use phrase for wording. Only scope library includes built-in Library/Std code. Related takes a page name as text, no alternatives or include.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -167,18 +191,42 @@
             "description": "Space name or id, as listed by `help`."
           },
           "text": {
-            "type": "string",
-            "description": "What to search for."
+            "type": "string"
           },
           "mode": {
             "type": "string",
-            "enum": ["words", "phrase", "semantic"]
+            "enum": ["words", "phrase", "semantic", "related"]
+          },
+          "alternatives": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 2
+          },
+          "scope": {
+            "type": "string",
+            "enum": ["pages", "library", "all"]
+          },
+          "include": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Only these exact page names (omit .md)."
+          },
+          "exclude": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Skip these page names."
           },
           "limit": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 50,
-            "description": "Maximum number of pages (default 20)."
+            "description": "Pages across all queries (default 20).",
+            "maximum": 50
           }
         },
         "required": ["space", "text"],

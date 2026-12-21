@@ -22,6 +22,11 @@ view.define {
     end
   end,
 }
+
+-- some comment
+function helloThere()
+  print("hi!!")
+end
 ```
 
 ```space-style
@@ -139,7 +144,13 @@ local function movedBySuffix(pageName)
     end
     return best
   end
-  return find(pageName) or find(pageName:match("[^/]+$"))
+  local found = find(pageName) or find(pageName:match("[^/]+$"))
+  -- At boot, pageExists can miss a page created since the last visit; the
+  -- index finding it under its own name means it exists
+  if found == pageName then
+    return nil
+  end
+  return found
 end
 
 -- The #heading of an old link followed within the site, kept in the history
@@ -194,12 +205,4 @@ event.listen {
     movedHash = ""
   end,
 }
-
--- The first page can open before this script has run, so neither the stub
--- nor the listener existed yet: catch up now
-local current = editor.getCurrentPage()
-local target = current and redirectTarget(current)
-if target then
-  editor.navigate(target, true)
-end
 ```

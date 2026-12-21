@@ -192,7 +192,7 @@ test("time passing during the yield itself is not billed to busyMs", async () =>
   expect(b.lastCheck).toBe(900);
 });
 
-import { evalStatement } from "./eval.ts";
+import { evalStatement } from "./compiler/compile.ts";
 import { parseBlock } from "./parse.ts";
 import {
   LuaBuiltinFunction,
@@ -210,7 +210,7 @@ async function runLua(code: string, budget?: any) {
     (sf.threadState as any).budget = budget;
   }
   const ast = parseBlock(code, {});
-  await evalStatement(ast, new LuaEnv(global), sf, false);
+  await evalStatement(ast, new LuaEnv(global), sf);
 }
 
 const BACK_EDGES: [string, string][] = [
@@ -281,9 +281,9 @@ test("a for loop whose body goes async is still interruptible", async () => {
     {},
   );
 
-  await expect(
-    evalStatement(ast, new LuaEnv(global), sf, false),
-  ).rejects.toThrow(/stopped by the user/);
+  await expect(evalStatement(ast, new LuaEnv(global), sf)).rejects.toThrow(
+    /stopped by the user/,
+  );
 });
 
 test("pcall cannot swallow a Stop", async () => {
@@ -330,7 +330,7 @@ test("a Stop still runs <close> handlers", async () => {
   // budget stop throws synchronously; wrap the call so that still surfaces
   // as a promise rejection for `.rejects` to catch.
   await expect(
-    (async () => evalStatement(ast, new LuaEnv(global), sf, false))(),
+    (async () => evalStatement(ast, new LuaEnv(global), sf))(),
   ).rejects.toThrow(/stopped by the user/);
   expect(closed).toEqual(["closed"]);
 });
@@ -394,7 +394,7 @@ test("an ordinary error is still replaced by a throwing <close> handler", async 
     `,
     {},
   );
-  await evalStatement(ast, new LuaEnv(global), sf, false);
+  await evalStatement(ast, new LuaEnv(global), sf);
   expect(String(global.get("result"))).toMatch(/boom/);
 });
 
@@ -428,9 +428,9 @@ test("a Stop survives an async, rejecting <close> handler", async () => {
     `,
     {},
   );
-  await expect(
-    evalStatement(ast, new LuaEnv(global), sf, false),
-  ).rejects.toThrow(/stopped by the user/);
+  await expect(evalStatement(ast, new LuaEnv(global), sf)).rejects.toThrow(
+    /stopped by the user/,
+  );
 });
 
 test("an ordinary error is still replaced by an async, rejecting <close> handler", async () => {
@@ -460,7 +460,7 @@ test("an ordinary error is still replaced by an async, rejecting <close> handler
     `,
     {},
   );
-  await evalStatement(ast, new LuaEnv(global), sf, false);
+  await evalStatement(ast, new LuaEnv(global), sf);
   expect(String(global.get("result"))).toMatch(/boom/);
 });
 
@@ -497,7 +497,7 @@ test("a loop awaiting a slow syscall never accumulates busyMs", async () => {
     `,
     {},
   );
-  await evalStatement(ast, new LuaEnv(global), sf, false);
+  await evalStatement(ast, new LuaEnv(global), sf);
 
   expect(b.busyMs).toBe(0);
   expect(limitCalls).toBe(0);
@@ -552,7 +552,7 @@ async function assertNeverGrinds(
   const sf = LuaStackFrame.createWithGlobalEnv(global);
   (sf.threadState as any).budget = b;
   const ast = parseBlock(code, {});
-  await evalStatement(ast, new LuaEnv(global), sf, false);
+  await evalStatement(ast, new LuaEnv(global), sf);
   expect(b.busyMs).toBe(0);
   expect(limitCalls).toBe(0);
 }
@@ -774,12 +774,7 @@ test("each JS->Lua boundary call gets its own budget", async () => {
   const global = luaBuildStandardEnv();
   const sf = LuaStackFrame.createWithGlobalEnv(global);
   const env = new LuaEnv(global);
-  await evalStatement(
-    parseBlock("f = function() return 1 end", {}),
-    env,
-    sf,
-    false,
-  );
+  await evalStatement(parseBlock("f = function() return 1 end", {}), env, sf);
   const jsFn = luaValueToJS(global.get("f"), sf);
 
   await jsFn();
@@ -794,12 +789,7 @@ test("without a boundary factory the captured frame is reused unchanged", async 
   const global = luaBuildStandardEnv();
   const sf = LuaStackFrame.createWithGlobalEnv(global);
   const env = new LuaEnv(global);
-  await evalStatement(
-    parseBlock("f = function() return 7 end", {}),
-    env,
-    sf,
-    false,
-  );
+  await evalStatement(parseBlock("f = function() return 7 end", {}), env, sf);
   const jsFn = luaValueToJS(global.get("f"), sf);
   expect(await jsFn()).toBe(7);
 });

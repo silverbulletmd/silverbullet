@@ -12,7 +12,9 @@ use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Pr
 use tower_http::compression::CompressionLayer;
 
 use crate::auth::{AccessLevel, AuthOutcome};
-use crate::handlers::{accounts, bundle, control, fs, merge, revisions, search, tooling};
+use crate::handlers::{
+    accounts, bundle, control, fs, lua_bundle, merge, pull, revisions, search, tooling,
+};
 use crate::state::ServerState;
 
 /// Run a synchronous `SpacePrimitives` operation on the blocking thread pool so
@@ -35,6 +37,15 @@ where
     }
 }
 
+/// POSTs that only read the space: Read access suffices.
+const READ_POSTS: &[&str] = &[search::QUERY_PATH, search::RELATED_PATH, pull::PATH];
+
+/// Read routes that still refuse cross-origin cookie requests, like writes:
+/// every search endpoint, and every read POST.
+fn needs_same_origin(path: &str) -> bool {
+    path.starts_with("/.search/") || READ_POSTS.contains(&path)
+}
+
 /// Publishing current content does not publish its history; history reads
 /// require Write, while sync metadata is available to authenticated readers.
 pub(crate) fn required_level(method: &Method, path: &str) -> AccessLevel {
@@ -48,7 +59,7 @@ pub(crate) fn required_level(method: &Method, path: &str) -> AccessLevel {
         return AccessLevel::Read;
     }
 
-    if search::is_read_post(path) {
+    if *method == Method::POST && READ_POSTS.contains(&path) {
         return AccessLevel::Read;
     }
 
@@ -109,7 +120,7 @@ pub(crate) fn cross_origin_refused(
     method: &Method,
     path: &str,
 ) -> bool {
-    if required_level(method, path) != AccessLevel::Write && !search::needs_same_origin(path) {
+    if required_level(method, path) != AccessLevel::Write && !needs_same_origin(path) {
         return false;
     }
     if has_bearer(headers) || !has_session_cookie(headers) {
@@ -147,9 +158,17 @@ async fn require_authorization(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let outcome = match state.authorizer.clone() {
-        None => Some(AuthOutcome::trusted()),
-        Some(authorizer) => {
+    // An outcome already on the request was put there in-process (a host
+    // forwarding a write to a mounted space); extensions never come off the
+    // network.
+    let preset = req
+        .extensions()
+        .get::<crate::auth::authorizer::Forwarded>()
+        .map(|f| f.outcome());
+    let outcome = match (preset, state.authorizer.clone()) {
+        (Some(preset), _) => Some(preset),
+        (None, None) => Some(AuthOutcome::trusted()),
+        (None, Some(authorizer)) => {
             let ctx = crate::auth::AuthContext {
                 method: req.method(),
                 path: req.uri().path(),
@@ -172,7 +191,11 @@ async fn require_authorization(
     else {
         return refuse(&state, false);
     };
-    let level = grant.unwrap_or_else(|| state.access_policy.level_for(username.as_deref()));
+    let origin = req.extensions().get::<crate::auth::McpOrigin>().cloned();
+    let mut level = grant.unwrap_or_else(|| state.access_policy.level_for(username.as_deref()));
+    if let Some(cap) = origin.as_ref().and_then(|o| o.level_cap) {
+        level = level.min(cap);
+    }
     let is_account = username.is_some() || grant.is_some();
 
     if requires_account(req.uri().path()) && !is_account {
@@ -196,8 +219,24 @@ async fn require_authorization(
     let profile = state.identity.resolve(username.as_deref());
     let mut actor = actor_from(profile, level);
     actor.credential_version = credential_version;
+    actor.agent = origin
+        .and_then(|o| o.agent)
+        .or_else(|| is_account.then(|| declared_agent(req.headers())).flatten());
     req.extensions_mut().insert(actor);
     next.run(req).await
+}
+
+/// The agent a signed-in client says made this request, from
+/// [`silverbullet_server_common::AGENT_HEADER`]: Desktop sync sends it for
+/// files an MCP app changed. It only adds a label after the caller's own
+/// name, so it is taken at the client's word once it passes the same check
+/// as a grant's label; anything else is ignored.
+fn declared_agent(headers: &axum::http::HeaderMap) -> Option<String> {
+    let value = headers
+        .get(silverbullet_server_common::AGENT_HEADER)?
+        .to_str()
+        .ok()?;
+    crate::auth::mcp::grants::clean_label(value)
 }
 
 /// An anonymous caller is sent to the login page, because signing in is the
@@ -227,6 +266,7 @@ fn actor_from(profile: crate::auth::UserProfile, level: AccessLevel) -> crate::a
         full_name: profile.full_name,
         email: profile.email,
         level,
+        agent: None,
     }
 }
 
@@ -247,10 +287,39 @@ async fn refuse_hidden_fs_paths(
     next: Next,
 ) -> Response {
     // Use the handler's decoded path; encoded separators must not hide components.
-    if path.split(['/', '\\']).any(|part| part.starts_with('.')) {
+    if is_hidden_path(&path) {
         return axum::http::StatusCode::NOT_FOUND.into_response();
     }
     next.run(req).await
+}
+
+/// Whether a decoded space path names a dotfile or lies inside a dot-folder,
+/// which is never served. Splits on `\` too: it is a separator on Windows.
+pub(crate) fn is_hidden_path(path: &str) -> bool {
+    path.split(['/', '\\']).any(|part| part.starts_with('.'))
+}
+
+/// Refuses `/.fs` paths that aren't canonical: an empty segment (`a//b`,
+/// a leading `/`) or a backslash. Rule and mount checks compare raw path
+/// prefixes, while the disk collapses `//`, so such a path would reach a
+/// ruled or mounted file without matching its rule. Only a single trailing
+/// `/` (a folder) is allowed. Answers 404, like hidden paths.
+async fn refuse_non_canonical_fs_paths(
+    axum::extract::Path(path): axum::extract::Path<String>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let trimmed = path.strip_suffix('/').unwrap_or(&path);
+    if has_empty_segment_or_backslash(trimmed) {
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
+    next.run(req).await
+}
+
+/// Whether `path` has an empty segment (`a//b`, a leading or trailing `/`)
+/// or a backslash: not a canonical space path.
+pub(crate) fn has_empty_segment_or_backslash(path: &str) -> bool {
+    path.contains('\\') || path.split('/').any(str::is_empty)
 }
 
 async fn default_no_store(req: Request, next: Next) -> Response {
@@ -287,15 +356,49 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
             "/.fs/{*path}",
             post(fs::handle_fs_reconcile).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
-        .route_layer(middleware::from_fn(refuse_hidden_fs_paths));
+        .route_layer(middleware::from_fn(refuse_hidden_fs_paths))
+        // Inner to `mount_layer`, which forwards mounted paths' writes to
+        // their source (whose own rules then apply).
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::path_rules::path_rules_layer,
+        ))
+        // Inner to `require_authorization` (merged under it below), so it
+        // sees the caller's `Actor`.
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::multi::mounts::mount_layer,
+        ))
+        // Outermost, so neither rules nor mounts ever see a non-canonical path.
+        .route_layer(middleware::from_fn(refuse_non_canonical_fs_paths));
     let protected = Router::new()
         .route("/.config", get(control::handle_config))
         .route(
             "/.tooling",
             get(tooling::handle_tooling).layer(CompressionLayer::new()),
         )
+        .route("/.lua-bundle", get(lua_bundle::handle_manifest))
+        .route(
+            "/.lua-bundle/entries",
+            post(lua_bundle::handle_upload)
+                .layer(DefaultBodyLimit::max(lua_bundle::UPLOAD_BODY_LIMIT)),
+        )
+        .route(
+            "/.lua-bundle/{codegen}/{id}",
+            get(lua_bundle::handle_bundle).layer(CompressionLayer::new()),
+        )
+        .route(
+            "/.lua-bundle/{codegen}/chunk/{file}",
+            get(lua_bundle::handle_chunk).layer(CompressionLayer::new()),
+        )
         .route("/.client/manifest.json", get(control::handle_manifest))
         .route("/.accounts", get(accounts::handle_accounts))
+        .route(
+            pull::PATH,
+            post(pull::handle_pull)
+                .layer::<_, std::convert::Infallible>(DefaultBodyLimit::max(pull::REQUEST_BYTES))
+                .layer(CompressionLayer::new()),
+        )
         .route(
             "/.fs",
             get(fs::handle_fs_list).layer(CompressionLayer::new()),
@@ -313,11 +416,19 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .merge(search::routes(&state))
         .route("/.events", get(crate::handlers::events::handle_events))
         .route(
+            "/.events/rename",
+            post(crate::handlers::events::handle_rename_announcement),
+        )
+        .route(
             "/.revisions/_sync",
             get(revisions::handle_sync_status).post(revisions::handle_sync_now),
         )
         .route("/.revisions/_conflicts", get(revisions::handle_conflicts))
         .route("/.revisions/_activity", get(revisions::handle_activity))
+        .route(
+            "/.revisions/_feed",
+            get(revisions::handle_feed).layer(CompressionLayer::new()),
+        )
         .route(
             "/.revisions/_conflicts/{id}",
             post(revisions::handle_resolve_conflict).layer(DefaultBodyLimit::max(16 * 1024)),
@@ -615,6 +726,60 @@ mod auth_tests {
                 .unwrap();
             assert_eq!(&body[..], b"visible");
         }
+    }
+
+    #[tokio::test]
+    async fn fs_refuses_non_canonical_paths_but_serves_canonical_ones() {
+        let state = test_state();
+        state
+            .space
+            .write_file("My Notes/a.md", b"kept", None)
+            .unwrap();
+        let router = crate::build_router(Arc::new(state));
+        let send = |method: Method, uri: String| {
+            let router = router.clone();
+            async move {
+                router
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(uri)
+                            .body(Body::from("x"))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        for path in [
+            "My%20Notes//a.md",
+            "My%20Notes%2F%2Fa.md",
+            "/My%20Notes/a.md",
+            "My%20Notes%5Ca.md",
+            "My%20Notes//",
+            "My%20Notes/a.md//",
+        ] {
+            for method in [Method::GET, Method::PUT, Method::DELETE] {
+                assert_eq!(
+                    send(method.clone(), format!("/.fs/{path}")).await,
+                    StatusCode::NOT_FOUND,
+                    "{method} {path}"
+                );
+            }
+        }
+        assert_eq!(
+            send(Method::GET, "/.fs/My%20Notes/a.md".into()).await,
+            StatusCode::OK
+        );
+        assert_eq!(send(Method::GET, "/.fs/".into()).await, StatusCode::OK);
+        assert_eq!(
+            send(Method::PUT, "/.fs/My%20Notes/b.md".into()).await,
+            StatusCode::OK
+        );
+        assert!(send(Method::DELETE, "/.fs/My%20Notes/?recursive=1".into())
+            .await
+            .is_success());
     }
 
     #[tokio::test]
@@ -1127,6 +1292,128 @@ mod auth_tests {
         assert!(response.headers().get("location").is_some());
     }
 
+    fn state_for(level: AccessLevel) -> Arc<ServerState> {
+        let mut s = test_state();
+        s.authorizer = Some(Arc::new(AsUser("sam")));
+        s.access_policy = Arc::new(FixedPolicy(level));
+        Arc::new(s)
+    }
+
+    async fn send_as(
+        state: Arc<ServerState>,
+        method: &str,
+        uri: &str,
+        origin: Option<crate::auth::McpOrigin>,
+    ) -> StatusCode {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(origin) = origin {
+            req = req.extension(origin);
+        }
+        crate::build_router(state)
+            .oneshot(req.body(Body::from("hello")).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    fn read_cap() -> crate::auth::McpOrigin {
+        crate::auth::McpOrigin {
+            agent: None,
+            level_cap: Some(AccessLevel::Read),
+        }
+    }
+
+    #[tokio::test]
+    async fn cap_lowers_writer_to_read() {
+        let st = state_for(AccessLevel::Write);
+        st.space.write_file("a.md", b"hello", None).unwrap();
+        assert_eq!(
+            send_as(st.clone(), "PUT", "/.fs/a.md", Some(read_cap())).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send_as(st, "GET", "/.fs/a.md", Some(read_cap())).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn cap_never_raises_level() {
+        let origin = crate::auth::McpOrigin {
+            agent: None,
+            level_cap: Some(AccessLevel::Write),
+        };
+        assert_eq!(
+            send_as(
+                state_for(AccessLevel::Read),
+                "PUT",
+                "/.fs/a.md",
+                Some(origin)
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn capped_actor_gets_no_runtime() {
+        let st = state_for(AccessLevel::Write);
+        for (method, uri) in [
+            ("POST", "/.runtime/lua"),
+            ("POST", "/.runtime/lua_script"),
+            ("GET", "/.runtime/logs"),
+            ("GET", "/.runtime/screenshot"),
+        ] {
+            assert_eq!(
+                send_as(st.clone(), method, uri, Some(read_cap())).await,
+                StatusCode::FORBIDDEN,
+                "{method} {uri} with a read cap"
+            );
+            assert_ne!(
+                send_as(st.clone(), method, uri, None).await,
+                StatusCode::FORBIDDEN,
+                "{method} {uri} without a cap"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn origin_agent_reaches_actor() {
+        use axum::routing::get;
+        use axum::Extension;
+
+        async fn probe(Extension(actor): Extension<Actor>) -> String {
+            format!("{:?}|{:?}", actor.agent, actor.level)
+        }
+
+        let st = state_for(AccessLevel::Write);
+        let probe_router = axum::Router::new()
+            .route("/probe", get(probe))
+            .route_layer(axum::middleware::from_fn_with_state(
+                st.clone(),
+                super::require_authorization,
+            ))
+            .with_state(st);
+        let resp = probe_router
+            .oneshot(
+                Request::builder()
+                    .uri("/probe")
+                    .extension(crate::auth::McpOrigin {
+                        agent: Some("Notes Helper".into()),
+                        level_cap: None,
+                    })
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"Some(\"Notes Helper\")|Write");
+    }
+
     #[test]
     fn cross_origin_refused_policy() {
         use axum::http::{HeaderMap, HeaderValue, Method};
@@ -1393,6 +1680,7 @@ mod metrics_tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let (state, metrics) = state_with_metrics();
+        state.egress.set_allow_hosts(&[format!("127.0.0.1:{port}")]);
         let before = metrics.proxy_requests.get();
         let resp = crate::build_router(state)
             .oneshot(

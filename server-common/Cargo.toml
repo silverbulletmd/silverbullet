@@ -25,6 +25,11 @@ mime_guess = { workspace = true }
 chrono = { workspace = true }
 filetime = { workspace = true }
 reqwest = { workspace = true }
+# The OS trust store, read once per process (see `http_client.rs`); the same
+# versions reqwest's `rustls-tls-native-roots` already pulls in.
+rustls-native-certs = "0.8"
+rustls-webpki = "0.103"
+tokio = { workspace = true, features = ["net"] }
 percent-encoding = { workspace = true }
 tracing = { workspace = true }
 sha2 = { workspace = true }
@@ -38,6 +43,9 @@ rust-embed = { workspace = true }
 # macOS; `canonicalize` does not correct casing there. Windows gets the same
 # information from `std::fs::canonicalize` (which uses
 # GetFinalPathNameByHandle), so no dependency is needed there.
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { workspace = true }
 

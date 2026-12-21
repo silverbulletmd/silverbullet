@@ -30,46 +30,48 @@ afterEach(() => {
 
 test("the bare base is the spaces list", async () => {
   const { parseDashboardRoute } = await load("/.dashboard");
-  expect(parseDashboardRoute()).toEqual({ screen: "spaces" });
+  expect(parseDashboardRoute({})).toEqual({ screen: "spaces" });
 });
 
 test("index.html is the spaces list, not a space id", async () => {
   const { parseDashboardRoute } = await load("/.dashboard/index.html");
-  expect(parseDashboardRoute()).toEqual({ screen: "spaces" });
+  expect(parseDashboardRoute({})).toEqual({ screen: "spaces" });
 });
 
 test("static segments beat the space-id catch-all", async () => {
   // This is the precedence property that mirrors the server's matchit routing.
   // If it regresses, `/new` and `/users` silently become space ids.
-  expect((await load("/.dashboard/new")).parseDashboardRoute()).toEqual({
+  expect((await load("/.dashboard/new")).parseDashboardRoute({})).toEqual({
     screen: "space-new",
   });
-  expect((await load("/.dashboard/users")).parseDashboardRoute()).toEqual({
+  expect((await load("/.dashboard/users")).parseDashboardRoute({})).toEqual({
     screen: "users",
   });
-  expect((await load("/.dashboard/users/new")).parseDashboardRoute()).toEqual({
-    screen: "user-new",
-  });
+  expect((await load("/.dashboard/users/new")).parseDashboardRoute({})).toEqual(
+    {
+      screen: "user-new",
+    },
+  );
 });
 
 test("a bare single segment is a space id", async () => {
-  expect((await load("/.dashboard/abc-123")).parseDashboardRoute()).toEqual({
+  expect((await load("/.dashboard/abc-123")).parseDashboardRoute({})).toEqual({
     screen: "space",
     id: "abc-123",
   });
 });
 
 test("percent-encoded ids and usernames are decoded", async () => {
-  expect((await load("/.dashboard/users/a%20b")).parseDashboardRoute()).toEqual(
-    {
-      screen: "user",
-      username: "a b",
-    },
-  );
+  expect(
+    (await load("/.dashboard/users/a%20b")).parseDashboardRoute({}),
+  ).toEqual({
+    screen: "user",
+    username: "a b",
+  });
 });
 
 test("an unknown deep path is not-found", async () => {
-  expect((await load("/.dashboard/a/b/c")).parseDashboardRoute()).toEqual({
+  expect((await load("/.dashboard/a/b/c")).parseDashboardRoute({})).toEqual({
     screen: "not-found",
   });
 });
@@ -181,7 +183,7 @@ test("loginUrl's default argument is still passed through the safety check", asy
 
 test("Git connection has a dedicated space route", async () => {
   expect(
-    (await load("/.dashboard/notes%20team/git")).parseDashboardRoute(),
+    (await load("/.dashboard/notes%20team/git")).parseDashboardRoute({}),
   ).toEqual({
     screen: "space-git",
     id: "notes team",
@@ -192,7 +194,7 @@ test("space sections have refreshable query routes", async () => {
   expect(
     (
       await load("/.dashboard/notebook", "?section=revisions")
-    ).parseDashboardRoute(),
+    ).parseDashboardRoute({}),
   ).toEqual({
     screen: "space",
     id: "notebook",
@@ -209,9 +211,24 @@ test("Settings defaults to Server and supports section links", async () => {
     ["?section=search", "search"],
   ]) {
     expect(
-      (await load("/.dashboard/settings", query)).parseDashboardRoute(),
+      (await load("/.dashboard/settings", query)).parseDashboardRoute({}),
     ).toEqual({ screen: "settings", section });
   }
+});
+
+test("an extension settings section is linkable only with its extension", async () => {
+  const extra = {
+    settingsSections: [{ key: "extra", label: "Extra", render: () => null }],
+  };
+  const route = await load("/.dashboard/settings", "?section=extra");
+  expect(route.parseDashboardRoute(extra)).toEqual({
+    screen: "settings",
+    section: "extra",
+  });
+  expect(route.parseDashboardRoute({})).toEqual({
+    screen: "settings",
+    section: "server",
+  });
 });
 
 test("the former Admin addresses are no longer dashboard screens", async () => {
@@ -219,7 +236,7 @@ test("the former Admin addresses are no longer dashboard screens", async () => {
     expect(
       (
         await load(`/.dashboard/${path}`, "?section=runtimes")
-      ).parseDashboardRoute(),
+      ).parseDashboardRoute({}),
     ).toEqual({ screen: "space", id: path });
   }
 });
@@ -232,7 +249,69 @@ test("Status defaults to Runtimes and supports section links", async () => {
     ["?section=search", "search"],
   ]) {
     expect(
-      (await load("/.dashboard/status", query)).parseDashboardRoute(),
+      (await load("/.dashboard/status", query)).parseDashboardRoute({}),
     ).toEqual({ screen: "status", section });
   }
+});
+
+const View = () => null;
+const groupsNav = {
+  id: "groups",
+  label: "Groups",
+  order: 25,
+  admin: true,
+  routes: [
+    { pattern: "groups", view: View },
+    { pattern: "groups/:groupId", view: View },
+    { pattern: "groups/new", view: View },
+  ],
+};
+
+test("extension_pattern_binds_and_decodes_params", async () => {
+  const { parseDashboardRoute } = await load("/.dashboard/groups/a%20b");
+  expect(parseDashboardRoute({ navItems: [groupsNav] })).toEqual({
+    screen: "extension",
+    navId: "groups",
+    routeIndex: 1,
+    params: { groupId: "a b" },
+  });
+});
+
+test("literal_pattern_wins_over_param", async () => {
+  const { parseDashboardRoute } = await load("/.dashboard/groups/new");
+  expect(parseDashboardRoute({ navItems: [groupsNav] })).toEqual({
+    screen: "extension",
+    navId: "groups",
+    routeIndex: 2,
+    params: {},
+  });
+});
+
+test("an undecodable extension param is not a match", async () => {
+  const { parseDashboardRoute } = await load("/.dashboard/groups/%E0%A4%A");
+  expect(parseDashboardRoute({ navItems: [groupsNav] })).toEqual({
+    screen: "not-found",
+  });
+});
+
+test("without the extension its path is a space id", async () => {
+  const { parseDashboardRoute } = await load("/.dashboard/groups");
+  expect(parseDashboardRoute({})).toEqual({ screen: "space", id: "groups" });
+});
+
+test("nav_sorted_by_order", async () => {
+  const { dashboardNav } = await load("/.dashboard");
+  expect(
+    dashboardNav({ navItems: [groupsNav] }, true).map((item) => item.id),
+  ).toEqual(["spaces", "users", "groups", "profile", "settings", "status"]);
+  expect(dashboardNav({ navItems: [groupsNav] }, true)[2].href).toBe(
+    "/.dashboard/groups",
+  );
+});
+
+test("admin_extension_hidden_for_non_admin", async () => {
+  const { dashboardNav } = await load("/.dashboard");
+  expect(
+    dashboardNav({ navItems: [groupsNav] }, false).map((item) => item.id),
+  ).toEqual(["spaces", "profile"]);
 });

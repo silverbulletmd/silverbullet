@@ -6,7 +6,7 @@ import { setNativeBadge } from "../../navigator/ui/native_views.ts";
 import { WORKBENCH_VIEW } from "../../navigator/views/workbench.ts";
 import type { SpaceLintDiagnostic } from "../../space_lint.ts";
 import { LuaEnv } from "../../space_lua/runtime.ts";
-import type { ScriptRecord } from "../../space_lua.ts";
+import { type ScriptRecord, unlessLazyLoad } from "../../space_lua.ts";
 import type { StyleRecord } from "../../space_style.ts";
 import {
   type GitSources,
@@ -126,7 +126,7 @@ export function maintenanceWatch(client: Client): MaintenanceWatch {
           expandRefreshTriggers(["index"]),
           changed,
         ),
-        client.clientSystem.spaceLuaEnv.onLoad(changed),
+        client.clientSystem.spaceLuaEnv.onLoad(unlessLazyLoad(changed)),
         client.spaceStyles.onLoad(changed),
       ];
       return () => {

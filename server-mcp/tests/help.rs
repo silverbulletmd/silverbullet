@@ -632,6 +632,9 @@ impl McpHost for HelpHost {
             id: "notes".into(),
             name: "Notes".into(),
             runtime: true,
+            description: None,
+            listed: true,
+            read_only: false,
         }]
     }
 
@@ -662,6 +665,7 @@ fn some_caller() -> Caller {
     Caller {
         username: "ada".into(),
         credential: CallerCredential::Local,
+        agent: None,
     }
 }
 
@@ -723,6 +727,8 @@ async fn help_reads_help_route_through_host() {
         location: None,
         runtime: Some(true),
         selected: true,
+        description: None,
+        read_only: false,
     };
     let expected = render_overview(
         std::slice::from_ref(&row),
@@ -794,6 +800,9 @@ impl McpHost for SpaceCopyHost {
             id: "notes".into(),
             name: "Notes".into(),
             runtime: true,
+            description: None,
+            listed: true,
+            read_only: false,
         }]
     }
 
@@ -833,4 +842,124 @@ async fn a_reachable_spaces_copy_of_a_std_skill_wins_over_the_bundled_one() {
         text(&r),
         "Source: Library/Std/Docs/Querying — built in\n\nThe space's own querying notes."
     );
+}
+
+/// Two spaces: `Notes`, listed, and `Team Library`, unlisted for the caller.
+/// Neither answers `/.help`, which `help` survives.
+struct UnlistedHost;
+
+#[async_trait]
+impl McpHost for UnlistedHost {
+    fn spaces(&self, _: &Caller) -> Vec<SpaceInfo> {
+        vec![
+            SpaceInfo {
+                id: "notes".into(),
+                name: "Notes".into(),
+                runtime: true,
+                description: None,
+                listed: true,
+                read_only: false,
+            },
+            SpaceInfo {
+                id: "library".into(),
+                name: "Team Library".into(),
+                runtime: true,
+                description: None,
+                listed: false,
+                read_only: false,
+            },
+        ]
+    }
+
+    async fn request(
+        &self,
+        _: &Caller,
+        _: &str,
+        _: SpaceRequest,
+    ) -> Result<SpaceResponse, HostError> {
+        Ok(SpaceResponse {
+            status: StatusCode::NOT_FOUND,
+            headers: HeaderMap::new(),
+            body: Vec::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn overview_leaves_out_unlisted_spaces() {
+    let tools = Tools::new(Arc::new(UnlistedHost), "2.12.1").with_bundled_pages(bundled_pages());
+    let r = tools.call(&some_caller(), "help", json!({})).await;
+    assert!(!is_error(&r), "{r}");
+    let t = text(&r);
+    assert!(t.contains("Notes"), "{t}");
+    assert!(!t.contains("Team Library"), "{t}");
+    // The only listed space is selected despite the unlisted one: selecting
+    // Notes asks it for its outline, which UnlistedHost can't answer.
+    assert!(
+        t.contains("Could not read the outline and own skills of Notes"),
+        "{t}"
+    );
+}
+
+#[tokio::test]
+async fn overview_for_a_selected_unlisted_space_shows_it() {
+    let tools = Tools::new(Arc::new(UnlistedHost), "2.12.1").with_bundled_pages(bundled_pages());
+    let r = tools
+        .call(&some_caller(), "help", json!({"space": "Team Library"}))
+        .await;
+    assert!(!is_error(&r), "{r}");
+    assert!(text(&r).contains("Team Library"), "{r}");
+}
+
+/// Two spaces, `Notes` writable and `Archive` read-only for the caller.
+struct ReadOnlyHost;
+
+#[async_trait]
+impl McpHost for ReadOnlyHost {
+    fn spaces(&self, _: &Caller) -> Vec<SpaceInfo> {
+        let space = |id: &str, name: &str, read_only: bool| SpaceInfo {
+            id: id.into(),
+            name: name.into(),
+            runtime: !read_only,
+            description: None,
+            listed: true,
+            read_only,
+        };
+        vec![
+            space("archive", "Archive", true),
+            space("notes", "Notes", false),
+        ]
+    }
+
+    async fn request(
+        &self,
+        _: &Caller,
+        _: &str,
+        _: SpaceRequest,
+    ) -> Result<SpaceResponse, HostError> {
+        Ok(SpaceResponse {
+            status: StatusCode::NOT_FOUND,
+            headers: HeaderMap::new(),
+            body: Vec::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn help_marks_read_only_spaces() {
+    let tools = Tools::new(Arc::new(ReadOnlyHost), "2.12.1").with_bundled_pages(bundled_pages());
+    let r = tools.call(&some_caller(), "help", json!({})).await;
+    assert!(!is_error(&r), "{r}");
+    let t = text(&r);
+    let row = |name: &str| {
+        t.lines()
+            .find(|line| line.starts_with(&format!("| {name} |")))
+            .unwrap_or_else(|| panic!("no row for {name}: {t}"))
+            .to_owned()
+    };
+    assert!(
+        row("Archive").contains("read-only for this connection"),
+        "{t}"
+    );
+    assert!(!row("Notes").contains("read-only"), "{t}");
 }

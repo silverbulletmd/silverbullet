@@ -6,6 +6,8 @@ references:
 ---
 An aspiring page is a [[Reference/Concepts/Page|page]] that does not yet exist, but is already linked to somewhere in the space.
 
+A link to a page’s alias (see `aliases` in [[Frontmatter]]) is not aspiring: it resolves to that page.
+
 Aspiring pages appear in the [[Page Picker]] (with a `Create` chip) as well as in auto complete when creating [[Link]].
 
 # Finding dangling links

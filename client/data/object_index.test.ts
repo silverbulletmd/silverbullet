@@ -545,6 +545,21 @@ describe("index:ready", () => {
     expect(fired()).toBe(1);
   });
 
+  test("index:scriptsLoaded fires only once the index is complete", async () => {
+    const { objectIndex, eventHook } = makeFreshSetup();
+    let fired = 0;
+    eventHook.addLocalListener("index:scriptsLoaded", () => {
+      fired++;
+    });
+    await objectIndex.announceScriptsLoaded();
+    expect(fired).toBe(0);
+
+    await objectIndex.markFullIndexComplete();
+    await objectIndex.announceScriptsLoaded();
+    await objectIndex.announceScriptsLoaded();
+    expect(fired).toBe(2);
+  });
+
   test("fires after a manual reindex", async () => {
     const { objectIndex, eventHook } = makeFreshSetup();
     const fired = countReady(eventHook);
@@ -714,6 +729,27 @@ describe("ObjectIndex dataObjects", () => {
     ] as ObjectValue<any>[]);
     const refs = (await run(objectIndex.dataObjects())).map((o: any) => o.ref);
     expect(refs.sort()).toEqual(["P@1", "P@2"]);
+  });
+
+  test("reads a root tag too big to memoize from the store", async () => {
+    const objectIndex = makeObjectIndex();
+    objectIndex.scanMemoMaxRows = 1;
+    await objectIndex.indexObjects("P", [
+      dataObject("P@1", "data"),
+      dataObject("P@2", "data"),
+      dataObject("P@3", "contact"),
+      dataObject("P@4", "contact"),
+      {
+        ref: "contact",
+        tag: "tag",
+        name: "contact",
+        page: "P",
+        parent: "data",
+      },
+      { ref: "other", tag: "tag", name: "other", page: "P" },
+    ] as ObjectValue<any>[]);
+    const refs = (await run(objectIndex.dataObjects())).map((o: any) => o.ref);
+    expect(refs.sort()).toEqual(["P@1", "P@2", "P@3", "P@4"]);
   });
 
   test("filters by a root or user tag", async () => {

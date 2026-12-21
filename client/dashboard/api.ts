@@ -1,24 +1,25 @@
-import { describeFieldError } from "./field_errors.ts";
-import type { UpdateCheckAnswer } from "./update_notice.ts";
 import type {
   CatalogModel,
   SearchOverview,
   SpaceSearchInfo,
 } from "@silverbulletmd/silverbullet/type/search_admin";
+import { describeFieldError } from "./field_errors.ts";
 import type {
+  ChromeSandbox,
   McpAvailability,
   RuntimeAvailability,
 } from "./runtime_availability.ts";
 import type {
   AuthenticationStatus,
-  FieldError,
-  GitStatus,
   GitDraft,
+  GitStatus,
   ProfileInfo,
-  UserInfo,
+  ProxyConfig,
+  SpaceBinding,
   SpaceInfo,
-  VisibleSpace,
+  UserInfo,
 } from "./types.ts";
+import type { UpdateCheckAnswer } from "./update_notice.ts";
 
 export async function api(
   method: string,
@@ -36,6 +37,7 @@ export async function api(
   // would loop, since the login screen bounces a valid session straight back.
   if (resp.status === 401) throw { unauthorized: true };
   const json = await resp.json().catch(() => ({}));
+  if (resp.status === 429 && path === "api/login") return json;
   if (!resp.ok) {
     const errors = json.errors ?? [
       {
@@ -90,6 +92,7 @@ export function apiErrorText(
 export function getServerInfo(): Promise<{
   runtimeApi: RuntimeAvailability;
   runtimeApiEnabled: boolean;
+  chromeSandbox?: ChromeSandbox | null;
   mcp: McpAvailability;
   mcpEnabled: boolean;
   primaryUrl?: string | null;
@@ -97,6 +100,22 @@ export function getServerInfo(): Promise<{
   updateCheck: UpdateCheckAnswer;
 }> {
   return adminApi("GET", "server-info");
+}
+
+/** The hosts `/.proxy` may reach even though they are internal. */
+export async function getProxyAllowHosts(): Promise<string[]> {
+  const config = await adminApi("GET", "server-config");
+  return (config.proxy as ProxyConfig | undefined)?.allowHosts ?? [];
+}
+
+/** Replaces the list; the Server validates every entry and applies it at once. */
+export async function setProxyAllowHosts(
+  allowHosts: string[],
+): Promise<string[]> {
+  const config = await adminApi("PUT", "server-config", {
+    proxy: { allowHosts },
+  });
+  return (config.proxy as ProxyConfig).allowHosts;
 }
 
 export function getSearchOverview(): Promise<SearchOverview> {
@@ -121,7 +140,7 @@ export function rebuildSpaceSearch(id: string): Promise<SpaceSearchInfo> {
   return adminApi("POST", `spaces/${encodeURIComponent(id)}/search/rebuild`);
 }
 
-export async function listSpaceBindings(): Promise<VisibleSpace[]> {
+export async function listSpaceBindings(): Promise<SpaceBinding[]> {
   const spaces: Record<string, SpaceInfo> = await adminApi("GET", "spaces");
   return Object.entries(spaces).map(([id, space]) => ({
     id,
@@ -305,21 +324,53 @@ export function syncGitNow(spaceId: string): Promise<void> {
   return adminApi("POST", `spaces/${encodeURIComponent(spaceId)}/git/sync`, {});
 }
 
+export type McpGrantAccess = "read" | "write";
+
+export type McpGrantSpace = {
+  id: string;
+  name: string;
+  access: McpGrantAccess;
+};
+
+export type McpGrantAttribution = { show: boolean; label: string };
+
 export type McpGrant = {
   id: string;
   username: string;
+  /** The name the owner's changes show under: full name, else username. */
+  person: string;
   clientName: string;
   clientKind: "cimd" | "dcr";
   verifiedHost: string | null;
   redirectHost: string | null;
-  spaces: { id: string; name: string }[];
+  spaces: McpGrantSpace[];
   scope: string;
+  attribution: McpGrantAttribution;
   createdAt: string;
   lastUsedAt: string | null;
 };
 
+/** A space the signed-in person may put in a grant. */
+export type McpGrantableSpace = { id: string; name: string; writable: boolean };
+
+export type McpGrantChange = {
+  spaces?: { id: string; access: McpGrantAccess }[];
+  attribution?: McpGrantAttribution;
+};
+
 export function listMyGrants(): Promise<McpGrant[]> {
   return api("GET", "api/mcp/grants");
+}
+
+export function listGrantableSpaces(): Promise<McpGrantableSpace[]> {
+  return api("GET", "api/mcp/grantable-spaces");
+}
+
+export function updateMyGrant(
+  id: string,
+  change: McpGrantChange,
+): Promise<McpGrant> {
+  return api("PATCH", `api/mcp/grants/${encodeURIComponent(id)}`, change);
 }
 
 export async function revokeMyGrant(id: string): Promise<void> {

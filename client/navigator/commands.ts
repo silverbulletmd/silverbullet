@@ -6,7 +6,7 @@ import {
 } from "@silverbulletmd/silverbullet/syscalls";
 import type { CommandHook } from "../plugos/hooks/command.ts";
 import { openCommand } from "./navigator.ts";
-import { REVISIONS_CHANGED_EVENT, requestGitSync } from "./views/revisions.ts";
+import { REVISIONS_CHANGED_EVENT } from "./views/revisions_constants.ts";
 
 /** The built-in navigator views that come with a command of their own. */
 export function registerNavigatorCommands(
@@ -35,7 +35,7 @@ export function registerNavigatorCommands(
     hook.registerCommand({
       name: "Git: Sync now",
       requireMode: "rw",
-      run: requestGitSync,
+      run: async () => (await import("./views/revisions.ts")).requestGitSync(),
     });
     hook.registerCommand({
       name: "Revision: Page History",
@@ -57,6 +57,12 @@ export function registerNavigatorCommands(
         label: "Space History",
       },
       run: openCommand("std.spaceLog"),
+    });
+    hook.registerCommand({
+      name: "Revision: Recent Changes",
+      key: "Ctrl-Alt-u",
+      mac: "Ctrl-Alt-h",
+      run: openCommand("std.recentChanges"),
     });
     hook.registerCommand({
       name: "Revision: Create snapshot",

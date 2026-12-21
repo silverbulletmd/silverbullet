@@ -503,6 +503,9 @@ pub(crate) mod tests {
     ) -> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir) {
         let remote = bare_remote();
         let seed = seeded_clone(remote.path());
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            std::fs::create_dir_all(seed.path().join(parent)).unwrap();
+        }
         if let Some(base) = base {
             std::fs::write(seed.path().join(path), base).unwrap();
             git::run(seed.path(), &["add", "-A"], &[]).unwrap();
@@ -510,6 +513,9 @@ pub(crate) mod tests {
             git::run(seed.path(), &["push", "-q"], &[]).unwrap();
         }
         let work = plain_clone(remote.path());
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            std::fs::create_dir_all(work.path().join(parent)).unwrap();
+        }
         for (repo, bytes) in [(seed.path(), incoming), (work.path(), local)] {
             std::fs::write(repo.join(path), bytes).unwrap();
             git::run(repo, &["add", "-A"], &[]).unwrap();
@@ -739,6 +745,44 @@ pub(crate) mod tests {
         assert_eq!(
             std::fs::read_to_string(work.path().join("note.md")).unwrap(),
             "theirs\n"
+        );
+    }
+
+    /// Whoever can push to the remote need not have any access to the space,
+    /// so an incoming symlink must never become a link on disk: one to a file
+    /// or folder outside the space would let `/.fs` read and write there.
+    #[cfg(unix)]
+    #[test]
+    fn incoming_symlinks_land_as_plain_files() {
+        let remote = bare_remote();
+        let seed = seeded_clone(remote.path());
+        let work = plain_clone(remote.path());
+        let outside = tempfile::TempDir::new().unwrap();
+        std::fs::write(outside.path().join("canary.md"), "outside\n").unwrap();
+
+        let target = outside.path().join("canary.md");
+        std::os::unix::fs::symlink(&target, seed.path().join("leak.md")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), seed.path().join("Linked")).unwrap();
+        git::run(seed.path(), &["add", "-A"], &[]).unwrap();
+        git::run(seed.path(), &["commit", "-qm", "links"], &[]).unwrap();
+        git::run(seed.path(), &["push", "-q"], &[]).unwrap();
+        let tree = git::run(seed.path(), &["ls-tree", "HEAD"], &[]).unwrap();
+        assert_eq!(tree.matches("120000 blob").count(), 2, "{tree}");
+
+        assert_eq!(tick(work.path(), &[], false).unwrap(), TickOutcome::Merged);
+        for name in ["leak.md", "Linked"] {
+            let meta = std::fs::symlink_metadata(work.path().join(name)).unwrap();
+            assert!(meta.is_file(), "{name} must be a plain file: {meta:?}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(work.path().join("leak.md")).unwrap(),
+            target.to_string_lossy()
+        );
+        // Unchanged, the file still matches the link in the index, so the
+        // next commit does not push a type change back.
+        assert_eq!(
+            git::run(work.path(), &["status", "--porcelain"], &[]).unwrap(),
+            ""
         );
     }
 

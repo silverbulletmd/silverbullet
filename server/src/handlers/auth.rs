@@ -94,6 +94,7 @@ pub struct LoginForm {
 /// "redirect": …}` or `{"status":"error","error": …}`. Lockout and empty-field
 /// cases are JSON errors.
 pub async fn handle_auth_post(
+    crate::auth::lockout::ClientPeer(peer): crate::auth::lockout::ClientPeer,
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
     Form(form): Form<LoginForm>,
@@ -101,16 +102,24 @@ pub async fn handle_auth_post(
     let Some(login) = state.login.clone() else {
         return (StatusCode::FORBIDDEN, "Authentication not enabled").into_response();
     };
+    // SameSite=Lax doesn't stop a cross-site form POST from *setting* the
+    // session cookie, which would sign the victim in as the attacker.
+    if !crate::auth::browser_sessions::same_origin_request(&headers) {
+        return (StatusCode::FORBIDDEN, "Cross-origin login refused").into_response();
+    }
 
     if form.username.is_empty() || form.password.is_empty() {
         return json_error("Please enter a username and password");
     }
-    if login.is_locked() {
-        return json_error("Too many failed attempts — please wait and try again");
-    }
-    if !login.authorize(&form.username, &form.password) {
-        login.record_failure();
-        return json_error("Invalid username and/or password");
+    match login
+        .check_password(peer, &headers, &form.username, form.password)
+        .await
+    {
+        Err(blocked) => return blocked.into_response(),
+        Ok(true) => {}
+        Ok(false) => {
+            return json_error("Invalid username and/or password");
+        }
     }
 
     let shared = !form.shared_computer.is_empty();
@@ -169,7 +178,7 @@ fn append_cookie(resp: &mut Response, name: &str, value: &str, opts: &CookieOpti
 }
 
 pub async fn handle_logout(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
-    if !crate::auth::browser_sessions::logout_allowed(&headers) {
+    if !crate::auth::browser_sessions::same_origin_request(&headers) {
         return (StatusCode::FORBIDDEN, "Cross-origin logout refused").into_response();
     }
     let page_prefix = state
@@ -177,46 +186,33 @@ pub async fn handle_logout(State(state): State<Arc<ServerState>>, headers: Heade
         .as_ref()
         .map(|l| l.host_url_prefix().to_string())
         .unwrap_or_else(|| state.host_url_prefix.clone());
-    let session_prefix = state
-        .login
-        .as_ref()
-        .map(|l| l.session_url_prefix().to_string())
-        .unwrap_or_else(|| state.host_url_prefix.clone());
-
-    let host = request_host(&headers);
-    if let Some(login) = &state.login {
-        if let Some(token) = crate::auth::cookie_value(
-            &headers,
-            &crate::auth::scoped_auth_cookie_name(&host, &session_prefix),
-        ) {
-            if let Err(error) = login.revoke_browser_session(&token) {
+    let (session_prefix, clear) = match &state.login {
+        Some(login) => match login.end_browser_session(&headers) {
+            Ok(clear) => (login.session_url_prefix().to_string(), clear),
+            Err(error) => {
                 tracing::error!("could not revoke browser session: {error}");
                 return (StatusCode::INTERNAL_SERVER_ERROR, "Could not sign out").into_response();
             }
-        }
-    }
-    let secure = is_secure_request(&headers);
+        },
+        None => (
+            state.host_url_prefix.clone(),
+            crate::auth::cookie::session_cookie_removal(&headers, &state.host_url_prefix),
+        ),
+    };
+    let mut resp = Response::builder()
+        .status(StatusCode::FOUND)
+        .header(axum::http::header::LOCATION, format!("{page_prefix}/.auth"))
+        .header(axum::http::header::SET_COOKIE, clear)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    // Older servers set it alongside "remember me"; clear it on the way out.
     let del = CookieOptions {
         path: format!("{session_prefix}/"),
         max_age_secs: Some(0),
         http_only: true,
-        secure,
+        secure: is_secure_request(&headers),
         same_site: "Lax",
     };
-
-    let location = format!("{page_prefix}/.auth");
-    let mut resp = Response::builder()
-        .status(StatusCode::FOUND)
-        .header(axum::http::header::LOCATION, location)
-        .body(axum::body::Body::empty())
-        .unwrap();
-    append_cookie(
-        &mut resp,
-        &crate::auth::scoped_auth_cookie_name(&host, &session_prefix),
-        "",
-        &del,
-    );
-    // Older servers set it alongside "remember me"; clear it on the way out.
     append_cookie(&mut resp, "refreshLogin", "", &del);
     resp
 }
@@ -356,6 +352,33 @@ mod tests {
             .unwrap();
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["status"], "error");
+    }
+
+    /// Login CSRF: a cross-site form auto-submitted with the attacker's
+    /// credentials would otherwise replace the victim's (server-wide) session.
+    #[tokio::test]
+    async fn login_rejects_cross_origin_requests() {
+        for (name, value) in [
+            ("origin", "https://elsewhere.example"),
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-site", "same-site"),
+        ] {
+            let resp = crate::build_router(auth_state("alice:s3cret"))
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/.auth")
+                        .header("host", "localhost:3000")
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .header(name, value)
+                        .body(Body::from("username=alice&password=s3cret"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{name}: {value}");
+            assert!(resp.headers().get(axum::http::header::SET_COOKIE).is_none());
+        }
     }
 
     async fn redirect_after_login(from: &'static str) -> String {

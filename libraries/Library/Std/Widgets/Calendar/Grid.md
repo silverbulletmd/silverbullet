@@ -5,6 +5,7 @@ Month, week and day grids, multi-day span packing, timed overlap layout, and min
 
 ```space-lua
 -- priority: 24
+-- lazy: true
 calendarKit = calendarKit or {}
 
 local labels = calendarKit.labels

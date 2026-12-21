@@ -90,6 +90,7 @@ impl WriteEvents {
             last_modified,
             revision: None,
             origin: None,
+            rename: None,
         });
     }
 }
@@ -143,22 +144,30 @@ impl SpacePrimitives for WriteEvents {
     }
 
     /// Reports each file a recursive delete took, as deleting them one by
-    /// one would: listed first, since they're gone after.
+    /// one would: listed first, since they're gone after. A listed file the
+    /// storage still serves afterwards wasn't taken (another layer's, such
+    /// as a mounted space's): reported as changed if what is served there
+    /// now differs, and not at all otherwise.
     fn delete_folder(&self, path: &str, recursive: bool) -> Result<(), SpaceError> {
         let folder = path.trim_matches('/');
-        let doomed: Vec<String> = if recursive {
+        let doomed: Vec<FileMeta> = if recursive {
             self.inner
                 .fetch_file_list()?
                 .into_iter()
-                .map(|file| file.name)
-                .filter(|name| is_in_folder(name, folder))
+                .filter(|file| is_in_folder(&file.name, folder))
                 .collect()
         } else {
             Vec::new()
         };
         self.inner.delete_folder(path, recursive)?;
-        for name in doomed {
-            self.report(&name, FsAction::Delete, 0);
+        for file in doomed {
+            match self.inner.get_file_meta(&file.name) {
+                Err(_) => self.report(&file.name, FsAction::Delete, 0),
+                Ok(now) if now.last_modified != file.last_modified => {
+                    self.report(&file.name, FsAction::Change, now.last_modified)
+                }
+                Ok(_) => {}
+            }
         }
         Ok(())
     }

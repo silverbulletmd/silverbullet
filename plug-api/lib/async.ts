@@ -69,6 +69,25 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+export function idleTimeoutSignal(parent: AbortSignal, ms: number) {
+  parent.throwIfAborted();
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout>;
+  function cancel() {
+    clearTimeout(timer);
+    parent.removeEventListener("abort", cancel);
+    controller.abort();
+  }
+  function touch() {
+    controller.signal.throwIfAborted();
+    clearTimeout(timer);
+    timer = setTimeout(cancel, ms);
+  }
+  parent.addEventListener("abort", cancel);
+  touch();
+  return { signal: controller.signal, touch, cancel };
+}
+
 export class PromiseQueue {
   private queue: {
     fn: () => Promise<any>;

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use silverbullet::multi::{build_multi_stack, InMemoryStack, StackSource};
+use silverbullet::multi::{build_multi_stack, InMemoryStack, NoExtension, StackSource};
 use silverbullet_server::multi::config::MultiConfig;
 use silverbullet_server::multi::server_config::ServerConfig;
 use tower::ServiceExt;
@@ -64,7 +64,7 @@ async fn exercise(content: &Path) {
         Some(content.to_string_lossy().into_owned()),
     )
     .unwrap();
-    let (router, _) = build_multi_stack(&config, source(content), None)
+    let (router, _) = build_multi_stack(&config, source(content), None, Box::new(NoExtension))
         .await
         .unwrap();
 

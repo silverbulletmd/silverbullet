@@ -3,7 +3,9 @@
 use super::*;
 
 fn mcp_status(base: &str) -> u16 {
-    reqwest::blocking::Client::new()
+    silverbullet_server_common::http_client::blocking_client_builder()
+        .build()
+        .unwrap()
         .post(format!("{base}/.mcp"))
         .json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
         .send()
@@ -15,7 +17,9 @@ fn mcp_status(base: &str) -> u16 {
 /// Statuses of the MCP OAuth discovery documents, token and registration
 /// endpoints, then of revocation.
 fn oauth_statuses(base: &str) -> (Vec<u16>, u16) {
-    let client = reqwest::blocking::Client::new();
+    let client = silverbullet_server_common::http_client::blocking_client_builder()
+        .build()
+        .unwrap();
     let mut statuses = Vec::new();
     for path in [
         "/.well-known/oauth-protected-resource/.mcp",

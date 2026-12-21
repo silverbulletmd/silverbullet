@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use axum::Router;
 use silverbullet_server::auth::mcp::cimd::CimdFetcher;
 use silverbullet_server::auth::mcp::clients::ClientRegistry;
 use silverbullet_server::auth::mcp::grants::GrantStore;
@@ -25,12 +26,13 @@ use silverbullet_server::multi::instance::{
     AssetFactories, InstanceAuth, InstanceDeps, RuntimeFactory, RuntimeRequest,
 };
 use silverbullet_server::multi::manager::MultiManager;
+use silverbullet_server::multi::policy::{AccessExtension, NoAccessExtension};
 use silverbullet_server::multi::server_config::ServerConfig;
 use silverbullet_server::multi::session_renewal::{with_session_renewal, SessionRenewal};
 use silverbullet_server::multi::users::UserStore;
-use silverbullet_server::runtime::RuntimeAvailability;
+use silverbullet_server::runtime::{ChromeSandboxStatus, RuntimeAvailability, RuntimeProvider};
 use silverbullet_server::update_check::UpdateCheck;
-use silverbullet_server_common::space::BUNDLED_COPY_ON_WRITE;
+use silverbullet_server_common::space::{FallthroughSpacePrimitives, BUNDLED_COPY_ON_WRITE};
 use silverbullet_server_common::SpacePrimitives;
 use silverbullet_server_mcp::{MultiHost, Tools};
 
@@ -61,6 +63,8 @@ pub(crate) const IGNORED_IN_MULTI: &[&str] = &[
 ];
 
 /// Where the multi-space stack's configuration and state come from.
+// Built once per server start, so the in-memory variant's size does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum StackSource {
     /// A provisioned data folder: `spaces.json`, `users.json`, `server.json`
     /// and the server's own state (sessions, search indexes, MCP grants).
@@ -76,6 +80,53 @@ pub struct InMemoryStack {
     pub server: ServerConfig,
 }
 
+/// What an extension's admin routes may reach once the stack has booted.
+pub struct MultiStackContext {
+    pub users: Arc<UserStore>,
+    pub manager: Arc<MultiManager>,
+}
+
+/// The extension points a host binary (such as a commercial build) uses to
+/// add to the standalone multi-space server. Every method has a default that
+/// adds nothing, so the standalone Server is `NoExtension`.
+pub trait MultiStackExtension: Send + Sync {
+    /// Additions to the access rules of every space.
+    fn access(&self) -> Arc<dyn AccessExtension> {
+        Arc::new(NoAccessExtension)
+    }
+    /// Admin API routes, mounted under `/.dashboard/api/admin/` behind the
+    /// same admin check as the built-in ones.
+    fn admin_routes(&self, _ctx: &MultiStackContext) -> Router {
+        Router::new()
+    }
+    /// Files served in front of the bundled dashboard assets, e.g. a
+    /// replacement dashboard bundle.
+    fn dashboard_overlay(&self) -> Option<Box<dyn SpacePrimitives>> {
+        None
+    }
+    /// Supplies the runtime of each writable space on a data root, in place
+    /// of the Chrome-backed one, even when the server has no Chrome.
+    fn runtime_provider(&self) -> Option<Arc<dyn RuntimeProvider>> {
+        None
+    }
+}
+
+/// The standalone Server: no additions.
+pub struct NoExtension;
+
+impl MultiStackExtension for NoExtension {}
+
+/// Builds the extension for a data root. Called once each time the
+/// multi-space stack is built from disk: at boot, or after setup or
+/// migration completes.
+pub type ExtensionsFactory =
+    Arc<dyn Fn(&Path) -> Result<Box<dyn MultiStackExtension>, String> + Send + Sync>;
+
+/// The factory for the standalone Server.
+pub fn no_extensions() -> ExtensionsFactory {
+    Arc::new(|_| Ok(Box::new(NoExtension)))
+}
+
 /// Build the full multi-space serving stack from `source`.
 /// `shutdown_rx` is cloned into every space's `ServerState::shutdown`; `None`
 /// (e.g. from a test) means those spaces' `/.events` streams never see a
@@ -84,6 +135,7 @@ pub async fn build_multi_stack(
     config: &Config,
     source: StackSource,
     shutdown_rx: Option<tokio::sync::watch::Receiver<()>>,
+    extension: Box<dyn MultiStackExtension>,
 ) -> Result<(axum::Router, String), String> {
     let root = match &source {
         StackSource::DataRoot(root) => {
@@ -127,7 +179,7 @@ pub async fn build_multi_stack(
 
     let metrics = config.metrics_port.map(|_| Arc::new(Metrics::new()));
     let started = std::time::Instant::now();
-    let (runtime, runtime_availability) = match &root {
+    let (runtime, runtime_availability, chrome_sandbox) = match &root {
         Some(root) => space_runtime_factory(root),
         None => no_runtime(),
     };
@@ -151,11 +203,7 @@ pub async fn build_multi_stack(
         runtime_idle_timeout: Default::default(),
         runtime,
         metrics: metrics.clone(),
-        auth: InstanceAuth::Accounts {
-            users: store.clone(),
-            authenticator: authenticator.clone(),
-            session,
-        },
+        auth: InstanceAuth::accounts(store.clone(), authenticator.clone(), session),
         version: crate::VERSION.to_string(),
         main_port: config.port,
         disable_service_worker: config.disable_service_worker,
@@ -167,6 +215,9 @@ pub async fn build_multi_stack(
             ),
             None => silverbullet_server::search::SpaceSearch::in_memory(),
         },
+        access_extension: extension.access(),
+        mount_directory: Default::default(),
+        runtime_provider: extension.runtime_provider(),
     };
 
     let known_users = store.usernames();
@@ -181,6 +232,8 @@ pub async fn build_multi_stack(
         elapsed_ms = started.elapsed().as_millis(),
         "multi-dashboard booted"
     );
+    // Compiled Lua caches of gone, idle or outdated spaces: now and daily.
+    manager.start_lua_cache_sweeps();
     if root.is_some() {
         tracing::info!(
             "SilverBullet multi-space mode: {} space(s) configured",
@@ -241,9 +294,12 @@ pub async fn build_multi_stack(
         runtime_availability,
     )
     .with_provider_store(providers.clone());
+    if let Some(status) = chrome_sandbox {
+        admin_state = admin_state.with_chrome_sandbox(status);
+    }
     if let Some(update_check) = root
         .as_deref()
-        .and_then(|root| UpdateCheck::from_env(root, crate::VERSION))
+        .and_then(|root| UpdateCheck::from_env(root, crate::VERSION, config.product))
     {
         tracing::info!("Update check enabled (daily, anonymous; set SB_UPDATE_CHECK=0 to disable)");
         // Without a shutdown signal (tests) the state is still reported but
@@ -267,7 +323,7 @@ pub async fn build_multi_stack(
                 store: store.clone(),
             }),
             session.session_idle_secs,
-            session.lockout(),
+            manager.login_limits().clone(),
             String::new(),
         )
         .with_credential_version(Arc::new(move |username| {
@@ -316,12 +372,23 @@ pub async fn build_multi_stack(
         .with_primary_url(Arc::new(move || primary_manager.primary_url()))
         .with_server_name(Arc::new(move || name_manager.server_name())),
     );
+    let extra_admin = extension.admin_routes(&MultiStackContext {
+        users: store.clone(),
+        manager: manager.clone(),
+    });
+    let dashboard_bundle: Box<dyn SpacePrimitives> = match extension.dashboard_overlay() {
+        Some(overlay) => Box::new(FallthroughSpacePrimitives::new(
+            overlay,
+            Box::new(EmbeddedSpace::<ClientAssets>::new()),
+        )),
+        None => Box::new(EmbeddedSpace::<ClientAssets>::new()),
+    };
     let mut dashboard_state = DashboardState::new(
         manager.clone(),
         store,
         authenticator.clone(),
         session,
-        Box::new(EmbeddedSpace::<ClientAssets>::new()),
+        dashboard_bundle,
     );
     if let Some((_, grants)) = &mcp_stores {
         dashboard_state = dashboard_state.with_mcp_grants(grants.clone());
@@ -330,7 +397,10 @@ pub async fn build_multi_stack(
     let dashboard = if accountless {
         build_accountless_dashboard_router(dashboard_state)
     } else {
-        build_dashboard_router(dashboard_state, build_admin_api_router(admin_state))
+        build_dashboard_router(
+            dashboard_state,
+            build_admin_api_router(admin_state, extra_admin),
+        )
     };
     let mcp_stores_loaded = mcp_stores.is_some();
     let gate = manager.clone();
@@ -434,12 +504,17 @@ fn open_accounts(root: &Path) -> Result<(Arc<UserStore>, Arc<Authenticator>), St
 
 /// No browser for any space: an in-memory server never starts Chrome, whose
 /// profiles live on disk.
-fn no_runtime() -> (RuntimeFactory, RuntimeAvailability) {
+fn no_runtime() -> (
+    RuntimeFactory,
+    RuntimeAvailability,
+    Option<ChromeSandboxStatus>,
+) {
     (
         Arc::new(|_: &RuntimeRequest| None),
         RuntimeAvailability::Failed {
             message: "the Runtime API is not available on this server".into(),
         },
+        None,
     )
 }
 
@@ -519,9 +594,13 @@ fn spawn_client_gc(clients: Arc<ClientRegistry>, grants: Arc<GrantStore>) {
 pub(crate) async fn run_multi(
     config: Config,
     shutdown: crate::server::Shutdown,
+    extensions: ExtensionsFactory,
 ) -> Result<(), String> {
-    let source = StackSource::DataRoot(PathBuf::from(&config.data_folder));
-    let (router, log) = build_multi_stack(&config, source, Some(shutdown.rx.clone())).await?;
+    let root = PathBuf::from(&config.data_folder);
+    let extension = extensions(&root)?;
+    let source = StackSource::DataRoot(root);
+    let (router, log) =
+        build_multi_stack(&config, source, Some(shutdown.rx.clone()), extension).await?;
     tracing::info!("{log}");
     crate::server::serve(&config, router, shutdown).await
 }
@@ -531,37 +610,58 @@ pub(crate) async fn run_multi(
 #[cfg(not(feature = "runtime-chrome"))]
 pub(crate) fn space_runtime_factory(
     _server_root: &std::path::Path,
-) -> (RuntimeFactory, RuntimeAvailability) {
+) -> (
+    RuntimeFactory,
+    RuntimeAvailability,
+    Option<ChromeSandboxStatus>,
+) {
     tracing::info!("runtime API disabled: built without the runtime-chrome feature");
     let factory: RuntimeFactory = Arc::new(|_: &RuntimeRequest| None);
-    (factory, RuntimeAvailability::NoChrome)
+    (factory, RuntimeAvailability::NoChrome, None)
 }
 
 #[cfg(feature = "runtime-chrome")]
 pub(crate) fn space_runtime_factory(
     server_root: &std::path::Path,
-) -> (RuntimeFactory, RuntimeAvailability) {
+) -> (
+    RuntimeFactory,
+    RuntimeAvailability,
+    Option<ChromeSandboxStatus>,
+) {
     use silverbullet_server_runtime_chrome::RuntimeUnavailable;
 
     let (pool, availability) =
         match silverbullet_server_runtime_chrome::ChromeConfig::from_env_for_multi(server_root) {
-            Ok(config) => match silverbullet_server_runtime_chrome::ChromePool::new(config) {
-                Ok(pool) => (Some(pool), RuntimeAvailability::Available),
-                Err(e) => {
-                    tracing::warn!("runtime API disabled: could not create the Chrome pool: {e}");
-                    (
-                        None,
-                        RuntimeAvailability::Failed {
-                            message: e.to_string(),
-                        },
-                    )
+            Ok(mut config) => {
+                // Read once, here: the pool decides the sandbox for its lifetime.
+                config.no_sandbox = ServerConfig::load(&server_root.join("server.json"))
+                    .is_ok_and(|server| server.runtime.chrome_no_sandbox);
+                match silverbullet_server_runtime_chrome::ChromePool::new(config) {
+                    Ok(pool) => (Some(pool), RuntimeAvailability::Available),
+                    Err(e) => {
+                        tracing::warn!(
+                            "runtime API disabled: could not create the Chrome pool: {e}"
+                        );
+                        (
+                            None,
+                            RuntimeAvailability::Failed {
+                                message: e.to_string(),
+                            },
+                        )
+                    }
                 }
-            },
+            }
             Err(RuntimeUnavailable::NoChrome) => {
                 tracing::info!("runtime API disabled: no Chrome or Chromium found");
                 (None, RuntimeAvailability::NoChrome)
             }
         };
+    let chrome_sandbox = pool.as_ref().map(|pool| {
+        let pool = Arc::downgrade(pool);
+        let status: ChromeSandboxStatus =
+            Arc::new(move || pool.upgrade().and_then(|pool| pool.sandbox()));
+        status
+    });
     let profile_root = std::fs::canonicalize(server_root).unwrap_or_else(|_| server_root.into());
     let factory: RuntimeFactory = Arc::new(move |req: &RuntimeRequest| {
         let pool = pool.as_ref()?;
@@ -584,7 +684,7 @@ pub(crate) fn space_runtime_factory(
             transport, logs,
         )))
     });
-    (factory, availability)
+    (factory, availability, chrome_sandbox)
 }
 
 #[cfg(unix)]

@@ -15,16 +15,36 @@ import type {
 } from "@silverbulletmd/silverbullet/type/revisions";
 import { loadGitSyncStatus } from "../../git_sync_status.ts";
 import { syncStatusText } from "../../sync_notification.ts";
-import { expandRefreshTriggers } from "../refresh_triggers.ts";
+import { type Batch, Pager } from "./pager.ts";
 import { type DiffLine, openPreview, parseDiff } from "./revision_preview.ts";
 import {
+  HISTORY_DOCKS,
+  REVISIONS_CHANGED_EVENT,
+  SYNC_CONFLICT,
+  SYNC_ERROR,
+  SYNC_PAUSED,
+} from "./revisions_constants.ts";
+import {
+  gitConflictsViewMeta,
+  gitStatusViewMeta,
+  pageHistoryViewMeta,
+  spaceLogViewMeta,
+} from "./revisions_meta.ts";
+import {
   type BuiltinView,
-  baseMeta,
   type Decoration,
   EXPAND_ROW,
   NoticeError,
   type SourceCtx,
 } from "./types.ts";
+
+export {
+  HISTORY_DOCKS,
+  REVISIONS_CHANGED_EVENT,
+  SYNC_CONFLICT,
+  SYNC_ERROR,
+  SYNC_PAUSED,
+};
 
 const STATUS_ICONS: Record<FileStatus, string> = {
   added: "file-plus",
@@ -33,7 +53,7 @@ const STATUS_ICONS: Record<FileStatus, string> = {
   renamed: "corner-up-right",
 };
 
-const PATH_SLASH = "∕";
+export const PATH_SLASH = "∕";
 const UNCOMMITTED = "@uncommitted";
 const MORE = "@more";
 
@@ -46,10 +66,7 @@ const disabled = () =>
     "This space doesn't keep revisions.",
   );
 
-export const SYNC_CONFLICT = (n: number) =>
-  `Sync paused — ${n} ${n === 1 ? "page has" : "pages have"} conflicting changes.`;
-export const SYNC_ERROR = "Sync failed — check the space's git settings.";
-export const SYNC_PAUSED = (reason: string) => `Sync paused — ${reason}.`;
+const DOCK = "rhs";
 
 /** Row name for the synthetic sync-status header; never a real commit rev. */
 const SYNC_HEADER = "@sync";
@@ -67,28 +84,13 @@ function syncHeaderText(sync: SyncState): string | undefined {
   }
 }
 
-type Accumulator<T> = {
-  key: string;
-  rows: T[];
-  more: boolean;
-  cursor?: string;
-  pending: boolean;
-  loading: boolean;
-};
-
 /** A 404 means this server has no revisions route; anything else that got
  * here is a transport failure, which must not read as an empty history. */
-function describeFailure(e: unknown): Error {
+export function describeFailure(e: unknown): Error {
   const status = (e as { status?: number } | undefined)?.status;
   if (status === 404) return disabled();
   return new Error(OFFLINE);
 }
-
-/** Commits changed without any file changing, so nothing else would refresh. */
-export const REVISIONS_CHANGED_EVENT = "revisions:snapshot";
-
-const DOCK = "rhs";
-const HISTORY_DOCKS = ["rhs", "lhs", "bhs", "modal"];
 
 type Credited = { author: string; coAuthors?: string[] };
 
@@ -121,7 +123,7 @@ type RevisionRow = {
 const CHIP_LOCALE = "en-US";
 
 /** The precise timestamp behind a row's relative one -- header text, tooltips. */
-function exactTime(timestamp: number): string {
+export function exactTime(timestamp: number): string {
   const d = new Date(timestamp);
   const datePart = d.toLocaleDateString(CHIP_LOCALE, {
     year: "numeric",
@@ -154,20 +156,23 @@ function commitDecorations(entry: {
   if (hasDiff(entry)) {
     decorations.push({ text: diffText(entry), position: "right" });
   }
-  decorations.push({
-    text: relativeTime(entry.timestamp, CHIP_LOCALE),
-    title: exactTime(entry.timestamp),
-    position: "right",
-  });
+  decorations.push(timeChip(entry.timestamp));
   return decorations;
 }
 
-let pageAcc: Accumulator<RevisionRow> | undefined;
+/** A row's relative-time chip, with the exact time as its tooltip. */
+export function timeChip(timestamp: number): Decoration {
+  return {
+    text: relativeTime(timestamp, CHIP_LOCALE),
+    title: exactTime(timestamp),
+    position: "right",
+  };
+}
 
 async function fetchPageHistoryPage(
   path: string,
   before: string | undefined,
-): Promise<{ rows: RevisionRow[]; more: boolean; cursor?: string }> {
+): Promise<Batch<RevisionRow>> {
   let listing;
   try {
     listing = await space.listRevisions(path, before);
@@ -194,56 +199,32 @@ async function fetchPageHistoryPage(
       removed: r.removed,
     });
   }
-  return { rows, more: listing.more, cursor: listing.revisions.at(-1)?.rev };
+  return {
+    items: rows,
+    more: listing.more,
+    cursor: listing.revisions.at(-1)?.rev,
+  };
 }
+
+const pageHistory = new Pager(fetchPageHistoryPage);
 
 async function pageHistoryRows(): Promise<RevisionRow[]> {
   const path = await editor.getCurrentPath();
   if (!path.endsWith(".md")) {
-    pageAcc = undefined;
+    pageHistory.reset();
     return [];
   }
-  if (!pageAcc?.pending || pageAcc.key !== path) {
-    const { rows, more, cursor } = await fetchPageHistoryPage(path, undefined);
-    pageAcc = { key: path, rows, more, cursor, pending: false, loading: false };
-  }
-  pageAcc.pending = false;
-  return pageAcc.more
-    ? [...pageAcc.rows, { name: MORE, page: path }]
-    : pageAcc.rows;
+  const { items, more } = await pageHistory.list(path);
+  return more ? [...items, { name: MORE, page: path }] : items;
 }
 
-/** Returns whether it actually fetched a page -- false for the no-op path
- * (a stale row, or a fetch already in flight), so the caller only dispatches
- * a refresh when there is something new to show. Without this, a second
- * click landing on the guard above would still fire the refresh event, and
- * that spurious `rows()` call (not `pending`, since no extension happened
- * under it) would flash the panel back to a fresh page 1 while the real
- * extension is still in flight. */
-async function loadMorePageHistory(path: string): Promise<boolean> {
-  if (!pageAcc || pageAcc.key !== path || !pageAcc.more || pageAcc.loading) {
-    return false;
-  }
-  const inProgress = pageAcc;
-  inProgress.loading = true;
-  try {
-    const { rows, more, cursor } = await fetchPageHistoryPage(
-      path,
-      inProgress.cursor,
-    );
-    pageAcc = {
-      key: path,
-      rows: [...inProgress.rows, ...rows],
-      more,
-      cursor,
-      pending: true,
-      loading: false,
-    };
-    return true;
-  } catch (e) {
-    inProgress.loading = false;
-    throw e;
-  }
+/** "Load more…": fetches the next batch of `pager` and, when it did, has
+ * the history views redraw with it. */
+export function loadMoreRows(pager: Pager<unknown>, key?: string) {
+  return pager.loadMore(key).then(async (didLoad) => {
+    if (didLoad) await events.dispatchEvent(REVISIONS_CHANGED_EVENT, {});
+    return false as const;
+  });
 }
 
 /** Mirrors `builtins.ts`'s gate for a `requireMode: "rw"` row action. */
@@ -335,23 +316,7 @@ function peekRevision(
 }
 
 export const pageHistoryView: BuiltinView<RevisionRow> = {
-  meta: baseMeta({
-    title: "Page History",
-    noFilter: true,
-    mode: "tree",
-    dock: DOCK,
-    supportedDocks: HISTORY_DOCKS,
-    expandAll: true,
-    expansionScope: "page",
-    foldersFirst: false,
-    hasRowIcon: true,
-    refreshOn: expandRefreshTriggers([
-      "navigate",
-      "edit",
-      REVISIONS_CHANGED_EVENT,
-    ]),
-    refreshOnOpen: true,
-  }),
+  meta: pageHistoryViewMeta,
   row: {
     primary: (obj) =>
       obj.name === MORE
@@ -377,10 +342,7 @@ export const pageHistoryView: BuiltinView<RevisionRow> = {
   source: pageHistoryRows,
   onSelect: (obj, ctx) => {
     if (obj.name === MORE) {
-      return loadMorePageHistory(obj.page).then(async (didLoad) => {
-        if (didLoad) await events.dispatchEvent(REVISIONS_CHANGED_EVENT, {});
-        return false;
-      });
+      return loadMoreRows(pageHistory, obj.page);
     }
     return previewRevision(obj, ctx.dock);
   },
@@ -397,6 +359,8 @@ type LogRow = {
   timestamp?: number;
   added?: number;
   removed?: number;
+  /** The commit's space, on a log merged from mounted spaces. */
+  space?: string;
   /** Set only on the synthetic sync-status rows this view prepends -- never
    * on a real commit or file row. */
   sync?: "header" | "path";
@@ -439,12 +403,10 @@ function syncRows(sync: SyncState | null | undefined): LogRow[] {
   return rows;
 }
 
-let logAcc: Accumulator<LogRow> | undefined;
-
 async function fetchSpaceLogPage(
   phrase: string | undefined,
   before: string | undefined,
-): Promise<{ rows: LogRow[]; more: boolean; cursor?: string }> {
+): Promise<Batch<LogRow>> {
   let log;
   try {
     log = await space.getSpaceLog(before, phrase);
@@ -491,6 +453,7 @@ async function fetchSpaceLogPage(
       timestamp: c.timestamp,
       added: c.added,
       removed: c.removed,
+      space: c.space,
     });
     for (const f of c.files) {
       rows.push({
@@ -505,48 +468,21 @@ async function fetchSpaceLogPage(
       });
     }
   }
-  return { rows, more: log.more, cursor: log.commits.at(-1)?.rev };
+  return {
+    items: rows,
+    more: log.more,
+    // A server that predates `cursor` pages a plain log by its last rev.
+    cursor: log.cursor ?? log.commits.at(-1)?.rev,
+  };
 }
+
+const spaceLog = new Pager((phrase: string, before?: string) =>
+  fetchSpaceLogPage(phrase || undefined, before),
+);
 
 async function spaceLogRows(ctx: SourceCtx): Promise<LogRow[]> {
-  const key = ctx.phrase || "";
-  if (!logAcc?.pending || logAcc.key !== key) {
-    const { rows, more, cursor } = await fetchSpaceLogPage(
-      ctx.phrase || undefined,
-      undefined,
-    );
-    logAcc = { key, rows, more, cursor, pending: false, loading: false };
-  }
-  logAcc.pending = false;
-  return logAcc.more
-    ? [...logAcc.rows, { name: MORE, rev: MORE }]
-    : logAcc.rows;
-}
-
-/** See `loadMorePageHistory`'s comment: the boolean return is what lets the
- * caller skip dispatching a refresh for a no-op click. */
-async function loadMoreSpaceLog(): Promise<boolean> {
-  if (!logAcc || !logAcc.more || logAcc.loading) return false;
-  const inProgress = logAcc;
-  inProgress.loading = true;
-  try {
-    const { rows, more, cursor } = await fetchSpaceLogPage(
-      inProgress.key || undefined,
-      inProgress.cursor,
-    );
-    logAcc = {
-      key: inProgress.key,
-      rows: [...inProgress.rows, ...rows],
-      more,
-      cursor,
-      pending: true,
-      loading: false,
-    };
-    return true;
-  } catch (e) {
-    inProgress.loading = false;
-    throw e;
-  }
+  const { items, more } = await spaceLog.list(ctx.phrase || "");
+  return more ? [...items, { name: MORE, rev: MORE }] : items;
 }
 
 function logRowLabel(obj: LogRow): string {
@@ -574,18 +510,7 @@ function previewLogFile(
 }
 
 export const spaceLogView: BuiltinView<LogRow> = {
-  meta: baseMeta({
-    title: "Space History",
-    placeholder: "Search commit message or author",
-    mode: "tree",
-    dock: DOCK,
-    supportedDocks: HISTORY_DOCKS,
-    foldersFirst: false,
-    hasRowIcon: true,
-    refreshOn: ["file:changed", "file:deleted", REVISIONS_CHANGED_EVENT],
-    refreshOnOpen: true,
-    search: "source",
-  }),
+  meta: spaceLogViewMeta,
   row: {
     primary: (obj) => logRowLabel(obj),
     label: (obj) => logRowLabel(obj),
@@ -595,6 +520,7 @@ export const spaceLogView: BuiltinView<LogRow> = {
       if (obj.message && obj.authorLabel) {
         chips.push({ text: obj.authorLabel, position: "right" });
       }
+      if (obj.space) chips.push({ text: obj.space, position: "right" });
       chips.push(...(commitDecorations(obj) ?? []));
       return chips.length > 0 ? chips : undefined;
     },
@@ -619,10 +545,7 @@ export const spaceLogView: BuiltinView<LogRow> = {
       return editor.navigate({ path: obj.file as Path }).then(() => false);
     }
     if (obj.name === MORE) {
-      return loadMoreSpaceLog().then(async (didLoad) => {
-        if (didLoad) await events.dispatchEvent(REVISIONS_CHANGED_EVENT, {});
-        return false;
-      });
+      return loadMoreRows(spaceLog);
     }
     // A commit row's only meaningful selection is opening it up; the pages it
     // touched preview exactly like a Page History row does.
@@ -673,14 +596,7 @@ function gitStatusRow(
 }
 
 export const gitStatusView: BuiltinView<LogRow> = {
-  meta: baseMeta({
-    title: "Git status",
-    mode: "list",
-    dock: DOCK,
-    noFilter: true,
-    refreshOn: [REVISIONS_CHANGED_EVENT],
-    refreshOnOpen: true,
-  }),
+  meta: gitStatusViewMeta,
   row: {
     primary: (row) => row.message ?? "Git status",
     icon: () => "git-branch",
@@ -773,17 +689,7 @@ async function downloadConflict(
 }
 
 export const gitConflictsView: BuiltinView<ConflictRow> = {
-  meta: baseMeta({
-    title: "Git conflicts",
-    emptyText:
-      "No unresolved Git conflicts. Open Git status for sync progress.",
-    dock: DOCK,
-    mode: "list",
-    noFilter: true,
-    limit: 10000,
-    refreshOn: ["file:changed", "file:deleted", REVISIONS_CHANGED_EVENT],
-    refreshOnOpen: true,
-  }),
+  meta: gitConflictsViewMeta,
   row: {
     primary: (row) => row.path,
     description: (row) =>

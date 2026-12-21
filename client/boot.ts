@@ -21,11 +21,17 @@ import { exportKey, importKey } from "@silverbulletmd/silverbullet/lib/crypto";
 import { BoxProxy } from "./lib/box_proxy.ts";
 import type { BootConfig } from "./types/ui.ts";
 import "./debug.ts";
+import { configureIcons } from "../plug-api/ui/icons/registry.ts";
 import { hideBootIndicator } from "./lib/boot_indicator.ts";
 import { recordMark } from "./lib/perf.ts";
+import {
+  compilerStats,
+  setLuaSourceMaps,
+} from "./space_lua/compiler/compile.ts";
+import { runtimeStats } from "./space_lua/compiler/rt.ts";
+import { generatedScript } from "./space_lua/compiler/sourcemap.ts";
 import { bootBlocks } from "./tooling.ts";
-import { bootToolingCache } from "./tooling_cache.ts";
-import { configureIcons, loadIcons } from "../plug-api/ui/icons/registry.ts";
+import { bootToolingCache, cacheStorageToolingCache } from "./tooling_cache.ts";
 import {
   fetchTooling,
   resolveBootTooling,
@@ -100,39 +106,114 @@ safeRun(async () => {
     );
   });
   recordMark("sb:boot-start");
+  // Space Lua compiles to JavaScript. ?luaDebug=1 (sticky via localStorage,
+  // ?luaDebug=0 turns it off) adds source maps, so DevTools shows, steps
+  // through and profiles the original Lua; it costs memory (each compiled
+  // function embeds its script), so it is off by default.
+  const luaDebug = new URLSearchParams(location.search).get("luaDebug");
+  if (luaDebug !== null) localStorage.setItem("luaDebug", luaDebug);
+  if (localStorage.getItem("luaDebug") === "1") {
+    setLuaSourceMaps(true);
+    console.log("[Lua] Source maps for compiled Space Lua enabled");
+  }
+  (globalThis as any).sbLuaCompiler = {
+    compilerStats,
+    runtimeStats,
+    generated: generatedScript,
+  };
   let bootConfig: BootConfig | undefined;
   let config: Config | undefined;
   // Placeholder proxy for Client object to be swapped in later
   const clientProxy = new BoxProxy({});
-  // Alongside the boot config, which decides what a failed fetch falls back to
-  const toolingFetch = fetchTooling(globalThis.fetch.bind(globalThis)).catch(
-    (e: Error) => e,
+  // Alongside the boot config, which decides what a failed fetch falls back to.
+  // When client encryption isn't opted in, read the pre-parsed cached tooling
+  // first so warm boots can start immediately (stale-while-revalidate) and
+  // revalidate with `If-None-Match` in the background.
+  const encryptionOptedIn = !!localStorage.getItem("enableEncryption");
+  const cacheKeyPrefix = `silverbullet.${document.baseURI}.`;
+  const bootFetchDeps = {
+    fetch: globalThis.fetch.bind(globalThis),
+    storage: localStorage,
+    cacheKeyPrefix,
+    logoutInProgress,
+    resetAndReload: async () => {
+      await unregisterServiceWorkers();
+      console.log("Ok, now going to reload, let's hope for the best");
+      location.reload();
+    },
+    navigate: (url: string) => {
+      location.href = url;
+    },
+  };
+  const cachedToolingPromise = !encryptionOptedIn
+    ? (cacheStorageToolingCache(document.baseURI)
+        ?.read()
+        .catch(() => undefined) ?? Promise.resolve(undefined))
+    : Promise.resolve(undefined);
+  const toolingFetch = cachedToolingPromise.then((cached) =>
+    fetchTooling(globalThis.fetch.bind(globalThis), { cached }).catch(
+      (e: Error) => e,
+    ),
   );
+  const configFetch = loadBootFiles(".config", bootFetchDeps);
   let tooling: Tooling | undefined;
+  let backgroundToolingRevalidation:
+    | Promise<{ fresh: Tooling; cachedEtag?: string } | undefined>
+    | undefined;
   try {
-    const { configText } = await loadBootFiles(".config", {
-      fetch: globalThis.fetch.bind(globalThis),
-      storage: localStorage,
-      cacheKeyPrefix: `silverbullet.${document.baseURI}.`,
-      logoutInProgress,
-      resetAndReload: async () => {
-        await unregisterServiceWorkers();
-        console.log("Ok, now going to reload, let's hope for the best");
-        location.reload();
-      },
-      navigate: (url) => {
-        location.href = url;
-      },
-    });
-    bootConfig = JSON.parse(configText);
-    tooling = await resolveBootTooling(
-      await toolingFetch,
-      bootToolingCache(
+    const cachedConfigText = !encryptionOptedIn
+      ? localStorage.getItem(`${cacheKeyPrefix}.config`)
+      : null;
+    const cachedTooling = await cachedToolingPromise;
+    let usedWarmCache = false;
+    if (cachedConfigText && cachedTooling?.etag) {
+      try {
+        const parsed = JSON.parse(cachedConfigText);
+        if (
+          typeof parsed === "object" &&
+          parsed !== null &&
+          !Array.isArray(parsed) &&
+          !parsed.ephemeralStorage &&
+          !(parsed.enableClientEncryption && encryptionOptedIn)
+        ) {
+          bootConfig = parsed;
+          tooling = cachedTooling.tooling;
+          usedWarmCache = true;
+          const cache = bootToolingCache(
+            bootConfig!,
+            document.baseURI,
+            encryptionOptedIn,
+          );
+          // Revalidate `.config` and `.tooling` in the background without
+          // blocking boot; auth redirects still fire from `loadBootFiles`.
+          void configFetch.catch(() => {});
+          backgroundToolingRevalidation = toolingFetch.then(async (fetched) => {
+            if (fetched instanceof Error) return undefined;
+            await resolveBootTooling(fetched, cache, cachedTooling);
+            if (fetched.etag !== cachedTooling.etag) {
+              return { fresh: fetched, cachedEtag: cachedTooling.etag };
+            }
+            return undefined;
+          });
+        }
+      } catch {
+        // Malformed cached config — fall through to blocking fetch.
+      }
+    }
+    if (!usedWarmCache) {
+      const { configText } = await configFetch;
+      bootConfig = JSON.parse(configText);
+      const cache = bootToolingCache(
         bootConfig!,
         document.baseURI,
-        !!localStorage.getItem("enableEncryption"),
-      ),
-    );
+        encryptionOptedIn,
+      );
+      tooling = await resolveBootTooling(
+        await toolingFetch,
+        cache,
+        cache ? cachedTooling : undefined,
+      );
+    }
     if (!navigator.serviceWorker) bootConfig!.disableServiceWorker = true;
     if (!globalThis.isSecureContext) bootConfig!.enableClientEncryption = false;
   } catch (e: any) {
@@ -207,7 +288,7 @@ safeRun(async () => {
   }
   recordMark("sb:config-loaded");
   console.log("Booting SilverBullet client");
-  console.log("Boot config", bootConfig, config.values);
+  console.debug("Boot config", bootConfig, config.values);
 
   const swDisabled = !!bootConfig?.disableServiceWorker;
   if (swDisabled && navigator.serviceWorker) {
@@ -229,27 +310,30 @@ safeRun(async () => {
         config: bootConfig,
       });
     };
-    let startNotificationCount = 0;
-    let lastStartNotification = 0;
+    // An unconfigured worker announces itself on every request it serves,
+    // and the browser can deliver a backlog of those at once (on first
+    // install, for one). Answer once per configuration attempt: the worker
+    // gives an attempt this long before it accepts another.
+    const configAttemptMs = 5000;
+    let configAttempts = 0;
+    let lastConfigSent = 0;
     navigator.serviceWorker.addEventListener("message", (event) => {
       if (event.data.type === "service-worker-started") {
-        console.log(
-          "Got notified that service worker has just started, sending config",
-          bootConfig,
-        );
+        const now = Date.now();
+        if (now - lastConfigSent < configAttemptMs) return;
+        configAttempts =
+          now - lastConfigSent < 3 * configAttemptMs ? configAttempts + 1 : 1;
+        lastConfigSent = now;
+        console.debug("Service worker started, sending config");
         navigator.serviceWorker.ready.then(configureWorker);
-        startNotificationCount++;
-        if (Date.now() - lastStartNotification > 5000) {
-          startNotificationCount = 0;
-        }
-        if (startNotificationCount > 2) {
-          // This is not normal. Safari sometimes gets stuck on a database connection if the service worker is updated which means it cannot boot properly
-          // the only know fix is to quit the browser and restart it
+        if (configAttempts > 2) {
+          // Attempts failing back to back are not normal: Safari sometimes gets
+          // stuck on a database connection when the service worker is updated,
+          // and only restarting the browser fixes it
           console.warn(
             "Something is wrong with the sync engine, please quit your browser and restart it.",
           );
         }
-        lastStartNotification = Date.now();
       }
     });
     navigator.serviceWorker
@@ -262,15 +346,16 @@ safeRun(async () => {
         ),
       })
       .then((registration) => {
-        console.log("Service worker registered...");
+        console.debug("Service worker registered...");
 
         // Send the shared encryption key before configuration initializes the
         // encrypted data store for this prefix.
+        if (registration.active) lastConfigSent = Date.now();
         void configureWorker(registration);
 
         registration.addEventListener("updatefound", () => {
           const newWorker = registration.installing;
-          console.log("New service worker installing...");
+          console.debug("New service worker installing...");
 
           if (newWorker) {
             newWorker.addEventListener("statechange", () => {
@@ -286,6 +371,11 @@ safeRun(async () => {
             });
           }
         });
+      })
+      .catch((e) => {
+        // Some browsers refuse service workers (private windows, embedded
+        // views); the client works without one, only not offline
+        console.warn("Service worker unavailable, running without it:", e);
       });
   } else {
     console.info("Service worker disabled.");
@@ -296,7 +386,6 @@ safeRun(async () => {
     url: ".client/icons.json",
     keywordsUrl: ".client/icon-tags.json",
   });
-  void loadIcons();
   const client = new Client(
     document.getElementById("sb-root")!,
     bootConfig!,
@@ -313,6 +402,13 @@ safeRun(async () => {
   clientProxy.setTarget(client);
   try {
     await client.init(encryptionKey);
+    if (backgroundToolingRevalidation) {
+      void backgroundToolingRevalidation.then((changed) => {
+        if (changed) {
+          void client.applyFreshTooling(changed.fresh);
+        }
+      });
+    }
   } finally {
     // A failed or abandoned boot must not leave a spinner spinning forever
     hideBootIndicator();

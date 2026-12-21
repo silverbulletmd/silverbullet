@@ -492,16 +492,20 @@ export async function updateByName(
 }
 
 /**
- * Updates every repository with a source; one failing doesn't stop the
- * others. Says which changed, and why the failing ones did.
+ * Updates every repository with a source that `include` accepts (by page
+ * name); one failing doesn't stop the others. Says which changed, and why
+ * the failing ones did.
  */
-export async function updateAllRepositories(): Promise<{
+export async function updateAllRepositories(
+  include: (name: string) => boolean,
+): Promise<{
   updated: string[];
   errors: string[];
 }> {
   const names = (await listLibraries()).repositories
     .filter(isUpdatableRepository)
-    .map((r) => r.name);
+    .map((r) => r.name)
+    .filter(include);
   const results: Record<
     string,
     { ok: boolean; result?: boolean; error?: string }

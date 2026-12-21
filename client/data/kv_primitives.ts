@@ -23,3 +23,10 @@ export type KvPrimitives = {
 
   close(): void;
 };
+
+export type LocalKvPrimitives = KvPrimitives & {
+  // A collision on any new key must also roll back the shared entries.
+  // Run guard synchronously after preparation, immediately before opening
+  // the transaction. Only the insert itself can rule out a racing writer.
+  batchInsert(inserts: KV[], shared: KV[], guard: () => void): Promise<void>;
+};

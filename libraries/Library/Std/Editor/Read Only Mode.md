@@ -1,4 +1,4 @@
-Adds commands and an action button (on mobile) for toggling read-only mode.
+Adds a command for toggling read-only mode.
 
 ```space-lua
 -- priority: 10
@@ -17,13 +17,6 @@ end
 if system.getMode() == "rw" then
   command.define {
     name = "Editor: Toggle Read Only Mode",
-    run = toggleReadOnlyMode
-  }
-
-  actionButton.define {
-    icon = "lock",
-    description = "Toggle read-only mode",
-    mobile = true,
     run = toggleReadOnlyMode
   }
 end

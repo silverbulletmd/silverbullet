@@ -10,7 +10,9 @@ use silverbullet_server_common::RevisionsMode;
 
 use super::blockers::{find_blockers, Blocker, PROBE_PREFIX};
 use super::execute::JOURNAL_TMP_PREFIX;
-use crate::multi::config::{Binding, MultiConfig, ShellSettings, SpaceAccess, SpaceConfig};
+use crate::multi::config::{
+    Binding, MemberEntry, MultiConfig, ShellSettings, SpaceAccess, SpaceConfig,
+};
 use crate::multi::data_root::folder_conflict;
 use crate::multi::instance::resolve_folder;
 use crate::multi::validate::{normalize_prefix, validate, FieldError};
@@ -64,6 +66,7 @@ pub fn synthesize_space(settings: &SingleSpaceSettings, shell: ShellConfig) -> S
         revisions_commit: None,
         client_identity_path: None,
         former_prefixes: Vec::new(),
+        mounts: Vec::new(),
         extra: Default::default(),
     }
 }
@@ -392,12 +395,26 @@ pub fn compute_plan_with_errors(
     } else {
         Vec::new()
     };
+    // The admin is a member in their own right, as at setup.
+    let mut known_users = BTreeSet::new();
+    let admin_username = match &admin {
+        AdminPlan::FromEnv { username } | AdminPlan::New { username } => {
+            valid_username(username).then_some(username.as_str())
+        }
+        AdminPlan::NoAccounts => None,
+    };
+    if let Some(username) = admin_username {
+        space
+            .members
+            .insert(username.to_string(), MemberEntry::default());
+        known_users.insert(username.to_string());
+    }
     space.normalize();
 
     let config = MultiConfig {
         spaces: HashMap::from([(space_id.clone(), space.clone())]),
     };
-    for error in validate(&config, root, &BTreeSet::new()) {
+    for error in validate(&config, root, &known_users) {
         let field = error
             .field
             .strip_prefix(&format!("{space_id}."))
@@ -883,5 +900,24 @@ pub(super) mod tests {
         );
         assert!(plan.moves.iter().all(|m| m.from != odd));
         serde_json::to_string(&plan).unwrap();
+    }
+
+    #[test]
+    fn migration_makes_new_admin_a_write_member() {
+        let (_dir, root) = data_root();
+        let env = legacy_env("/data", &[("SB_USER", "pat:secret")]);
+        let plan = compute_plan(&root, &env, &default_edits(&env)).unwrap();
+        let entry = plan
+            .space
+            .members
+            .get("pat")
+            .expect("admin should be added as a member");
+        assert_eq!(entry.role, crate::multi::config::MemberRole::Write);
+
+        let mut no_accounts = default_edits(&env);
+        no_accounts.admin = AdminChoice::NoAccounts;
+        no_accounts.visitors = Visitors::Read;
+        let plan = compute_plan(&root, &env, &no_accounts).unwrap();
+        assert!(plan.space.members.is_empty());
     }
 }

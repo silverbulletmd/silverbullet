@@ -1,5 +1,6 @@
 import type { Path } from "@silverbulletmd/silverbullet/lib/ref";
 import {
+  AliasIndex,
   BasenameIndex,
   collisionIndex,
   type LinkWriteFormat,
@@ -237,10 +238,28 @@ test("lookupIndex resolves a qualified suffix link through the syscall shape", (
 // (server/src/link_resolve.rs), so the two resolvers cannot drift.
 // ---------------------------------------------------------------------------
 
-for (const c of fixture.cases) {
+type FixtureCase = (typeof fixture.cases)[number] & {
+  aliases?: { alias: string; page: string }[];
+};
+
+function aliasIndexOf(c: FixtureCase): AliasIndex {
+  return new AliasIndex(
+    (c.aliases ?? []).map((e) => ({
+      alias: e.alias as Path,
+      page: e.page as Path,
+    })),
+  );
+}
+
+for (const c of fixture.cases as FixtureCase[]) {
   test(`fixture: ${c.name}`, () => {
     const idx = index(...c.files);
-    const result = resolvePath(c.link as Path, c.from as Path, idx);
+    const result = resolvePath(
+      c.link as Path,
+      c.from as Path,
+      idx,
+      aliasIndexOf(c),
+    );
     expect({
       path: result.path,
       exists: result.exists,
@@ -249,6 +268,28 @@ for (const c of fixture.cases) {
     }).toEqual(c.expect);
   });
 }
+
+test("viaAlias marks results decided by an alias step", () => {
+  const aliases = new AliasIndex([
+    { alias: "Old Plan.md", page: "Projects/Plan.md" },
+  ]);
+  const viaAlias = resolvePath(
+    "Old Plan.md",
+    "Page.md",
+    index("Projects/Plan.md"),
+    aliases,
+  );
+  expect(viaAlias.path).toEqual("Projects/Plan.md");
+  expect(viaAlias.viaAlias).toBe(true);
+  const viaPage = resolvePath(
+    "Old Plan.md",
+    "Page.md",
+    index("Old Plan.md", "Projects/Plan.md"),
+    aliases,
+  );
+  expect(viaPage.path).toEqual("Old Plan.md");
+  expect(viaPage.viaAlias).toBeFalsy();
+});
 
 // ---------------------------------------------------------------------------
 // shortest-suffix write format

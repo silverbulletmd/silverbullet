@@ -29,7 +29,7 @@ Every account carries a profile — a display name and email, used for attributi
 * `PUT /.dashboard/api/admin/users/<name>/profile` (admin only): Sets another account’s profile. Same body and validation as `PUT /.dashboard/api/profile`.
 
 # Profile
-* `GET /.accounts`: Every account with access to this space, as `[{"username", "fullName", "me"}]`, with the caller’s own entry marked `me`. `username` is `null` where the deployment keeps no accounts (the caller is still reported, marked `me`, so their name is known even though they are nobody the space can address), `fullName` is omitted when unset, and `me` is omitted when false.
+* `GET /.accounts`: Every account with access to this space, as `[{"username", "fullName", "me"}]`, with the caller’s own entry marked `me`. Only members and admins of the space get the full list: a caller with no entry of their own (for example a signed-in reader of a public space) gets just themselves, and an anonymous caller gets an empty list. `username` is `null` where the deployment keeps no accounts (the caller is still reported, marked `me`, so their name is known even though they are nobody the space can address), `fullName` is omitted when unset, and `me` is omitted when false.
 
 # File system
 The space file system is exposed under the `/.fs` prefix. The [[Integrations/CLI#`fs`: remote files|`sb fs` CLI commands]] use these endpoints directly, including metadata and conditional writes, without requiring the Runtime API:
@@ -52,6 +52,9 @@ The space file system is exposed under the `/.fs` prefix. The [[Integrations/CLI
 A precondition that doesn’t hold returns `412 Precondition Failed` instead of silently overwriting or deleting whatever is actually there.
 
 This is the same mechanism the built-in clients use to drive the automatic merging and conflict handling described in [[Collaboration]].
+
+## Writes by an AI agent
+A `PUT` or `DELETE` (and the merge request a sync client sends after a `412`) can carry `X-Agent: <label>` to say an AI agent made the change for the signed-in person. The change is then credited as “<person> (<label>)” in open editors, the revision history and **Edits by person**, the same way as changes made through [[Integrations/MCP]]. The label must be 1 to 40 characters without control characters, `<` or `>`; otherwise the header is ignored and the change is credited to the person alone. It only adds a label to the caller’s own name and grants nothing. [[Features/Desktop]] sync sends it for changes its MCP apps make in a joined space.
 
 # Revisions
 Present when [[Revisions]] are enabled for the space: every endpoint below answers `404` with `{"error": "revisions disabled"}` when they are not. A `rev` is always a full 40-character commit hash — anything else is a `404`.
@@ -82,10 +85,11 @@ Some functionality is exposed as RPC-style calls
 * `POST /.logs`: Accepts a JSON array of log entry objects with fields `source`, `level`, `message`, and `timestamp`. The server logs these with the client’s IP. Returns `OK`.
 * `* /.proxy/<host[:port]>/path`: Proxy an HTTP request to avoid CORS issues.
   * Blocked in read-only mode (returns 405).
-  * The URI does not include a scheme — it is auto-detected: `http://` is used for `localhost`, `127.0.0.1`, bare IP addresses, and `host.docker.internal`. `https://` is used for everything else.
+  * Internal addresses are refused with `403` and a message naming `proxy.allowHosts`: loopback (`localhost`, `127.0.0.1`), private and link-local ranges (your LAN, `host.docker.internal`), and cloud metadata. This also applies when a name resolves to such an address or a redirect leads to one. To reach a local or LAN service, an administrator lists its host (`host` or `host:port`; a loopback host such as `localhost` needs a port, for example `localhost:11434`) under **Allowed internal hosts** in the [[Dashboard]]’s Settings → Advanced (`proxy.allowHosts` in `server.json`); no restart is needed. See [[Administration/Server/Security#Capability endpoints]].
+  * The URI does not include a scheme: `http://` is used for hosts listed in `proxy.allowHosts`, `https://` for everything else (bare IP addresses included).
   * Request headers prefixed with `X-Proxy-Header-` have the prefix stripped and are forwarded to the upstream server.
   * Upstream response headers are returned with an `x-proxy-header-` prefix.
-  * The `x-proxy-status-code` header contains the actual upstream HTTP status code. The proxy response itself always returns 200 to avoid interference.
+  * The `x-proxy-status-code` header contains the actual upstream HTTP status code. A request that reaches the upstream server returns 200 itself, whatever the upstream status, to avoid interference. The proxy’s own errors use their own status: `400` for a missing or invalid target URL, `403` for a refused address, `405` in read-only mode, `500` when the upstream cannot be reached.
 
 ## Runtime API
 Enabled when Chrome/Chromium is available and runtime access is permitted: use the administrator’s APIs controls and per-writer Runtime API permission in the [[Dashboard]]. See [[Integrations/Runtime API]] for full documentation, setup instructions, and examples.

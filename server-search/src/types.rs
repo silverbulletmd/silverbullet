@@ -94,7 +94,7 @@ pub struct RelatedRequest {
     pub scope: Option<SearchScope>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Match {
     pub page: String,
@@ -107,14 +107,19 @@ pub struct Match {
     pub excerpt: String,
     /// `[start, end)` UTF-16 offsets into `excerpt`.
     pub highlights: Vec<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relaxed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub name_only: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryResult {
     pub items: Vec<Match>,
     /// Matching pages before `limit` truncation.
     pub total: usize,
+    #[serde(default)]
     pub partial: bool,
     pub notice: Option<String>,
 }
@@ -260,6 +265,8 @@ mod tests {
             heading: None,
             excerpt: "basil".into(),
             highlights: vec![[0, 5]],
+            relaxed: false,
+            name_only: false,
         };
         let v = serde_json::to_value(&m).unwrap();
         assert!(v.get("heading").is_none());

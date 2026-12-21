@@ -104,6 +104,7 @@ function fakeClient(t: TestEnv): Client {
     ui: { viewState: { current: { path: "Workshop.md" }, allPages: [] } },
     currentPageMeta: () => ({ name: "Workshop" }),
     currentName: () => "Workshop",
+    allPages: () => [],
     config: { get: (_k: string, d: unknown) => d },
   } as unknown as Client;
 }

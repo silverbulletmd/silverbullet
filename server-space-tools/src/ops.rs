@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::html_text::compact_rendered;
 use crate::lua_text::{
     is_parse_failure, lint_section, lua_string, render_script, runtime_failure,
-    starts_with_statement, EvalMode,
+    starts_with_statement, EvalMode, WIDGET_PLACEHOLDER,
 };
 
 pub struct SpaceRequest {
@@ -148,12 +148,13 @@ fn parse_lint(value: &Value) -> Vec<LintProblem> {
         .unwrap_or_default()
 }
 
-/// A page as it displays: directives evaluated, widgets reduced to their text.
+/// A page as it displays: directives evaluated, widgets without Markdown left
+/// out (`[widget]`), and the page's own HTML reduced to its text.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rendered {
     pub text: String,
-    /// Whether a widget showed more than its text (query tables do not).
-    pub had_html: bool,
+    /// Whether a widget was left out.
+    pub had_widgets: bool,
     pub lint: Vec<LintProblem>,
     pub index: IndexStatus,
 }
@@ -400,10 +401,10 @@ pub async fn read_rendered(
     )
     .await;
     let result = outcome?;
-    let (text, had_html) = compact_rendered(result["text"].as_str().unwrap_or_default());
+    let text = compact_rendered(result["text"].as_str().unwrap_or_default());
     Ok(Rendered {
+        had_widgets: text.contains(WIDGET_PLACEHOLDER),
         text,
-        had_html,
         lint: parse_lint(&result["lint"]),
         index,
     })
@@ -423,9 +424,13 @@ fn script_ref(page_name: &str) -> String {
 }
 
 fn is_no_runtime(response: &SpaceResponse) -> bool {
+    let switched_off = || {
+        String::from_utf8_lossy(&response.body).contains("not enabled")
+            || serde_json::from_slice::<Value>(&response.body)
+                .is_ok_and(|body| body["code"] == "unavailable")
+    };
     response.status == StatusCode::FORBIDDEN
-        || (response.status == StatusCode::SERVICE_UNAVAILABLE
-            && String::from_utf8_lossy(&response.body).contains("not enabled"))
+        || (response.status == StatusCode::SERVICE_UNAVAILABLE && switched_off())
 }
 
 /// After a write to page `page_name` with Space Lua or Space Style: reloads

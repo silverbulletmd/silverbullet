@@ -66,3 +66,19 @@ export function insertRange(
     elsewhere: false,
   };
 }
+
+/**
+ * Where the cursor goes after writing a query that ends at `end`, `next`
+ * being the character after it ("" at the end of the page). A cursor
+ * touching the query shows its source instead of its result, so it goes to
+ * the start of the next line, adding one (`insert`, at `end`) when the query
+ * ends the page.
+ */
+export function cursorAfter(
+  next: string,
+  end: number,
+): { anchor: number; insert: string } {
+  if (next === "") return { anchor: end + 1, insert: "\n" };
+  if (next === "\n") return { anchor: end + 1, insert: "" };
+  return { anchor: end, insert: "" };
+}

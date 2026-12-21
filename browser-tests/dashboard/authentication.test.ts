@@ -5,6 +5,118 @@ import {
   test,
 } from "../fixtures.ts";
 
+const protection = {
+  values: {
+    enabled: true,
+    limit: 10,
+    time: 60,
+    ipLimit: 30,
+    ipTime: 60,
+    pairLimit: 5,
+    pairTime: 1,
+    maxTime: 480,
+    maxConcurrent: 4,
+    maxKeys: 32768,
+    trustedProxies: [] as string[],
+  },
+  managed: { ipLimit: "SB_LOCKOUT_IP_LIMIT" },
+  possibleTunnel: "127.0.0.1",
+};
+
+test.beforeEach(async ({ page }) => {
+  await page.route("**/api/admin/login-protection", (route) =>
+    route.fulfill({ json: protection }),
+  );
+});
+
+test("login protection respects managed fields, confirms proxy trust and restores defaults", async ({
+  page,
+}) => {
+  const updates: unknown[] = [];
+  await page.route("**/api/admin/login-protection", (route) => {
+    if (route.request().method() === "GET") return route.fallback();
+    const update = route.request().postDataJSON();
+    updates.push(update);
+    return route.fulfill({
+      json: {
+        ...protection,
+        values: { ...protection.values, ...update.changes },
+      },
+    });
+  });
+  await page.goto(
+    `${insecureOrigin}/.dashboard/settings?section=authentication`,
+  );
+  await expect(page.getByLabel("Failures per IP address")).toBeDisabled();
+  await expect(page.getByText("SB_LOCKOUT_IP_LIMIT")).toBeVisible();
+  await page.getByLabel("Failures per account", { exact: true }).fill("8");
+  await page.getByText("Advanced settings").click();
+  await expect(page.getByLabel("Counter entries")).toHaveCount(0);
+  await page.getByLabel("Concurrent password checks").fill("3");
+  await page.getByRole("button", { name: "Add 127.0.0.1" }).click();
+  const save = page.getByRole("button", { name: "Save and trust proxies" });
+  await expect(save).toBeEnabled();
+  await page.getByLabel("Proxy IP addresses").fill("127.0.0.1, ::1");
+  await expect(save).toBeEnabled();
+  await expect(page.getByLabel(/I control these proxies/)).toHaveCount(0);
+  await page.getByLabel("Proxy IP addresses").press("Enter");
+  expect(updates).toHaveLength(0);
+  await save.click();
+  await expect(page.getByText("Login protection saved.")).toBeVisible();
+  expect(updates).toEqual([
+    {
+      changes: {
+        limit: 8,
+        maxConcurrent: 3,
+        trustedProxies: ["127.0.0.1", "::1"],
+      },
+      confirmProxies: true,
+    },
+  ]);
+  await page.getByLabel("Failures per account", { exact: true }).fill("9");
+  await page.getByRole("button", { name: "Restore defaults" }).click();
+  await expect(page.getByText(/remove manually trusted proxies/)).toBeVisible();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  expect(updates).toHaveLength(1);
+  await expect(
+    page.getByLabel("Failures per account", { exact: true }),
+  ).toHaveValue("9");
+  await page.getByRole("button", { name: "Restore defaults" }).click();
+  await page.getByRole("button", { name: "Confirm restore" }).click();
+  await expect(
+    page.getByLabel("Failures per account", { exact: true }),
+  ).toHaveValue("10");
+  expect(updates[1]).toEqual({ reset: true });
+});
+
+test("environment-managed Cloudflare and manual proxies are shown separately", async ({
+  page,
+}) => {
+  await page.route("**/api/admin/login-protection", (route) =>
+    route.fulfill({
+      json: {
+        values: {
+          ...protection.values,
+          trustedProxies: ["cloudflare", "127.0.0.1"],
+        },
+        managed: { trustedProxies: "SB_TRUSTED_PROXIES" },
+      },
+    }),
+  );
+  await page.goto(
+    `${insecureOrigin}/.dashboard/settings?section=authentication`,
+  );
+  await page.getByText("Trusted proxies", { exact: true }).click();
+  const cloudflare = page.getByLabel("Trust Cloudflare Proxy");
+  await expect(cloudflare).toBeChecked();
+  await expect(cloudflare).toBeDisabled();
+  await expect(page.getByLabel("Proxy IP addresses")).toHaveValue("127.0.0.1");
+  await expect(page.getByLabel("Proxy IP addresses")).toBeDisabled();
+  await expect(
+    page.getByRole("button", { name: "Save changes" }),
+  ).toBeDisabled();
+});
+
 test("SSO is unavailable on an insecure HTTP origin", async ({ page }) => {
   await page.goto(
     `${insecureOrigin}/.dashboard/settings?section=authentication`,

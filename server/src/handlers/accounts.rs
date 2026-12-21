@@ -22,9 +22,11 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// Every account with access to this space, with the caller marked. A
-/// deployment with no accounts reports the caller alone; an anonymous caller on
-/// a space that does have accounts is told about nobody.
+/// Every account with access to this space, with the caller marked. The
+/// roster is for collaborators: a caller who is not on it (an outsider reading
+/// a public space, a headless token, an account removed mid-session) learns
+/// only who they are, and an anonymous caller is told about nobody. A
+/// deployment with no accounts reports the caller alone.
 pub async fn handle_accounts(
     State(state): State<Arc<ServerState>>,
     Extension(actor): Extension<Actor>,
@@ -49,11 +51,11 @@ pub async fn handle_accounts(
         })
         .collect();
     if !entries.iter().any(|entry| entry.me) {
-        entries.push(AccountEntry {
+        entries = vec![AccountEntry {
             username: Some(me),
             full_name: actor.full_name,
             me: true,
-        });
+        }];
     }
     Json(entries).into_response()
 }
@@ -137,18 +139,19 @@ mod tests {
         assert_eq!(v.as_array().unwrap().len(), 0);
     }
 
-    /// A caller the directory does not list (a headless token, an account
-    /// removed mid-session) still learns who they are.
+    /// A caller the roster does not list (an outsider reading a public space,
+    /// a headless token) learns who they are and nobody else.
     #[tokio::test]
-    async fn a_caller_missing_from_the_directory_is_appended() {
+    async fn a_caller_off_the_roster_sees_only_themselves() {
         let v = body(
-            Some(vec![person("ada", None)]),
+            Some(vec![person("ada", Some("Ada Lovelace"))]),
             actor(Some("ghost"), Some("Ghost")),
         )
         .await;
-        assert_eq!(v.as_array().unwrap().len(), 2);
-        assert_eq!(v[1]["username"], "ghost");
-        assert_eq!(v[1]["me"], true);
+        assert_eq!(v.as_array().unwrap().len(), 1, "body was {v}");
+        assert_eq!(v[0]["username"], "ghost");
+        assert_eq!(v[0]["fullName"], "Ghost");
+        assert_eq!(v[0]["me"], true);
     }
 
     /// The App: an identity with no account behind it.

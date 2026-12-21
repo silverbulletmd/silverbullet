@@ -10,6 +10,10 @@ export function setBootStatus(label: string): void {
   if (labelEl) labelEl.textContent = label;
 }
 
+// Its `body:has(.cm-content…)` rule makes Safari restyle the whole page on
+// every editor update, which throws wheel-mouse scrolling back hundreds of
+// pixels: it goes with the indicator.
 export function hideBootIndicator(): void {
   indicator()?.remove();
+  globalThis.document?.getElementById("sb-boot-indicator-style")?.remove();
 }

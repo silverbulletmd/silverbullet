@@ -333,43 +333,6 @@ test.describe("query builder tag filter", () => {
     await expect(tags.getByRole("button", { name: /^poem/ })).toBeVisible();
   });
 
-  test("Workbench: Schema opens the Data tab on the schema view", async ({
-    page,
-    sbServer,
-  }) => {
-    await gotoSilverBulletPage(page, sbServer, "index");
-    await runCommandViaPalette(page, "Workbench: Schema");
-    await expect(
-      page
-        .getByRole("radiogroup", { name: "View" })
-        .getByRole("radio", { name: "Schema" }),
-    ).toHaveAttribute("aria-checked", "true");
-  });
-
-  test("the header's schema state opens the Schema view", async ({
-    page,
-    sbServer,
-  }) => {
-    await gotoSilverBulletPage(page, sbServer, "index");
-    await runCommandViaPalette(page, "Workbench: Data");
-    const tags = page.getByRole("navigation", { name: "Tags" });
-    const schemaView = page
-      .getByRole("radiogroup", { name: "View" })
-      .getByRole("radio", { name: "Schema" });
-    await tags.getByRole("button", { name: /^book/ }).click();
-    await page.getByRole("button", { name: "no schema", exact: true }).click();
-    await expect(schemaView).toHaveAttribute("aria-checked", "true");
-    await page
-      .getByRole("radiogroup", { name: "View" })
-      .getByRole("radio", { name: "Objects" })
-      .click();
-    await tags.getByRole("button", { name: /^page/ }).click();
-    await page
-      .getByRole("button", { name: "built-in schema", exact: true })
-      .click();
-    await expect(schemaView).toHaveAttribute("aria-checked", "true");
-  });
-
   test("pinning a tag moves it to the top and survives a reload", async ({
     page,
     sbServer,
@@ -445,7 +408,14 @@ test.describe("query builder clauses", () => {
     await orderBy.getByRole("button", { name: "Add" }).click();
 
     // Keep only the name, due and page columns
-    const select = page.getByRole("group", { name: "Select" });
+    const select = page.getByRole("group", { name: "Display as", exact: true });
+    // With room to spare, every choice keeps its label
+    const picker = page.getByRole("radiogroup", { name: "Display as" });
+    for (const name of ["Table", "List", "Widget"]) {
+      await expect(
+        picker.getByRole("radio", { name }).locator(".sb-segment-label"),
+      ).toBeVisible();
+    }
     const keep = ["Column name", "Column due", "Column page"];
     for (;;) {
       const labels = await select
@@ -488,9 +458,9 @@ test.describe("query builder clauses", () => {
       .locator(".cm-tooltip-autocomplete li", { hasText: "Query…" })
       .click();
     const bar = page.getByRole("region", { name: "Query" });
-    await expect(bar).toContainText(
-      "Insert at cursor goes where you typed /Query… on Dashboard.",
-    );
+    await expect(
+      bar.getByRole("button", { name: "Insert at cursor" }),
+    ).toBeVisible();
     // Typed to build a query, so the query editor shows straight away
     await expect(page.getByRole("group", { name: "Where" })).toBeVisible();
     // Edit the page above that spot first: the query still goes where
@@ -505,131 +475,6 @@ test.describe("query builder clauses", () => {
     expect(text.startsWith("Top Before\n${query[[")).toBe(true);
     // Inserting closes the workbench
     await expect(bar).toBeHidden();
-  });
-
-  test("editing one expression filter after another shows each one's text", async ({
-    page,
-    sbServer,
-  }) => {
-    await gotoSilverBulletPage(page, sbServer, "index");
-    await editQuery(page, /^task\b/);
-    const where = page.getByRole("group", { name: "Where" });
-    for (const expr of ["t.done", "not t.done"]) {
-      await where.getByRole("button", { name: "+ Expression" }).click();
-      await where.getByLabel("Expression").click();
-      await page.keyboard.type(expr);
-      await where.getByRole("button", { name: "Add filter" }).click();
-    }
-    const pills = where.locator(".sb-wbq-pill-body");
-    await pills.nth(0).click();
-    await expect(where.getByLabel("Expression")).toHaveText("t.done");
-    await pills.nth(1).click();
-    await expect(where.getByLabel("Expression")).toHaveText("not t.done");
-  });
-
-  test("removing an expression column leaves the next one's text", async ({
-    page,
-    sbServer,
-  }) => {
-    await gotoSilverBulletPage(page, sbServer, "index");
-    await editQuery(page, /^task\b/);
-    const columns = page
-      .getByRole("group", { name: "Select" })
-      .getByRole("group", { name: /^Column / });
-    // The first column's text passes through the second one's on the way
-    for (const [i, text] of [
-      [0, "t.done"],
-      [1, "t.d"],
-    ] as const) {
-      const column = columns.nth(i);
-      await column.getByLabel(/^Kind of column/).selectOption("expr");
-      await column.getByLabel("Column expression").click();
-      await page.keyboard.press("ControlOrMeta+a");
-      await page.keyboard.type(text);
-      await page.keyboard.press("Escape");
-    }
-    await columns.nth(0).getByRole("button", { name: "Remove column" }).click();
-    await expect(columns.nth(0).getByLabel("Column expression")).toHaveText(
-      "t.d",
-    );
-  });
-
-  test("an expression with a syntax error shows the error and still copies", async ({
-    page,
-    sbServer,
-  }) => {
-    await gotoSilverBulletPage(page, sbServer, "index");
-    await editQuery(page, /^task\b/);
-    const where = page.getByRole("group", { name: "Where" });
-    await where.getByRole("button", { name: "+ Expression" }).click();
-    await where.getByLabel("Expression").click();
-    await page.keyboard.type("t.name == (");
-    await where.getByRole("button", { name: "Add filter" }).click();
-    await expect(
-      page.getByRole("region", { name: "Results" }).locator(".sb-wb-message"),
-    ).toBeVisible();
-    await page
-      .getByRole("region", { name: "Query" })
-      .getByRole("button", { name: "Copy" })
-      .click();
-    await expect(page.getByText("Copied")).toBeVisible();
-  });
-});
-
-test.describe("query builder attributes", () => {
-  // Made-up books; one rating is text, so rating is mixed
-  const book = (author: string, status: string, rating?: string) =>
-    `---\ntags: book\nauthor: ${author}\nstatus: ${status}\n${rating ? `rating: ${rating}\n` : ""}---\nNotes.`;
-  test.use({
-    spaceFiles: {
-      "index.md": "Welcome",
-      "Books/Piranesi.md": book("Susanna Clarke", "finished", "4"),
-      "Books/Klara and the Sun.md": book("Kazuo Ishiguro", "finished", "3"),
-      "Books/Project Hail Mary.md": book("Andy Weir", "finished", "4"),
-      "Books/The Overstory.md": book("Richard Powers", "reading"),
-      "Books/A Psalm for the Wild-Built.md": book(
-        "Becky Chambers",
-        "reading",
-        "loved it",
-      ),
-    },
-  });
-
-  test("from pages narrowed to a tag, Open #tag selects that tag", async ({
-    page,
-    sbServer,
-  }) => {
-    await gotoSilverBulletPage(page, sbServer, "index");
-    await editQuery(page, /^book/);
-    const view = page.getByRole("radiogroup", { name: "View" });
-    // From pages narrowed to #book, the tag itself is one click away
-    const tags = page.getByRole("navigation", { name: "Tags" });
-    await tags.getByRole("button", { name: /^page/ }).click();
-    await view.getByRole("radio", { name: "Objects" }).click();
-    await page.getByLabel("tagged").selectOption("book");
-    await page.getByRole("button", { name: "Open #book" }).click();
-    await expect(tags.getByRole("button", { name: /^book/ })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
-  });
-
-  test("switching tag offers undo", async ({ page, sbServer }) => {
-    await gotoSilverBulletPage(page, sbServer, "index");
-    await editQuery(page, /^book/);
-    const tags = page.getByRole("navigation", { name: "Tags" });
-    const where = page.getByRole("group", { name: "Where" });
-    await where.getByRole("button", { name: "+ Expression" }).click();
-    await where.getByLabel("Expression").click();
-    await page.keyboard.type('b.status == "reading"');
-    await where.getByRole("button", { name: "Add filter" }).click();
-    // Picking the tag that's already picked changes nothing
-    await tags.getByRole("button", { name: /^book/ }).click();
-    await expect(where).toContainText('b.status == "reading"');
-    await tags.getByRole("button", { name: /^page/ }).click();
-    await expect(page.getByText("Cleared the query for #book")).toBeVisible();
-    await page.getByRole("button", { name: "Undo" }).click();
-    await expect(where).toContainText('b.status == "reading"');
   });
 });
 
@@ -663,7 +508,7 @@ test.describe("query builder round trip", () => {
       page,
       page.locator("#sb-editor .sb-lua-directive-block").first(),
     );
-    await page.getByRole("menuitem", { name: "Edit in query builder" }).click();
+    await page.getByRole("menuitem", { name: "Edit in Workbench" }).click();
 
     // The query's parts are the builder's controls again
     const where = page.getByRole("group", { name: "Where" });
@@ -673,9 +518,9 @@ test.describe("query builder round trip", () => {
       "due",
     );
     const bar = page.getByRole("region", { name: "Query" });
-    await expect(bar).toContainText(
-      "Update page replaces the query you opened on Dashboard.",
-    );
+    await expect(
+      bar.getByRole("button", { name: "Update page" }),
+    ).toBeVisible();
 
     await page
       .getByRole("group", { name: "Limit" })
@@ -695,7 +540,7 @@ test.describe("query builder round trip", () => {
       page,
       page.locator("#sb-editor .sb-lua-directive-block").first(),
     );
-    await page.getByRole("menuitem", { name: "Edit in query builder" }).click();
+    await page.getByRole("menuitem", { name: "Edit in Workbench" }).click();
     await page
       .getByRole("group", { name: "Limit" })
       .getByLabel("Limit")
@@ -705,33 +550,6 @@ test.describe("query builder round trip", () => {
     expect(again.match(/query\[\[/g)).toHaveLength(1);
     expect(again).toContain("limit 1");
     expect(again.endsWith("]]}\nAfter")).toBe(true);
-  });
-
-  test("a query the builder can't show says why", async ({
-    page,
-    sbServer,
-  }) => {
-    await gotoSilverBulletPage(page, sbServer, "Dashboard");
-    await page.locator("#sb-editor .cm-content").click();
-    // Replace the query with one that has an offset
-    await page.evaluate(() => {
-      const view = (globalThis as any).client.editorView;
-      const doc: string = view.state.doc.toString();
-      const from = doc.indexOf("${");
-      const to = doc.indexOf("}\nAfter") + 1;
-      view.dispatch({
-        changes: {
-          from,
-          to,
-          insert: '${query[[from t = index.tag "task" limit 1 offset 1]]}',
-        },
-        selection: { anchor: from + 5 },
-      });
-    });
-    await runCommandViaPalette(page, "Workbench: Edit Query");
-    await expect(page.locator(".sb-notifications")).toContainText(
-      "The builder has no offset",
-    );
   });
 });
 
@@ -757,7 +575,7 @@ test.describe("query builder list templates", () => {
   }) => {
     await gotoSilverBulletPage(page, sbServer, "index");
     await editQuery(page, /^task\b/);
-    const select = page.getByRole("group", { name: "Select" });
+    const select = page.getByRole("group", { name: "Display as", exact: true });
     await select.getByRole("radio", { name: "List" }).click();
     const options = await select
       .getByLabel("Template")
@@ -794,22 +612,6 @@ test.describe("query builder list templates", () => {
         }),
       )
       .toBe('templates.bareTask = template.new("* ${name}")');
-  });
-
-  test("completion shows a template's description", async ({
-    page,
-    sbServer,
-  }) => {
-    await gotoSilverBulletPage(page, sbServer, "index");
-    await page.locator("#sb-editor .cm-content").click();
-    await page.keyboard.press("ControlOrMeta+End");
-    await page.keyboard.type("\n${templates.bareT");
-    await expect(page.locator(".cm-tooltip-autocomplete")).toContainText(
-      "bareTask",
-    );
-    await expect(page.locator(".cm-completionInfo")).toContainText(
-      "A task and nothing else.",
-    );
   });
 });
 

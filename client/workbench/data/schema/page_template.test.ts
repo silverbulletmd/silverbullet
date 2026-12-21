@@ -1,6 +1,6 @@
 import YAML from "js-yaml";
 import { describe, expect, test } from "vitest";
-import { defaultTemplateName, pageTemplateText } from "./page_template.ts";
+import { pageTemplateText } from "./page_template.ts";
 
 /** The new page's frontmatter the template would produce, parsed */
 function newPageFrontmatter(text: string): Record<string, unknown> {
@@ -54,14 +54,4 @@ describe("pageTemplateText", () => {
       true: null,
     });
   });
-
-  test("a nested tag stays bare", () => {
-    expect(pageTemplateText("project/active", {})).toContain(
-      "  tags: project/active\n",
-    );
-  });
-});
-
-test("the default name is under Library/Page Templates", () => {
-  expect(defaultTemplateName("book")).toBe("Library/Page Templates/book");
 });

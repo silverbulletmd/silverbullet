@@ -1,6 +1,22 @@
+import {
+  encodeRef,
+  getNameFromPath,
+} from "@silverbulletmd/silverbullet/lib/ref";
+import type { Client } from "../client.ts";
+import type { ClientCore } from "../client_core.ts";
+import type { SpaceLuaEnvironment } from "../space_lua.ts";
+import { resolveASTReference } from "../space_lua.ts";
 import type { ASTCtx } from "./ast.ts";
-import { evalExpression } from "./eval.ts";
-import { parseExpressionString } from "./parse.ts";
+import {
+  LUA_TIMEOUT_MESSAGE,
+  type LuaBudget,
+  LuaBudgetStopped,
+} from "./budget.ts";
+import { compileExpressionString } from "./compiler/compile.ts";
+import { openTracker, type Tracker } from "./dependencies.ts";
+import { assignmentRenderValue, type PageScope } from "./page_scope.ts";
+import { isLuaWidgetError, WIDGET_PLACEHOLDER } from "./render_lua_markdown.ts";
+import { renderThread, toRenderValue } from "./render_thread.ts";
 import {
   type ILuaFunction,
   type LuaEnv,
@@ -9,25 +25,14 @@ import {
   type LuaValue,
   singleResult,
 } from "./runtime.ts";
-import {
-  LUA_TIMEOUT_MESSAGE,
-  type LuaBudget,
-  LuaBudgetStopped,
-} from "./budget.ts";
-import { openTracker, type Tracker } from "./dependencies.ts";
-import { assignmentRenderValue, type PageScope } from "./page_scope.ts";
-import { renderThread, toRenderValue } from "./render_thread.ts";
-import {
-  encodeRef,
-  getNameFromPath,
-} from "@silverbulletmd/silverbullet/lib/ref";
-import { resolveASTReference } from "../space_lua.ts";
-import type { Client } from "../client.ts";
-import type { SpaceLuaEnvironment } from "../space_lua.ts";
-
-import { isLuaWidgetError } from "./render_lua_markdown.ts";
+import { causedByUiUnavailable } from "./ui_unavailable.ts";
 
 export { isLuaWidgetError };
+
+/** What rendering needs of a client; without an editor there is no open page. */
+type RenderClient = Pick<ClientCore, "clientSystem"> & {
+  ui?: Pick<Client["ui"], "viewState">;
+};
 
 export type EvalForRenderOptions = {
   currentPage?: { name: string };
@@ -81,6 +86,7 @@ export async function evaluateForRender(
       if (opts.stoppedMessage) return opts.stoppedMessage();
       return LUA_TIMEOUT_MESSAGE;
     }
+    if (causedByUiUnavailable(e)) return WIDGET_PLACEHOLDER;
     logError(e.message);
     if (e instanceof LuaRuntimeError && e.sf?.astCtx) {
       const source = resolveASTReference(e.sf.astCtx);
@@ -101,7 +107,7 @@ export async function evaluateForRender(
  * error formatting live in one place.
  */
 export async function renderLuaWidgetResult(
-  client: Client,
+  client: RenderClient,
   compute: (env: LuaEnv, sf: LuaStackFrame) => Promise<LuaValue> | LuaValue,
   ctx: ASTCtx,
   currentPageMeta?: { name: string } | undefined,
@@ -109,7 +115,7 @@ export async function renderLuaWidgetResult(
 ): Promise<any> {
   const currentPage =
     currentPageMeta ||
-    (client.ui.viewState.current
+    (client.ui?.viewState.current
       ? { name: getNameFromPath(client.ui.viewState.current.path) }
       : undefined);
   return evaluateForRender(client.clientSystem.spaceLuaEnv, compute, ctx, {
@@ -121,7 +127,7 @@ export async function renderLuaWidgetResult(
 
 /** Evaluate a `${...}`-style expression string and render it as a widget. */
 export async function renderLuaExpression(
-  client: Client,
+  client: RenderClient,
   expressionText: string,
   currentPageMeta?: { name: string } | undefined,
   opts: PageScopeOpts = {},
@@ -129,9 +135,9 @@ export async function renderLuaExpression(
   if (expressionText.trim().length === 0) {
     return "**Error:** Empty Lua expression";
   }
-  let expr: ReturnType<typeof parseExpressionString>;
+  let compiled: ReturnType<typeof compileExpressionString>;
   try {
-    expr = parseExpressionString(expressionText);
+    compiled = compileExpressionString(expressionText);
   } catch (e) {
     // Report syntax errors like evaluation errors instead of rendering nothing
     return renderLuaWidgetResult(
@@ -146,8 +152,8 @@ export async function renderLuaExpression(
   }
   return renderLuaWidgetResult(
     client,
-    (env, sf) => evalExpression(expr, env, sf),
-    expr.ctx,
+    (env, sf) => compiled.fn(env, sf),
+    compiled.ctx,
     currentPageMeta,
     opts,
   );
@@ -158,7 +164,7 @@ export async function renderLuaExpression(
  * shows its value, anything else evaluates with the page's bindings in reach.
  */
 export async function renderPageDirective(
-  client: Client,
+  client: RenderClient,
   expressionText: string,
   currentPageMeta: { name: string } | undefined,
   scope: PageScope | null,
@@ -178,7 +184,7 @@ export async function renderPageDirective(
 
 /** Call a stored Lua render function (e.g. a code widget) and render it. */
 export async function renderLuaCallback(
-  client: Client,
+  client: RenderClient,
   fn: ILuaFunction,
   args: LuaValue[],
   currentPageMeta?: { name: string } | undefined,

@@ -105,6 +105,27 @@ function skipLongBracket(text: string, i: number): number {
   return end < 0 ? -2 : end + close.length;
 }
 
+/** Whether Lua source has a `--` comment outside its strings and long brackets */
+export function hasLuaComment(src: string): boolean {
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i];
+    if (c === '"' || c === "'") {
+      i = skipQuoted(src, i);
+      if (i < 0) return false;
+    } else if (c === "[") {
+      const after = skipLongBracket(src, i);
+      if (after === -2) return false;
+      i = after > 0 ? after : i + 1;
+    } else if (c === "-" && src[i + 1] === "-") {
+      return true;
+    } else {
+      i++;
+    }
+  }
+  return false;
+}
+
 /** GFM unescapes `\|` inside table cells; apply the same to directives there. */
 export function unescapeTableCellPipes(expr: string): string {
   return expr.replaceAll("\\|", "|");

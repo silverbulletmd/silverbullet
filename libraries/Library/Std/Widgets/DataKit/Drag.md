@@ -5,6 +5,7 @@ Shared interactive-target guard, press guard, single-active drop indicator marke
 
 ```space-lua
 -- priority: 30
+-- lazy: true
 dataKit = dataKit or {}
 
 local INTERACTIVE = "a[href], a[data-ref], button, input, textarea, select, [contenteditable], .sb-data-editor, .sb-in-select, .sb-in-select-styled, .sb-in-dropdown, .sb-in-menu"

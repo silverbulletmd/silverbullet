@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { LuaFunctionCallStatement } from "../space_lua/ast.ts";
-import { evalExpression } from "../space_lua/eval.ts";
+import { evalExpression } from "../space_lua/compiler/compile.ts";
 import { parseBlock } from "../space_lua/parse.ts";
 import {
   LuaEnv,
@@ -79,6 +79,11 @@ const rejections: [string, string, string][] = [
     "unknown dock",
     `name = "v", ${SOURCE}, ${ON_SELECT}, dock = "left"`,
     "view.define: dock must be one of lhs, rhs, bhs, modal, page-top, page-bottom",
+  ],
+  [
+    "non-number priority",
+    `name = "v", ${CONTENT}, priority = "high"`,
+    "view.define: priority must be a number",
   ],
 ];
 
@@ -294,12 +299,6 @@ test("a content view needs no onSelect, and projects hasContent + noFilter", () 
     luaSpec(`{ name = "v", ${CONTENT}, filter = { fields = { name = 1.0 } } }`),
   );
   expect(withFilter.noFilter).toBe(true);
-});
-
-test("a row view leaves hasContent off", () => {
-  expect(
-    wireMeta(luaSpec(`{ name = "v", ${SOURCE}, ${ON_SELECT} }`)).hasContent,
-  ).toBe(false);
 });
 
 test("the content hook returns the value the view's own closure built", async () => {

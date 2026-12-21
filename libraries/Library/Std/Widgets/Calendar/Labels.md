@@ -5,6 +5,7 @@ Month and weekday names, today's date, and the default label and link target of 
 
 ```space-lua
 -- priority: 26
+-- lazy: true
 calendarKit = calendarKit or {}
 
 local MONTH_NAMES = {

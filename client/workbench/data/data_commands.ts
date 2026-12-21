@@ -1,5 +1,6 @@
 import type { Client } from "../../client.ts";
 import {
+  CONFIG_PATH,
   readConfigPage,
   saveSchemaChanges,
 } from "../../config_management/config_page.ts";
@@ -7,6 +8,7 @@ import { subscribeRefresh } from "../../navigator/page_widget_logic.ts";
 import { expandRefreshTriggers } from "../../navigator/refresh_triggers.ts";
 import { setNativeBadge } from "../../navigator/ui/native_views.ts";
 import { DATA_TAB, WORKBENCH_VIEW } from "../../navigator/views/workbench.ts";
+import { unlessLazyLoad } from "../../space_lua.ts";
 import type { QueryBuilder } from "../query/query_builder.ts";
 import { refreshSource } from "../query/query_source.ts";
 import { DataModel } from "./data_model.ts";
@@ -34,7 +36,9 @@ export function dataModel(client: Client, builder: QueryBuilder): DataModel {
         changed();
         void refreshSource(client, builder);
       };
-      const offLoad = client.clientSystem.spaceLuaEnv.onLoad(reload);
+      const offLoad = client.clientSystem.spaceLuaEnv.onLoad(
+        unlessLazyLoad(reload),
+      );
       const offIndex = subscribeRefresh(
         client.clientSystem.eventHook,
         expandRefreshTriggers(["index"]),
@@ -55,20 +59,26 @@ export function dataModel(client: Client, builder: QueryBuilder): DataModel {
 export function schemaDrafts(client: Client): SchemaDrafts {
   return new SchemaDrafts({
     autoSave: true,
-    load: async () => ({
-      configText: await readConfigPage(),
-      definitions: client.config.get<Record<string, any>>(["tags"], {}),
-      scripts: await client.queryLuaObjects<{
-        ref: string;
-        page: string;
-        script: string;
-      }>("space-lua", {}),
-      writable: !client.bootConfig.readOnly,
-    }),
+    load: async () => {
+      const [configText] = await Promise.all([
+        readConfigPage(),
+        client.refreshWriteAccess(),
+      ]);
+      return {
+        configText,
+        definitions: client.config.get<Record<string, any>>(["tags"], {}),
+        scripts: await client.queryLuaObjects<{
+          ref: string;
+          page: string;
+          script: string;
+        }>("space-lua", {}),
+        access: client.writeAccess(CONFIG_PATH),
+      };
+    },
     save: saveSchemaChanges,
     effective: (tag) => client.config.get(["tags", tag, "schema"], null),
     subscribeReload: (changed) =>
-      client.clientSystem.spaceLuaEnv.onLoad(changed),
+      client.clientSystem.spaceLuaEnv.onLoad(unlessLazyLoad(changed)),
     onDirty: (dirty) =>
       setNativeBadge(WORKBENCH_VIEW, DATA_TAB, dirty ? "•" : undefined),
   });

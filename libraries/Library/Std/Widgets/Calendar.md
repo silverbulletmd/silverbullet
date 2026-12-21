@@ -43,6 +43,7 @@ Returns a block widget (`widget.htmlBlock(...)`). Options:
 # Implementation
 ```space-lua
 -- priority: 20
+-- lazy: true
 widgets = widgets or {}
 
 local DEFAULT_UNDATED_LIMIT = 50
@@ -625,4 +626,35 @@ function widgets.calendar(items, opts)
 
   return widget.htmlBlock(root)
 end
+```
+
+Appears under *Display as* in the Data tab's query editor.
+
+```space-lua
+-- priority: 20
+queryWidget.define {
+  name = "calendar",
+  label = "Calendar",
+  icon = "calendar",
+  call = "widgets.calendar",
+  description = "Items on a month, week or day calendar by their dates",
+  category = "Interactive",
+  docs = "Library/Std/Widgets/Calendar",
+  options = {
+    { key = "start", label = "Start date", schema = queryWidget.attribute { types = { "date", "datetime" } }, auto = "Date properties from the schema" },
+    { key = "endDate", label = "End date", schema = queryWidget.attribute { types = { "date", "datetime" } }, auto = "Paired from the schema", off = "Off" },
+    { key = "allDay", label = "All-day flag", schema = queryWidget.attribute { types = { "boolean" } }, auto = "Derived from the dates" },
+    { key = "colorBy", label = "Color by", schema = queryWidget.attribute { types = { "enum" } }, auto = "Colors from the schema", off = "No colors" },
+    { key = "title", label = "Event title", schema = queryWidget.attribute { types = { "text" } }, auto = "The page name" },
+    { key = "views", label = "Available views", schema = { type = "array", items = schema.enum { "month", "week", "day" }, default = { "month", "week", "day" } }, auto = "Month, week and day" },
+    { key = "view", label = "Initial view", schema = schema.enum { "month", "week", "day" }, auto = "Month" },
+    { key = "weekStart", label = "Week starts on", schema = { type = "number", enum = { 1, 0 }, labels = { "Monday", "Sunday" } }, auto = "Monday" },
+    { key = "fullWidth", label = "Full width", schema = schema.boolean(), auto = "Off" },
+    { key = "undated", label = "Undated tray", schema = schema.boolean(), auto = "On" },
+    { key = "hours", label = "Visible hours", schema = { type = "array", format = "sb-hour-range" }, auto = "8 to 18", advanced = true },
+    { key = "initialDate", label = "Initial date", schema = schema.date(), auto = "Today", advanced = true },
+    { key = "undatedLimit", label = "Undated items before \"Show more\"", schema = schema.number(), auto = "50", advanced = true, off = "Show all" },
+    { key = "stateKey", label = "State key", schema = schema.string(), auto = "Derived from the query", advanced = true },
+  },
+}
 ```

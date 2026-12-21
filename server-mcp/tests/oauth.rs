@@ -5,17 +5,14 @@ use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use base64::Engine;
 use serde_json::{json, Value};
 use silverbullet_server::auth::mcp::clients::{resolve_client, McpClient};
+use silverbullet_server::auth::mcp::grants::{GrantAccess, GrantSpace};
 use silverbullet_server::auth::mcp::{McpAccountHost, McpCodeGrant};
 use silverbullet_server::auth::oauth::challenge_for;
-use silverbullet_server_mcp::{Caller, McpHost};
+use silverbullet_server_mcp::McpHost;
 use support::{mcp_client, post_form, send, Fixture, HOST, RESOURCE};
 
 #[path = "oauth/consent.rs"]
 mod consent;
-
-fn caller(fixture: &Fixture, name: &str) -> Caller {
-    fixture.caller(name)
-}
 
 fn claims(jwt: &str) -> Value {
     let payload = jwt.split('.').nth(1).unwrap();
@@ -56,7 +53,7 @@ fn team(fixture: &Fixture) -> String {
 }
 
 #[tokio::test]
-async fn writable_spaces_match_mcp_spaces() {
+async fn grantable_spaces_match_mcp_spaces() {
     let fixture = Fixture::new();
     let solo = team(&fixture);
     let open = fixture.space(
@@ -84,29 +81,46 @@ async fn writable_spaces_match_mcp_spaces() {
         json!({"writer-one": {"role": "read"}, "reader": {"role": "read"}}),
     );
     for user in ["writer-one", "reader", "keeper"] {
-        let granted: Vec<String> = fixture
-            .host
-            .writable_spaces(user)
-            .into_iter()
-            .map(|s| s.id)
+        let offered = fixture.host.grantable_spaces(user);
+        let access: Vec<(&str, GrantAccess)> = offered
+            .iter()
+            .map(|s| {
+                let access = if s.writable {
+                    GrantAccess::Write
+                } else {
+                    GrantAccess::Read
+                };
+                (s.id.as_str(), access)
+            })
             .collect();
-        let listed: Vec<String> = fixture
+        let (_, granted_caller) =
+            fixture.grant_with(user, &access, Default::default(), support::RESOURCE);
+        let listed: Vec<(String, bool)> = fixture
             .host
-            .spaces(&caller(&fixture, user))
+            .spaces(&granted_caller)
             .into_iter()
-            .map(|s| s.id)
+            .map(|s| (s.id, s.read_only))
             .collect();
-        assert_eq!(granted, listed, "{user}");
+        let offered: Vec<(String, bool)> =
+            offered.into_iter().map(|s| (s.id, !s.writable)).collect();
+        assert_eq!(offered, listed, "{user}");
     }
-    let spaces = fixture.host.writable_spaces("writer-one");
+    let spaces = fixture.host.grantable_spaces("writer-one");
     let shared = |id: &str| spaces.iter().find(|s| s.id == id).unwrap().shared;
     assert!(!shared(&solo));
+    // Admins don't make a space shared, even with their own entry: creating a
+    // space in the dashboard makes its admin an explicit member.
     assert!(!shared(&with_admin));
     assert!(shared(&open));
     assert!(shared(&pair));
-    assert!(!spaces.iter().any(|s| s.id == readonly));
+    let reading = spaces.iter().find(|s| s.id == readonly).unwrap();
+    assert!(!reading.writable);
+    assert!(spaces
+        .iter()
+        .filter(|s| s.id != readonly)
+        .all(|s| s.writable));
     let names: Vec<&str> = spaces.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(names, ["Admin", "Open", "Pair", "Team"]);
+    assert_eq!(names, ["Admin", "Open", "Pair", "Reading", "Team"]);
 }
 
 #[tokio::test]
@@ -360,7 +374,13 @@ async fn token_code_exchange_issues_audience_bound_pair() {
         .grants
         .get_live(access["grant"].as_str().unwrap(), env.now())
         .unwrap();
-    assert_eq!(grant.spaces, [space]);
+    assert_eq!(
+        grant.spaces,
+        [GrantSpace {
+            id: space.to_string(),
+            access: GrantAccess::Write,
+        }]
+    );
     assert_eq!(grant.scope, "mcp");
     assert_eq!(grant.resource, RESOURCE);
     assert_eq!(grant.client_name, "Test Client");
@@ -681,7 +701,11 @@ async fn token_resource_must_match_both_code_and_host() {
             redirect_uri: support::REDIRECT.into(),
             code_challenge: challenge_for(&client.verifier),
             resource: "http://other.example.test/.mcp".into(),
-            spaces: vec![space.clone()],
+            spaces: vec![GrantSpace {
+                id: space.clone(),
+                access: GrantAccess::Write,
+            }],
+            attribution: Default::default(),
             credential_version: fixture.users.credential_version("writer-one"),
         },
         env.now(),

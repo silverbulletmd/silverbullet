@@ -5,6 +5,7 @@ Write planners for `widgets.calendar`: what attribute writes a drop or resize ma
 
 ```space-lua
 -- priority: 24
+-- lazy: true
 calendarKit = calendarKit or {}
 
 local schemaAllowsDate = widgets.inputSchema.allowsDate

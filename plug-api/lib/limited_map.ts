@@ -1,4 +1,4 @@
-type LimitedMapRecord<V> = {
+export type LimitedMapRecord<V> = {
   value: V;
   la: number;
   expTimer?: ReturnType<typeof setTimeout>;

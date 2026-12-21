@@ -12,6 +12,7 @@ export type ActionButton = {
   href?: string;
   mobile?: boolean;
   dropdown?: boolean;
+  pressed?: boolean;
   hasPopup?: boolean;
   expanded?: boolean;
 };
@@ -213,6 +214,7 @@ function ActionButtons({
               }
             }}
             title={actionButton.description}
+            aria-pressed={actionButton.pressed}
             className={actionButton.class}
             aria-haspopup={actionButton.hasPopup ? "menu" : undefined}
             aria-expanded={

@@ -168,7 +168,7 @@ test("without a model the box points to Settings → Search", async () => {
   expect(checkbox().checked).toBe(false);
   expect(checkbox().disabled).toBe(true);
   expect(root.textContent).toContain(
-    "Choose a search model in Settings → Search to turn on semantic search.",
+    "Turn on semantic search in Settings → Search first.",
   );
 });
 
@@ -215,7 +215,7 @@ test("the box is disabled until the space's info arrives", async () => {
   await mount({ spaceId: undefined, model: null });
   expect(checkbox().disabled).toBe(true);
   expect(root.textContent).toContain(
-    "Choose a search model in Settings → Search",
+    "Turn on semantic search in Settings → Search",
   );
 });
 

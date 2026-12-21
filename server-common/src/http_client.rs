@@ -2,7 +2,8 @@
 //! same certificates.
 //!
 //! Clients trust the bundled Mozilla roots plus the operating system's trust
-//! store (reqwest's `rustls-tls-native-roots` feature). Two environment
+//! store. The OS store is read once per process rather than by reqwest on
+//! every client build, which is slow on macOS. Two environment
 //! variables extend this:
 //!
 //! * `SB_CA_CERTS`: path to a PEM file with one or more extra CA certificates
@@ -36,6 +37,26 @@ static SETTINGS: LazyLock<TlsSettings> = LazyLock::new(|| {
     }
     settings
 });
+
+// The OS trust store. Native stores often hold certificates rustls cannot
+// parse; reqwest skips those, but `add_root_certificate` would fail the build,
+// so they are dropped here.
+static NATIVE_ROOTS: LazyLock<Vec<reqwest::Certificate>> = LazyLock::new(|| {
+    let loaded = rustls_native_certs::load_native_certs();
+    for e in &loaded.errors {
+        tracing::debug!("Cannot read OS root certificates: {e}");
+    }
+    loaded
+        .certs
+        .into_iter()
+        .filter(|der| webpki::anchor_from_trusted_cert(der).is_ok())
+        .filter_map(|der| reqwest::Certificate::from_der(&der).ok())
+        .collect()
+});
+
+fn trusted_roots() -> impl Iterator<Item = &'static reqwest::Certificate> {
+    NATIVE_ROOTS.iter().chain(&SETTINGS.extra_roots)
+}
 
 fn is_truthy(value: &str) -> bool {
     matches!(
@@ -74,22 +95,20 @@ fn load_ca_bundle(path: &std::ffi::OsStr) -> Vec<reqwest::Certificate> {
 
 /// An async client builder with the shared TLS trust settings applied.
 pub fn client_builder() -> reqwest::ClientBuilder {
-    let settings = &*SETTINGS;
-    let mut builder = reqwest::Client::builder();
-    for cert in &settings.extra_roots {
+    let mut builder = reqwest::Client::builder().tls_built_in_native_certs(false);
+    for cert in trusted_roots() {
         builder = builder.add_root_certificate(cert.clone());
     }
-    builder.danger_accept_invalid_certs(settings.accept_invalid_certs)
+    builder.danger_accept_invalid_certs(SETTINGS.accept_invalid_certs)
 }
 
 /// A blocking client builder with the shared TLS trust settings applied.
 pub fn blocking_client_builder() -> reqwest::blocking::ClientBuilder {
-    let settings = &*SETTINGS;
-    let mut builder = reqwest::blocking::Client::builder();
-    for cert in &settings.extra_roots {
+    let mut builder = reqwest::blocking::Client::builder().tls_built_in_native_certs(false);
+    for cert in trusted_roots() {
         builder = builder.add_root_certificate(cert.clone());
     }
-    builder.danger_accept_invalid_certs(settings.accept_invalid_certs)
+    builder.danger_accept_invalid_certs(SETTINGS.accept_invalid_certs)
 }
 
 #[cfg(test)]

@@ -2,8 +2,9 @@ export const wikiLinkRegex =
   /(?<leadingTrivia>!?\[\[)(?<stringRef>.*?)(?:\|(?<alias>.*?))?(?<trailingTrivia>\]\])/g;
 export const mdLinkRegex =
   /!?\[(?<title>[^\]\\]*(?:\\.[^\]\\]*)*)\]\((?<url>.+)\)/g;
+// `[` and `]` end a bare tag, so `[org/repo#697](url)` still parses as a link.
 export const tagRegex =
-  /#(?:(?:\d*[^\d\s!@#$%^&*(),.?":{}|<>\\';\/–—][^\s!@#$%^&*(),.?":{}|<>\\]*)|(?:<[^>\n]+>))(?<!-)/;
+  /#(?:(?:\d*[^\d\s!@#$%^&*(),.?":{}|<>\\';\/–—\[\]][^\s!@#$%^&*(),.?":{}|<>\\\[\]]*)|(?:<[^>\n]+>))(?<!-)/;
 // Dots and apostrophes may only join name segments, so `@pete.` and `@Chris'`
 // end before them; a possessive `'s` never joins, so `@Foo's` is `@Foo`.
 export const atMentionRegex =

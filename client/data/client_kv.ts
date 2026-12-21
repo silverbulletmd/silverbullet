@@ -1,4 +1,4 @@
-import type { KvPrimitives } from "./kv_primitives.ts";
+import type { LocalKvPrimitives } from "./kv_primitives.ts";
 import { IndexedDBKvPrimitives } from "./indexeddb_kv_primitives.ts";
 import { InMemoryKvPrimitives } from "./in_memory_kv_primitives.ts";
 
@@ -9,13 +9,13 @@ import { InMemoryKvPrimitives } from "./in_memory_kv_primitives.ts";
 export async function openClientKv(
   config: { ephemeralStorage?: boolean },
   dbName: string,
-): Promise<KvPrimitives> {
+): Promise<LocalKvPrimitives> {
   if (config.ephemeralStorage) {
     console.log("Shared computer session: keeping the datastore in memory");
     return new InMemoryKvPrimitives();
   }
   const kv = new IndexedDBKvPrimitives(dbName);
   await kv.init();
-  console.log("Using IndexedDB database", dbName);
+  console.debug("Using IndexedDB database", dbName);
   return kv;
 }

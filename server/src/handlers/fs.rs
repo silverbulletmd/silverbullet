@@ -28,7 +28,7 @@ const VALID_WRITE_SOURCES: [&str; 3] = ["editor", "sync", "external"];
 /// Opaque client identifier from `X-Client-Id`, or `None` if absent or over
 /// the 64-character limit. Never trusted for identity (constraint 4) --
 /// purely a correlation token the client chose for itself.
-fn client_id_header(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn client_id_header(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get("X-Client-Id")?.to_str().ok()?;
     if raw.is_empty() || raw.chars().count() > 64 {
         return None;
@@ -93,29 +93,39 @@ fn query_flag(query: Option<&str>, name: &str) -> bool {
 
 /// The space's files: a plain array, as every client has always read it, or,
 /// for `?folders=1` on a space with folders of its own, `{ files, folders }`
-/// with every folder in it. A space without folders answers the plain array
-/// either way, exactly as an older server (which ignores the parameter)
-/// does, so a client tells the two apart by the response's shape.
+/// with every folder in it, plus `readOnlyFolders` naming the folders this
+/// caller can't write (the space's own, and the mounted ones), when there are
+/// any. A space without folders answers the plain array either way, exactly
+/// as an older server (which ignores the parameter) does, so a client tells the two apart by the response's shape.
 pub async fn handle_fs_list(
     State(state): State<Arc<ServerState>>,
+    Extension(actor): Extension<Actor>,
     RawQuery(query): RawQuery,
 ) -> impl IntoResponse {
+    let owner = state.share_owner_id(&actor);
     let with_folders = query_flag(query.as_deref(), "folders");
     let state_inner = state.clone();
     let listed = run_blocking(move || {
+        // Mounted files carry their source's permissions.
+        let read_only = state_inner.read_only_folders_for(&actor);
+        let restrict = |files: &mut [FileMeta]| read_only.mark(files);
         if !with_folders {
-            return state_inner
-                .space
-                .fetch_file_list()
-                .map(|files| serde_json::to_string(&files));
+            return state_inner.space.fetch_file_list().map(|mut files| {
+                restrict(&mut files);
+                serde_json::to_string(&files)
+            });
         }
-        state_inner
-            .space
-            .fetch_listing()
-            .map(|listing| match listing.folders {
-                Some(_) => serde_json::to_string(&listing),
-                None => serde_json::to_string(&listing.files),
-            })
+        state_inner.space.fetch_listing().map(|mut listing| {
+            restrict(&mut listing.files);
+            if listing.folders.is_none() {
+                return serde_json::to_string(&listing.files);
+            }
+            // New pages there would be refused.
+            listing
+                .read_only_folders
+                .extend(read_only.all().map(str::to_string));
+            serde_json::to_string(&listing)
+        })
     })
     .await;
     match listed {
@@ -128,6 +138,8 @@ pub async fn handle_fs_list(
                 .status(StatusCode::OK)
                 .header("Content-Type", "application/json")
                 .header("X-Space-Path", &state.client_space_path)
+                .header("X-SilverBullet-Pull", "1")
+                .header("X-SilverBullet-Owner", owner)
                 .header("Cache-Control", FILE_CACHE_CONTROL)
                 .body(Body::from(json))
                 .unwrap()
@@ -841,6 +853,10 @@ pub async fn handle_fs_put(
                 .unwrap()
         }
         Ok(Err(current)) => precondition_failed_response(current),
+        Err(SpaceError::InvalidName(_)) => Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .body(Body::from("This name can't be stored on this system"))
+            .unwrap(),
         Err(e) => {
             tracing::error!("write failed: {e}");
             space_error_response(e)
@@ -1260,10 +1276,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    use super::{is_inline_safe, query_flag};
+    use super::{is_inline_safe, query_flag, source_header};
     use crate::test_support::test_state;
     use axum::body::Body;
-    use axum::http::{Request, StatusCode};
+    use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
     use silverbullet_server_common::revision::etag_for_hash;
     use silverbullet_server_common::revision::sha256_hex;
     use silverbullet_server_common::{FileMeta, SpaceError, SpacePrimitives};
@@ -1603,6 +1619,66 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let files: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(files.as_array().unwrap().len(), 1);
+    }
+
+    /// The caller's folder listing, as `actor` sees it.
+    async fn listing_for(
+        state: &Arc<crate::state::ServerState>,
+        level: crate::auth::AccessLevel,
+    ) -> serde_json::Value {
+        let actor = crate::auth::Actor {
+            level,
+            ..Default::default()
+        };
+        let resp = axum::response::IntoResponse::into_response(
+            super::handle_fs_list(
+                axum::extract::State(state.clone()),
+                axum::Extension(actor),
+                axum::extract::RawQuery(Some("folders=1".into())),
+            )
+            .await,
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_caller_who_cannot_write_the_space_sees_it_all_read_only() {
+        let state = test_state();
+        state
+            .space
+            .write_file("Notes/a.md", b"hello", None)
+            .unwrap();
+        let state = Arc::new(state);
+
+        let reader = listing_for(&state, crate::auth::AccessLevel::Read).await;
+        assert_eq!(
+            reader["readOnlyFolders"],
+            serde_json::json!([""]),
+            "{reader}"
+        );
+        // Files keep their own permissions: the whole space is said once.
+        assert_eq!(reader["files"][0]["perm"], "rw", "{reader}");
+
+        let writer = listing_for(&state, crate::auth::AccessLevel::Write).await;
+        assert!(writer.get("readOnlyFolders").is_none(), "{writer}");
+        assert_eq!(writer["files"][0]["perm"], "rw", "{writer}");
+
+        let mut frozen = test_state();
+        frozen.boot_config.read_only = true;
+        frozen
+            .space
+            .write_file("Notes/a.md", b"hello", None)
+            .unwrap();
+        let frozen = Arc::new(frozen);
+        let writer = listing_for(&frozen, crate::auth::AccessLevel::Write).await;
+        assert_eq!(
+            writer["readOnlyFolders"],
+            serde_json::json!([""]),
+            "{writer}"
+        );
     }
 
     #[tokio::test]
@@ -2817,6 +2893,121 @@ mod tests {
         // No authorizer configured in `test_state`, so `Actor.username` is
         // `None` (open server, never a fabricated identity).
         assert_eq!(ew.actor.username, None);
+    }
+
+    #[tokio::test]
+    async fn x_source_cannot_claim_mcp() {
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Source", HeaderValue::from_static("mcp"));
+        assert_eq!(source_header(&headers), None);
+
+        let state = Arc::new(test_state());
+        let put = crate::build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/.fs/note.md")
+                    .header("X-Source", "mcp")
+                    .body(Body::from("content"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+        let hash = silverbullet_server_common::revision::sha256_hex(b"content");
+        let ew = state
+            .fs_guard
+            .lookup_expected_write("note.md", &hash)
+            .expect("expected write recorded");
+        assert_eq!(ew.source, None);
+    }
+
+    #[tokio::test]
+    async fn put_with_an_mcp_origin_records_source_mcp() {
+        let state = Arc::new(test_state());
+        let put = crate::build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/.fs/note.md")
+                    .header("X-Source", "editor")
+                    .extension(crate::auth::McpOrigin {
+                        agent: Some("Notes Helper".into()),
+                        level_cap: None,
+                    })
+                    .body(Body::from("content"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+        let hash = silverbullet_server_common::revision::sha256_hex(b"content");
+        let ew = state
+            .fs_guard
+            .lookup_expected_write("note.md", &hash)
+            .expect("expected write recorded");
+        assert_eq!(ew.actor.agent.as_deref(), Some("Notes Helper"));
+        let origin = crate::watcher::EventOrigin::by_actor(ew.actor, ew.client_id, ew.source);
+        assert_eq!(origin.source.as_deref(), Some("mcp"));
+    }
+
+    /// A PUT carrying `agent` in the agent header, as alice when `signed_in`
+    /// (else on a server without sign-in), and what it recorded.
+    async fn put_declaring_agent(agent: &str, signed_in: bool) -> crate::fs_guard::ExpectedWrite {
+        use crate::auth::authenticator::Authenticator;
+        use crate::auth::JwtAuthorizer;
+
+        let mut state = test_state();
+        let auth = std::sync::Arc::new(Authenticator::from_secret_bytes(vec![7u8; 32], "h".into()));
+        let token = auth.issue_jwt("alice", 3600).unwrap();
+        if signed_in {
+            state.authorizer = Some(std::sync::Arc::new(JwtAuthorizer::new(auth, "tok".into())));
+        }
+        let state = Arc::new(state);
+        let put = crate::build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/.fs/note.md")
+                    .header("host", "localhost")
+                    .header("cookie", format!("auth_localhost={token}"))
+                    .header(silverbullet_server_common::AGENT_HEADER, agent)
+                    .header("X-Source", "sync")
+                    .body(Body::from("content"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+        let hash = silverbullet_server_common::revision::sha256_hex(b"content");
+        state
+            .fs_guard
+            .lookup_expected_write("note.md", &hash)
+            .expect("expected write recorded")
+    }
+
+    #[tokio::test]
+    async fn a_signed_in_write_can_name_the_agent_that_made_it() {
+        let ew = put_declaring_agent("  Notes Helper ", true).await;
+        assert_eq!(ew.actor.username.as_deref(), Some("alice"));
+        assert_eq!(ew.actor.agent.as_deref(), Some("Notes Helper"));
+        let origin = crate::watcher::EventOrigin::by_actor(ew.actor, ew.client_id, ew.source);
+        assert_eq!(origin.display_name.as_deref(), Some("alice (Notes Helper)"));
+    }
+
+    #[tokio::test]
+    async fn a_declared_agent_that_is_not_a_valid_label_is_ignored() {
+        for bad in ["<Notes>", "", &"x".repeat(41)] {
+            let ew = put_declaring_agent(bad, true).await;
+            assert_eq!(ew.actor.agent, None, "{bad:?}");
+            assert_eq!(ew.actor.username.as_deref(), Some("alice"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_without_sign_in_takes_the_agent_from_its_owner() {
+        let ew = put_declaring_agent("Notes Helper", false).await;
+        assert_eq!(ew.actor.agent.as_deref(), Some("Notes Helper"));
     }
 
     #[tokio::test]

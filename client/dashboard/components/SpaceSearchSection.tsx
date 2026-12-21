@@ -12,8 +12,7 @@ import { apiErrorText, getSpaceSearch, rebuildSpaceSearch } from "../api.ts";
 /** While nothing builds, a space's search info refreshes this often. */
 const IDLE_POLL_MS = 30_000;
 
-const NO_MODEL =
-  "Choose a search model in Settings → Search to turn on semantic search.";
+const NO_MODEL = "Turn on semantic search in Settings → Search first.";
 
 /**
  * A space's Search settings in Server's words: the "Semantic search" box

@@ -2,7 +2,9 @@
 //! that runs when a user is deleted.
 
 use super::*;
-use crate::auth::mcp::grants::{ClientKind, GrantStore, NewGrant};
+use crate::auth::mcp::grants::{
+    ClientKind, GrantAccess, GrantAttribution, GrantSpace, GrantStore, NewGrant,
+};
 use crate::multi::admin_api::McpAvailability;
 
 fn now() -> u64 {
@@ -21,9 +23,15 @@ fn new_grant(username: &str, spaces: Vec<String>) -> NewGrant {
         verified_host: Some("client.example.test".into()),
         redirect_host: "client.example.test".into(),
         resource: "http://localhost/.mcp".into(),
-        spaces,
+        spaces: spaces
+            .into_iter()
+            .map(|id| GrantSpace {
+                id,
+                access: GrantAccess::Write,
+            })
+            .collect(),
         scope: "mcp".into(),
-        access: "write".into(),
+        attribution: GrantAttribution::default(),
         credential_version: None,
     }
 }
@@ -64,7 +72,8 @@ fn router_with_grants_in(
         )
         .with_mcp(grants.clone(), availability),
     );
-    let router = axum::Router::new().nest("/api", build_admin_api_router(state));
+    let router =
+        axum::Router::new().nest("/api", build_admin_api_router(state, axum::Router::new()));
     (router, users, grants)
 }
 

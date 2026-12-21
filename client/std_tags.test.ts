@@ -1,7 +1,15 @@
-import { readFileSync } from "node:fs";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { loadConfig } from "./boot_config.ts";
-import { extractSpaceLuaFromPageText } from "./space_lua_blocks_test_util.ts";
+import { pageSpaceLua } from "./space_lua_blocks_test_util.ts";
+
+// Parse the Std Lua once per file, not once per test
+vi.mock(import("./space_lua/parse.ts"), async (importOriginal) => {
+  const parse = await importOriginal();
+  const { memoizeParseBlock } = await import(
+    "./space_lua/parse_memo_test_util.ts"
+  );
+  return { ...parse, parseBlock: memoizeParseBlock(parse.parseBlock) };
+});
 
 const STD = "libraries/Library/Std";
 
@@ -12,10 +20,15 @@ async function stdTagConfig(extraLua = "", rootTags = true) {
     `${STD}/APIs/Tag.md`,
     ...(rootTags ? [`${STD}/Infrastructure/Root Tags.md`] : []),
   ];
-  const lua = pages
-    .map((path) => extractSpaceLuaFromPageText(readFileSync(path, "utf8")))
-    .join("\n");
-  return loadConfig([{ ref: "test", code: `${lua}\n${extraLua}` }], {}, false);
+  const lua = pages.map(pageSpaceLua).join("\n");
+  return loadConfig(
+    [
+      { ref: "std", code: lua },
+      { ref: "test", code: extraLua },
+    ],
+    {},
+    false,
+  );
 }
 
 test("built-in tags have icons", async () => {

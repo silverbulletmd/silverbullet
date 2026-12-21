@@ -18,41 +18,24 @@ const rect = (over: Partial<DOMRect>): DOMRect =>
   }) as DOMRect;
 
 describe("placeMenu", () => {
-  test("right-aligns to the trigger and sits below it", () => {
-    const p = placeMenu(rect({ right: 900, bottom: 50 }), {
-      width: 1000,
-      height: 800,
-    });
+  test("right-aligns to the trigger and sits below it, clamped to the viewport", () => {
+    const vp = { width: 1000, height: 800 };
+    const p = placeMenu(rect({ right: 900, bottom: 50 }), vp);
     expect(p.right).toBe(100);
     expect(p.top).toBe(54);
-  });
-
-  test("clamps width on a narrow viewport", () => {
+    expect(p.maxWidth).toBe(MENU_MAX_WIDTH);
     // Narrower than MENU_MAX_WIDTH + both gutters, so the viewport wins.
     expect(
       placeMenu(rect({ right: 230, bottom: 50 }), { width: 240, height: 700 })
         .maxWidth,
     ).toBe(240 - 16);
+    // Trigger far left: the menu never runs off the left edge
+    const left = placeMenu(rect({ right: 40, bottom: 50 }), vp);
+    expect(1000 - left.right - left.maxWidth).toBeGreaterThanOrEqual(8);
+    // Trigger at the right edge: a minimum gutter remains
     expect(
-      placeMenu(rect({ right: 900, bottom: 50 }), { width: 1000, height: 800 })
-        .maxWidth,
-    ).toBe(MENU_MAX_WIDTH);
-  });
-
-  test("never lets the menu run off the left edge when the trigger is far left", () => {
-    const p = placeMenu(rect({ right: 40, bottom: 50 }), {
-      width: 1000,
-      height: 800,
-    });
-    expect(1000 - p.right - p.maxWidth).toBeGreaterThanOrEqual(8);
-  });
-
-  test("keeps a minimum gutter on the right", () => {
-    const p = placeMenu(rect({ right: 1000, bottom: 50 }), {
-      width: 1000,
-      height: 800,
-    });
-    expect(p.right).toBeGreaterThanOrEqual(8);
+      placeMenu(rect({ right: 1000, bottom: 50 }), vp).right,
+    ).toBeGreaterThanOrEqual(8);
   });
 });
 

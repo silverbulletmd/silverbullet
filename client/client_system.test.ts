@@ -2,6 +2,7 @@ import type { EventHookT } from "@silverbulletmd/silverbullet/type/manifest";
 import { describe, expect, test, vi } from "vitest";
 import type { Client } from "./client.ts";
 import { ClientSystem, wirePerFileEvents } from "./client_system.ts";
+import { refreshEditorAfterIndex } from "./client_ui_parts.ts";
 import { Config } from "./config.ts";
 import type { DataStore } from "./data/datastore.ts";
 import { EventInterest } from "./event_interest.ts";
@@ -48,6 +49,7 @@ describe("ClientSystem.reloadState (system.reboot)", () => {
       },
       reloadTooling: ClientSystem.prototype.reloadTooling,
       refreshAfterIndex: ClientSystem.prototype.refreshAfterIndex,
+      ui: { refreshAfterIndex: () => refreshEditorAfterIndex(client) },
     } as unknown as ClientSystem;
 
     await ClientSystem.prototype.reloadState.call(clientSystem);

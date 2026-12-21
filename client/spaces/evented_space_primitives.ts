@@ -19,8 +19,10 @@ export type ChangedFile = {
  * - file:changed (string, oldHash, newHash, ownWrite): dispatched from inside
  *   writeFile, before it returns, so ownWrite is a listener's only way to tell
  *   our own write from someone else's.
- * - file:deleted (string)
+ * - file:deleted (string, "local" when this client deleted it)
  * - file:listed (FileMeta[])
+ * - file:permissionChanged (string, perm): a listing found a file's
+ *   permission changed (the file is also reindexed)
  * - file:initial: triggered in case of an initially empty snapshot, after the first set of events has gone out
  * - page:saved (string, FileMeta, created: boolean)
  * - page:deleted (string)
@@ -42,6 +44,10 @@ export class EventedSpacePrimitives implements SpacePrimitives {
   private enabled = false;
 
   private spaceSnapshot: Record<string, number> = {};
+  // Each listed file's permission, as last listed, kept with the snapshot: a
+  // change (the user's role in the space, or in a space it mounts from)
+  // leaves lastModified alone, and may happen while no tab is open
+  private perms: Record<string, FileMeta["perm"]> = {};
   private snapshotChanged = false;
 
   constructor(
@@ -52,8 +58,9 @@ export class EventedSpacePrimitives implements SpacePrimitives {
   ) {}
 
   async enable() {
-    console.log("Loading snapshot and enabling events");
+    console.debug("Loading snapshot and enabling events");
     this.spaceSnapshot = (await this.ds.get(this.snapshotKey)) || {};
+    this.perms = (await this.ds.get(this.permsKey())) || {};
     this.snapshotChanged = false;
     this.enabled = true;
   }
@@ -77,9 +84,14 @@ export class EventedSpacePrimitives implements SpacePrimitives {
     this.snapshotChanged = true;
   }
 
+  private permsKey(): string[] {
+    return [...this.snapshotKey, "perms"];
+  }
+
   private async saveSnapshot() {
     if (this.enabled && this.snapshotChanged) {
       await this.ds.set(this.snapshotKey, this.spaceSnapshot);
+      await this.ds.set(this.permsKey(), this.perms);
       this.snapshotChanged = false;
     }
   }
@@ -128,7 +140,7 @@ export class EventedSpacePrimitives implements SpacePrimitives {
       // Some other operation (read, write, list, meta) is already going on
       // this will likely trigger events, so let's not worry about any of that and avoid race condition and inconsistent data.
       // We mark a deferred flag so the next operation completion will trigger a fetchFileList.
-      console.info(
+      console.debug(
         "deferredFetchFileList: skipping event triggering for fetchFileList.",
       );
       this.deferredFetchFileList = true;
@@ -155,6 +167,17 @@ export class EventedSpacePrimitives implements SpacePrimitives {
         const oldHash = this.spaceSnapshot[meta.name];
         const newHash = meta.lastModified;
         this.updateInSnapshot(meta.name, newHash);
+        const oldPerm = this.perms[meta.name];
+        if (oldPerm !== meta.perm) {
+          this.perms[meta.name] = meta.perm;
+          this.snapshotChanged = true;
+        }
+        const permChanged = oldPerm !== undefined && oldPerm !== meta.perm;
+        if (permChanged) {
+          changeEvents.push(
+            this.dispatchEvent("file:permissionChanged", meta.name, meta.perm),
+          );
+        }
 
         if (oldHash === undefined || oldHash !== newHash) {
           // Dispatched together rather than one by one: on a first listing
@@ -164,11 +187,14 @@ export class EventedSpacePrimitives implements SpacePrimitives {
             this.dispatchEvent("file:changed", meta.name, oldHash, newHash),
           );
           changedFiles.push({ name: meta.name, isNew: oldHash === undefined });
+        } else if (permChanged) {
+          // Reindexed for its new permission (the lock in the page tree)
+          changedFiles.push({ name: meta.name, isNew: false });
         }
         deletedFiles.delete(meta.name);
       }
       if (changedFiles.length > 0) {
-        console.log(
+        console.debug(
           "Detected",
           changedFiles.length,
           "file change(s) during listing",
@@ -178,6 +204,7 @@ export class EventedSpacePrimitives implements SpacePrimitives {
 
       for (const deletedFile of deletedFiles) {
         this.deleteFromSnapshot(deletedFile);
+        delete this.perms[deletedFile];
         await this.dispatchEvent("file:deleted", deletedFile);
 
         if (deletedFile.endsWith(".md")) {
@@ -397,7 +424,9 @@ export class EventedSpacePrimitives implements SpacePrimitives {
       }
       await this.wrapped.deleteFile(path);
       this.deleteFromSnapshot(path);
-      await this.dispatchEvent("file:deleted", path);
+      // "local": this client deleted it, as opposed to a listing noticing
+      // someone else did (which an editor with the file open must act on).
+      await this.dispatchEvent("file:deleted", path, "local");
     } finally {
       await this.saveSnapshot();
       this.operationCount--;

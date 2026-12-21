@@ -190,5 +190,21 @@ export function dataStoreWriteSyscalls(ds: DataStore): SysCallMapping {
         },
       ],
     },
+
+    "datastore.batchDeletePrefix": {
+      callback: (_ctx, prefix: KvKey) => {
+        return ds.batchDeletePrefix(prefix);
+      },
+      description:
+        "Deletes every key-value entry whose key starts with a prefix.",
+      parameters: [
+        {
+          name: "prefix",
+          type: "table",
+          description: "Key prefix to delete.",
+        },
+      ],
+      examples: [{ code: 'datastore.batchDeletePrefix({"user"})' }],
+    },
   };
 }

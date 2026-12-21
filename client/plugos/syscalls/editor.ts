@@ -61,7 +61,6 @@ import {
   unfoldCode,
 } from "@codemirror/language";
 import { forceLinting } from "@codemirror/lint";
-import { openSearchPanel } from "@codemirror/search";
 import type { Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import {
@@ -86,6 +85,7 @@ import type {
 import type { VimConfig } from "@silverbulletmd/silverbullet/type/config";
 import type { PageMeta } from "@silverbulletmd/silverbullet/type/index";
 import type {
+  ChooseOptions,
   ChooseVersionOptions,
   PickManyOptions,
 } from "../../../plug-api/syscalls/editor.ts";
@@ -93,6 +93,7 @@ import { updateBakedSections } from "../../baked_sections/bake.ts";
 import type { Client } from "../../client.ts";
 import { copyToClipboard } from "../../clipboard.ts";
 import { refreshLintEffect } from "../../codemirror/lint.ts";
+import { openSearchPanelLazy } from "../../codemirror/search_loader.ts";
 import {
   awaitRenderSettled,
   renderBusySelector,
@@ -1301,6 +1302,30 @@ export function editorSyscalls(client: Client): SysCallMapping {
         { type: "boolean", description: "Whether the user confirmed." },
       ],
     },
+    "editor.choose": {
+      callback: (_ctx, options: ChooseOptions): Promise<string | undefined> => {
+        // An empty Lua table arrives as {}
+        const choices = Array.isArray(options.choices) ? options.choices : [];
+        return client.ui.choose({ ...options, choices });
+      },
+      description:
+        "Shows a dialog with a title, an optional Markdown message and one button per choice. Following a link in the message dismisses the dialog.",
+      parameters: [
+        {
+          name: "options",
+          type: "{ title: string; message?: string; choices: { id: string; label: string; default?: boolean; destructive?: boolean }[] }",
+          description:
+            "The dialog title, an optional Markdown message and the buttons to offer, left to right. The default choice is focused so Enter picks it; destructive choices are styled as dangerous.",
+        },
+      ],
+      returns: [
+        {
+          type: "string | undefined",
+          description:
+            "The id of the clicked choice, or undefined if dismissed.",
+        },
+      ],
+    },
     "editor.chooseVersion": {
       callback: (
         _ctx,
@@ -1843,8 +1868,8 @@ export function editorSyscalls(client: Client): SysCallMapping {
       description: "Closes the active editor completion popup.",
     },
     "editor.openSearchPanel": {
-      callback: () => {
-        openSearchPanel(client.editorView);
+      callback: async () => {
+        await openSearchPanelLazy(client.editorView);
       },
       description: "Opens the editor's native search panel.",
     },

@@ -14,17 +14,20 @@ fn in_memory_deps() -> InstanceDeps {
         runtime_idle_timeout: Default::default(),
         runtime: Arc::new(|_| None),
         metrics: None,
-        auth: InstanceAuth::Accounts {
-            users: crate::multi::users::UserStore::empty_in_memory(),
-            authenticator: Arc::new(crate::auth::Authenticator::in_memory()),
-            session: crate::multi::access::SessionPolicy::default(),
-        },
+        auth: InstanceAuth::accounts(
+            crate::multi::users::UserStore::empty_in_memory(),
+            Arc::new(crate::auth::Authenticator::in_memory()),
+            crate::multi::access::SessionPolicy::default(),
+        ),
         version: "test".into(),
         main_port: 3000,
         disable_service_worker: true,
         shell_disabled: false,
         shutdown: None,
         search: crate::search::SpaceSearch::in_memory(),
+        access_extension: std::sync::Arc::new(crate::multi::policy::MountsOn),
+        mount_directory: Default::default(),
+        runtime_provider: None,
     }
 }
 

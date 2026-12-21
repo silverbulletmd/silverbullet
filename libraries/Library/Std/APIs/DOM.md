@@ -99,9 +99,12 @@ end
 
 -- `dom` starts out holding its native helpers (dom.trackPointer,
 -- dom.onConnected); any other key builds an element of that tag
+local tagBuilders = {}
 dom = setmetatable(dom or {}, {
   __index = function(self, tag)
-    return function(spec)
+    local builder = tagBuilders[tag]
+    if builder then return builder end
+    builder = function(spec)
       local node = js.window.document.createElement(tag)
       for key, val in pairs(spec) do
         if type(key) == "string" then
@@ -118,6 +121,8 @@ dom = setmetatable(dom or {}, {
       end
       return node
     end
+    tagBuilders[tag] = builder
+    return builder
   end
 })
 

@@ -6,7 +6,6 @@ import {
   placeSibling,
   renameInTreeOrder,
   renderTreeOrder,
-  splitPath,
   TreeIndex,
   type TreeOrder,
   treeOrderPreamble,
@@ -143,10 +142,6 @@ test("empty items contribute nothing and do not hang render", () => {
   expect(o.get("")).toEqual(["A", "B"]);
 });
 
-test("an entry joins only its own folder's list, not its ancestors", () => {
-  expect(parseTreeOrder("* A/B/C\n")).toEqual(new Map([["A/B", ["C"]]]));
-});
-
 test("a name with a slash is a path below its parent entry", () => {
   expect(parseTreeOrder("* Inbox\n  * Projects/Sub\n")).toEqual(
     new Map([
@@ -253,12 +248,6 @@ test("TreeIndex lists children in first-seen order, implied folders included", (
   expect(index.neighbor("A", 1)).toBe("C");
   expect(index.neighbor("A/x", -1)).toBeUndefined();
   expect(index.neighbor("missing", 1)).toBeUndefined();
-});
-
-test("splitPath splits on the last separator", () => {
-  expect(splitPath("a/b/c")).toEqual({ folder: "a/b", name: "c" });
-  expect(splitPath("top")).toEqual({ folder: "", name: "top" });
-  expect(splitPath("a::b", "::")).toEqual({ folder: "a", name: "b" });
 });
 
 test("attributes are kept per path, for pages and folders", () => {

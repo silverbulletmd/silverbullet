@@ -17,6 +17,7 @@ use silverbullet_server_common::{FileMeta, SpaceError, SpacePrimitives};
 
 mod startup;
 
+use crate::auth::Actor;
 use crate::fs_guard::{ExpectedWrite, FsGuard};
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -32,13 +33,27 @@ pub struct FsEvent {
     /// Best-effort attribution, when known. Never load-bearing (constraint 3).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<EventOrigin>,
+    /// Only on `Rename`, where `name` is the old path.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub rename: Option<RenameDetails>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameDetails {
+    pub to: String,
+    /// sha256 of the text the rename copied, which tells an editor holding
+    /// the old page which of its versions the new page grew from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_hash: Option<String>,
 }
 
 impl FsEvent {
-    fn change(name: String, last_modified: i64) -> Self {
+    pub(crate) fn change(name: String, last_modified: i64) -> Self {
         Self {
             name,
             action: FsAction::Change,
+            rename: None,
             last_modified,
             revision: None,
             origin: None,
@@ -52,6 +67,21 @@ impl FsEvent {
             last_modified: 0,
             revision: None,
             origin: None,
+            rename: None,
+        }
+    }
+
+    /// A rename a client announced once both halves were on disk, so editors
+    /// with the old path open can follow it instead of taking the delete
+    /// that precedes it for the end of the page.
+    pub fn rename(from: String, details: RenameDetails, origin: EventOrigin) -> Self {
+        Self {
+            name: from,
+            action: FsAction::Rename,
+            last_modified: 0,
+            revision: None,
+            origin: Some(origin),
+            rename: Some(details),
         }
     }
 
@@ -65,6 +95,7 @@ impl FsEvent {
             last_modified: 0,
             revision: None,
             origin: None,
+            rename: None,
         }
     }
 }
@@ -101,6 +132,39 @@ pub struct EventOrigin {
     pub source: Option<String>,
 }
 
+impl EventOrigin {
+    /// A change `actor` made. One an MCP app made for them is always source
+    /// `mcp`, whatever the request declared.
+    pub(crate) fn by_actor(
+        actor: Actor,
+        client_id: Option<String>,
+        source: Option<String>,
+    ) -> Self {
+        let person = actor.full_name.or(actor.username);
+        let source = if actor.agent.is_some() {
+            Some("mcp".to_string())
+        } else {
+            source
+        };
+        EventOrigin {
+            kind: EventOriginKind::User,
+            display_name: attributed_name(person.as_deref(), actor.agent.as_deref()),
+            email: actor.email,
+            client_id,
+            source,
+        }
+    }
+}
+
+/// "Ada Lovelace (Notes Helper)", or just the label when there is no person
+/// name, as for Desktop's local user.
+pub fn attributed_name(person: Option<&str>, agent: Option<&str>) -> Option<String> {
+    match (person, agent) {
+        (Some(person), Some(agent)) => Some(format!("{person} ({agent})")),
+        (person, agent) => person.or(agent).map(str::to_string),
+    }
+}
+
 fn enrich_event(
     mut event: FsEvent,
     meta: Option<&FileMeta>,
@@ -135,20 +199,16 @@ fn enrich_event(
                 event.origin = Some(origin_for(Some(expected)));
             }
         }
-        FsAction::Resync => {}
+        FsAction::Resync | FsAction::Rename => {}
     }
     event
 }
 
 fn origin_for(hit: Option<ExpectedWrite>) -> EventOrigin {
     match hit {
-        Some(expected) => EventOrigin {
-            kind: EventOriginKind::User,
-            display_name: expected.actor.full_name.or(expected.actor.username),
-            email: expected.actor.email,
-            client_id: expected.client_id,
-            source: expected.source,
-        },
+        Some(expected) => {
+            EventOrigin::by_actor(expected.actor, expected.client_id, expected.source)
+        }
         None => EventOrigin {
             kind: EventOriginKind::External,
             display_name: None,
@@ -168,6 +228,9 @@ pub enum FsAction {
     /// should run a full file-list refresh instead of per-file handling.
     /// Sent with an empty `name` and `last_modified: 0`.
     Resync,
+    /// `name` became `to`. Announced by the renaming client, never observed
+    /// by the watcher, which reports the two halves as a change and a delete.
+    Rename,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1098,6 +1161,7 @@ mod tests {
         let ev = FsEvent {
             name: "a.md".into(),
             action: FsAction::Change,
+            rename: None,
             last_modified: 42,
             revision: None,
             origin: None,
@@ -1113,6 +1177,7 @@ mod tests {
         let ev = FsEvent {
             name: "a.md".into(),
             action: FsAction::Change,
+            rename: None,
             last_modified: 42,
             revision: Some(EventRevision {
                 algorithm: "sha256".into(),
@@ -1177,5 +1242,40 @@ mod tests {
         );
         let origin = origin_for(guard.lookup_expected_write("a.md", "hash1"));
         assert_eq!(origin.display_name.as_deref(), Some("ada"));
+    }
+
+    #[test]
+    fn origin_names_person_and_agent() {
+        let guard = FsGuard::default();
+        guard.record_expected_write(
+            "a.md",
+            "hash1",
+            Actor {
+                username: Some("ada".into()),
+                full_name: Some("Ada Lovelace".into()),
+                email: Some("ada@example.org".into()),
+                agent: Some("Notes Helper".into()),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        let origin = origin_for(guard.lookup_expected_write("a.md", "hash1"));
+        assert_eq!(
+            origin.display_name.as_deref(),
+            Some("Ada Lovelace (Notes Helper)")
+        );
+        assert_eq!(origin.source.as_deref(), Some("mcp"));
+        assert_eq!(origin.email.as_deref(), Some("ada@example.org"));
+    }
+
+    #[test]
+    fn attributed_name_without_person_is_the_label() {
+        assert_eq!(
+            attributed_name(None, Some("Notes Helper")).as_deref(),
+            Some("Notes Helper")
+        );
+        assert_eq!(attributed_name(Some("Ada"), None).as_deref(), Some("Ada"));
+        assert_eq!(attributed_name(None, None), None);
     }
 }
