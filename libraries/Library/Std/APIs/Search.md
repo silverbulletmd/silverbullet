@@ -27,53 +27,59 @@ local function readModes()
   end
 end
 
-local modes = readModes()
+-- Read when Search opens, not at load: a status request here would make
+-- every boot wait for the server. Nil until a backend has answered; the view
+-- is defined without a mode dropdown until then, so a docked panel restores.
+local modes
 
-if modes then
-  local function listed(mode)
-    for _, m in ipairs(modes) do
-      if m == mode then return true end
-    end
-    return false
+local function listed(mode)
+  for _, m in ipairs(modes or {}) do
+    if m == mode then return true end
   end
+  return false
+end
 
-  -- `mode` when the backend lists it, otherwise the default.
-  local function resolve(mode)
-    return listed(mode) and mode or modes[1]
+-- `mode` when the backend lists it, otherwise the default (nil: the
+-- backend's own, while its modes are unknown).
+local function resolve(mode)
+  return listed(mode) and mode or (modes and modes[1])
+end
+
+local function sameModes(a, b)
+  if #a ~= #b then return false end
+  for i = 1, #a do
+    if a[i] ~= b[i] then return false end
   end
+  return true
+end
 
-  local function sameModes(a, b)
-    if #a ~= #b then return false end
-    for i = 1, #a do
-      if a[i] ~= b[i] then return false end
-    end
-    return true
+-- The backend scope (`search.find`'s `scope`) each picker segment searches
+local segmentScopes = {
+  ["Content"] = "pages",
+  ["Library"] = "library",
+  ["All"] = "all",
+}
+
+local function find(q, mode, scope)
+  return search.find(q, { mode = mode, scope = scope })
+end
+
+local defineView
+
+-- Re-reads the backend's modes and (re)defines the view when they changed,
+-- so the dropdown follows the backend. Keeps the last known modes when the
+-- backend can't answer.
+local function refreshModes()
+  local fresh = readModes()
+  if fresh and not (modes and sameModes(fresh, modes)) then
+    modes = fresh
+    defineView()
   end
+end
 
-  -- The backend scope (`search.find`'s `scope`) each picker segment searches
-  local segmentScopes = {
-    ["Content"] = "pages",
-    ["Library"] = "library",
-    ["All"] = "all",
-  }
-
-  local function find(q, mode, scope)
-    return search.find(q, { mode = mode, scope = scope })
-  end
-
-  local defineView
-
-  -- Re-reads the backend's modes and redefines the view when they changed,
-  -- so the dropdown follows the backend.
-  local function refreshModes()
-    local fresh = readModes()
-    if fresh and not sameModes(fresh, modes) then
-      modes = fresh
-      defineView()
-    end
-  end
-
-  defineView = function()
+defineView = function()
+  local dropdown
+  if modes then
     local options = {}
     for i = 2, #modes do
       table.insert(options, {
@@ -81,105 +87,110 @@ if modes then
         value = modes[i]
       })
     end
-
-    view.define {
-      name = "std.search",
-      title = "Search",
-      search = "source",
-      dock = "modal",
-      supportedDocks = { "modal", "lhs", "rhs", "bhs" },
-      placeholder = "Content",
-      refreshOnOpen = true,
-      rememberPhrase = true,
-      segments = {
-        { label = "Content", default = true, placeholder = "Content" },
-        { label = "Library", placeholder = "Library" },
-        { label = "All", placeholder = "All Pages" },
-      },
-      dropdown = {
-        placeholder = "Search mode",
-        allLabel = modeLabels[modes[1]] or modes[1],
-        options = options,
-      },
-      presentation = {
-        limit = 150,
-        row = {
-          primary = function(m) return m.notice or m.page end,
-          description = function(m)
-            if m.notice then return nil end
-            return {
-              text = m.excerpt,
-              highlights = m.highlights
-            }
-          end,
-        },
-      },
-      source = function(ctx)
-        local q = trim(ctx.phrase)
-        if q == "" then return {} end
-        -- The backend's scope for each segment, by its label
-        local scope = ctx.segment and segmentScopes[ctx.segment]
-        -- A remembered mode the backend no longer lists runs as the default.
-        local mode = resolve(ctx.dropdown)
-        local ok, result = pcall(find, q, mode, scope)
-        if not ok then
-          -- The mode may have stopped being available (Semantic, for public
-          -- visitors, while the index can't answer): re-read the modes and
-          -- retry once with the default.
-          refreshModes()
-          local retry = resolve(mode)
-          if retry == mode then error(result) end
-          result = find(q, retry, scope)
-        end
-        local rows = {}
-        if result.notice then
-          table.insert(rows, { notice = result.notice })
-        end
-        -- One row per page: its first match is its best.
-        local seen = {}
-        for _, m in ipairs(result.items) do
-          if not seen[m.page] then
-            seen[m.page] = true
-            table.insert(rows, m)
-          end
-        end
-        return rows
-      end,
-      onSelect = function(m)
-        if not m.page then return false end
-        editor.navigate({
-          path = m.page .. ".md",
-          details = { type = "position", pos = m.pos }
-        })
-      end,
+    dropdown = {
+      placeholder = "Search mode",
+      allLabel = modeLabels[modes[1]] or modes[1],
+      options = options,
     }
   end
 
-  defineView()
-
-  -- A single-line selection in the editor becomes the search phrase; without
-  -- one, the view reopens with the last search (rememberPhrase). The modes
-  -- are read again on every opening.
-  command.define {
-    name = "Space: Search",
-    opensInput = true,
-    menu = { location = "edit", group = "3_find", order = 2, label = "Search Space…" },
-    key = "Ctrl-Shift-f",
-    mac = "Cmd-Shift-f",
-    run = function()
-      refreshModes()
-      local okSel, sel = pcall(editor.getSelection)
-      local text = okSel and sel and trim(sel.text) or ""
-      if text ~= "" and not text:find("\n") then
-        view.open("std.search", { phrase = text })
-      else
-        view.open("std.search")
+  view.define {
+    name = "std.search",
+    title = "Search",
+    search = "source",
+    dock = "modal",
+    supportedDocks = { "modal", "lhs", "rhs", "bhs" },
+    placeholder = "Content",
+    refreshOnOpen = true,
+    rememberPhrase = true,
+    segments = {
+      { label = "Content", default = true, placeholder = "Content" },
+      { label = "Library", placeholder = "Library" },
+      { label = "All", placeholder = "All Pages" },
+    },
+    dropdown = dropdown,
+    presentation = {
+      limit = 150,
+      row = {
+        primary = function(m) return m.notice or m.page end,
+        description = function(m)
+          if m.notice then return nil end
+          return {
+            text = m.excerpt,
+            highlights = m.highlights
+          }
+        end,
+      },
+    },
+    source = function(ctx)
+      local q = trim(ctx.phrase)
+      if q == "" then return {} end
+      -- The backend's scope for each segment, by its label
+      local scope = ctx.segment and segmentScopes[ctx.segment]
+      -- A remembered mode the backend no longer lists runs as the default.
+      local mode = resolve(ctx.dropdown)
+      local ok, result = pcall(find, q, mode, scope)
+      if not ok then
+        -- The mode may have stopped being available (Semantic, for public
+        -- visitors, while the index can't answer): re-read the modes and
+        -- retry once with the default.
+        refreshModes()
+        local retry = resolve(mode)
+        if retry == mode then error(result) end
+        result = find(q, retry, scope)
       end
-      -- Returning false keeps the key binding from refocusing the editor over the panel.
-      return false
+      local rows = {}
+      if result.notice then
+        table.insert(rows, { notice = result.notice })
+      end
+      -- One row per page: its first match is its best.
+      local seen = {}
+      for _, m in ipairs(result.items) do
+        if not seen[m.page] then
+          seen[m.page] = true
+          table.insert(rows, m)
+        end
+      end
+      return rows
+    end,
+    onSelect = function(m)
+      if not m.page then return false end
+      editor.navigate({
+        path = m.page .. ".md",
+        details = { type = "position", pos = m.pos }
+      })
     end,
   }
 end
+
+defineView()
+
+-- A single-line selection in the editor becomes the search phrase; without
+-- one, the view reopens with the last search (rememberPhrase). The modes
+-- are read again on every opening.
+command.define {
+  name = "Space: Search",
+  opensInput = true,
+  menu = { location = "edit", group = "3_find", order = 2, label = "Search Space…" },
+  key = "Ctrl-Shift-f",
+  mac = "Cmd-Shift-f",
+  run = function()
+    refreshModes()
+    if not modes then
+      editor.flashNotification("Search is unavailable: no search backend answered.", "error")
+      return
+    end
+    local okSel, sel = pcall(editor.getSelection)
+    local text = okSel and sel and trim(sel.text) or ""
+    if text ~= "" and not text:find("\n") then
+      view.open("std.search", { phrase = text })
+    else
+      view.open("std.search")
+    end
+    -- Returning false keeps the key binding from refocusing the editor over the panel.
+    return false
+  end,
+}
 ```
 
 ## Related Pages
@@ -238,6 +249,15 @@ view.define {
     justify-content: space-between;
     gap: 1px 14px;
     margin-bottom: 3px;
+    /* Firefox wraps a flex item sized to max-content when it ends in a link
+       with a negative right margin, so the item takes that -5px instead. */
+    > :is(strong, em) {
+      margin-right: -5px;
+
+      a.wiki-link {
+        margin-right: 0;
+      }
+    }
 
     &:not(:first-child) {
       margin-top: 13px;

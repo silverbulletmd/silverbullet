@@ -117,6 +117,7 @@ async function runSearch(
   env.set("parseMarkdown", (text: string) => jsToLuaValue(parseMarkdown(text)));
   const views = `
     local related
+    command = {define = function() end}
     view = {define = function(spec)
       if spec.name == "std.relatedPages" then related = spec end
     end}
