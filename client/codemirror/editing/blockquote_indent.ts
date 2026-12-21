@@ -41,6 +41,8 @@ export const indentMoreWithBlockquote: StateCommand = (target) => {
     from: pos,
     insert: unit,
   }));
-  dispatch(state.update({ changes, scrollIntoView: true, userEvent: "indent" }));
+  dispatch(
+    state.update({ changes, scrollIntoView: true, userEvent: "indent" }),
+  );
   return true;
 };
