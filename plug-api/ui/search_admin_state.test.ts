@@ -2,6 +2,7 @@
 import { h, render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { SearchModelPicker } from "./search_model_picker.tsx";
 import type {
   SearchModelState,
   SearchOverview,
@@ -91,6 +92,30 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+test("enabling and switching use the catalog default, leaving an active legacy model alone until requested", () => {
+  const legacy = { ...tiny, id: "legacy", displayName: "Legacy" };
+  const onSelect = vi.fn();
+  const show = (model: string | null) =>
+    render(
+      h(SearchModelPicker, {
+        model: { ...none, stored: [], model, catalog: [tiny, legacy] },
+        busy: false,
+        onSelect,
+        onRemove: vi.fn(),
+      }),
+      root,
+    );
+  show(legacy.id);
+  expect(onSelect).not.toHaveBeenCalled();
+  root.querySelector("button")!.click();
+  expect(onSelect).toHaveBeenLastCalledWith(tiny.id);
+  root.querySelector("input")!.click();
+  expect(onSelect).toHaveBeenLastCalledWith(null);
+  show(null);
+  root.querySelector("input")!.click();
+  expect(onSelect).toHaveBeenLastCalledWith(tiny.id);
+});
+
 test("a confirmed change shows the new model and polls its download", async () => {
   const confirm = vi.fn((_question: string) => true);
   vi.stubGlobal("confirm", confirm);
@@ -143,7 +168,7 @@ test("removing asks with the host's place and shows the result", async () => {
   await mount(h0);
   await act(() => section.remove("tiny"));
   expect(confirm.mock.calls[0][0]).toBe(
-    "Remove Tiny test model (2 MB) from the test shelf? You can download it again later.",
+    "Remove Tiny test model (2 MB) from the test shelf?",
   );
   expect(h0.remove).toHaveBeenCalledWith("tiny");
   expect(section.state?.stored).toEqual([]);

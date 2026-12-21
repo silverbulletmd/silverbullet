@@ -125,7 +125,7 @@ export function useSearchModel<T extends SearchModelState>(
         byId(id),
       );
       if (question && !confirm(question)) {
-        // The select already shows the new choice: re-render the saved one.
+        // Restore the saved checkbox state after a cancelled change.
         refresh();
         return;
       }

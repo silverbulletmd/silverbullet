@@ -34,7 +34,7 @@ export function SearchStatus({
         <>
           {overview.model === null && (
             <p class="sb-help-text">
-              No search model is chosen. Choose one in{" "}
+              Semantic search is off. Turn it on in{" "}
               <a href={dashboardUrl("/settings?section=search")}>
                 Settings → Search
               </a>

@@ -5,9 +5,8 @@ import type {
 } from "../types/search_admin.ts";
 import { Badge } from "./badge.tsx";
 import { Button } from "./button.tsx";
-import { Field } from "./field.tsx";
+import { CheckboxField } from "./field.tsx";
 import { Progress } from "./progress.tsx";
-import { Select } from "./select.tsx";
 import {
   downloadProgress,
   formatAboutBytes,
@@ -25,11 +24,6 @@ export type SearchModelPickerProps = {
   onOpenModelPage?: (url: string) => void;
 };
 
-/**
- * Chooses the search model: the offered models, the selected one's card and
- * download, and the models stored on disk. Never fetches or confirms; the
- * host does.
- */
 export function SearchModelPicker({
   model: state,
   busy,
@@ -37,23 +31,24 @@ export function SearchModelPicker({
   onRemove,
   onOpenModelPage,
 }: SearchModelPickerProps) {
-  const model = state.catalog.find((m) => m.id === state.model) ?? null;
+  const preferred = state.catalog[0];
+  const model = state.catalog.find((m) => m.id === state.model);
+  const legacy = model && preferred && model.id !== preferred.id;
   return (
     <div class="sb-search-model">
-      <Field label="Search model">
-        <Select
-          value={state.model ?? ""}
-          disabled={busy}
-          onChange={(e) => onSelect(e.currentTarget.value || null)}
-        >
-          <option value="">None (full-text search only)</option>
-          {state.catalog.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.displayName}
-            </option>
-          ))}
-        </Select>
-      </Field>
+      <CheckboxField
+        label="Enable semantic search"
+        checked={state.model !== null}
+        disabled={busy || (!preferred && state.model === null)}
+        onChange={(e) =>
+          onSelect(e.currentTarget.checked ? preferred.id : null)
+        }
+        hint={
+          state.model === null && preferred
+            ? `${preferred.displayName} · ${formatBytes(preferred.downloadBytes)} download · About ${formatAboutBytes(preferred.residentBytes)} of memory`
+            : undefined
+        }
+      />
       {model && (
         <div class="sb-search-model-card">
           <div class="sb-search-model-name">{model.displayName}</div>
@@ -81,6 +76,19 @@ export function SearchModelPicker({
           </div>
           {model.notice && (
             <div class="sb-search-model-notice">{model.notice}</div>
+          )}
+          {legacy && (
+            <>
+              <p class="sb-help-text">
+                You can keep using this model. If you turn semantic search off
+                and back on, it will use {preferred.displayName} and rebuild the
+                semantic indexes.
+              </p>
+              <Button disabled={busy} onClick={() => onSelect(preferred.id)}>
+                Switch to {preferred.displayName} (
+                {formatBytes(preferred.downloadBytes)})
+              </Button>
+            </>
           )}
           {state.download && (
             <DownloadState
