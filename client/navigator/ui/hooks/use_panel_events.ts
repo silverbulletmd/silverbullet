@@ -13,7 +13,10 @@ import {
   MOBILE_MEDIA_QUERY,
   shouldFocusModalFilter,
 } from "../../../lib/mobile.ts";
-import { expandRefreshTriggers } from "../../refresh_triggers.ts";
+import {
+  expandRefreshTriggers,
+  SCRIPTS_RELOADED,
+} from "../../refresh_triggers.ts";
 import { createActivate } from "../activation.ts";
 import type { NavigatorEngine } from "../engine.ts";
 import { requestNativeFocus } from "../native_views.ts";
@@ -159,7 +162,7 @@ export function usePanelEvents({
     const listenForRefresh = (names: string[]) => {
       releaseRefresh();
       releaseRefresh = client.eventInterest.listen(
-        expandRefreshTriggers(names),
+        [...expandRefreshTriggers(names), SCRIPTS_RELOADED],
         triggerRefresh,
       );
     };

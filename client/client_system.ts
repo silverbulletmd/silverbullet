@@ -71,6 +71,7 @@ import { unquarantine } from "./space_lua/quarantine.ts";
 import type { ILuaFunction } from "./space_lua/runtime.ts";
 import { setBoundaryBudgetFactory } from "./space_lua/runtime.ts";
 import { luaSyscalls } from "./space_lua/syscalls.ts";
+import { SCRIPTS_RELOADED } from "./navigator/refresh_triggers.ts";
 import { SpaceLuaEnvironment } from "./space_lua.ts";
 import type { Tooling } from "./tooling_fetch.ts";
 import type { Command } from "./types/command.ts";
@@ -343,6 +344,8 @@ export class ClientSystem {
     }
     const scripts =
       (tooling ?? (await this.client.fetchTooling()))?.scripts ?? [];
+    // Boot's views render after this load; a reload's are already on screen
+    const reloading = this.scriptsLoaded;
     this.client.config.clear();
     this.ui?.scriptsLoading();
     try {
@@ -364,6 +367,11 @@ export class ClientSystem {
     this.scriptsLoaded = true;
     recordMark("sb:scripts-loaded");
     this.ui?.scriptsLoaded();
+    if (reloading) {
+      this.eventHook.dispatchEvent(SCRIPTS_RELOADED).catch((e) => {
+        console.error(`Error in a ${SCRIPTS_RELOADED} listener:`, e);
+      });
+    }
   }
 
   /**

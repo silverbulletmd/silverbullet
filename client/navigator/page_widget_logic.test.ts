@@ -24,6 +24,7 @@ import {
   treeKeyAction,
   visibleRows,
 } from "./page_widget_logic.ts";
+import { SCRIPTS_RELOADED } from "./refresh_triggers.ts";
 import type { Row } from "./types.ts";
 import type { EventHookT } from "@silverbulletmd/silverbullet/type/manifest";
 import { EventInterest } from "../event_interest.ts";
@@ -417,6 +418,30 @@ test("TrackedRefresh re-runs when a new read changes before its load finishes", 
     load.done();
     await vi.advanceTimersByTimeAsync(300);
     expect(run).toHaveBeenCalledTimes(1);
+    r.dispose();
+    expect(hook.listenerCount()).toEqual({ names: 0, listeners: 0 });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("TrackedRefresh re-runs on a script reload, during a load or after", async () => {
+  vi.useFakeTimers();
+  try {
+    const hook = new EventHook();
+    new System<EventHookT>(undefined).addHook(hook);
+    const interest = new EventInterest(hook);
+    const run = vi.fn();
+    const r = new TrackedRefresh(interest, [], run);
+    // A load still running against the scripts the reload replaced
+    const load = r.begin();
+    await hook.dispatchEvent(SCRIPTS_RELOADED);
+    load.done();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(run).toHaveBeenCalledTimes(1);
+    await hook.dispatchEvent(SCRIPTS_RELOADED);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(run).toHaveBeenCalledTimes(2);
     r.dispose();
     expect(hook.listenerCount()).toEqual({ names: 0, listeners: 0 });
   } finally {

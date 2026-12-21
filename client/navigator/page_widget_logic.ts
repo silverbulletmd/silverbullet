@@ -2,7 +2,7 @@ import type { WidgetObject } from "../codemirror/widgets/widget_body.ts";
 import { isDomNode } from "../lib/dom.ts";
 import type { EventInterest } from "../event_interest.ts";
 import type { Tracker } from "../space_lua/dependencies.ts";
-import { expandRefreshTriggers } from "./refresh_triggers.ts";
+import { expandRefreshTriggers, SCRIPTS_RELOADED } from "./refresh_triggers.ts";
 import type { ContentResult } from "./registry.ts";
 import type { Row, ViewMeta } from "./types.ts";
 import { isViewValue } from "./view_value.ts";
@@ -69,8 +69,12 @@ export class TrackedRefresh {
     const id = ++this.current;
     const reads = new Set<string>();
     // Held as read, so a change before the load finishes isn't lost
-    const holds: Array<() => void> = [];
     let missed = false;
+    const holds: Array<() => void> = [
+      this.interest.listen([SCRIPTS_RELOADED], () => {
+        missed = true;
+      }),
+    ];
     return {
       track: (event) => {
         if (reads.has(event) || id !== this.current) return;
@@ -101,7 +105,7 @@ export class TrackedRefresh {
   private subscribe(reads: string[]): void {
     this.release();
     this.release = this.interest.listen(
-      expandRefreshTriggers([...this.base, ...reads]),
+      [...expandRefreshTriggers([...this.base, ...reads]), SCRIPTS_RELOADED],
       () => this.schedule(),
     );
   }
