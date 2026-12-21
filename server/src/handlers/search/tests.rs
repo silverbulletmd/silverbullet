@@ -157,6 +157,8 @@ fn one_match() -> Result<QueryResult, SearchError> {
             heading: None,
             excerpt: "stub".into(),
             highlights: vec![],
+            relaxed: false,
+            name_only: false,
         }],
         total: 1,
         partial: false,

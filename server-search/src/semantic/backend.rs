@@ -1,7 +1,6 @@
 //! [`SemanticBackend`]: a space's full-text index plus its semantic index.
 //! Words and Phrase go to the full-text index. Natural fuses the full-text
-//! ranking (Words mode's: the exact tier, else similar pages, which weigh
-//! the model's `similar_weight`) with vector similarity (RRF), and answers
+//! ranking with vector similarity (RRF), favors a unique title match and answers
 //! from Words with a notice while the semantic index isn't ready.
 
 use std::collections::{HashMap, HashSet};
@@ -22,6 +21,9 @@ use crate::{
 };
 use silverbullet_server_common::page::parse_page;
 
+mod preview;
+use preview::Terms;
+
 const ID: &str = "semantic";
 /// The modes queries support; the first is the default.
 const MODES: [QueryMode; 3] = [QueryMode::Natural, QueryMode::Words, QueryMode::Phrase];
@@ -29,8 +31,6 @@ const MODES: [QueryMode; 3] = [QueryMode::Natural, QueryMode::Words, QueryMode::
 const BUILDING_MODES: [QueryMode; 2] = [QueryMode::Words, QueryMode::Phrase];
 /// Pages each half ranks before fusion.
 const CANDIDATES: usize = 50;
-/// Characters of a chunk shown as a meaning match's excerpt.
-const EXCERPT_CHARS: usize = 240;
 const UNAVAILABLE_NOTICE: &str =
     "Semantic search isn't available right now; showing pages with all words";
 pub(super) const RELATED_BUILDING: &str = "The semantic index is still building";
@@ -48,19 +48,11 @@ pub struct SemanticBackend {
     max_pages: u64,
 }
 
-/// A chunk's excerpt: its first [`EXCERPT_CHARS`] characters, starting
-/// after the page's frontmatter (which the first chunk embeds, for its tags,
-/// but which reads as noise), unless the chunk is nothing but frontmatter.
-fn excerpt(chunk: &str, frontmatter_left: usize) -> String {
-    let body = match chunk.get(frontmatter_left..).map(str::trim_start) {
+fn visible_body(chunk: &str, frontmatter_left: usize) -> &str {
+    match chunk.get(frontmatter_left..).map(str::trim_start) {
         Some(rest) if !rest.is_empty() => rest,
         _ => chunk,
-    };
-    let cut = body
-        .char_indices()
-        .nth(EXCERPT_CHARS)
-        .map_or(body.len(), |(i, _)| i);
-    body[..cut].trim_end().to_string()
+    }
 }
 
 /// Where one of a vector hit's best chunks sits in its page, copied out of
@@ -96,7 +88,7 @@ pub(super) fn spots(index: &VectorIndex, hit: &Scored) -> Vec<Spot> {
 /// The passages of a vector hit: its best chunks, read from the page as
 /// storage serves it now. A chunk whose text changed since it was indexed
 /// (its hash no longer matches) is left out.
-pub(super) fn chunk_passages(view: &dyn SpaceView, path: &str, spots: &[Spot]) -> Vec<Match> {
+fn chunk_passages(view: &dyn SpaceView, path: &str, spots: &[Spot], terms: &Terms) -> Vec<Match> {
     if spots.is_empty() {
         return Vec::new();
     }
@@ -105,20 +97,45 @@ pub(super) fn chunk_passages(view: &dyn SpaceView, path: &str, spots: &[Spot]) -
     };
     let name = path.strip_suffix(".md").unwrap_or(path);
     let body_start = text.len() - parse_page(&text).body.len();
-    spots
-        .iter()
-        .filter_map(|c| {
-            let body = text.get(c.start as usize..(c.start + c.len) as usize)?;
-            (chunk::hash(c.heading.as_deref(), body) == c.hash).then(|| Match {
-                page: name.to_string(),
-                pos: c.pos,
-                line: c.line,
-                heading: c.heading.clone(),
-                excerpt: excerpt(body, body_start.saturating_sub(c.start as usize)),
-                highlights: Vec::new(),
-            })
-        })
-        .collect()
+    let mut found = Vec::with_capacity(spots.len());
+    let mut best = (0, 0);
+    for c in spots {
+        let Some(body) = text.get(c.start as usize..(c.start + c.len) as usize) else {
+            continue;
+        };
+        if chunk::hash(c.heading.as_deref(), body) != c.hash {
+            continue;
+        }
+        let visible = visible_body(body, body_start.saturating_sub(c.start as usize));
+        let window = terms.window(visible);
+        let anchor = if window.score == 0 {
+            0
+        } else {
+            body.len() - visible.len() + window.anchor
+        };
+        let prefix = &body[..anchor];
+        let (mut excerpt, highlights) =
+            fulltext::excerpt(&visible[window.start..], &window.highlights, false);
+        excerpt.truncate(excerpt.trim_end().len());
+        // A short common word alone shouldn't displace the closest chunk.
+        if found.is_empty() || window.score >= best.1 + 4 {
+            best = (found.len(), window.score);
+        }
+        found.push(Match {
+            page: name.to_string(),
+            pos: c.pos + prefix.encode_utf16().count() as u32,
+            line: c.line + prefix.bytes().filter(|b| *b == b'\n').count() as u32,
+            heading: c.heading.clone(),
+            excerpt,
+            highlights,
+            relaxed: false,
+            name_only: false,
+        });
+    }
+    if best.0 > 0 {
+        found[..=best.0].rotate_right(1);
+    }
+    found
 }
 
 /// What Natural's two halves found for one query, best first, each at
@@ -130,17 +147,95 @@ pub struct NaturalCandidates {
     pub lexical: Vec<String>,
     /// The similar tier answered `lexical` (no page has every word).
     pub similar: bool,
-    /// The nearest pages by meaning, with their best chunk's cosine.
+    /// The nearest pages by meaning. Hybrid ranking adjusts the page score
+    /// before the floor and gap, keeping individual chunk cosines intact.
     pub vector: Vec<Scored>,
 }
 
-/// Natural mode's ranking of `c` under `th`, pure: the vector hits at
-/// least `search_min` and within `max_gap` of the best, fused with the
-/// lexical half ([`rank_hybrid`], which also picks the similar tier's
-/// weight). Natural answers its first pages, up to the request's limit.
-pub(crate) fn rank_natural(c: &NaturalCandidates, th: &Thresholds) -> Vec<Ranked> {
-    let lexical: Vec<&str> = c.lexical.iter().map(String::as_str).collect();
-    rank_hybrid(&lexical, c.similar, th.similar_weight, &near(c, th))
+pub(crate) fn rank_natural(c: &NaturalCandidates, query: &str, th: &Thresholds) -> Vec<Ranked> {
+    let words = query.split_whitespace().take(4).count();
+    let mut hits = natural_hits(c, query, th);
+    // Keep a shared winner. Rerank only the leading passages so a generic
+    // page vector can't displace a specific passage from the first ten.
+    let count = hits.len().min(10);
+    let agreed = hits
+        .first()
+        .is_some_and(|h| c.lexical.first() == Some(&h.path));
+    hits[usize::from(agreed)..count].sort_by(|a, b| b.context_score.total_cmp(&a.context_score));
+    let mut lexical: Vec<&str> = c.lexical.iter().map(String::as_str).collect();
+    if hits.is_empty() && c.similar && lexical.len() > 1 && words >= 3 {
+        // A single shared word in a question can match dozens of pages.
+        // Keep a recognizable title or the best text match if the two
+        // searches agree closely, even below the semantic floor.
+        lexical = title_index(lexical.iter().copied(), query)
+            .or_else(|| {
+                c.vector
+                    .iter()
+                    .take(3)
+                    .any(|h| h.path == lexical[0])
+                    .then_some(0)
+            })
+            .map(|i| lexical[i])
+            .into_iter()
+            .collect();
+    }
+    // Long pages often contain every word of a question far apart.
+    // For longer queries, prefer passages and append the remaining text hits.
+    let passages_first = words >= 4 && !hits.is_empty();
+    let weight = if passages_first {
+        0.0
+    } else if lexical.len() == 1 {
+        1.0
+    } else {
+        th.similar_weight
+    };
+    let mut ranked = rank_hybrid(&lexical, c.similar || passages_first, weight, &hits);
+    // The title rule sees the same candidate pool regardless of the requested limit.
+    let count = ranked.len().min(CANDIDATES);
+    promote_title(&mut ranked[..count], query);
+    ranked
+}
+
+fn promote_title(ranked: &mut [Ranked], query: &str) {
+    if let Some(i) = title_index(ranked.iter().map(|h| h.path.as_str()), query) {
+        ranked[..=i].rotate_right(1);
+    }
+}
+
+fn title_index<'a>(paths: impl Iterator<Item = &'a str>, query: &str) -> Option<usize> {
+    let query = query.trim().to_lowercase();
+    if !(5..=80).contains(&query.chars().count()) {
+        return None;
+    }
+    let mut exact = None;
+    let mut close = None;
+    let mut ambiguous = false;
+    for (i, path) in paths.enumerate() {
+        let path = path.strip_suffix(".md").unwrap_or(path);
+        let title = path.rsplit('/').next().unwrap().to_lowercase();
+        if query == title {
+            if exact.replace(i).is_some() {
+                return None;
+            }
+        } else if exact.is_none() && !ambiguous && fulltext::within_one(&query, &title) {
+            ambiguous = close.replace(i).is_some();
+        }
+    }
+    exact.or(close.filter(|_| !ambiguous))
+}
+
+fn natural_hits(c: &NaturalCandidates, query: &str, th: &Thresholds) -> Vec<Scored> {
+    let mut hits = near(c, th);
+    // A transposed title can miss both cutoffs. Only consider paths in
+    // the already filtered candidate pool, and only the best passage.
+    if hits.is_empty() && c.lexical.is_empty() {
+        if let Some(i) = title_index(c.vector.iter().map(|h| h.path.as_str()), query) {
+            let mut hit = c.vector[i].clone();
+            hit.chunks.truncate(1);
+            hits.push(hit);
+        }
+    }
+    hits
 }
 
 /// The vector hits of `c` that count under `th`: at least `search_min`
@@ -186,19 +281,33 @@ pub(super) struct NaturalJob {
     fulltext: Arc<FullTextBackend>,
     space: Arc<SemanticSpace>,
     view: Arc<dyn SpaceView>,
-    text: String,
+    pub(super) text: String,
     vector: Vec<f32>,
     filter: PageFilter,
     limit: usize,
     pub(super) thresholds: Thresholds,
 }
 
+pub(super) enum Gather {
+    Hybrid,
+    #[cfg(any(test, feature = "eval"))]
+    Vector,
+    #[cfg(any(test, feature = "eval"))]
+    Raw,
+}
+
 impl NaturalJob {
-    /// Blocking. The candidates of the vector half (the hits at least
-    /// `min`) and, when `lexical`, of the full-text half. `Unavailable`
+    /// Blocking. The candidates for both halves. `Unavailable`
     /// when the semantic index isn't open, or the full-text store isn't for
     /// a restricted filter.
-    pub(super) fn gather(&self, min: f32, lexical: bool) -> Result<Gathered, SearchError> {
+    pub(super) fn gather(&self, mode: Gather) -> Result<Gathered, SearchError> {
+        let (min, lexical) = match mode {
+            Gather::Hybrid => (f32::NEG_INFINITY, true),
+            #[cfg(any(test, feature = "eval"))]
+            Gather::Vector => (self.thresholds.search_min, false),
+            #[cfg(any(test, feature = "eval"))]
+            Gather::Raw => (f32::NEG_INFINITY, true),
+        };
         let admitted = self.fulltext.admitted(&self.filter)?;
         let admit = |path: &str| admitted.as_ref().is_none_or(|set| set.contains(path));
         let mut starting = false;
@@ -218,7 +327,20 @@ impl NaturalJob {
             let Some(index) = self.space.index() else {
                 return Err(SearchError::Unavailable(RELATED_BUILDING.into()));
             };
-            let vector = index.nearest(&self.vector, &admit, min, CANDIDATES);
+            let mut vector = index.nearest(&self.vector, &admit, min, CANDIDATES);
+            if matches!(mode, Gather::Hybrid) {
+                index.damp_search(&mut vector);
+                // A promoted page may owe its admission to damping. Always
+                // keep its best passage, but don't add weak continuations.
+                for hit in &mut vector {
+                    let count = hit
+                        .chunks
+                        .iter()
+                        .take_while(|(_, score)| *score >= self.thresholds.search_min)
+                        .count();
+                    hit.chunks.truncate(count.max(1));
+                }
+            }
             let spots: HashMap<String, Vec<Spot>> = vector
                 .iter()
                 .map(|hit| (hit.path.clone(), spots(&index, hit)))
@@ -242,12 +364,9 @@ impl NaturalJob {
         })
     }
 
-    /// Gathers at the model's `search_min` (a page scores its best chunk,
-    /// so this is the minimum [`rank_natural`] applies, also to the chunks
-    /// shown), ranks with [`rank_natural`] and reads passages page by page.
     fn run(self, work: &JobCx<NaturalAcc>) -> Result<(), SearchError> {
-        let gathered = self.gather(self.thresholds.search_min, true)?;
-        let ranked = rank_natural(&gathered.candidates, &self.thresholds);
+        let gathered = self.gather(Gather::Hybrid)?;
+        let ranked = rank_natural(&gathered.candidates, &self.text, &self.thresholds);
         {
             let mut acc = work.acc();
             acc.found.total = ranked.len();
@@ -283,11 +402,12 @@ impl NaturalJob {
         } = gathered;
         // Only the hits that count may lend a page their chunks: a lexical
         // page outside the gap whose full text changed is left out.
-        let counted: HashSet<String> = near(&candidates, &self.thresholds)
+        let counted: HashSet<String> = natural_hits(&candidates, &self.text, &self.thresholds)
             .into_iter()
             .map(|hit| hit.path)
             .collect();
         spots.retain(|path, _| counted.contains(path));
+        let terms = Terms::new(&self.text);
         for r in ranked.iter().take(self.limit) {
             if work.stopped() {
                 break;
@@ -310,7 +430,7 @@ impl NaturalJob {
                         .filter(|ranking| ranking.contains(&r.path))
                         .map_or_else(Vec::new, |ranking| self.fulltext.passages(ranking, &r.path)),
                     Half::Chunks => spots.remove(&r.path).map_or_else(Vec::new, |spots| {
-                        chunk_passages(self.view.as_ref(), &r.path, &spots)
+                        chunk_passages(self.view.as_ref(), &r.path, &spots, &terms)
                     }),
                 })
                 .find(|found| !found.is_empty())
@@ -522,7 +642,7 @@ impl SemanticBackend {
                 if work.stopped() {
                     break;
                 }
-                let found = chunk_passages(view.as_ref(), path, spots);
+                let found = chunk_passages(view.as_ref(), path, spots, &Terms::default());
                 on_page(&mut work.acc(), path, *score, found);
             }
             Ok(())

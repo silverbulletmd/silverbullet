@@ -64,8 +64,11 @@ impl Page {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scored {
     pub path: String,
-    /// The best chunk's cosine (for related pages, the page vectors').
+    /// The page score. Chunk cosines stay raw even when ranking adjusts this score.
     pub score: f32,
+    /// Natural's second pass can use the whole page without changing which
+    /// passages clear the model's similarity floor.
+    pub context_score: f32,
     /// Chunk indexes with their cosine, best first, at most [`PASSAGES`].
     pub chunks: Vec<(usize, f32)>,
 }
@@ -75,8 +78,7 @@ pub struct VectorIndex {
     dim: usize,
     pages: HashMap<String, Page>,
     chunks: usize,
-    /// [`VectorIndex::centroid`], computed by the first damped
-    /// [`VectorIndex::related`] after a change.
+    /// Shared by Natural and Related until the next index change.
     centroid: OnceLock<Option<Vec<f32>>>,
 }
 
@@ -170,12 +172,23 @@ impl VectorIndex {
                 Some(Scored {
                     path: path.clone(),
                     score,
+                    context_score: score,
                     chunks,
                 })
             })
             .collect();
-        sort_scored(&mut out);
-        out.truncate(k);
+        // Natural needs the unthresholded top hits. Avoid sorting every
+        // page in the space just to keep the first candidate window.
+        if out.len() > k {
+            out.select_nth_unstable_by(k, by_score);
+            out.truncate(k);
+        }
+        out.sort_unstable_by(by_score);
+        for hit in &mut out {
+            if let Some(page) = self.pages[&hit.path].vector.as_deref() {
+                hit.context_score = 0.6 * hit.score + 0.4 * cosine(query, page);
+            }
+        }
         out
     }
 
@@ -191,6 +204,31 @@ impl VectorIndex {
             .collect();
         pages.sort_unstable_by(|a, b| a.0.cmp(b.0));
         mean(pages.into_iter().map(|(_, v)| v))
+    }
+
+    pub(super) fn damp_search(&self, hits: &mut [Scored]) {
+        if hits.len() < 2 {
+            return;
+        }
+        let Some(center) = self.centroid.get_or_init(|| self.centroid()).as_deref() else {
+            return;
+        };
+        let hubs: Vec<_> = hits
+            .iter()
+            .map(|hit| {
+                self.get(&hit.path)
+                    .and_then(|p| p.vector.as_deref())
+                    .map_or(0.0, |v| cosine(v, center))
+            })
+            .collect();
+        // Center the penalty within the unfiltered top hits so the model's
+        // existing floor still applies on the same scale.
+        let mean = hubs.iter().sum::<f32>() / hubs.len() as f32;
+        for (hit, hub) in hits.iter_mut().zip(hubs) {
+            hit.score -= 0.2 * (hub - mean);
+            hit.context_score -= 0.3 * (hub - mean);
+        }
+        hits.sort_unstable_by(by_score);
     }
 
     /// The pages related to `path`, `path` left out, best first, at most
@@ -238,22 +276,21 @@ impl VectorIndex {
                 Some(Scored {
                     path: other.clone(),
                     score,
+                    context_score: score,
                     chunks: vec![best],
                 })
             })
             .collect();
-        sort_scored(&mut out);
+        out.sort_unstable_by(by_score);
         out.truncate(k);
         Some(out)
     }
 }
 
-fn sort_scored(hits: &mut [Scored]) {
-    hits.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.path.cmp(&b.path))
-    });
+fn by_score(a: &Scored, b: &Scored) -> std::cmp::Ordering {
+    b.score
+        .total_cmp(&a.score)
+        .then_with(|| a.path.cmp(&b.path))
 }
 
 /// The dot product: the cosine of two unit vectors.
@@ -436,6 +473,32 @@ mod tests {
 
     fn paths(hits: &[Scored]) -> Vec<&str> {
         hits.iter().map(|h| h.path.as_str()).collect()
+    }
+
+    #[test]
+    fn search_damping_centers_on_admitted_pages_and_preserves_chunk_cosines() {
+        let mut index = VectorIndex::new(4);
+        for name in ["Common", "Other", "Excluded"] {
+            index.insert(name.into(), page(&[[1., 0., 0., 0.]]));
+        }
+        index.insert("Specific".into(), page(&[[0., 1., 0., 0.]]));
+        let query = unit([1., 0.96, 0., 0.]);
+        let mut hits = index.nearest(
+            &query,
+            &|p| matches!(p, "Common" | "Specific"),
+            f32::NEG_INFINITY,
+            50,
+        );
+        let raw = hits.clone();
+        index.damp_search(&mut hits);
+        assert_eq!(paths(&hits), ["Specific", "Common"]);
+        assert_eq!(hits[0].chunks, raw[1].chunks);
+        assert!((hits[0].score + hits[1].score - raw[0].score - raw[1].score).abs() < 1e-6);
+        index.remove("Other");
+        index.remove("Excluded");
+        let mut changed = index.nearest(&query, &|_| true, f32::NEG_INFINITY, 50);
+        index.damp_search(&mut changed);
+        assert_eq!(changed, raw);
     }
 
     #[test]
