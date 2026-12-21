@@ -1,5 +1,10 @@
 import { afterEach, expect, test } from "vitest";
-import { syncFileCommand, syncSpaceCommand } from "./sync.ts";
+import {
+  spaceSyncComplete,
+  syncFileCommand,
+  syncSpaceCommand,
+  updateSyncStatus,
+} from "./sync.ts";
 
 const originalSyscall = globalThis.syscall;
 const calls: string[] = [];
@@ -86,4 +91,50 @@ test("Sync: File still syncs and reports Done when the service worker is on", as
 
   expect(flashes).toEqual(["Syncing file...", "Done."]);
   expect(calls).toContain("sync.performFileSync");
+});
+
+test("a finished sync cycle takes the progress ring with it", async () => {
+  const hidden: string[] = [];
+  mockSyscalls({
+    "editor.showProgress": (type: string, percentage?: number) => {
+      if (percentage === undefined) hidden.push(type);
+    },
+    "space.listFiles": () => {},
+    "index.ensureFullIndex": () => {},
+  });
+
+  await spaceSyncComplete({ operations: 3 });
+
+  // updateSyncStatus only hears about files that moved: a cycle whose last
+  // live percentage was 75 has no further status event to hide the ring, so
+  // the cycle's own end has to be what retires it.
+  expect(hidden).toEqual(["sync"]);
+});
+
+test("a cycle that moved nothing still takes the ring with it", async () => {
+  const hidden: string[] = [];
+  mockSyscalls({
+    "editor.showProgress": (type: string, percentage?: number) => {
+      if (percentage === undefined) hidden.push(type);
+    },
+    "index.ensureFullIndex": () => {},
+  });
+
+  await spaceSyncComplete({ operations: 0 });
+
+  expect(hidden).toEqual(["sync"]);
+});
+
+test("the ring is shown while the percentage is still moving", async () => {
+  const shown: Array<[string, number | undefined]> = [];
+  mockSyscalls({
+    "sync.hasInitialSyncCompleted": () => false,
+    "editor.showProgress": (type: string, percentage?: number) => {
+      shown.push([type, percentage]);
+    },
+  });
+
+  await updateSyncStatus({ status: { filesProcessed: 3, totalFiles: 4 } });
+
+  expect(shown).toEqual([["sync", 75]]);
 });
