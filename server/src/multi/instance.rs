@@ -2003,6 +2003,79 @@ pub(crate) mod tests {
                 "{path} must not expose server control state"
             );
         }
+
+        // NTFS spellings of the same files: trailing dots and spaces, data
+        // streams, and 8.3 short names.
+        #[cfg(windows)]
+        {
+            let users_before = std::fs::read(dir.path().join("users.json")).unwrap();
+            let dir_listing = std::process::Command::new("cmd")
+                .args(["/c", "dir", "/x", "/a"])
+                .arg(dir.path())
+                .output()
+                .unwrap();
+            let dir_listing = String::from_utf8_lossy(&dir_listing.stdout).into_owned();
+            let short_name = |long: &str| {
+                dir_listing.lines().find_map(|line| {
+                    let rest = line.trim_end().strip_suffix(long)?.trim_end();
+                    let short = rest.rsplit(' ').next()?;
+                    short.contains('~').then(|| short.to_string())
+                })
+            };
+            let mut paths: Vec<String> = [
+                "/.fs/users.json.",
+                "/.fs/users.json%20",
+                "/.fs/users.json...",
+                "/.fs/users.json::%24DATA",
+                "/.fs/spaces.json.",
+                "/.fs/spaces.json::%24DATA",
+                "/.fs/server.json::%24DATA",
+                "/.fs/authentication.json::%24DATA",
+                "/.fs/git-keys./sample",
+                "/.fs/git-keys::%24INDEX_ALLOCATION/sample",
+            ]
+            .map(String::from)
+            .to_vec();
+            for long in [
+                "users.json",
+                "spaces.json",
+                "server.json",
+                "authentication.json",
+            ] {
+                if let Some(short) = short_name(long) {
+                    paths.push(format!("/.fs/{short}"));
+                }
+            }
+            for path in &paths {
+                assert_eq!(
+                    router.clone().oneshot(get(path)).await.unwrap().status(),
+                    axum::http::StatusCode::NOT_FOUND,
+                    "{path} must not expose server control state"
+                );
+            }
+            if let Some(short) = short_name("users.json") {
+                let put = axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(format!("/.fs/{short}"))
+                    .header("host", "localhost")
+                    .header("cookie", format!("auth_localhost={jwt}"))
+                    .body(axum::body::Body::from("{\"pwned\":true}"))
+                    .unwrap();
+                let status = router.clone().oneshot(put).await.unwrap().status();
+                assert!(!status.is_success(), "PUT {short} answered {status}");
+                assert_eq!(
+                    std::fs::read(dir.path().join("users.json")).unwrap(),
+                    users_before,
+                    "PUT {short} must leave users.json alone"
+                );
+                assert!(
+                    std::fs::read_dir(dir.path())
+                        .unwrap()
+                        .all(|e| e.unwrap().file_name() != std::ffi::OsStr::new(&short)),
+                    "PUT {short} must not rename users.json to its short name"
+                );
+            }
+        }
     }
 
     #[test]

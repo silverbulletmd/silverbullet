@@ -111,6 +111,10 @@ pub enum SpaceError {
     FolderNotEmpty,
     #[error("Not supported: {0}")]
     Unsupported(String),
+    /// A name this platform's filesystem can't store as its own file, or
+    /// another spelling of an existing one (Windows streams, 8.3 short names).
+    #[error("Invalid name: {0}")]
+    InvalidName(String),
 }
 
 pub(crate) fn range_read_error(path: &str) -> SpaceError {

@@ -850,6 +850,10 @@ pub async fn handle_fs_put(
                 .unwrap()
         }
         Ok(Err(current)) => precondition_failed_response(current),
+        Err(SpaceError::InvalidName(_)) => Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .body(Body::from("This name can't be stored on this system"))
+            .unwrap(),
         Err(e) => {
             tracing::error!("write failed: {e}");
             space_error_response(e)
