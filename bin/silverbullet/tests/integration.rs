@@ -703,8 +703,8 @@ fn migration_boot() {
         .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
     assert_eq!(resp.text().unwrap(), "# Legacy");
-    // Clients compare this to the path they synced from (only the listing
-    // and `/.ping` carry it).
+    // Clients compare this to the path they synced from (only the
+    // authenticated listing carries it).
     let resp = http
         .get(format!("{base}/.fs/"))
         .header("Cookie", &session)

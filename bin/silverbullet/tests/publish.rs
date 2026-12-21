@@ -257,10 +257,8 @@ fn published_space_hides_the_host_path() {
     };
 
     let (server, base) = publish(content.path(), &[]);
-    for path in ["/.ping", "/.fs"] {
-        let r = client().get(format!("{base}{path}")).send().unwrap();
-        assert_eq!(r.headers()["x-space-path"], "published", "{path}");
-    }
+    let r = client().get(format!("{base}/.fs")).send().unwrap();
+    assert_eq!(r.headers()["x-space-path"], "published");
     let first = config(&base);
     assert_eq!(first["spaceFolderPath"], "published");
     // No accounts, so the client offers no account UI.

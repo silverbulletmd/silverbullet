@@ -980,11 +980,9 @@ pub(crate) mod tests {
                     .unwrap()
             }
         };
-        for uri in ["/.fs", "/.ping"] {
-            let response = get(uri).await;
-            assert_eq!(response.status(), StatusCode::OK, "{uri}");
-            assert_eq!(response.headers()["x-space-path"], "/data", "{uri}");
-        }
+        let response = get("/.fs").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-space-path"], "/data");
         let response = get("/.config").await;
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await

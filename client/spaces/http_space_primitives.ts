@@ -303,7 +303,8 @@ export class HttpSpacePrimitives implements SpacePrimitives {
   }
 
   /**
-   * The /.fs file listing and /.ping endpoints both expose the currently exposed space path, if this doesn't match what the client expects, the client has to restart
+   * The /.fs file listing exposes the currently served space path; if this doesn't match what the client expects, the client has to restart.
+   * (/.ping is unauthenticated and deliberately omits it, so this is a no-op there.)
    */
   async validateSpacePathFromHeaders(resp: Response) {
     if (

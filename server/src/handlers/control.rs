@@ -11,7 +11,6 @@ pub async fn handle_ping(State(state): State<Arc<ServerState>>) -> impl IntoResp
         StatusCode::OK,
         [
             ("Cache-Control", "no-cache".to_string()),
-            ("X-Space-Path", state.client_space_path.clone()),
             ("X-Server-Version", state.version.get()),
         ],
         "OK",
@@ -196,6 +195,8 @@ mod tests {
             resp.headers().get("X-Server-Version").unwrap(),
             "test-version"
         );
+        // `/.ping` is unauthenticated: it must not disclose the space folder.
+        assert!(resp.headers().get("X-Space-Path").is_none());
     }
 
     #[tokio::test]
