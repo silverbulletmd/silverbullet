@@ -1,6 +1,11 @@
 import { expect, test } from "vitest";
 import type { ScriptRecord } from "../../space_lua.ts";
-import { filterScripts, formatLoadTime, scriptCounts } from "./scripts.ts";
+import {
+  filterScripts,
+  formatLoadTime,
+  scriptCounts,
+  scriptStatusTitle,
+} from "./scripts.ts";
 
 // Loose on purpose: each case sets only the fields its status has
 const record = (over: Record<string, unknown>): ScriptRecord =>
@@ -9,6 +14,7 @@ const record = (over: Record<string, unknown>): ScriptRecord =>
     source: "x = 1",
     priority: 0,
     boot: false,
+    lazy: false,
     status: "loaded",
     ms: 2,
     ...over,
@@ -20,6 +26,13 @@ const scripts = [
   record({ ref: "Scratch/Helpers@212", boot: true }),
   record({ ref: "Scratch/Slow@0", status: "stopped", ms: 5000 }),
   record({ ref: "Scratch/Loop@0", status: "quarantined", ms: 0 }),
+  record({ ref: "Library/Std/LazyPending@0", lazy: true, status: "lazy" }),
+  record({
+    ref: "Library/Std/LazyLoaded@0",
+    lazy: true,
+    status: "loaded",
+    ms: 1.4,
+  }),
 ];
 
 const refs = (rs: ScriptRecord[]) => rs.map((r) => r.ref);
@@ -50,12 +63,22 @@ test("boot filter keeps only boot scripts", () => {
 
 test("counts per filter", () => {
   expect(scriptCounts(scripts)).toEqual({
-    all: 5,
-    loaded: 2,
+    all: 7,
+    loaded: 3,
+    lazy: 2,
     failed: 1,
     quarantined: 2,
     boot: 2,
   });
+});
+
+test("lazy filter includes both pending and loaded lazy scripts with distinct titles", () => {
+  expect(refs(filterScripts(scripts, "", "lazy"))).toEqual([
+    "Library/Std/LazyPending@0",
+    "Library/Std/LazyLoaded@0",
+  ]);
+  expect(scriptStatusTitle(scripts[5])).toContain("waiting");
+  expect(scriptStatusTitle(scripts[6])).toContain("loaded on first use");
 });
 
 test("load times round, and a skipped script has none", () => {

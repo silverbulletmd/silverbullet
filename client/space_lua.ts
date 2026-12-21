@@ -71,6 +71,8 @@ export type ScriptRecord = {
   priority: number;
   /** Runs in the early boot pre-pass too (`ToolBlock.boot`). */
   boot: boolean;
+  /** Loads on first use (`ToolBlock.lazy`). */
+  lazy: boolean;
 } & (
   | (ScriptOutcome & { ms: number })
   | { status: "quarantined" }
@@ -486,6 +488,7 @@ class ScriptExecution {
           source: script.code,
           priority: script.priority,
           boot: script.boot,
+          lazy: script.lazy,
         };
         if (isQuarantined(script.ref, script.code)) {
           records.push({ ...base, status: "quarantined" });
