@@ -37,6 +37,7 @@ pub use silverbullet_server_search::SpaceSearchView;
 /// The directory search keeps its files in (`indexes/`, `models/`).
 pub use silverbullet_server_search::SearchRoot;
 
+mod bundled;
 mod events;
 mod index_root;
 pub mod policy;
@@ -192,6 +193,7 @@ pub struct SpaceSearch {
     semantic: Arc<RwLock<Option<Arc<SemanticService>>>>,
     /// How [`SpaceSearch::boot`] and [`SpaceSearch::set_model`] start one.
     factory: ServiceFactory,
+    bundled: Arc<std::sync::OnceLock<bundled::StdIndex>>,
     /// What [`SpaceSearch::open`] last decided for each space id: what its
     /// running engine does.
     opened: Arc<Mutex<HashMap<String, SemanticSpaceState>>>,
@@ -216,6 +218,7 @@ impl SpaceSearch {
                 let models = silverbullet_server_search::semantic::e2e::store(spec, models);
                 SemanticService::start_on(spec.clone(), models, inference::THREADS)
             }),
+            bundled: Arc::default(),
             opened: Arc::default(),
             removals: Removals::default(),
             semantic_max_pages: SEMANTIC_MAX_PAGES,
@@ -324,6 +327,9 @@ impl SpaceSearch {
         let mut semantic = self.semantic.write().unwrap();
         if semantic.as_ref().map(|s| s.model().id) == spec.map(|s| s.id) {
             return false;
+        }
+        if let Some(index) = self.bundled.get() {
+            index.drop_semantic();
         }
         if let Some(old) = semantic.take() {
             old.shutdown();

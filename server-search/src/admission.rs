@@ -35,6 +35,9 @@ pub struct RequestCx {
     /// The server-wide query slots; `None` for an unlimited context.
     queries: Option<Arc<Pool>>,
     _registration: Option<Registration>,
+    #[cfg(feature = "semantic")]
+    pub(crate) embedding:
+        Option<Arc<std::sync::OnceLock<crate::semantic::inference::QueryEmbedding>>>,
 }
 
 impl RequestCx {
@@ -49,6 +52,8 @@ impl RequestCx {
             cancel,
             queries: Some(queries),
             _registration: registration,
+            #[cfg(feature = "semantic")]
+            embedding: None,
         }
     }
 
@@ -59,6 +64,20 @@ impl RequestCx {
             cancel: CancellationToken::new(),
             queries: None,
             _registration: None,
+            #[cfg(feature = "semantic")]
+            embedding: None,
+        }
+    }
+
+    /// The original context keeps the registration alive across both indexes.
+    pub fn subquery(&mut self) -> Self {
+        Self {
+            deadline: self.deadline,
+            cancel: self.cancel.clone(),
+            queries: self.queries.clone(),
+            _registration: None,
+            #[cfg(feature = "semantic")]
+            embedding: Some(self.embedding.get_or_insert_with(Default::default).clone()),
         }
     }
 

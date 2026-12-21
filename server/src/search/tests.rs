@@ -194,3 +194,97 @@ fn page_count_counts_what_the_index_would_index() {
     let ignore = disk.gitignore_matcher();
     assert_eq!(page_count(Arc::new(disk), ignore), Some(2));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bundled_std_shares_only_the_base_and_respects_the_spaces_model_choice() {
+    use silverbullet_server_search::{
+        QueryMode, QueryRequest, RelatedRequest, RequestCx, SearchError, SearchScope,
+    };
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let embedder = Arc::new(FakeEmbedder::new());
+    let service = SemanticService::with_embedder(embedder.clone());
+    let search = SpaceSearch::in_memory()
+        .with_semantic(service)
+        .with_semantic_max_pages(1);
+    let base = Arc::new(MemorySpacePrimitives::new());
+    base.write_file("Library/Std/Growing.md", b"basil garden", None)
+        .unwrap();
+    let open = |id: &str, choice| {
+        let own = Arc::new(MemorySpacePrimitives::new());
+        own.write_file(&format!("Library/{id}.md"), b"basil garden", None)
+            .unwrap();
+        let local = search.open(
+            SpaceToOpen {
+                id,
+                name: id,
+                space: own,
+                ignore: GitignoreMatcher::default(),
+                choice,
+                events: broadcast::channel(1).1,
+            },
+            || Some(1),
+        );
+        search.with_std(local, base.clone(), GitignoreMatcher::default())
+    };
+    let a = open("Green", SemanticChoice::Default);
+    let b = open("Gold", SemanticChoice::Off);
+    let c = open("Blue", SemanticChoice::On);
+    for (backend, local, mode) in [
+        (a, "Library/Green", QueryMode::Natural),
+        (b, "Library/Gold", QueryMode::Words),
+        (c, "Library/Blue", QueryMode::Natural),
+    ] {
+        assert_eq!(backend.default_mode(), mode);
+        let req = QueryRequest {
+            query: "basil garden".into(),
+            scope: Some(SearchScope::Library),
+            ..Default::default()
+        };
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            while !backend.status().ready {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            loop {
+                let hits = backend
+                    .query(req.clone(), RequestCx::unlimited(Duration::from_secs(2)))
+                    .await
+                    .unwrap();
+                if !hits.partial {
+                    break hits;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.total, 2, "{result:?}");
+        assert_eq!(result.items[0].page, local);
+        assert_eq!(result.items.last().unwrap().page, "Library/Std/Growing");
+        assert_eq!(backend.pages(), Some(1));
+        if local == "Library/Blue" {
+            let context = || RequestCx::unlimited(Duration::from_secs(2));
+            let before = embedder.calls.load(Ordering::SeqCst);
+            backend.query(req.clone(), context()).await.unwrap();
+            assert_eq!(embedder.calls.load(Ordering::SeqCst) - before, 1);
+            let related = backend
+                .related(
+                    RelatedRequest {
+                        page: local.into(),
+                        scope: Some(SearchScope::Library),
+                        ..Default::default()
+                    },
+                    context(),
+                )
+                .await
+                .unwrap();
+            assert!(related.items.is_empty());
+            let canceled = context();
+            canceled.cancel.cancel();
+            assert!(matches!(
+                backend.query(req, canceled).await,
+                Err(SearchError::Canceled)
+            ));
+        }
+    }
+}

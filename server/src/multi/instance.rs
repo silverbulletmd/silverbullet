@@ -447,13 +447,15 @@ fn try_build_parts(
     };
     let source_view = Arc::new(crate::multi::mounts::SourceView::new(config, disk.clone()));
     let (disk, mounts) = crate::multi::mounts::overlay(config, deps, disk);
-    // Search indexes only the space's own files (and what it mounts), not
-    // the bundled fallback.
+    // Keep the space index below the fallback layer. Library queries
+    // also consult the shared index of the unlayered base.
     let search_space = disk.clone();
-    let base_fs = (deps.assets.base_fs)();
+    let base_fs: Arc<dyn SpacePrimitives> = Arc::from((deps.assets.base_fs)());
     let bundled_repositories = silverbullet_server_common::space::bundled_repositories(&*base_fs);
-    let space: Arc<dyn SpacePrimitives> =
-        Arc::new(FallthroughSpacePrimitives::new(Box::new(disk), base_fs));
+    let space: Arc<dyn SpacePrimitives> = Arc::new(FallthroughSpacePrimitives::new(
+        Box::new(disk),
+        Box::new(base_fs.clone()),
+    ));
 
     // Authentication establishes identity. Account-managed servers share that
     // identity across every prefix; each space still grades it against its
@@ -693,9 +695,10 @@ fn try_build_parts(
         config,
         &folder,
         search_space,
-        search_ignore,
+        search_ignore.clone(),
         served_events.subscribe(),
     );
+    let search = deps.search.with_std(search, base_fs, search_ignore);
     let client_space_path = config
         .client_identity_path
         .clone()
