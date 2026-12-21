@@ -67,11 +67,24 @@ const IN_PROGRESS_MARKERS: [&str; 5] = [
 /// as git itself does; a bare `REBASE_HEAD` can be left behind after the rebase
 /// is over and must not count.
 pub(crate) fn merge_in_progress(repo: &Path) -> bool {
-    let Ok(git_dir) = git::run(repo, &["rev-parse", "--absolute-git-dir"], &[]) else {
-        return false;
+    let git_dir = match plain_git_dir(repo) {
+        Some(dir) => dir,
+        None => match git::run(repo, &["rev-parse", "--absolute-git-dir"], &[]) {
+            Ok(dir) => PathBuf::from(dir.trim()),
+            Err(_) => return false,
+        },
     };
-    let git_dir = Path::new(git_dir.trim());
     IN_PROGRESS_MARKERS.iter().any(|m| git_dir.join(m).exists())
+}
+
+/// A `.git` directory is the git dir itself: no git process needed (each costs
+/// tens of milliseconds on Windows, on the path that opens a space).
+fn plain_git_dir(repo: &Path) -> Option<PathBuf> {
+    if std::env::var_os("GIT_DIR").is_some() {
+        return None;
+    }
+    let dir = repo.join(".git");
+    dir.is_dir().then_some(dir)
 }
 
 /// `None` when the key has never been set; `Some` reflects its current value.

@@ -938,14 +938,16 @@ impl RevisionEngine {
             }
         }
         let store = Arc::new(store);
-        let initial_snapshot_paths = if store.auto_commit_allowed() && !store.head_exists() {
+        // One HEAD read serves both: each is a git process on the space-open path.
+        let head = store.head_id();
+        let initial_snapshot_paths = if store.auto_commit_allowed() && head.is_none() {
             list_all_paths(store.root())
         } else {
             None
         };
         let (sync_events, _) = tokio::sync::broadcast::channel(16);
         let (history_events, _) = tokio::sync::broadcast::channel(16);
-        let last_head = Mutex::new(store.head_id());
+        let last_head = Mutex::new(head);
         let initial_sync_state = if sync.as_ref().is_some_and(|s| s.paused) {
             SyncState::Paused {
                 reason: "Sync is paused".into(),
