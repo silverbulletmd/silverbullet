@@ -19,6 +19,7 @@ import {
   tempDecl,
   Unsupported,
   usesGotoStatement,
+  type Var,
   withFnName,
 } from "./codegen_util.ts";
 import { ConstantPool } from "./constant_pool.ts";
@@ -35,6 +36,7 @@ export class Compiler extends ExpressionEmitter {
     knownInts: new Set(),
     safeOrderBindings: new Set(),
     safeOrderParams: new Set(),
+    plainTables: new Set(),
   };
   private readonly envLocals: boolean;
   /**
@@ -71,10 +73,25 @@ export class Compiler extends ExpressionEmitter {
     isChunk = false,
     name?: string,
   ): string {
+    return this.compileFunction(body, parent, isChunk, name).src;
+  }
+
+  /**
+   * compileFunctionBody, also telling whether the function never returns a
+   * promise (`alwaysSync`): it runs directly and has no tail helper.
+   */
+  private compileFunction(
+    body: LuaFunctionBody,
+    parent: Scope | undefined,
+    isChunk: boolean,
+    name?: string,
+  ): { src: string; alwaysSync: boolean } {
     // Labels and gotos belong to one function: nested bodies start afresh
     const outerGotoBlocks = this.gotoBlocks;
     const outerHasGoto = this.fnHasGoto;
     const outerAnalysis = this.analysis;
+    const outerUsesTailHelper = this.usesTailHelper;
+    this.usesTailHelper = false;
     this.gotoBlocks = [];
     this.fnHasGoto = usesGotoStatement(body.block);
     this.analysis = analyzeFunction(body);
@@ -124,6 +141,8 @@ export class Compiler extends ExpressionEmitter {
     this.gotoBlocks = outerGotoBlocks;
     this.fnHasGoto = outerHasGoto;
     this.analysis = outerAnalysis;
+    const usesTailHelper = this.usesTailHelper;
+    this.usesTailHelper = outerUsesTailHelper;
     const temps = tempDecl(fs);
     // Marked before the function: profilers report a function at its start
     const start = this.mark(body.ctx);
@@ -132,7 +151,10 @@ export class Compiler extends ExpressionEmitter {
       name,
       `${start}function${generator ? "*" : ""}(${jsParams.join(",")}){let V,B;${temps}${bodySrc}}`,
     );
-    return generator ? fn : `{direct:${fn}}`;
+    return {
+      src: generator ? fn : `{direct:${fn}}`,
+      alwaysSync: !generator && !usesTailHelper,
+    };
   }
 
   private markDirectTails(b: LuaBlock, fs: FnState): void {
@@ -277,6 +299,10 @@ ${out.join("\n")}
         return this.block(s, scope, fs);
       case "FunctionCallStatement":
         if (fs.directVoidCalls?.has(s)) {
+          if (this.isAlwaysSyncCall(s.call, scope)) {
+            return `${this.callRaw(s.call, scope, fs, true)};return rt.NONE;`;
+          }
+          this.usesTailHelper = true;
           return `return rt.tailNone(${this.callRaw(s.call, scope, fs, true)},sf);`;
         }
         return `${this.callRaw(s.call, scope, fs)};`;
@@ -291,15 +317,23 @@ ${out.join("\n")}
         const js = this.ident(s.name);
         if (this.analysis.immutableFns.has(s)) {
           const jsD = this.ident("d");
-          scope.vars.set(s.name, {
+          const entry: Var = {
             js,
             isConst: false,
             directFn: jsD,
             safeOrder: this.analysis.safeOrderBindings.has(s),
-          });
+          };
+          scope.vars.set(s.name, entry);
           scope.hoist?.push(jsD, js);
           const decl = scope.hoist ? "" : "let ";
-          const src = this.compileFunctionBody(s.body, scope, false, s.name);
+          // Its own body sees it as possibly async: recursion stays awaited
+          const { src, alwaysSync } = this.compileFunction(
+            s.body,
+            scope,
+            false,
+            s.name,
+          );
+          entry.alwaysSync = alwaysSync;
           return `${decl}${jsD},${js};${jsD}=${src};${js}=$m(${this.pool.signatureK(s.body)},ENV,${jsD},${JSON.stringify(s.name)});`;
         }
         scope.vars.set(s.name, {
@@ -441,6 +475,7 @@ ${out.join("\n")}
           isConst: readOnly,
           isInt: this.analysis.knownInts.has(n),
           safeOrder: this.analysis.safeOrderBindings.has(n),
+          isPlainTable: this.analysis.plainTables.has(n),
         });
         if (scope.hoist) {
           scope.hoist.push(ref);
@@ -493,6 +528,7 @@ ${out.join("\n")}
       isConst,
       isInt: this.analysis.knownInts.has(n),
       safeOrder: this.analysis.safeOrderBindings.has(n),
+      isPlainTable: this.analysis.plainTables.has(n),
     });
     let decl = "let ";
     if (scope.hoist) {
@@ -603,20 +639,40 @@ ${out.join("\n")}
       out.push(`${arr}=${this.exprList(s.expressions, scope, fs)};`);
       valueOf = (i) => `(${arr}[${i}]??null)`;
     }
-    const targets: ({ name: string } | { o: string; key: string })[] = [];
+    // How an indexed target is stored: `raw` into a plain table under a key
+    // known to be valid, `plain` into one under any key (rt.assign checks
+    // nil and NaN), `meta` through __newindex
+    const via = (obj: LuaExpression, keyValid: boolean) =>
+      !this.isPlainTableVar(obj, scope)
+        ? ("meta" as const)
+        : keyValid
+          ? ("raw" as const)
+          : ("plain" as const);
+    const targets: (
+      | { name: string }
+      | { o: string; key: string; via: "raw" | "plain" | "meta" }
+    )[] = [];
     for (const lv of s.variables) {
       if (lv.type === "Variable") {
         targets.push({ name: lv.name });
       } else if (lv.type === "PropertyAccess") {
         const o = this.temp(fs);
         out.push(`${o}=${this.ex(lv.object, scope, fs)};`);
-        targets.push({ o, key: JSON.stringify(lv.property) });
+        targets.push({
+          o,
+          key: JSON.stringify(lv.property),
+          via: via(lv.object, true),
+        });
       } else {
         const o = this.temp(fs);
         const kk = this.temp(fs);
         out.push(`${o}=${this.ex(lv.object, scope, fs)};`);
         out.push(`${kk}=${this.ex(lv.key, scope, fs)};`);
-        targets.push({ o, key: kk });
+        targets.push({
+          o,
+          key: kk,
+          via: via(lv.object, this.isKnownInt(lv.key, scope)),
+        });
       }
     }
     targets.forEach((t, i) => {
@@ -630,7 +686,18 @@ ${out.join("\n")}
         out.push(this.assignVar(t.name, val, scope, s.ctx));
       } else {
         if (mayBeFn) out.push(`$f(${val},${t.key},${doc});`);
-        out.push(this.store(t.o, t.key, val, s.ctx));
+        switch (t.via) {
+          case "raw":
+            out.push(`${t.o}.rawSet(${t.key},${val});`);
+            break;
+          case "plain":
+            out.push(
+              `rt.assign(${t.o},${t.key},${val},${this.pool.kPair(s.ctx)},sf);`,
+            );
+            break;
+          case "meta":
+            out.push(this.store(t.o, t.key, val, s.ctx));
+        }
       }
     });
     return out.join("\n");

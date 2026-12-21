@@ -16,14 +16,20 @@ export type FunctionAnalysis = {
   safeOrderBindings: Set<object>;
   /** Top-level parameter names never mutated by a closure or query. */
   safeOrderParams: Set<string>;
+  /** Local name descriptors guaranteed to hold a fresh table with no metatable. */
+  plainTables: Set<object>;
 };
 
 type Binding = {
   kind: "localFn" | "local" | "for" | "other";
   node: object;
   isCandidateInt: boolean;
+  isPlainTable: boolean;
   reassigned: boolean;
   mutatedByClosure: boolean;
+  escaped: boolean;
+  returned: boolean;
+  capturedByClosure: boolean;
 };
 
 type IntAssign = {
@@ -60,13 +66,18 @@ export function analyzeFunction(body: LuaFunctionBody): FunctionAnalysis {
     kind: Binding["kind"],
     node: object,
     isCandidateInt = false,
+    isPlainTable = false,
   ): Binding => {
     const b: Binding = {
       kind,
       node,
       isCandidateInt,
+      isPlainTable,
       reassigned: false,
       mutatedByClosure: false,
+      escaped: false,
+      returned: false,
+      capturedByClosure: false,
     };
     bindings.push(b);
     scopes[scopes.length - 1].set(name, b);
@@ -79,38 +90,47 @@ export function analyzeFunction(body: LuaFunctionBody): FunctionAnalysis {
         b.reassigned = true;
         b.isCandidateInt = false;
         b.mutatedByClosure = true;
+        b.escaped = true;
       }
     }
   };
 
-  const walkExpr = (e: LuaExpression | undefined, inClosure: boolean) => {
+  const walkExpr = (
+    e: LuaExpression | undefined,
+    inClosure: boolean,
+    safeTableUse = false,
+  ) => {
     if (!e) return;
     switch (e.type) {
       case "Variable": {
         const b = lookup(e.name);
-        if (b) varBindings.set(e, b);
+        if (b) {
+          varBindings.set(e, b);
+          if (inClosure) b.capturedByClosure = true;
+          if (!safeTableUse) b.escaped = true;
+        }
         return;
       }
       case "Parenthesized":
-        walkExpr(e.expression, inClosure);
+        walkExpr(e.expression, inClosure, safeTableUse);
         return;
       case "Unary":
-        walkExpr(e.argument, inClosure);
+        walkExpr(e.argument, inClosure, e.operator === "#");
         return;
       case "Binary":
-        walkExpr(e.left, inClosure);
-        walkExpr(e.right, inClosure);
+        walkExpr(e.left, inClosure, false);
+        walkExpr(e.right, inClosure, false);
         return;
       case "PropertyAccess":
-        walkExpr(e.object, inClosure);
+        walkExpr(e.object, inClosure, true);
         return;
       case "TableAccess":
-        walkExpr(e.object, inClosure);
-        walkExpr(e.key, inClosure);
+        walkExpr(e.object, inClosure, true);
+        walkExpr(e.key, inClosure, false);
         return;
       case "FunctionCall":
-        walkExpr(e.prefix, inClosure);
-        for (const a of e.args) walkExpr(a, inClosure);
+        walkExpr(e.prefix, inClosure, false);
+        for (const a of e.args) walkExpr(a, inClosure, false);
         return;
       case "TableConstructor":
         for (const f of e.fields) {
@@ -162,6 +182,23 @@ export function analyzeFunction(body: LuaFunctionBody): FunctionAnalysis {
     if (pushScope) scopes.pop();
   };
 
+  // A local returned as is leaves the function but isn't used here: it
+  // stays a plain table unless a closure can also reach it
+  const walkReturned = (e: LuaExpression, inClosure: boolean) => {
+    let u = e;
+    while (u.type === "Parenthesized") u = u.expression;
+    const b =
+      !inClosure && u.type === "Variable" && u.name !== "..."
+        ? lookup(u.name)
+        : undefined;
+    if (!b) {
+      walkExpr(e, inClosure, false);
+      return;
+    }
+    varBindings.set(u, b);
+    b.returned = true;
+  };
+
   const walkStmt = (s: LuaStatement, inClosure: boolean) => {
     switch (s.type) {
       case "Block":
@@ -188,7 +225,12 @@ export function analyzeFunction(body: LuaFunctionBody): FunctionAnalysis {
             i < exprs.length &&
             i !== spreadFrom &&
             isUnwrappedIntLit(exprs[i]);
-          declare(n.name, "local", n, canInt);
+          const isPlainTable =
+            !isClose &&
+            i < exprs.length &&
+            i !== spreadFrom &&
+            exprs[i].type === "TableConstructor";
+          declare(n.name, "local", n, canInt, isPlainTable);
         });
         return;
       }
@@ -212,10 +254,11 @@ export function analyzeFunction(body: LuaFunctionBody): FunctionAnalysis {
       case "Assignment": {
         for (const e of s.expressions) walkExpr(e, inClosure);
         for (const lv of s.variables) {
-          if (lv.type === "PropertyAccess") walkExpr(lv.object, inClosure);
+          if (lv.type === "PropertyAccess")
+            walkExpr(lv.object, inClosure, true);
           else if (lv.type === "TableAccess") {
-            walkExpr(lv.object, inClosure);
-            walkExpr(lv.key, inClosure);
+            walkExpr(lv.object, inClosure, true);
+            walkExpr(lv.key, inClosure, false);
           }
         }
         const multiTail =
@@ -243,7 +286,7 @@ export function analyzeFunction(body: LuaFunctionBody): FunctionAnalysis {
         return;
       }
       case "Return":
-        for (const e of s.expressions) walkExpr(e, inClosure);
+        for (const e of s.expressions) walkReturned(e, inClosure);
         return;
       case "If":
         for (const c of s.conditions) {
@@ -290,6 +333,7 @@ export function analyzeFunction(body: LuaFunctionBody): FunctionAnalysis {
   const immutableFns = new Set<object>();
   const knownInts = new Set<object>();
   const safeOrderBindings = new Set<object>();
+  const plainTables = new Set<object>();
   for (const b of bindings) {
     if (b.kind === "localFn" && !b.reassigned) immutableFns.add(b.node);
     if (b.isCandidateInt && !b.mutatedByClosure) knownInts.add(b.node);
@@ -298,6 +342,14 @@ export function analyzeFunction(body: LuaFunctionBody): FunctionAnalysis {
       !b.mutatedByClosure
     ) {
       safeOrderBindings.add(b.node);
+    }
+    if (
+      b.isPlainTable &&
+      !b.reassigned &&
+      !b.escaped &&
+      !(b.returned && b.capturedByClosure)
+    ) {
+      plainTables.add(b.node);
     }
   }
 
@@ -332,5 +384,11 @@ export function analyzeFunction(body: LuaFunctionBody): FunctionAnalysis {
     }
   }
 
-  return { immutableFns, knownInts, safeOrderBindings, safeOrderParams };
+  return {
+    immutableFns,
+    knownInts,
+    safeOrderBindings,
+    safeOrderParams,
+    plainTables,
+  };
 }

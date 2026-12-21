@@ -1355,6 +1355,19 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
     return this.stringKeys[key];
   }
 
+  /** Plain-table string property read (normalizes missing and SLIQ_NULL to null). */
+  gs(key: string): LuaValue {
+    const v = this.stringKeys[key];
+    return v === undefined || isSqlNull(v) ? null : v;
+  }
+
+  /** Plain-table dynamic key read (normalizes nil key, missing, and SLIQ_NULL to null). */
+  g(key: LuaValue): LuaValue {
+    if (key === null || key === undefined) return null;
+    const v = this.rawGet(key);
+    return v === undefined || isSqlNull(v) ? null : v;
+  }
+
   rawGet(key: LuaValue): LuaValue | null {
     if (typeof key === "string") {
       return this.stringKeys[key];

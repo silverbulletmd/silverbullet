@@ -45,7 +45,7 @@ test("async shadow mode is active", async () => {
 
 test("async shadow mode reaches chunk entries (helpers from rt.$)", async () => {
   // Only a Lua-to-Lua call: builtins are wrapped at their class anyway
-  const code = `local function id(x) return x end
+  const code = `function id(x) return x end
      result = { id(1), id(2) }`;
   const ref = "Shadow/Entry@0";
   const source = compileChunkEntry(parseBlock(code, { ref }), code).source();

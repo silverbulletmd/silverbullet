@@ -16,6 +16,8 @@ export type Var = {
   isInt?: boolean;
   directFn?: string;
   safeOrder?: boolean;
+  isPlainTable?: boolean;
+  alwaysSync?: boolean;
 };
 
 export class Scope {
@@ -262,14 +264,14 @@ export function cannotBeFunction(e: LuaExpression): boolean {
 }
 
 // Strict, so the code behaves the same when loaded as an ES module
-export const PREAMBLE = `"use strict";const{isPromise:P,singleResult:R,LuaTable,LuaMultiRes:MR}=rt;const{index:I,prop:$p,eq:$e,ne:$ne,call:C,call0:C0,call1:C1,call2:C2,call3:C3,dcall0:D0,dcall1:D1,dcall2:D2,dcall3:D3,callProp0:P0,callProp1:P1,callProp2:P2,callProp3:P3,nilCall:$n,tset:$s,gget:$g,gindex:$G,luaOp:$o,nameFn:$f,mkfn:$m,SLIQ_NULL:$N,concatable:$S}=rt,$T=LuaTable;const T=function lua_truthy(v){return v!==null&&v!==undefined&&v!==false;};
+export const PREAMBLE = `"use strict";const{isPromise:P,singleResult:R,LuaTable,LuaMultiRes:MR}=rt;const{index:I,prop:$p,eq:$e,ne:$ne,call:C,call0:C0,call1:C1,call2:C2,call3:C3,dcall0:D0,dcall1:D1,dcall2:D2,dcall3:D3,dcallSync0:S0,dcallSync1:S1,dcallSync2:S2,dcallSync3:S3,callProp0:P0,callProp1:P1,callProp2:P2,callProp3:P3,nilCall:$n,tset:$s,gget:$g,gindex:$G,luaOp:$o,nameFn:$f,mkfn:$m,SLIQ_NULL:$N,concatable:$S}=rt,$T=LuaTable;const T=function lua_truthy(v){return v!==null&&v!==undefined&&v!==false;};
 `;
 
 /**
  * PREAMBLE for chunk entries: the same bindings, from `rt.$` (rt.ts), so the
  * text repeated in every entry of a bundle stays short.
  */
-export const ENTRY_PREAMBLE = `"use strict";const{P,R,LuaTable,MR,I,$p,$e,$ne,C,C0,C1,C2,C3,D0,D1,D2,D3,P0,P1,P2,P3,$n,$s,$g,$G,$o,$f,$m,$T,T,$N,$S}=rt.$;
+export const ENTRY_PREAMBLE = `"use strict";const{P,R,LuaTable,MR,I,$p,$e,$ne,C,C0,C1,C2,C3,D0,D1,D2,D3,S0,S1,S2,S3,P0,P1,P2,P3,$n,$s,$g,$G,$o,$f,$m,$T,T,$N,$S}=rt.$;
 `;
 
 const JS_RESERVED = new Set(
@@ -283,7 +285,7 @@ const JS_RESERVED = new Set(
  * references): a Lua local with one of these names gets a suffixed JS name.
  */
 const GENERATED_NAMES = new Set(
-  "rt A Q S ENV sf B T V P R C C0 C1 C2 C3 D0 D1 D2 D3 P0 P1 P2 P3 I VA MR LuaTable undefined NaN Infinity Math Number Object Array Symbol Promise String Boolean JSON Error Reflect globalThis".split(
+  "rt A Q S ENV sf B T V P R C C0 C1 C2 C3 D0 D1 D2 D3 S0 S1 S2 S3 P0 P1 P2 P3 I VA MR LuaTable undefined NaN Infinity Math Number Object Array Symbol Promise String Boolean JSON Error Reflect globalThis".split(
     " ",
   ),
 );

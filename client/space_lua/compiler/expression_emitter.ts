@@ -79,19 +79,32 @@ export abstract class ExpressionEmitter {
    * An await without parentheses, for where the result is a whole argument,
    * assignment value, `return` value or statement (never an operand).
    */
+  /**
+   * Whether the function being compiled returns through a tail helper
+   * (`rt.tail*`), which may hand back a promise; saved and restored around
+   * nested functions by compileFunction.
+   */
+  protected usesTailHelper = false;
+
   private awBare(x: string): string {
     return `P(V=${x})?yield V:V`;
   }
 
   /** Await, then truncate to one value (metamethods may return several). */
   protected aw1(x: string, tail = false): string {
-    if (tail) return `rt.tailResult(${x},sf)`;
+    if (tail) {
+      this.usesTailHelper = true;
+      return `rt.tailResult(${x},sf)`;
+    }
     return `R(${this.awBare(x)})`;
   }
 
   /** Await a helper that already guarantees a single value (no R()). */
   protected awSingle(x: string, tail = false): string {
-    if (tail) return `rt.tailAwait(${x},sf)`;
+    if (tail) {
+      this.usesTailHelper = true;
+      return `rt.tailAwait(${x},sf)`;
+    }
     return `(${this.awBare(x)})`;
   }
 
@@ -110,6 +123,29 @@ export abstract class ExpressionEmitter {
 
   private isLocalVar(e: LuaExpression, scope: Scope): boolean {
     return e.type === "Variable" && e.name !== "..." && !!scope.lookup(e.name);
+  }
+
+  protected isPlainTableVar(e: LuaExpression, scope: Scope): boolean {
+    while (e.type === "Parenthesized") e = e.expression;
+    return (
+      e.type === "Variable" &&
+      e.name !== "..." &&
+      !!scope.lookup(e.name)?.isPlainTable
+    );
+  }
+
+  protected isAlwaysSyncCall(
+    fc: LuaFunctionCallExpression,
+    scope: Scope,
+  ): boolean {
+    return (
+      !fc.name &&
+      fc.prefix.type === "Variable" &&
+      fc.prefix.name !== "..." &&
+      !!scope.lookup(fc.prefix.name)?.alwaysSync &&
+      fc.args.length <= 3 &&
+      (fc.args.length === 0 || !isMultiCapable(fc.args[fc.args.length - 1]))
+    );
   }
 
   /**
@@ -185,6 +221,9 @@ export abstract class ExpressionEmitter {
       case "FunctionCall":
         return `R(${this.callRaw(e, scope, fs)})`;
       case "PropertyAccess":
+        if (this.isPlainTableVar(e.object, scope)) {
+          return `${this.ex(e.object, scope, fs)}.gs(${JSON.stringify(e.property)})`;
+        }
         if (this.isGlobalRead(e.object, scope, fs)) {
           // `string.format`, `table.insert`, …: one helper, one await
           return this.awSingle(
@@ -197,6 +236,9 @@ export abstract class ExpressionEmitter {
           this.isDirectReturn(e, fs),
         );
       case "TableAccess":
+        if (this.isPlainTableVar(e.object, scope)) {
+          return `${this.ex(e.object, scope, fs)}.g(${this.ex(e.key, scope, fs)})`;
+        }
         return this.awSingle(
           `I(${this.ex(e.object, scope, fs)},${this.ex(e.key, scope, fs)},${this.indexK(e)},ENV,sf${this.localNameArg(e.object, scope)})`,
           this.isDirectReturn(e, fs),
@@ -390,6 +432,9 @@ export abstract class ExpressionEmitter {
           if (v?.directFn) {
             const emitted = args.map((a) => this.ex(a, scope, fs));
             const argStr = emitted.length ? `,${emitted.join(",")}` : "";
+            if (v.alwaysSync) {
+              return `S${args.length}(${v.js},${v.directFn}${argStr},${ctx},sf)`;
+            }
             return wrap(
               `D${args.length}(${v.js},${v.directFn}${argStr},${ctx},sf)`,
             );
@@ -440,7 +485,7 @@ export abstract class ExpressionEmitter {
     return `(${o}=${this.ex(fc.prefix, scope, fs)},${m}=${this.aw(`rt.method(${o},${name},${fcK},ENV,sf${localName})`)},${wrap(callExpr)})`;
   }
 
-  private isKnownInt(e: LuaExpression, scope: Scope): boolean {
+  protected isKnownInt(e: LuaExpression, scope: Scope): boolean {
     while (e.type === "Parenthesized") e = e.expression;
     if (isPlainIntLit(e)) return true;
     if (e.type === "Variable" && e.name !== "...") {
@@ -577,6 +622,9 @@ export abstract class ExpressionEmitter {
         this.isDirectReturn(e, fs),
       );
     if (e.operator === "#") {
+      if (this.isPlainTableVar(e.argument, scope)) {
+        return `${arg}.length`;
+      }
       if (this.isLocalVar(e.argument, scope)) {
         return `(typeof ${arg}==="string"?${arg}.length:${arg} instanceof LuaTable&&${arg}.metatable===null?${arg}.length:${slow(arg)})`;
       }

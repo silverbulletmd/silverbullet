@@ -642,6 +642,17 @@ export function dcall3(
   }
 }
 
+/**
+ * Calls to local functions that never return a promise (`alwaysSync`), whose
+ * call sites don't await. The same functions as dcall0..3, under their own
+ * names so the async shadow test harness, which wraps dcall0..3 in promises,
+ * leaves these alone.
+ */
+export const dcallSync0 = dcall0;
+export const dcallSync1 = dcall1;
+export const dcallSync2 = dcall2;
+export const dcallSync3 = dcall3;
+
 /** Resolves `obj:name` for a method call; throws the interpreter's errors. */
 export function method(
   obj: LuaValue,
@@ -1567,6 +1578,10 @@ export const $ = {
   D1: dcall1,
   D2: dcall2,
   D3: dcall3,
+  S0: dcallSync0,
+  S1: dcallSync1,
+  S2: dcallSync2,
+  S3: dcallSync3,
   P0: callProp0,
   P1: callProp1,
   P2: callProp2,
