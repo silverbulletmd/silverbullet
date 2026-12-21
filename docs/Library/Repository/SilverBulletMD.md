@@ -2,7 +2,7 @@
 share:
   uri: "github:silverbulletmd/silverbullet-libraries@main/Library/Repository/SilverBulletMD.md"
   mode: pull
-  hash: "a3b6cdea"
+  hash: "502fa378"
 name: Repositories/SilverBulletMD
 tags: meta/repository
 ---
@@ -27,6 +27,13 @@ name: Issues
 author: SilverBullet
 description: "Lightweight page-based issue tracking with a predefined #issue schema, icon, interactive query templates, and creation template."
 uri: github:silverbulletmd/silverbullet-libraries@main/Library/silverbulletmd/Issues.md
+```
+
+```#meta/library/remote
+name: CSV
+author: SilverBullet
+description: Index the rows of CSV files as objects of a tag, typed by its schema or by their content.
+uri: github:silverbulletmd/silverbullet-libraries@main/Library/silverbulletmd/CSV.md
 ```
 
 ```#meta/library/remote
