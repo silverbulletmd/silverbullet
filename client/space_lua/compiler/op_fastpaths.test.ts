@@ -7,10 +7,13 @@ import { expect, test } from "vitest";
 import { makeLuaFloat, makeLuaZero } from "../numeric.ts";
 import { parseBlock } from "../parse.ts";
 import {
+  getLuaFunctionInfo,
   LuaBuiltinFunction,
   LuaEnv,
+  type LuaFunction,
   LuaStackFrame,
   LuaTable,
+  luaValueToJS,
 } from "../runtime.ts";
 import { SLIQ_NULL } from "../sliq_null.ts";
 import { luaBuildStandardEnv } from "../stdlib.ts";
@@ -24,7 +27,7 @@ import * as rt from "./rt.ts";
 
 const env = new LuaEnv(luaBuildStandardEnv());
 const sf = LuaStackFrame.createWithGlobalEnv(env);
-const ctx = { ref: "t" } as any;
+const ctxs = [{ ref: "t" } as any];
 
 function withMeta(names: string[]): LuaTable {
   const t = new LuaTable();
@@ -123,7 +126,7 @@ for (const op of binOps) {
     expect(text).toBeDefined();
     const fast = compileFast(text!);
     const slow = (a: any, b: any) =>
-      rt.luaOp(op, a, b, undefined, undefined, ctx, sf);
+      rt.luaOp(op, a, b, undefined, undefined, ctxs, 0, sf);
     for (const [ln, a] of values) {
       for (const [rn, b] of values) {
         expectSame(
@@ -174,7 +177,7 @@ test(".. fast path matches luaOp on strings, integers and their edges", () => {
   ];
   const fast = compileFast(binaryFastPath("..", "a", "b", false, tempAlloc())!);
   const slow = (a: any, b: any) =>
-    rt.luaOp("..", a, b, undefined, undefined, ctx, sf);
+    rt.luaOp("..", a, b, undefined, undefined, ctxs, 0, sf);
   let inlined = 0;
   for (const [ln, a] of concatValues) {
     for (const [rn, b] of concatValues) {
@@ -204,7 +207,7 @@ for (const op of ["/", "^"]) {
       [undefined, "float"],
       ["float", "int"],
     ] as const) {
-      const slow = (a: any, b: any) => rt.luaOp(op, a, b, lt, rtp, ctx, sf);
+      const slow = (a: any, b: any) => rt.luaOp(op, a, b, lt, rtp, ctxs, 0, sf);
       for (const [ln, a] of values) {
         for (const [rn, b] of values) {
           expectSame(
@@ -224,10 +227,10 @@ for (const op of ["==", "~=", "!="]) {
     for (const [n, v] of values) {
       const fast = () => test(v, SLIQ_NULL);
       expectSame(`${n} ${op} nil`, fast, () =>
-        rt.luaOp(op, v, null, undefined, undefined, ctx, sf),
+        rt.luaOp(op, v, null, undefined, undefined, ctxs, 0, sf),
       );
       expectSame(`nil ${op} ${n}`, fast, () =>
-        rt.luaOp(op, null, v, undefined, undefined, ctx, sf),
+        rt.luaOp(op, null, v, undefined, undefined, ctxs, 0, sf),
       );
     }
   });
@@ -240,7 +243,7 @@ test("unary - fast path matches luaUnaryApply", () => {
     `return (${unaryMinusFastPath("a")}:slow(a));`,
   ) as any;
   for (const kind of [undefined, "int", "float"] as const) {
-    const slow = (a: any) => rt.luaUnaryApply("-", kind, ctx, a, sf);
+    const slow = (a: any) => rt.luaUnaryApply("-", kind, ctxs, 0, a, sf);
     for (const [n, v] of values) {
       expectSame(
         `-${n} (${kind})`,
@@ -277,15 +280,15 @@ test("compiled operators match luaOp on values from globals", async () => {
       let want: any;
       try {
         want = [
-          rt.luaOp("==", a, null, undefined, undefined, ctx, sf),
-          rt.luaOp("==", null, a, undefined, undefined, ctx, sf),
-          rt.luaOp("~=", a, null, undefined, undefined, ctx, sf),
-          rt.luaOp("~=", null, a, undefined, undefined, ctx, sf),
-          rt.luaOp("==", a, b, undefined, undefined, ctx, sf),
-          rt.luaOp("~=", a, b, undefined, undefined, ctx, sf),
-          rt.luaOp("/", a, b, undefined, undefined, ctx, sf),
-          rt.luaOp("^", a, b, undefined, undefined, ctx, sf),
-          rt.luaUnaryApply("-", undefined, ctx, a, sf),
+          rt.luaOp("==", a, null, undefined, undefined, ctxs, 0, sf),
+          rt.luaOp("==", null, a, undefined, undefined, ctxs, 0, sf),
+          rt.luaOp("~=", a, null, undefined, undefined, ctxs, 0, sf),
+          rt.luaOp("~=", null, a, undefined, undefined, ctxs, 0, sf),
+          rt.luaOp("==", a, b, undefined, undefined, ctxs, 0, sf),
+          rt.luaOp("~=", a, b, undefined, undefined, ctxs, 0, sf),
+          rt.luaOp("/", a, b, undefined, undefined, ctxs, 0, sf),
+          rt.luaOp("^", a, b, undefined, undefined, ctxs, 0, sf),
+          rt.luaUnaryApply("-", undefined, ctxs, 0, a, sf),
         ].map((v) => outcome(() => v));
       } catch (err: any) {
         want = ["throw", err?.message];
@@ -293,4 +296,119 @@ test("compiled operators match luaOp on values from globals", async () => {
       expect(got, `${ln}, ${rn}`).toEqual(want);
     }
   }
+});
+
+test("rt.eq and rt.ne match rt.luaOp on every pair", () => {
+  for (const [ln, a] of values) {
+    for (const [rn, b] of values) {
+      expectSame(
+        `eq ${ln} == ${rn}`,
+        () => rt.eq(a, b, ctxs, 0, sf),
+        () => rt.luaOp("==", a, b, undefined, undefined, ctxs, 0, sf),
+      );
+      expectSame(
+        `ne ${ln} ~= ${rn}`,
+        () => rt.ne(a, b, ctxs, 0, sf),
+        () => rt.luaOp("~=", a, b, undefined, undefined, ctxs, 0, sf),
+      );
+    }
+  }
+});
+
+test("callProp0..3 invoke JS methods with receiver `this` intact", async () => {
+  class Target {
+    seen: any[] = [];
+    m0() {
+      this.seen.push(["m0", this === target]);
+      return "r0";
+    }
+    m1(a: any) {
+      this.seen.push(["m1", this === target, a]);
+      return "r1";
+    }
+    m2(a: any, b: any) {
+      this.seen.push(["m2", this === target, a, b]);
+      return "r2";
+    }
+    m3(a: any, b: any, c: any) {
+      this.seen.push(["m3", this === target, a, b, c]);
+      return "r3";
+    }
+  }
+  const target = new Target();
+  const e = new LuaEnv(env);
+  e.setLocal("obj", target);
+  const block = parseBlock(
+    `local a, b, c = 1, "two", true
+     return obj.m0(), obj.m1(a), obj.m2(a, b), obj.m3(a, b, c)`,
+    { ref: "t" },
+  );
+  const res = (await evalStatement(
+    block,
+    e,
+    LuaStackFrame.createWithGlobalEnv(e),
+  )) as any;
+  expect(res.values).toEqual(["r0", "r1", "r2", "r3"]);
+  expect(target.seen).toEqual([
+    ["m0", true],
+    ["m1", true, 1],
+    ["m2", true, 1, "two"],
+    ["m3", true, 1, "two", true],
+  ]);
+});
+
+test("callProp errors preserve nil-index and nil-call messages", () => {
+  const e = new LuaEnv(env);
+  e.setLocal("obj", {});
+  const nilObjBlock = parseBlock("local nilObj = nil; return nilObj.foo()", {
+    ref: "t",
+  });
+  expect(() =>
+    evalStatement(nilObjBlock, e, LuaStackFrame.createWithGlobalEnv(e)),
+  ).toThrow(/attempt to index a nil value \(local 'nilObj'\)/);
+
+  const missingBlock = parseBlock("return obj.missing()", { ref: "t" });
+  expect(() =>
+    evalStatement(missingBlock, e, LuaStackFrame.createWithGlobalEnv(e)),
+  ).toThrow(/attempt to call a nil value/);
+});
+
+test("closure-mutated local arg preserves Lua evaluation order on property calls", async () => {
+  const e = new LuaEnv(env);
+  const block = parseBlock(
+    `local x = 1
+     local t = setmetatable({}, {
+       __index = function()
+         x = 2
+         return function(v) return v end
+       end
+     })
+     return t.f(x)`,
+    { ref: "t" },
+  );
+  const res = (await evalStatement(
+    block,
+    e,
+    LuaStackFrame.createWithGlobalEnv(e),
+  )) as any;
+  expect(res.values).toEqual([2]);
+});
+
+test("luaValueToJS keeps LuaFunction.info lazy and readable via getLuaFunctionInfo", async () => {
+  const e = new LuaEnv(env);
+  const block = parseBlock("return function(a, b) return a end", {
+    ref: "lazy_info_test",
+  });
+  const callSf = LuaStackFrame.createWithGlobalEnv(e);
+  const res = (await evalStatement(block, e, callSf)) as any;
+  const luaFn = res.values[0] as LuaFunction;
+  expect((luaFn as any)._info).toBeUndefined();
+
+  const jsFn = luaValueToJS(luaFn, callSf);
+  expect((luaFn as any)._info).toBeUndefined();
+
+  const info = getLuaFunctionInfo(jsFn);
+  expect(info?.kind).toBe("lua");
+  expect(info?.parameters).toEqual([{ name: "a" }, { name: "b" }]);
+  expect((luaFn as any)._info).toBe(info);
 });

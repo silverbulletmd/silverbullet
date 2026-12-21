@@ -25,12 +25,14 @@ import { isPromise } from "../rp.ts";
 import {
   type CompiledLuaBody,
   type ILuaFunction,
+  isFastJSArg,
   LUA_NONE,
   LuaBuiltinFunction,
   LuaEnv,
   LuaFunction,
   LuaMultiRes,
   LuaNativeJSFunction,
+  LuaPairIterator,
   LuaRuntimeError,
   LuaStackFrame,
   LuaTable,
@@ -42,13 +44,43 @@ import {
   luaIndexValue,
   luaMarkToBeClosed,
   luaSet,
+  luaValueToJS,
+  materializeFrame,
   singleResult,
+  topFn,
 } from "../runtime.ts";
 import { isSqlNull, SLIQ_NULL } from "../sliq_null.ts";
 import { bodies, COMPILED_BLOCK } from "./codegen_util.ts";
 import { evalExpression } from "./compile.ts";
 import { decodeConsts } from "./consts_codec.ts";
-import { positions, sites } from "./error_sites.ts";
+import {
+  type ChunkPositions,
+  type ChunkSites,
+  positions,
+  siteTable as sites,
+} from "./error_sites.ts";
+import {
+  buildQuery,
+  crossJoinCollection,
+  crossJoinItems as baseCrossJoinItems,
+  queryCollection,
+  runQuery,
+} from "../query_build.ts";
+
+export type CtxTable = ChunkPositions | any[];
+export type SiteTable = ChunkSites | any[];
+
+export function resolveCtx(q: CtxTable, i: number): ASTCtx {
+  return Array.isArray(q) ? q[i] : q.ctx(i);
+}
+
+export function resolveSite(s: SiteTable, i: number): any {
+  return Array.isArray(s) ? s[i] : s.site(i);
+}
+
+export function resolveSiteCtx(s: SiteTable, i: number): ASTCtx {
+  return Array.isArray(s) ? s[i].ctx : s.ctx(i);
+}
 
 // What generated code reaches through `rt` besides the functions below
 export {
@@ -92,9 +124,11 @@ export function luaOp(
   b: LuaValue,
   lt: any,
   rt: any,
-  ctx: ASTCtx,
+  q: CtxTable,
+  idx: number,
   sf: LuaStackFrame,
 ): LuaValue {
+  const ctx = resolveCtx(q, idx);
   try {
     return baseLuaOp(op, a, b, lt, rt, ctx, sf);
   } catch (err) {
@@ -105,10 +139,12 @@ export function luaOp(
 export function luaUnaryApply(
   operator: string,
   argKind: NumericType | undefined,
-  ctx: ASTCtx,
+  q: CtxTable,
+  idx: number,
   v: LuaValue,
   sf: LuaStackFrame,
 ) {
+  const ctx = resolveCtx(q, idx);
   try {
     return baseLuaUnaryApply(operator, argKind, ctx, v, sf);
   } catch (err) {
@@ -123,7 +159,49 @@ export function runCompiled(
   args: LuaValue[],
 ): LuaValue | Promise<LuaValue> {
   runtimeStats.calls++;
-  return runChunk(body(sf, args), sf, fn.body.ctx);
+  if (typeof body === "function")
+    return runChunk(body(sf, ...args), sf, fn.body.ctx);
+  try {
+    return body.direct(sf, ...args);
+  } catch (e) {
+    throw wrapError(e, sf, fn.body.ctx);
+  }
+}
+
+// Only a promise at the return site needs the driver's budget and error handling.
+function* awaitSingle(
+  p: Promise<LuaValue>,
+): Generator<Promise<LuaValue>, LuaValue, LuaValue> {
+  return singleResult(yield p);
+}
+
+function* awaitValue(
+  p: Promise<LuaValue>,
+): Generator<Promise<LuaValue>, LuaValue, LuaValue> {
+  return yield p;
+}
+
+function* awaitNone(
+  p: Promise<LuaValue>,
+): Generator<Promise<LuaValue>, LuaValue, LuaValue> {
+  yield p;
+  return LUA_NONE;
+}
+
+export function tailResult(v: LuaValue, sf: LuaStackFrame): LuaValue {
+  return isPromise(v)
+    ? runChunk(awaitSingle(v), sf, topFn(sf)!.body.ctx)
+    : singleResult(v);
+}
+
+export function tailAwait(v: LuaValue, sf: LuaStackFrame): LuaValue {
+  return isPromise(v) ? runChunk(awaitValue(v), sf, topFn(sf)!.body.ctx) : v;
+}
+
+export function tailNone(v: LuaValue, sf: LuaStackFrame): LuaValue {
+  return isPromise(v)
+    ? runChunk(awaitNone(v), sf, topFn(sf)!.body.ctx)
+    : LUA_NONE;
 }
 
 export function runChunk(
@@ -138,7 +216,20 @@ export function runChunk(
     throw wrapError(e, sf, ctx);
   }
   if (r.done) return r.value;
-  return resume(gen, r.value, sf, ctx);
+  const snap = materializeFrame(sf);
+  const resumeSf =
+    snap.csDepth === 0
+      ? snap
+      : new LuaStackFrame(
+          snap.threadLocal,
+          snap.astCtx,
+          snap.parent,
+          snap.currentFunction,
+          snap.threadState,
+          0,
+          true,
+        );
+  return resume(gen, r.value, resumeSf, ctx);
 }
 
 function resume(
@@ -171,10 +262,15 @@ function step(
   ctx: ASTCtx,
 ): LuaValue | Promise<LuaValue> {
   let r: IteratorResult<Promise<LuaValue>, LuaValue>;
+  const ts = sf.threadState;
+  const prevResumed = ts.resumedFrame;
+  ts.resumedFrame = sf;
   try {
     r = method === "next" ? gen.next(arg) : gen.throw(arg);
   } catch (e) {
     throw wrapError(e, sf, ctx);
+  } finally {
+    ts.resumedFrame = prevResumed;
   }
   if (r.done) return r.value;
   return resume(gen, r.value, sf, ctx);
@@ -200,12 +296,12 @@ export function wrapError(e: any, sf: LuaStackFrame, ctx: ASTCtx): any {
 export function mkfn(
   body: LuaFunctionBody,
   env: LuaEnv,
-  gen: CompiledLuaBody,
+  compiled: CompiledLuaBody,
   name?: string,
 ): LuaFunction {
   body.block ??= COMPILED_BLOCK; // left out of the constant (signatureOf)
-  const f = new LuaFunction(body, env, name ? { name } : {});
-  f.compiled = gen;
+  const f = new LuaFunction(body, env, name ? { name } : undefined);
+  f.compiled = compiled;
   return f;
 }
 
@@ -244,21 +340,29 @@ export function toArray(v: LuaValue): LuaValue[] {
 export function call(
   callee: LuaValue,
   args: LuaValue[],
-  ctx: ASTCtx,
+  q: CtxTable,
+  idx: number,
   sf: LuaStackFrame,
 ): LuaValue | Promise<LuaValue> {
-  // Fast path: a compiled Lua function called with resolved arguments needs
-  // neither the interpreter's argument resolution nor two frame allocations.
   if (callee instanceof LuaFunction && callee.compiled) {
-    const frame = new LuaStackFrame(
-      sf.threadLocal,
-      ctx,
-      sf,
-      callee,
-      sf.threadState,
-    );
-    return runCompiled(callee, callee.compiled, frame, args);
+    runtimeStats.calls++;
+    const ts = sf.threadState;
+    const cs = (ts.callStack ??= []);
+    const depth = cs.length;
+    cs.push(q, idx, callee);
+    try {
+      const body = callee.compiled;
+      if (typeof body === "function") {
+        return runChunk(body(sf, ...args), sf, callee.body.ctx);
+      }
+      return body.direct(sf, ...args);
+    } catch (e) {
+      throw wrapError(e, sf, callee.body.ctx);
+    } finally {
+      cs.length = depth;
+    }
   }
+  const ctx = resolveCtx(q, idx);
   if (
     typeof callee === "function" ||
     callee instanceof LuaNativeJSFunction ||
@@ -274,22 +378,296 @@ export function call(
   return luaCall(callee, args, ctx, sf);
 }
 
+export function call0(
+  callee: LuaValue,
+  q: CtxTable,
+  idx: number,
+  sf: LuaStackFrame,
+): LuaValue | Promise<LuaValue> {
+  if (callee instanceof LuaFunction && callee.compiled) {
+    runtimeStats.calls++;
+    const ts = sf.threadState;
+    const cs = (ts.callStack ??= []);
+    const depth = cs.length;
+    cs.push(q, idx, callee);
+    try {
+      const body = callee.compiled;
+      return typeof body === "function"
+        ? runChunk(body(sf), sf, callee.body.ctx)
+        : body.direct(sf);
+    } catch (e) {
+      throw wrapError(e, sf, callee.body.ctx);
+    } finally {
+      cs.length = depth;
+    }
+  }
+  if (callee instanceof LuaBuiltinFunction) {
+    try {
+      return callee.fn(sf);
+    } catch (e) {
+      exprError(e, resolveCtx(q, idx), sf);
+    }
+  }
+  if (callee instanceof LuaNativeJSFunction) {
+    try {
+      return callee.call0(sf);
+    } catch (e) {
+      exprError(e, resolveCtx(q, idx), sf);
+    }
+  }
+  return call(callee, [], q, idx, sf);
+}
+
+export function call1(
+  callee: LuaValue,
+  a0: LuaValue,
+  q: CtxTable,
+  idx: number,
+  sf: LuaStackFrame,
+): LuaValue | Promise<LuaValue> {
+  if (callee instanceof LuaFunction && callee.compiled) {
+    runtimeStats.calls++;
+    const ts = sf.threadState;
+    const cs = (ts.callStack ??= []);
+    const depth = cs.length;
+    cs.push(q, idx, callee);
+    try {
+      const body = callee.compiled;
+      return typeof body === "function"
+        ? runChunk(body(sf, a0), sf, callee.body.ctx)
+        : body.direct(sf, a0);
+    } catch (e) {
+      throw wrapError(e, sf, callee.body.ctx);
+    } finally {
+      cs.length = depth;
+    }
+  }
+  if (callee instanceof LuaBuiltinFunction) {
+    try {
+      return callee.fn(sf, a0);
+    } catch (e) {
+      exprError(e, resolveCtx(q, idx), sf);
+    }
+  }
+  if (callee instanceof LuaNativeJSFunction) {
+    try {
+      return callee.call1(sf, a0);
+    } catch (e) {
+      exprError(e, resolveCtx(q, idx), sf);
+    }
+  }
+  return call(callee, [a0], q, idx, sf);
+}
+
+export function call2(
+  callee: LuaValue,
+  a0: LuaValue,
+  a1: LuaValue,
+  q: CtxTable,
+  idx: number,
+  sf: LuaStackFrame,
+): LuaValue | Promise<LuaValue> {
+  if (callee instanceof LuaFunction && callee.compiled) {
+    runtimeStats.calls++;
+    const ts = sf.threadState;
+    const cs = (ts.callStack ??= []);
+    const depth = cs.length;
+    cs.push(q, idx, callee);
+    try {
+      const body = callee.compiled;
+      return typeof body === "function"
+        ? runChunk(body(sf, a0, a1), sf, callee.body.ctx)
+        : body.direct(sf, a0, a1);
+    } catch (e) {
+      throw wrapError(e, sf, callee.body.ctx);
+    } finally {
+      cs.length = depth;
+    }
+  }
+  if (callee instanceof LuaBuiltinFunction) {
+    try {
+      return callee.fn(sf, a0, a1);
+    } catch (e) {
+      exprError(e, resolveCtx(q, idx), sf);
+    }
+  }
+  if (callee instanceof LuaNativeJSFunction) {
+    try {
+      return callee.call2(sf, a0, a1);
+    } catch (e) {
+      exprError(e, resolveCtx(q, idx), sf);
+    }
+  }
+  return call(callee, [a0, a1], q, idx, sf);
+}
+
+export function call3(
+  callee: LuaValue,
+  a0: LuaValue,
+  a1: LuaValue,
+  a2: LuaValue,
+  q: CtxTable,
+  idx: number,
+  sf: LuaStackFrame,
+): LuaValue | Promise<LuaValue> {
+  if (callee instanceof LuaFunction && callee.compiled) {
+    runtimeStats.calls++;
+    const ts = sf.threadState;
+    const cs = (ts.callStack ??= []);
+    const depth = cs.length;
+    cs.push(q, idx, callee);
+    try {
+      const body = callee.compiled;
+      return typeof body === "function"
+        ? runChunk(body(sf, a0, a1, a2), sf, callee.body.ctx)
+        : body.direct(sf, a0, a1, a2);
+    } catch (e) {
+      throw wrapError(e, sf, callee.body.ctx);
+    } finally {
+      cs.length = depth;
+    }
+  }
+  if (callee instanceof LuaBuiltinFunction) {
+    try {
+      return callee.fn(sf, a0, a1, a2);
+    } catch (e) {
+      exprError(e, resolveCtx(q, idx), sf);
+    }
+  }
+  if (callee instanceof LuaNativeJSFunction) {
+    try {
+      return callee.call3(sf, a0, a1, a2);
+    } catch (e) {
+      exprError(e, resolveCtx(q, idx), sf);
+    }
+  }
+  return call(callee, [a0, a1, a2], q, idx, sf);
+}
+
+export function dcall0(
+  fn: LuaFunction,
+  body: CompiledLuaBody,
+  q: CtxTable,
+  idx: number,
+  sf: LuaStackFrame,
+): LuaValue | Promise<LuaValue> {
+  runtimeStats.calls++;
+  const ts = sf.threadState;
+  const cs = (ts.callStack ??= []);
+  const depth = cs.length;
+  cs.push(q, idx, fn);
+  try {
+    return typeof body === "function"
+      ? runChunk(body(sf), sf, fn.body.ctx)
+      : body.direct(sf);
+  } catch (e) {
+    throw wrapError(e, sf, fn.body.ctx);
+  } finally {
+    cs.length = depth;
+  }
+}
+
+export function dcall1(
+  fn: LuaFunction,
+  body: CompiledLuaBody,
+  a0: LuaValue,
+  q: CtxTable,
+  idx: number,
+  sf: LuaStackFrame,
+): LuaValue | Promise<LuaValue> {
+  runtimeStats.calls++;
+  const ts = sf.threadState;
+  const cs = (ts.callStack ??= []);
+  const depth = cs.length;
+  cs.push(q, idx, fn);
+  try {
+    return typeof body === "function"
+      ? runChunk(body(sf, a0), sf, fn.body.ctx)
+      : body.direct(sf, a0);
+  } catch (e) {
+    throw wrapError(e, sf, fn.body.ctx);
+  } finally {
+    cs.length = depth;
+  }
+}
+
+export function dcall2(
+  fn: LuaFunction,
+  body: CompiledLuaBody,
+  a0: LuaValue,
+  a1: LuaValue,
+  q: CtxTable,
+  idx: number,
+  sf: LuaStackFrame,
+): LuaValue | Promise<LuaValue> {
+  runtimeStats.calls++;
+  const ts = sf.threadState;
+  const cs = (ts.callStack ??= []);
+  const depth = cs.length;
+  cs.push(q, idx, fn);
+  try {
+    return typeof body === "function"
+      ? runChunk(body(sf, a0, a1), sf, fn.body.ctx)
+      : body.direct(sf, a0, a1);
+  } catch (e) {
+    throw wrapError(e, sf, fn.body.ctx);
+  } finally {
+    cs.length = depth;
+  }
+}
+
+export function dcall3(
+  fn: LuaFunction,
+  body: CompiledLuaBody,
+  a0: LuaValue,
+  a1: LuaValue,
+  a2: LuaValue,
+  q: CtxTable,
+  idx: number,
+  sf: LuaStackFrame,
+): LuaValue | Promise<LuaValue> {
+  runtimeStats.calls++;
+  const ts = sf.threadState;
+  const cs = (ts.callStack ??= []);
+  const depth = cs.length;
+  cs.push(q, idx, fn);
+  try {
+    return typeof body === "function"
+      ? runChunk(body(sf, a0, a1, a2), sf, fn.body.ctx)
+      : body.direct(sf, a0, a1, a2);
+  } catch (e) {
+    throw wrapError(e, sf, fn.body.ctx);
+  } finally {
+    cs.length = depth;
+  }
+}
+
 /** Resolves `obj:name` for a method call; throws the interpreter's errors. */
 export function method(
   obj: LuaValue,
   name: string,
-  fcExpr: any,
+  s: SiteTable,
+  idx: number,
   env: LuaEnv,
   sf: LuaStackFrame,
   localName: string | null = null,
 ): LuaValue | Promise<LuaValue> {
   if (obj === null || obj === undefined) {
-    throw nilPrefixError(fcExpr, errEnv(env, localName), sf);
+    throw nilPrefixError(resolveSite(s, idx), errEnv(env, localName), sf);
   }
   if (obj instanceof LuaTable) {
     const raw = obj.rawGet(name);
     if (raw !== undefined && raw !== null) return raw;
-    if (obj.metatable === null) return null;
+    const mt = obj.metatable;
+    if (mt === null) return null;
+    const mm = mt.rawGet("__index");
+    if (mm instanceof LuaTable) {
+      const v = mm.rawGet(name);
+      if (v !== undefined && v !== null) return isSqlNull(v) ? null : v;
+      if (mm.metatable === null) return null;
+      return luaIndexValue(mm, name, sf, true);
+    }
+    return luaIndexValue(obj, name, sf, true);
   } else if (Array.isArray(obj)) {
     return null;
   }
@@ -299,7 +677,8 @@ export function method(
 export function nilMethod(
   self: LuaValue,
   name: string,
-  ctx: ASTCtx,
+  q: CtxTable,
+  idx: number,
   sf: LuaStackFrame,
 ): never {
   throw new LuaRuntimeError(
@@ -307,7 +686,7 @@ export function nilMethod(
       `attempt to call a nil value (method '${name}')`,
       missingMethodHint(self, name),
     ),
-    sf.withCtx(ctx),
+    sf.withCtx(resolveCtx(q, idx)),
   );
 }
 
@@ -316,12 +695,13 @@ export function nilMethod(
  * `$c(prefix ?? $n(…), …)`, so the check comes before the arguments.
  */
 export function nilCall(
-  fcExpr: any,
+  s: SiteTable,
+  idx: number,
   env: LuaEnv,
   sf: LuaStackFrame,
   localName: string | null = null,
 ): never {
-  throw nilPrefixError(fcExpr, errEnv(env, localName), sf);
+  throw nilPrefixError(resolveSite(s, idx), errEnv(env, localName), sf);
 }
 
 // ---------------------------------------------------------------------------
@@ -329,17 +709,435 @@ export function nilCall(
 
 export function gget(env: LuaEnv, name: string, sf: LuaStackFrame): LuaValue {
   const v = env.get(name, sf);
-  return v === undefined ? null : v;
+  if (v === undefined) return null;
+  return isPromise(v) ? v.then(singleResult) : singleResult(v);
+}
+
+/** Fast path for `obj.key` where `key` is statically a string. */
+export function prop(
+  obj: LuaValue,
+  key: string,
+  s: SiteTable,
+  idx: number,
+  env: LuaEnv,
+  sf: LuaStackFrame,
+  localName: string | null = null,
+): LuaValue | Promise<LuaValue> {
+  if (obj instanceof LuaTable) {
+    const raw = obj.rawGetString(key);
+    if (raw !== undefined) return raw === SLIQ_NULL ? null : raw;
+    const mt = obj.metatable;
+    if (mt === null) return null;
+    const mm = mt.rawGetString("__index");
+    if (mm instanceof LuaTable) {
+      const v = mm.rawGetString(key);
+      if (v !== undefined) return v === SLIQ_NULL ? null : v;
+      if (mm.metatable === null) return null;
+      return luaIndexValue(mm, key, sf, true);
+    }
+    return luaIndexValue(obj, key, sf, true);
+  }
+  if (obj === null || obj === undefined) {
+    const shape = resolveSite(s, idx);
+    nonNilForIndex(obj, shape.object, errEnv(env, localName), sf, shape.ctx);
+  }
+  if (typeof obj === "object" && !isTaggedFloat(obj)) {
+    if (obj instanceof LuaEnv) {
+      return obj.get(key, sf);
+    }
+    const val = (obj as Record<string, any>)[key];
+    if (typeof val === "function") return val.bind(obj);
+    return val === undefined ? null : val;
+  }
+  if (typeof obj === "string") {
+    return luaGet(obj, key, null, sf);
+  }
+  return luaGet(obj, key, resolveSiteCtx(s, idx), sf);
+}
+
+function resolveTableProp(
+  obj: LuaTable,
+  key: string,
+  sf: LuaStackFrame,
+): LuaValue | Promise<LuaValue> {
+  const raw = obj.rawGetString(key);
+  if (raw !== undefined) return raw === SLIQ_NULL ? null : raw;
+  const mt = obj.metatable;
+  if (mt === null) return null;
+  const mm = mt.rawGetString("__index");
+  if (mm instanceof LuaTable) {
+    const v = mm.rawGetString(key);
+    if (v !== undefined) return v === SLIQ_NULL ? null : v;
+    if (mm.metatable === null) return null;
+    return luaIndexValue(mm, key, sf, true);
+  }
+  return luaIndexValue(obj, key, sf, true);
+}
+
+export function callProp0(
+  obj: LuaValue,
+  key: string,
+  sProp: SiteTable,
+  propIdx: number,
+  sCall: SiteTable,
+  callIdx: number,
+  q: CtxTable,
+  qIdx: number,
+  env: LuaEnv,
+  sf: LuaStackFrame,
+  localName: string | null = null,
+): LuaValue | Promise<LuaValue> {
+  if (obj instanceof LuaTable) {
+    const callee = resolveTableProp(obj, key, sf);
+    if (isPromise(callee)) {
+      return (callee as Promise<LuaValue>).then((c) => {
+        if (c === null || c === undefined || c === SLIQ_NULL) {
+          nilCall(sCall, callIdx, env, sf);
+        }
+        return call0(c, q, qIdx, sf);
+      });
+    }
+    if (callee === null || callee === undefined || callee === SLIQ_NULL) {
+      nilCall(sCall, callIdx, env, sf);
+    }
+    return call0(callee, q, qIdx, sf);
+  }
+  if (obj === null || obj === undefined) {
+    const shape = resolveSite(sProp, propIdx);
+    nonNilForIndex(obj, shape.object, errEnv(env, localName), sf, shape.ctx);
+  }
+  if (
+    typeof obj === "object" &&
+    !(obj instanceof LuaEnv) &&
+    !isTaggedFloat(obj)
+  ) {
+    const fn = (obj as Record<string, any>)[key];
+    if (typeof fn === "function") {
+      try {
+        return fn.call(obj);
+      } catch (e) {
+        exprError(e, resolveCtx(q, qIdx), sf);
+      }
+    }
+    if (fn === null || fn === undefined) {
+      nilCall(sCall, callIdx, env, sf);
+    }
+    return call0(fn, q, qIdx, sf);
+  }
+  const callee = luaGet(
+    obj,
+    key,
+    typeof obj === "string" ? null : resolveSiteCtx(sProp, propIdx),
+    sf,
+  );
+  if (isPromise(callee)) {
+    return (callee as Promise<LuaValue>).then((c) => {
+      if (c === null || c === undefined || c === SLIQ_NULL) {
+        nilCall(sCall, callIdx, env, sf);
+      }
+      return call0(c, q, qIdx, sf);
+    });
+  }
+  if (callee === null || callee === undefined || callee === SLIQ_NULL) {
+    nilCall(sCall, callIdx, env, sf);
+  }
+  return call0(callee, q, qIdx, sf);
+}
+
+export function callProp1(
+  obj: LuaValue,
+  key: string,
+  a0: LuaValue,
+  sProp: SiteTable,
+  propIdx: number,
+  sCall: SiteTable,
+  callIdx: number,
+  q: CtxTable,
+  qIdx: number,
+  env: LuaEnv,
+  sf: LuaStackFrame,
+  localName: string | null = null,
+): LuaValue | Promise<LuaValue> {
+  if (obj instanceof LuaTable) {
+    const callee = resolveTableProp(obj, key, sf);
+    if (isPromise(callee)) {
+      return (callee as Promise<LuaValue>).then((c) => {
+        if (c === null || c === undefined || c === SLIQ_NULL) {
+          nilCall(sCall, callIdx, env, sf);
+        }
+        return call1(c, a0, q, qIdx, sf);
+      });
+    }
+    if (callee === null || callee === undefined || callee === SLIQ_NULL) {
+      nilCall(sCall, callIdx, env, sf);
+    }
+    return call1(callee, a0, q, qIdx, sf);
+  }
+  if (obj === null || obj === undefined) {
+    const shape = resolveSite(sProp, propIdx);
+    nonNilForIndex(obj, shape.object, errEnv(env, localName), sf, shape.ctx);
+  }
+  if (
+    typeof obj === "object" &&
+    !(obj instanceof LuaEnv) &&
+    !isTaggedFloat(obj)
+  ) {
+    const fn = (obj as Record<string, any>)[key];
+    if (typeof fn === "function") {
+      const fast0 = isFastJSArg(a0);
+      const j0 = fast0 ? a0 : luaValueToJS(a0, sf);
+      if (!fast0 && isPromise(j0)) {
+        return (j0 as Promise<any>).then((r0) => fn.call(obj, r0));
+      }
+      try {
+        return fn.call(obj, j0);
+      } catch (e) {
+        exprError(e, resolveCtx(q, qIdx), sf);
+      }
+    }
+    if (fn === null || fn === undefined) {
+      nilCall(sCall, callIdx, env, sf);
+    }
+    return call1(fn, a0, q, qIdx, sf);
+  }
+  const callee = luaGet(
+    obj,
+    key,
+    typeof obj === "string" ? null : resolveSiteCtx(sProp, propIdx),
+    sf,
+  );
+  if (isPromise(callee)) {
+    return (callee as Promise<LuaValue>).then((c) => {
+      if (c === null || c === undefined || c === SLIQ_NULL) {
+        nilCall(sCall, callIdx, env, sf);
+      }
+      return call1(c, a0, q, qIdx, sf);
+    });
+  }
+  if (callee === null || callee === undefined || callee === SLIQ_NULL) {
+    nilCall(sCall, callIdx, env, sf);
+  }
+  return call1(callee, a0, q, qIdx, sf);
+}
+
+export function callProp2(
+  obj: LuaValue,
+  key: string,
+  a0: LuaValue,
+  a1: LuaValue,
+  sProp: SiteTable,
+  propIdx: number,
+  sCall: SiteTable,
+  callIdx: number,
+  q: CtxTable,
+  qIdx: number,
+  env: LuaEnv,
+  sf: LuaStackFrame,
+  localName: string | null = null,
+): LuaValue | Promise<LuaValue> {
+  if (obj instanceof LuaTable) {
+    const callee = resolveTableProp(obj, key, sf);
+    if (isPromise(callee)) {
+      return (callee as Promise<LuaValue>).then((c) => {
+        if (c === null || c === undefined || c === SLIQ_NULL) {
+          nilCall(sCall, callIdx, env, sf);
+        }
+        return call2(c, a0, a1, q, qIdx, sf);
+      });
+    }
+    if (callee === null || callee === undefined || callee === SLIQ_NULL) {
+      nilCall(sCall, callIdx, env, sf);
+    }
+    return call2(callee, a0, a1, q, qIdx, sf);
+  }
+  if (obj === null || obj === undefined) {
+    const shape = resolveSite(sProp, propIdx);
+    nonNilForIndex(obj, shape.object, errEnv(env, localName), sf, shape.ctx);
+  }
+  if (
+    typeof obj === "object" &&
+    !(obj instanceof LuaEnv) &&
+    !isTaggedFloat(obj)
+  ) {
+    const fn = (obj as Record<string, any>)[key];
+    if (typeof fn === "function") {
+      const fast0 = isFastJSArg(a0);
+      const fast1 = isFastJSArg(a1);
+      const j0 = fast0 ? a0 : luaValueToJS(a0, sf);
+      const j1 = fast1 ? a1 : luaValueToJS(a1, sf);
+      if ((!fast0 && isPromise(j0)) || (!fast1 && isPromise(j1))) {
+        return Promise.all([j0, j1]).then(([r0, r1]) => fn.call(obj, r0, r1));
+      }
+      try {
+        return fn.call(obj, j0, j1);
+      } catch (e) {
+        exprError(e, resolveCtx(q, qIdx), sf);
+      }
+    }
+    if (fn === null || fn === undefined) {
+      nilCall(sCall, callIdx, env, sf);
+    }
+    return call2(fn, a0, a1, q, qIdx, sf);
+  }
+  const callee = luaGet(
+    obj,
+    key,
+    typeof obj === "string" ? null : resolveSiteCtx(sProp, propIdx),
+    sf,
+  );
+  if (isPromise(callee)) {
+    return (callee as Promise<LuaValue>).then((c) => {
+      if (c === null || c === undefined || c === SLIQ_NULL) {
+        nilCall(sCall, callIdx, env, sf);
+      }
+      return call2(c, a0, a1, q, qIdx, sf);
+    });
+  }
+  if (callee === null || callee === undefined || callee === SLIQ_NULL) {
+    nilCall(sCall, callIdx, env, sf);
+  }
+  return call2(callee, a0, a1, q, qIdx, sf);
+}
+
+export function callProp3(
+  obj: LuaValue,
+  key: string,
+  a0: LuaValue,
+  a1: LuaValue,
+  a2: LuaValue,
+  sProp: SiteTable,
+  propIdx: number,
+  sCall: SiteTable,
+  callIdx: number,
+  q: CtxTable,
+  qIdx: number,
+  env: LuaEnv,
+  sf: LuaStackFrame,
+  localName: string | null = null,
+): LuaValue | Promise<LuaValue> {
+  if (obj instanceof LuaTable) {
+    const callee = resolveTableProp(obj, key, sf);
+    if (isPromise(callee)) {
+      return (callee as Promise<LuaValue>).then((c) => {
+        if (c === null || c === undefined || c === SLIQ_NULL) {
+          nilCall(sCall, callIdx, env, sf);
+        }
+        return call3(c, a0, a1, a2, q, qIdx, sf);
+      });
+    }
+    if (callee === null || callee === undefined || callee === SLIQ_NULL) {
+      nilCall(sCall, callIdx, env, sf);
+    }
+    return call3(callee, a0, a1, a2, q, qIdx, sf);
+  }
+  if (obj === null || obj === undefined) {
+    const shape = resolveSite(sProp, propIdx);
+    nonNilForIndex(obj, shape.object, errEnv(env, localName), sf, shape.ctx);
+  }
+  if (
+    typeof obj === "object" &&
+    !(obj instanceof LuaEnv) &&
+    !isTaggedFloat(obj)
+  ) {
+    const fn = (obj as Record<string, any>)[key];
+    if (typeof fn === "function") {
+      const fast0 = isFastJSArg(a0);
+      const fast1 = isFastJSArg(a1);
+      const fast2 = isFastJSArg(a2);
+      const j0 = fast0 ? a0 : luaValueToJS(a0, sf);
+      const j1 = fast1 ? a1 : luaValueToJS(a1, sf);
+      const j2 = fast2 ? a2 : luaValueToJS(a2, sf);
+      if (
+        (!fast0 && isPromise(j0)) ||
+        (!fast1 && isPromise(j1)) ||
+        (!fast2 && isPromise(j2))
+      ) {
+        return Promise.all([j0, j1, j2]).then(([r0, r1, r2]) =>
+          fn.call(obj, r0, r1, r2),
+        );
+      }
+      try {
+        return fn.call(obj, j0, j1, j2);
+      } catch (e) {
+        exprError(e, resolveCtx(q, qIdx), sf);
+      }
+    }
+    if (fn === null || fn === undefined) {
+      nilCall(sCall, callIdx, env, sf);
+    }
+    return call3(fn, a0, a1, a2, q, qIdx, sf);
+  }
+  const callee = luaGet(
+    obj,
+    key,
+    typeof obj === "string" ? null : resolveSiteCtx(sProp, propIdx),
+    sf,
+  );
+  if (isPromise(callee)) {
+    return (callee as Promise<LuaValue>).then((c) => {
+      if (c === null || c === undefined || c === SLIQ_NULL) {
+        nilCall(sCall, callIdx, env, sf);
+      }
+      return call3(c, a0, a1, a2, q, qIdx, sf);
+    });
+  }
+  if (callee === null || callee === undefined || callee === SLIQ_NULL) {
+    nilCall(sCall, callIdx, env, sf);
+  }
+  return call3(callee, a0, a1, a2, q, qIdx, sf);
+}
+
+export function eq(
+  a: LuaValue,
+  b: LuaValue,
+  q: CtxTable,
+  i: number,
+  sf: LuaStackFrame,
+): LuaValue | Promise<LuaValue> {
+  if (a === b && (typeof a !== "object" || a === null || a instanceof LuaTable))
+    return true;
+  if (typeof a === typeof b && typeof a !== "object") return false;
+  if (
+    a instanceof LuaTable &&
+    b instanceof LuaTable &&
+    a.metatable === null &&
+    b.metatable === null
+  ) {
+    return false;
+  }
+  return luaOp("==", a, b, undefined, undefined, q, i, sf);
+}
+
+export function ne(
+  a: LuaValue,
+  b: LuaValue,
+  q: CtxTable,
+  i: number,
+  sf: LuaStackFrame,
+): LuaValue | Promise<LuaValue> {
+  if (a === b && (typeof a !== "object" || a === null || a instanceof LuaTable))
+    return false;
+  if (typeof a === typeof b && typeof a !== "object") return true;
+  if (
+    a instanceof LuaTable &&
+    b instanceof LuaTable &&
+    a.metatable === null &&
+    b.metatable === null
+  ) {
+    return true;
+  }
+  return luaOp("~=", a, b, undefined, undefined, q, i, sf);
 }
 
 /**
- * `obj[key]`. `shape` is the access's indexShape (codegen_util.ts): its
+ * `obj[key]`. `s, idx` locates the access's indexShape (codegen_util.ts): its
  * `object` for nil-index errors, its `ctx` for position.
  */
 export function index(
   obj: LuaValue,
   key: LuaValue,
-  shape: { object: LuaExpression; ctx: ASTCtx },
+  s: SiteTable,
+  idx: number,
   env: LuaEnv,
   sf: LuaStackFrame,
   localName: string | null = null,
@@ -349,33 +1147,39 @@ export function index(
   if (obj instanceof LuaTable && key != null) {
     const raw = obj.rawGet(key);
     if (raw !== undefined && raw !== null) return isSqlNull(raw) ? null : raw;
-    if (obj.metatable === null) return null;
-    return luaIndexValue(obj, key, sf);
+    const mt = obj.metatable;
+    if (mt === null) return null;
+    const mm = mt.rawGet("__index");
+    if (mm instanceof LuaTable) {
+      const v = mm.rawGet(key);
+      if (v !== undefined && v !== null) return isSqlNull(v) ? null : v;
+      if (mm.metatable === null) return null;
+      return luaIndexValue(mm, key, sf, true);
+    }
+    return luaIndexValue(obj, key, sf, true);
   }
   if (obj === null || obj === undefined) {
+    const shape = resolveSite(s, idx);
     nonNilForIndex(obj, shape.object, errEnv(env, localName), sf, shape.ctx);
   }
-  return luaGet(obj, key, shape.ctx, sf);
+  return luaGet(obj, key, resolveSiteCtx(s, idx), sf);
 }
 
-/**
- * `name.key` for a global `name`: gget and index in one call, as generated
- * code would do them (one await instead of two).
- */
 export function gindex(
   env: LuaEnv,
   name: string,
   key: string,
-  shape: { object: LuaExpression; ctx: ASTCtx },
+  s: SiteTable,
+  idx: number,
   sf: LuaStackFrame,
 ): LuaValue | Promise<LuaValue> {
   const obj = gget(env, name, sf);
   if (isPromise(obj)) {
     return (obj as Promise<LuaValue>).then((o) =>
-      index(singleResult(o), key, shape, env, sf),
+      prop(singleResult(o), key, s, idx, env, sf),
     );
   }
-  return index(singleResult(obj), key, shape, env, sf);
+  return prop(singleResult(obj), key, s, idx, env, sf);
 }
 
 /** `obj[key] = value` with a fast path for plain tables. */
@@ -383,7 +1187,8 @@ export function assign(
   obj: LuaValue,
   key: LuaValue,
   value: LuaValue,
-  ctx: ASTCtx,
+  q: CtxTable,
+  idx: number,
   sf: LuaStackFrame,
 ): void | Promise<void> {
   if (
@@ -396,14 +1201,15 @@ export function assign(
   ) {
     return obj.rawSet(key, value);
   }
-  return luaSet(obj, key, value, sf.withCtx(ctx));
+  return luaSet(obj, key, value, sf.withCtx(resolveCtx(q, idx)));
 }
 
 export function fnDefError(
   fnName: string,
   missing: string,
   settable: LuaValue,
-  ctx: ASTCtx,
+  q: CtxTable,
+  idx: number,
   sf: LuaStackFrame,
 ): never {
   throw new LuaRuntimeError(
@@ -411,7 +1217,7 @@ export function fnDefError(
       `cannot define function ${fnName}: '${missing}' is ${settable === false ? "false" : "nil"}`,
       `create the table first (${missing} = ${missing} or {}). Space Lua blocks load in priority order; add "-- priority: N" to the block that creates it if it lives elsewhere`,
     ),
-    sf.withCtx(ctx),
+    sf.withCtx(resolveCtx(q, idx)),
   );
 }
 
@@ -425,15 +1231,19 @@ export function errEnv(env: LuaEnv, localName: string | null): LuaEnv {
 
 export function nameFn(v: LuaValue, key: LuaValue, doc?: any): void {
   if (v instanceof LuaFunction) {
-    if (typeof key === "string") v.info.name ??= key;
-    if (doc && !v.info.description) v.info = { ...v.info, ...doc };
+    v.setNameAndDoc(key, doc);
   }
 }
 
-export function constAssignError(name: string, ctx: ASTCtx, sf: LuaStackFrame) {
+export function constAssignError(
+  name: string,
+  q: CtxTable,
+  idx: number,
+  sf: LuaStackFrame,
+) {
   return new LuaRuntimeError(
     `attempt to assign to const variable '${name}'`,
-    sf.withCtx(ctx),
+    sf.withCtx(resolveCtx(q, idx)),
   );
 }
 
@@ -513,16 +1323,44 @@ export function tappend(t: LuaTable, i: number, v: LuaValue): number {
 // ---------------------------------------------------------------------------
 // Loops
 
-export function forStepZero(ctx: ASTCtx, sf: LuaStackFrame) {
-  return new LuaRuntimeError("'for' step is zero", sf.withCtx(ctx));
+export function forStepZero(q: CtxTable, idx: number, sf: LuaStackFrame) {
+  return new LuaRuntimeError(
+    "'for' step is zero",
+    sf.withCtx(resolveCtx(q, idx)),
+  );
+}
+
+type ForInState = {
+  iter: LuaValue;
+  state: LuaValue;
+  control: LuaValue;
+  closing: LuaValue;
+  pair?: LuaMultiRes;
+  single?: [LuaValue];
+};
+
+function finishForIn(it: ForInState, res: LuaValue): LuaValue[] | null {
+  let vals: LuaValue[];
+  if (res instanceof LuaMultiRes) {
+    vals = res.flatten().values;
+  } else {
+    const buf = (it.single ??= [null]);
+    buf[0] = res;
+    vals = buf;
+  }
+  const first = vals[0];
+  if (first === null || first === undefined) return null;
+  it.control = first;
+  return vals;
 }
 
 export function forInIter(
   vals: LuaValue[],
   env: LuaEnv,
-  ctx: ASTCtx,
+  q: CtxTable,
+  idx: number,
   sf: LuaStackFrame,
-): [ILuaFunction | any, LuaValue, LuaValue, LuaValue] {
+): ForInState {
   const flat = new LuaMultiRes(vals).flatten().values;
   let iter: any = flat[0];
   if (Array.isArray(iter) || iter instanceof LuaTable) {
@@ -531,15 +1369,55 @@ export function forInIter(
   if (!iter?.call) {
     throw new LuaRuntimeError(
       `Cannot iterate over ${flat[0]}`,
-      sf.withCtx(ctx),
+      sf.withCtx(resolveCtx(q, idx)),
     );
   }
-  return [iter, flat[1] ?? null, flat[2] ?? null, flat[3] ?? null];
+  return {
+    iter,
+    state: flat[1] ?? null,
+    control: flat[2] ?? null,
+    closing: flat[3] ?? null,
+    pair:
+      iter instanceof LuaPairIterator
+        ? new LuaMultiRes([null, null])
+        : undefined,
+  };
+}
+
+export function forInNext(
+  it: ForInState,
+  q: CtxTable,
+  idx: number,
+  sf: LuaStackFrame,
+): LuaValue[] | null | Promise<LuaValue[] | null> {
+  let res: LuaValue;
+  if (it.pair) {
+    try {
+      res = it.iter.next(sf, it.state, it.control, it.pair);
+    } catch (e) {
+      exprError(e, resolveCtx(q, idx), sf);
+    }
+  } else {
+    res = call2(it.iter, it.state, it.control, q, idx, sf);
+  }
+  return isPromise(res)
+    ? res.then((v) => finishForIn(it, v))
+    : finishForIn(it, res);
+}
+
+export function markClose(
+  sf: LuaStackFrame,
+  value: LuaValue,
+  q: CtxTable,
+  idx: number,
+): void {
+  if (value === null) return;
+  luaMarkToBeClosed(sf, value, resolveCtx(q, idx));
 }
 
 /** Snapshot of the close stack height; pair with luaCloseFromMark / closeErr. */
 export function closeMark(sf: LuaStackFrame): number {
-  return luaEnsureCloseStack(sf).length;
+  return sf.threadState.closeStack?.length ?? 0;
 }
 
 export function closeErr(
@@ -634,13 +1512,17 @@ export function tick(b: any): Promise<void> | undefined {
 
 // Queries: generated code evaluates the `from` sources and `limit`/`offset`
 // values, these build and run the query (query_build.ts).
-export {
-  buildQuery,
-  crossJoinCollection,
-  crossJoinItems,
-  queryCollection,
-  runQuery,
-} from "../query_build.ts";
+export { buildQuery, crossJoinCollection, queryCollection, runQuery };
+
+export function crossJoinItems(
+  name: string,
+  value: LuaValue,
+  q: CtxTable,
+  idx: number,
+  sf: LuaStackFrame,
+): Promise<any[]> {
+  return baseCrossJoinItems(name, value, resolveCtx(q, idx), sf);
+}
 
 /**
  * `..` may join `v` inline as `""+v` (binaryFastPath, codegen_util.ts): a
@@ -654,8 +1536,13 @@ export function concatable(v: unknown): boolean {
 }
 
 /** Throws a Lua error at `ctx` (used as an expression in generated code). */
-export function raise(message: string, ctx: ASTCtx, sf: LuaStackFrame): never {
-  throw new LuaRuntimeError(message, sf.withCtx(ctx));
+export function raise(
+  message: string,
+  q: CtxTable,
+  idx: number,
+  sf: LuaStackFrame,
+): never {
+  throw new LuaRuntimeError(message, sf.withCtx(resolveCtx(q, idx)));
 }
 
 /**
@@ -668,7 +1555,22 @@ export const $ = {
   LuaTable,
   MR: LuaMultiRes,
   I: index,
+  $p: prop,
+  $e: eq,
+  $ne: ne,
   C: call,
+  C0: call0,
+  C1: call1,
+  C2: call2,
+  C3: call3,
+  D0: dcall0,
+  D1: dcall1,
+  D2: dcall2,
+  D3: dcall3,
+  P0: callProp0,
+  P1: callProp1,
+  P2: callProp2,
+  P3: callProp3,
   $n: nilCall,
   $s: tset,
   $g: gget,

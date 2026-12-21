@@ -40,14 +40,76 @@ function shadowWrap<F extends Fn>(fn: F): F {
  * callbacks reach compiled Lua through `rt.runCompiled`
  * (LuaFunction.call → luaCompiler.run).
  */
-export function shadowRt<T extends { call: Fn; runCompiled: Fn }>(orig: T): T {
+export function shadowRt<
+  T extends {
+    call: Fn;
+    call0: Fn;
+    call1: Fn;
+    call2: Fn;
+    call3: Fn;
+    dcall0: Fn;
+    dcall1: Fn;
+    dcall2: Fn;
+    dcall3: Fn;
+    callProp0: Fn;
+    callProp1: Fn;
+    callProp2: Fn;
+    callProp3: Fn;
+    runCompiled: Fn;
+    forInNext: Fn;
+  },
+>(orig: T): T {
   const call = shadowWrap(orig.call);
+  const call0 = shadowWrap(orig.call0);
+  const call1 = shadowWrap(orig.call1);
+  const call2 = shadowWrap(orig.call2);
+  const call3 = shadowWrap(orig.call3);
+  const dcall0 = shadowWrap(orig.dcall0);
+  const dcall1 = shadowWrap(orig.dcall1);
+  const dcall2 = shadowWrap(orig.dcall2);
+  const dcall3 = shadowWrap(orig.dcall3);
+  const callProp0 = shadowWrap(orig.callProp0);
+  const callProp1 = shadowWrap(orig.callProp1);
+  const callProp2 = shadowWrap(orig.callProp2);
+  const callProp3 = shadowWrap(orig.callProp3);
   return {
     ...orig,
     call,
+    call0,
+    call1,
+    call2,
+    call3,
+    dcall0,
+    dcall1,
+    dcall2,
+    dcall3,
+    callProp0,
+    callProp1,
+    callProp2,
+    callProp3,
     runCompiled: shadowWrap(orig.runCompiled),
+    forInNext: shadowWrap(orig.forInNext),
     // Chunk entries bind their helpers from rt.$ (ENTRY_PREAMBLE)
-    ...("$" in orig ? { $: { ...(orig as any).$, C: call } } : {}),
+    ...("$" in orig
+      ? {
+          $: {
+            ...(orig as any).$,
+            C: call,
+            C0: call0,
+            C1: call1,
+            C2: call2,
+            C3: call3,
+            D0: dcall0,
+            D1: dcall1,
+            D2: dcall2,
+            D3: dcall3,
+            P0: callProp0,
+            P1: callProp1,
+            P2: callProp2,
+            P3: callProp3,
+          },
+        }
+      : {}),
   };
 }
 

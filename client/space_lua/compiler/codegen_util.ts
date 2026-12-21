@@ -10,7 +10,13 @@ import type {
   NumericType,
 } from "../ast.ts";
 
-export type Var = { js: string; isConst: boolean };
+export type Var = {
+  js: string;
+  isConst: boolean;
+  isInt?: boolean;
+  directFn?: string;
+  safeOrder?: boolean;
+};
 
 export class Scope {
   vars = new Map<string, Var>();
@@ -39,6 +45,8 @@ export class FnState {
   nextTemp = 0;
   maxTemp = 0;
   loopLabels: string[] = [];
+  directReturns?: Set<LuaExpression>;
+  directVoidCalls?: Set<LuaStatement>;
   constructor(
     readonly isChunk: boolean,
     readonly hasVarargs: boolean,
@@ -99,7 +107,7 @@ export function encodeBody(
  * ctx is the position table's own object: shared, so never mutate it.
  */
 export function bodies(
-  Q: ASTCtx[],
+  Q: ASTCtx[] | { ctx(i: number): ASTCtx },
   A: any[],
   table: string,
 ): LuaFunctionBody[] {
@@ -109,7 +117,8 @@ export function bodies(
     const plus = head.indexOf("+");
     const body: any = { type: "FunctionBody", parameters };
     if (plus >= 0) body.documentation = A[Number(head.slice(plus + 1))];
-    body.ctx = Q[Number(plus >= 0 ? head.slice(0, plus) : head)];
+    const pos = Number(plus >= 0 ? head.slice(0, plus) : head);
+    body.ctx = Array.isArray(Q) ? Q[pos] : Q.ctx(pos);
     return body;
   });
 }
@@ -253,14 +262,14 @@ export function cannotBeFunction(e: LuaExpression): boolean {
 }
 
 // Strict, so the code behaves the same when loaded as an ES module
-export const PREAMBLE = `"use strict";const{isPromise:P,singleResult:R,LuaTable,LuaMultiRes:MR}=rt;const{index:I,call:C,nilCall:$n,tset:$s,gget:$g,gindex:$G,luaOp:$o,nameFn:$f,mkfn:$m,SLIQ_NULL:$N,concatable:$S}=rt,$T=LuaTable;const T=function lua_truthy(v){return v!==null&&v!==undefined&&v!==false;};
+export const PREAMBLE = `"use strict";const{isPromise:P,singleResult:R,LuaTable,LuaMultiRes:MR}=rt;const{index:I,prop:$p,eq:$e,ne:$ne,call:C,call0:C0,call1:C1,call2:C2,call3:C3,dcall0:D0,dcall1:D1,dcall2:D2,dcall3:D3,callProp0:P0,callProp1:P1,callProp2:P2,callProp3:P3,nilCall:$n,tset:$s,gget:$g,gindex:$G,luaOp:$o,nameFn:$f,mkfn:$m,SLIQ_NULL:$N,concatable:$S}=rt,$T=LuaTable;const T=function lua_truthy(v){return v!==null&&v!==undefined&&v!==false;};
 `;
 
 /**
  * PREAMBLE for chunk entries: the same bindings, from `rt.$` (rt.ts), so the
  * text repeated in every entry of a bundle stays short.
  */
-export const ENTRY_PREAMBLE = `"use strict";const{P,R,LuaTable,MR,I,C,$n,$s,$g,$G,$o,$f,$m,$T,T,$N,$S}=rt.$;
+export const ENTRY_PREAMBLE = `"use strict";const{P,R,LuaTable,MR,I,$p,$e,$ne,C,C0,C1,C2,C3,D0,D1,D2,D3,P0,P1,P2,P3,$n,$s,$g,$G,$o,$f,$m,$T,T,$N,$S}=rt.$;
 `;
 
 const JS_RESERVED = new Set(
@@ -274,7 +283,7 @@ const JS_RESERVED = new Set(
  * references): a Lua local with one of these names gets a suffixed JS name.
  */
 const GENERATED_NAMES = new Set(
-  "rt A Q S ENV sf args B T V P R C I VA MR LuaTable undefined NaN Infinity Math Number Object Array Symbol Promise String Boolean JSON Error Reflect globalThis".split(
+  "rt A Q S ENV sf B T V P R C C0 C1 C2 C3 D0 D1 D2 D3 P0 P1 P2 P3 I VA MR LuaTable undefined NaN Infinity Math Number Object Array Symbol Promise String Boolean JSON Error Reflect globalThis".split(
     " ",
   ),
 );
@@ -351,6 +360,23 @@ export function unaryMinusFastPath(t: string): string {
   return `typeof ${t}==="number"&&${t}!==0?-${t}`;
 }
 
+export type BinaryHints = {
+  leftIntLit?: boolean;
+  rightIntLit?: boolean;
+  rightInt32NonZero?: boolean;
+};
+
+export function isPlainIntLit(
+  e: LuaExpression,
+): e is Extract<LuaExpression, { type: "Number" }> {
+  return (
+    e.type === "Number" &&
+    e.numericType === "int" &&
+    Number.isFinite(e.value) &&
+    Number.isSafeInteger(e.value)
+  );
+}
+
 /**
  * The inline fast path of binary operator `op` on temps `a` and `b`, as
  * `cond ? value` (the caller appends `: slowPath`), or undefined when the
@@ -363,8 +389,13 @@ export function binaryFastPath(
   b: string,
   floatLiteral: boolean,
   temp: () => string,
+  hints?: BinaryHints,
 ): string | undefined {
-  const nums = `typeof ${a}==="number"&&typeof ${b}==="number"`;
+  const numChecks: string[] = [];
+  if (!hints?.leftIntLit) numChecks.push(`typeof ${a}==="number"`);
+  if (!hints?.rightIntLit) numChecks.push(`typeof ${b}==="number"`);
+  const nums = numChecks.length > 0 ? numChecks.join("&&") : "";
+  const guard = (cond: string) => (nums ? `${nums}&&${cond}` : cond);
   switch (op) {
     case "+":
     case "-":
@@ -379,7 +410,15 @@ export function binaryFastPath(
       // fast path either way, and a plain one is a float.
       const r = temp();
       const value = op === "+" ? `${a}+${b}` : `${a}${op}${b}+0`;
-      return `${nums}&&(Math.floor(${r}=${value})!==${r}||Math.floor(${a})===${a}&&Math.floor(${b})===${b})?${r}`;
+      const intChecks: string[] = [];
+      if (!hints?.leftIntLit) intChecks.push(`Math.floor(${a})===${a}`);
+      if (!hints?.rightIntLit) intChecks.push(`Math.floor(${b})===${b}`);
+      const intOk =
+        intChecks.length > 0
+          ? `(Math.floor(${r}=${value})!==${r}||${intChecks.join("&&")})`
+          : `(${r}=${value},true)`;
+      if (intChecks.length === 0 && !nums) return `true?${value}`;
+      return `${guard(intOk)}?${r}`;
     }
     case "/":
     case "^": {
@@ -389,7 +428,7 @@ export function binaryFastPath(
       // NaN): `r > Math.floor(r)` is false for all of those.
       const r = temp();
       const value = op === "/" ? `${a}/${b}` : `${a}**${b}`;
-      return `${nums}&&(${r}=${value})>Math.floor(${r})?${r}`;
+      return `${guard(`(${r}=${value})>Math.floor(${r})`)}?${r}`;
     }
     case "%":
     case "//": {
@@ -397,8 +436,23 @@ export function binaryFastPath(
       if (floatLiteral) return undefined;
       // `x === (x | 0)`: a 32-bit integer, where JS and Lua agree exactly
       // (larger values go through luaOp, keeping the interpreter's rounding).
-      const ints = `${nums}&&${a}===(${a}|0)&&${b}===(${b}|0)&&${b}!==0`;
-      if (op === "//") return `${ints}?Math.floor(${a}/${b})+0`;
+      const iChecks: string[] = [];
+      if (!hints?.leftIntLit) iChecks.push(`${a}===(${a}|0)`);
+      if (!hints?.rightInt32NonZero) {
+        if (!hints?.rightIntLit) iChecks.push(`${b}===(${b}|0)`);
+        iChecks.push(`${b}!==0`);
+      }
+      const ints =
+        (nums
+          ? iChecks.length > 0
+            ? `${nums}&&${iChecks.join("&&")}`
+            : nums
+          : iChecks.join("&&")) || "true";
+      if (op === "//") {
+        return ints === "true"
+          ? `true?Math.floor(${a}/${b})+0`
+          : `${ints}?Math.floor(${a}/${b})+0`;
+      }
       // Lua's result takes the divisor's sign; JS's takes the dividend's.
       const r = temp();
       return `${ints}?(${r}=${a}%${b},${r}!==0&&(${r}<0)!==(${b}<0)?${r}+${b}:${r}+0)`;
@@ -407,7 +461,7 @@ export function binaryFastPath(
     case "<=":
     case ">":
     case ">=":
-      return `${nums}?${a}${op}${b}`;
+      return nums ? `${nums}?${a}${op}${b}` : undefined;
     case "==":
       return `typeof ${a}===typeof ${b}&&typeof ${a}!=="object"?${a}===${b}`;
     case "~=":

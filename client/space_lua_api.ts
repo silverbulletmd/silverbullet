@@ -8,7 +8,7 @@ import {
   LuaStackFrame,
   LuaTable,
 } from "./space_lua/runtime.ts";
-import type { System } from "./plugos/system.ts";
+import { EMPTY_SYSCALL_CTX, type System } from "./plugos/system.ts";
 import { resolveASTReference } from "./space_lua.ts";
 import { CONFIG_UNSET } from "./config.ts";
 
@@ -52,21 +52,67 @@ export function exposeSyscalls(env: LuaEnv, system: System<any>) {
         p.type === "string" ? idx : -1,
       )
       .filter((idx: number) => idx >= 0);
+    const checkWidgetArg = (v: unknown) => {
+      if (isWidgetValue(v)) {
+        throw new Error(WIDGET_AS_TEXT_MESSAGE);
+      }
+    };
     const luaFn = isLuaNativeSyscall
-      ? new LuaBuiltinFunction({
-          callback: (sf, ...args) => {
-            return system.syscall({ sf }, syscallName, args);
-          },
-          ...definition,
-        })
+      ? (() => {
+          let reg = syscall;
+          let ver = system.syscallVersion;
+          const refresh = () => {
+            if (system.syscallVersion !== ver) {
+              const current = system.registeredSyscalls.get(syscallName);
+              if (!current) {
+                throw new Error(`Unregistered syscall ${syscallName}`);
+              }
+              reg = current;
+              ver = system.syscallVersion;
+            }
+            return reg;
+          };
+          return new LuaBuiltinFunction({
+            callback: function (sf, a0, a1, a2) {
+              const current = refresh();
+              const ctx = { sf };
+              switch (arguments.length) {
+                case 1:
+                  return current.callback(ctx);
+                case 2:
+                  return current.callback(ctx, a0);
+                case 3:
+                  return current.callback(ctx, a0, a1);
+                case 4:
+                  return current.callback(ctx, a0, a1, a2);
+                default: {
+                  const args = new Array(arguments.length - 1);
+                  for (let i = 1; i < arguments.length; i++) {
+                    args[i - 1] = arguments[i];
+                  }
+                  return current.callback(ctx, ...args);
+                }
+              }
+            },
+            ...definition,
+          });
+        })()
       : new LuaNativeJSFunction({
           callback: (...args) => {
             for (const idx of stringParams) {
-              if (isWidgetValue(args[idx])) {
-                throw new Error(WIDGET_AS_TEXT_MESSAGE);
-              }
+              checkWidgetArg(args[idx]);
             }
-            return system.localSyscall(syscallName, args);
+            return system.localSyscallSync(syscallName, args);
+          },
+          syscall: {
+            system,
+            name: syscallName,
+            cleanName: cleanSyscallName,
+            reg: syscall,
+            ver: system.syscallVersion,
+            stringParams,
+            ctx: EMPTY_SYSCALL_CTX,
+            checkWidgetArg,
           },
           observe: dependsOn
             ? (sf, args) => {

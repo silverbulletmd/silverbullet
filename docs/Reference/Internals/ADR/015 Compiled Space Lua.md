@@ -43,9 +43,11 @@ Space Lua **compiles to JavaScript**, and the interpreter is removed. A few deci
 
 # Implementation and architecture
 ## The compiler
-Every Lua function body, and each chunk's top level, becomes a JS **generator function**. Anything that might produce a promise (a call, an index that can hit `__index`, a metamethod-backed operator, a global read) is wrapped so that, if the result is a promise, the generator yields it:
+The compiler emits ordinary JavaScript functions for bodies that never need to pause. A function like `function add(a, b) return a + b end` can also run directly. Adding numbers finishes synchronously. If an `__add` metamethod returns a promise, the runtime starts a generator to wait for that result.
 
-A small driver steps the generator synchronously. If the body finishes without yielding, the result comes back synchronously, as the interpreter's fast path did. If it yields, the driver returns a promise and resumes the generator with the resolved value, or throws into it, so `pcall`, `<close>` and `finally` unwind across async boundaries. Arithmetic and comparisons on plain numbers, string concatenation and reads from plain tables are inlined with no yield check at all.
+Each chunk’s top level and functions that can pause mid-body use JavaScript **generators**. A small driver steps the generator synchronously until it yields a promise. The driver resumes it with the resolved value or throws the rejection back into it, so `pcall`, `<close>` and `finally` work across asynchronous calls.
+
+Compiled `for` loops over the built-in `pairs` and `ipairs` iterators reuse one key-value buffer per loop. Each iteration still gets its own local variables, so closures keep the values they captured.
 
 The rest stays the same:
 

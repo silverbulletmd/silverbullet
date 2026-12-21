@@ -1,4 +1,5 @@
 import { constants, PerformanceObserver } from "node:perf_hooks";
+import { getHeapStatistics } from "node:v8";
 import { test } from "vitest";
 import { parseBlock } from "../../parse.ts";
 import { LuaBuiltinFunction, LuaEnv, LuaStackFrame } from "../../runtime.ts";
@@ -37,14 +38,19 @@ test.skipIf(!(globalThis as any).gc)(
           }
         });
         obs.observe({ entryTypes: ["gc"] });
+        const before = getHeapStatistics().total_allocated_bytes;
         for (let r = 0; r < 10; r++) await run();
+        const allocated = getHeapStatistics().total_allocated_bytes - before;
         await new Promise((r) => setTimeout(r, 50));
         obs.disconnect();
-        return scavenges;
+        return { scavenges, allocated };
       };
-      const c = await measure();
+      const { scavenges, allocated } = await measure();
+      const bytes = Number.isFinite(allocated)
+        ? `, ${Math.round(allocated / 10)} bytes/run`
+        : "";
       rows.push(
-        `${name.padEnd(28)} young-gen GCs per 10 runs: ${String(c).padStart(5)}`,
+        `${name.padEnd(44)} young-gen GCs per 10 runs: ${String(scavenges).padStart(5)}${bytes}`,
       );
     }
     console.log(`\n${rows.join("\n")}`);

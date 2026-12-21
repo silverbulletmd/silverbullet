@@ -14,6 +14,7 @@ import {
   LuaBuiltinFunction,
   LuaEnv,
   LuaMultiRes,
+  LuaPairIterator,
   LuaRuntimeError,
   type LuaStackFrame,
   LuaTable,
@@ -29,6 +30,7 @@ import {
   luaTruthy,
   luaTypeOf,
   singleResult,
+  topCtx,
 } from "./runtime.ts";
 import { isSqlNull } from "./sliq_null.ts";
 import { cryptoApi } from "./stdlib/crypto.ts";
@@ -51,12 +53,12 @@ const printFunction = new LuaBuiltinFunction({
       // the later ones (as in Lua), while async __tostring calls overlap
       return rpThen(rpAll(args.map((v) => luaToString(v))), (strs) => {
         const text = strs.join(" ");
-        const ref = sf.astCtx?.ref;
+        const ref = topCtx(sf)?.ref;
         emitRuntimeLog({
           source: "lua",
           level: "log",
           text,
-          origin: ref ? { ref, from: sf.astCtx?.from } : undefined,
+          origin: ref ? { ref, from: topCtx(sf)?.from } : undefined,
         });
         return LUA_NONE;
       });
@@ -71,6 +73,13 @@ const printFunction = new LuaBuiltinFunction({
   examples: [{ code: 'print("Hello, world!")' }],
 });
 
+function assertFail(sf: LuaStackFrame, message: LuaValue): never {
+  throw new LuaRuntimeError(
+    message === undefined || message === null ? "assertion failed!" : message,
+    sf,
+  );
+}
+
 const assertFunction = new LuaBuiltinFunction({
   // As in Lua 5.4: only nil and false fail, the message is raised as given,
   // and on success all arguments are returned (`local f = assert(open())`)
@@ -82,20 +91,32 @@ const assertFunction = new LuaBuiltinFunction({
           sf,
         );
       }
-      const [value, message] = args;
-      // A message that is not a string (a table) is the error object, as
-      // with error()
-      const fail = (m: LuaValue): never => {
-        throw new LuaRuntimeError(
-          m === undefined || m === null ? "assertion failed!" : m,
-          sf,
-        );
-      };
-      const check = (v: LuaValue) => {
+      const value = args[0];
+      if (!isPromise(value)) {
+        if (
+          value !== null &&
+          value !== undefined &&
+          value !== false &&
+          !(
+            typeof value === "object" &&
+            value instanceof LuaMultiRes &&
+            !luaTruthy(value)
+          )
+        ) {
+          return args.length === 1 ? value : new LuaMultiRes(args);
+        }
+        const message = args[1];
+        return isPromise(message)
+          ? message.then((m) => assertFail(sf, m))
+          : assertFail(sf, message);
+      }
+      return value.then((v) => {
         if (luaTruthy(v)) return new LuaMultiRes(args);
-        return isPromise(message) ? message.then(fail) : fail(message);
-      };
-      return isPromise(value) ? value.then(check) : check(value);
+        const message = args[1];
+        return isPromise(message)
+          ? message.then((m) => assertFail(sf, m))
+          : assertFail(sf, message);
+      });
     } catch (e) {
       return luaRejection(e);
     }
@@ -121,13 +142,24 @@ const assertFunction = new LuaBuiltinFunction({
 });
 
 /** ipairs' iterator: `t[i + 1]` and its index, or nil at the first nil */
-const ipairsAux = new LuaBuiltinFunction((sf, t: LuaValue, i: LuaValue) => {
+const ipairsAux = new LuaPairIterator((sf, t, i, out) => {
   const n = (isTaggedFloat(i) ? i.value : (i as number)) + 1;
-  const step = (v: LuaValue) =>
-    v === null || v === undefined ? null : new LuaMultiRes([n, v]);
-  const v = luaGet(t, n, sf.astCtx ?? null, sf);
-  return isPromise(v) ? v.then(step) : step(v);
+  if (t instanceof LuaTable && t.metatable === null) {
+    const v = t.rawGet(n);
+    return ipairsResult(out, n, v !== undefined && isSqlNull(v) ? null : v);
+  }
+  const v = luaGet(t, n, topCtx(sf), sf);
+  if (isPromise(v))
+    return v.then((value: LuaValue) => ipairsResult(out, n, value));
+  return ipairsResult(out, n, v);
 });
+
+function ipairsResult(out: LuaMultiRes, n: number, value: LuaValue) {
+  if (value == null) return null;
+  out.values[0] = n;
+  out.values[1] = value;
+  return out;
+}
 
 const ipairsFunction = new LuaBuiltinFunction({
   // As in Lua: the iterator, the table and 0, for a generic for
@@ -163,7 +195,7 @@ const pairsFunction = new LuaBuiltinFunction({
         const mm = mt.get("__pairs", sf);
         if (mm && (typeof mm === "function" || isILuaFunction(mm))) {
           // __pairs must return (iter, state, control, closing)
-          return luaCall(mm, [t], sf.astCtx ?? {}, sf);
+          return luaCall(mm, [t], topCtx(sf) ?? {}, sf);
         }
       }
     }
@@ -181,20 +213,33 @@ const pairsFunction = new LuaBuiltinFunction({
       }
     }
 
+    const plainTable = isLuaTable(t) && t.metatable === null;
     let i = 0;
     // Generic for passes the entire table as state on every iteration. Keep
     // the iterator Lua-native so that state is not deep-converted to JS.
-    const iter = new LuaBuiltinFunction(() => {
+    const iter = new LuaPairIterator((_sf, _state, _control, out) => {
       if (i >= keys.length) {
         return;
       }
       const key = keys[i];
       i++;
       try {
-        const value = luaGet(t, key, sf.astCtx ?? null, sf);
-        return isPromise(value)
-          ? value.then((v: LuaValue) => new LuaMultiRes([key, v]))
-          : new LuaMultiRes([key, value]);
+        if (plainTable) {
+          const raw = (t as LuaTable).rawGet(key);
+          out.values[0] = key;
+          out.values[1] =
+            raw === undefined || raw === null || isSqlNull(raw) ? null : raw;
+          return out;
+        }
+        const value = luaGet(t, key, topCtx(sf), sf);
+        out.values[0] = key;
+        if (isPromise(value))
+          return value.then((v: LuaValue) => {
+            out.values[1] = v;
+            return out;
+          });
+        out.values[1] = value;
+        return out;
       } catch (e) {
         return luaRejection(e);
       }
@@ -223,12 +268,19 @@ export const eachFunction = new LuaBuiltinFunction({
   callback: (sf, ar: LuaTable | any[]) => {
     let i = 1;
     const length = (ar as any).length;
-    return () => {
+    const plainTable = ar instanceof LuaTable && ar.metatable === null;
+    return new LuaBuiltinFunction(() => {
       if (i > length) {
         return;
       }
       try {
-        const result = luaGet(ar, i, sf.astCtx ?? null, sf);
+        if (plainTable) {
+          const raw = (ar as LuaTable).rawGet(i++);
+          return raw === undefined || raw === null || isSqlNull(raw)
+            ? null
+            : raw;
+        }
+        const result = luaGet(ar, i, topCtx(sf), sf);
         if (isPromise(result)) {
           return result.then((v: LuaValue) => {
             i++;
@@ -240,7 +292,7 @@ export const eachFunction = new LuaBuiltinFunction({
       } catch (e) {
         return luaRejection(e);
       }
-    };
+    });
   },
   description:
     "Returns a Space Lua iterator over array-like values without yielding indices.",
@@ -273,7 +325,7 @@ const tostringFunction = new LuaBuiltinFunction({
     if (mt) {
       const mm = mt.rawGet("__tostring");
       if (mm !== undefined && mm !== null) {
-        const ctx = sf.astCtx ?? {};
+        const ctx = topCtx(sf) ?? {};
         const r = luaCall(mm, [value], ctx as any, sf);
         const unwrap = (v: any): string => {
           const s = singleResult(v);
@@ -369,7 +421,7 @@ function* pcallBoundary(
     e instanceof LuaRuntimeError ? e.message : (e?.message ?? String(e));
 
   try {
-    let r = luaCall(fn, args, sf.astCtx!, sf);
+    let r = luaCall(fn, args, topCtx(sf)!, sf);
     if (isPromise(r)) r = yield r;
     const c = luaCloseFromMark(sf, mark, null);
     if (isPromise(c)) yield c;
@@ -435,7 +487,7 @@ function* xpcallBody(
   if (res.ok) {
     return new LuaMultiRes([true, ...res.values]);
   }
-  let hr = luaCall(errorHandler, [res.message], sf.astCtx!, sf);
+  let hr = luaCall(errorHandler, [res.message], topCtx(sf)!, sf);
   if (isPromise(hr)) hr = yield hr;
   const outVals = hr instanceof LuaMultiRes ? hr.flatten().values : [hr];
   return new LuaMultiRes([false, ...outVals]);

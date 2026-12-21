@@ -23,11 +23,89 @@ export const SITE_INDEX = 1;
 export const SITE_METHOD = 2;
 
 /** A chunk's site positions (UTF-16 offsets into `code`) and its source. */
-export type ChunkPositions = {
-  ref: string;
-  code: string | undefined;
-  ctxs: ASTCtx[];
-};
+export class ChunkPositions {
+  private cache?: (ASTCtx | undefined)[];
+  private ctxsCache?: ASTCtx[];
+
+  constructor(
+    readonly ref: string,
+    readonly code: string | undefined,
+    readonly raw: Int32Array | Float64Array,
+  ) {}
+
+  get length(): number {
+    return this.raw.length >> 1;
+  }
+
+  ctx(i: number): ASTCtx {
+    let cache = this.cache;
+    if (cache === undefined) {
+      cache = this.cache = new Array(this.raw.length >> 1);
+    }
+    let c = cache[i];
+    if (c === undefined) {
+      const k = i << 1;
+      c = { ref: this.ref, from: this.raw[k], to: this.raw[k + 1] };
+      cache[i] = c;
+    }
+    return c;
+  }
+
+  get ctxs(): ASTCtx[] {
+    let out = this.ctxsCache;
+    if (out === undefined) {
+      const n = this.raw.length >> 1;
+      out = new Array(n);
+      for (let i = 0; i < n; i++) out[i] = this.ctx(i);
+      this.ctxsCache = out;
+    }
+    return out;
+  }
+}
+
+/** Lazy call and index site table backed by packed position/kind pairs. */
+export class ChunkSites {
+  private cache?: (LazyShape | undefined)[];
+
+  constructor(
+    readonly p: ChunkPositions,
+    readonly raw: Int32Array | Float64Array,
+  ) {}
+
+  site(i: number): LazyShape {
+    let cache = this.cache;
+    if (cache === undefined) {
+      cache = this.cache = new Array(this.raw.length >> 1);
+    }
+    let s = cache[i];
+    if (s === undefined) {
+      const k = i << 1;
+      s = new LazyShape(this.p, this.raw[k], this.raw[k + 1] as SiteKind);
+      cache[i] = s;
+    }
+    return s;
+  }
+
+  ctx(i: number): ASTCtx {
+    return this.p.ctx(this.raw[i << 1]);
+  }
+}
+
+function packArray(values: readonly number[]): Int32Array | Float64Array {
+  let fitsInt32 = true;
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (v !== (v | 0)) {
+      fitsInt32 = false;
+      break;
+    }
+  }
+  const out = fitsInt32
+    ? new Int32Array(values.length)
+    : new Float64Array(values.length);
+  for (let i = 0; i < values.length; i++) out[i] = values[i];
+  return out;
+}
 
 /**
  * Per chunk instance: the shapes of its call and index nodes by position and
@@ -72,19 +150,18 @@ export function positions(
 ): ChunkPositions {
   if (typeof flat === "string") {
     const deltas = decodeUints(flat);
-    const ctxs: ASTCtx[] = new Array(deltas.length >> 1);
+    const n = deltas.length >> 1;
+    const raw: number[] = new Array(n << 1);
     let from = 0;
-    for (let i = 0; i < ctxs.length; i++) {
-      from += unzigzag(deltas[2 * i]);
-      ctxs[i] = { ref, from, to: from + unzigzag(deltas[2 * i + 1]) };
+    for (let i = 0; i < n; i++) {
+      const k = i << 1;
+      from += unzigzag(deltas[k]);
+      raw[k] = from;
+      raw[k + 1] = from + unzigzag(deltas[k + 1]);
     }
-    return { ref, code, ctxs };
+    return new ChunkPositions(ref, code, packArray(raw));
   }
-  const ctxs: ASTCtx[] = new Array(flat.length >> 1);
-  for (let i = 0; i < ctxs.length; i++) {
-    ctxs[i] = { ref, from: flat[2 * i], to: flat[2 * i + 1] };
-  }
-  return { ref, code, ctxs };
+  return new ChunkPositions(ref, code, packArray(flat));
 }
 
 /**
@@ -111,22 +188,31 @@ export function encodeSites(flat: readonly number[]): string {
  * `flat` is `[posIndex0, kind0, posIndex1, kind1, …]`, or that as
  * `encodeSites` stores it.
  */
-export function sites(p: ChunkPositions, flat: number[] | string): LazyShape[] {
+export function siteTable(
+  p: ChunkPositions,
+  flat: number[] | string,
+): ChunkSites {
   if (typeof flat === "string") {
     const values = decodeUints(flat);
-    const out: LazyShape[] = new Array(values.length);
+    const raw: number[] = new Array(values.length << 1);
     let pos = 0;
     for (let i = 0; i < values.length; i++) {
       const kind = values[i] % 3;
       pos += unzigzag((values[i] - kind) / 3);
-      out[i] = new LazyShape(p, pos, kind as SiteKind);
+      const k = i << 1;
+      raw[k] = pos;
+      raw[k + 1] = kind;
     }
-    return out;
+    return new ChunkSites(p, packArray(raw));
   }
-  const out: LazyShape[] = new Array(flat.length >> 1);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = new LazyShape(p, flat[2 * i], flat[2 * i + 1] as SiteKind);
-  }
+  return new ChunkSites(p, packArray(flat));
+}
+
+export function sites(p: ChunkPositions, flat: number[] | string): LazyShape[] {
+  const table = siteTable(p, flat);
+  const n = table.raw.length >> 1;
+  const out: LazyShape[] = new Array(n);
+  for (let i = 0; i < n; i++) out[i] = table.site(i);
   return out;
 }
 
@@ -198,7 +284,7 @@ export function shapeAt(
   kind: SiteKind,
 ): any | undefined {
   const shapes = shapesOf(p);
-  const ctx = p.ctxs[posIndex];
+  const ctx = p.ctx(posIndex);
   // Method calls are FunctionCall nodes, indexed as calls
   const nodeKind = kind === SITE_METHOD ? SITE_CALL : kind;
   const shape = shapes?.get(siteKey(ctx?.from, ctx?.to, nodeKind));
@@ -232,7 +318,7 @@ export class LazyShape {
     private readonly posIndex: number,
     private readonly kind: SiteKind,
   ) {
-    this.ctx = p.ctxs[posIndex];
+    this.ctx = p.ctx(posIndex);
   }
 
   private shape(): any {

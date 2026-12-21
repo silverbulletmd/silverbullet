@@ -6,15 +6,16 @@ import {
 } from "../../../plug-api/ui/icons/registry.ts";
 import type { SysCallMapping } from "../system.ts";
 
-async function svg(name: unknown): Promise<string | null> {
+function svg(name: unknown): string | null | Promise<string | null> {
   if (typeof name !== "string" || !name) return null;
   const cached = iconSvgOrNull(name);
   if (cached || iconsLoaded()) return cached;
-  await loadIcons();
-  return iconSvgOrNull(name);
+  return loadIcons().then(() => iconSvgOrNull(name));
 }
 
-async function resolve(names: unknown): Promise<Record<string, string>> {
+function resolve(
+  names: unknown,
+): Record<string, string> | Promise<Record<string, string>> {
   const out: Record<string, string> = {};
   const list = Array.isArray(names) ? names : [];
   let missing = false;
@@ -28,12 +29,14 @@ async function resolve(names: unknown): Promise<Record<string, string>> {
     }
   }
   if (missing && !iconsLoaded()) {
-    await loadIcons();
-    for (const name of list) {
-      if (typeof name !== "string" || name in out) continue;
-      const markup = iconSvgOrNull(name);
-      if (markup) out[name] = markup;
-    }
+    return loadIcons().then(() => {
+      for (const name of list) {
+        if (typeof name !== "string" || name in out) continue;
+        const markup = iconSvgOrNull(name);
+        if (markup) out[name] = markup;
+      }
+      return out;
+    });
   }
   return out;
 }
@@ -82,9 +85,9 @@ export function iconSyscalls(): SysCallMapping {
       ],
     },
     "icon.names": {
-      callback: async () => {
-        await loadIcons();
-        return iconNames();
+      callback: () => {
+        if (iconsLoaded()) return iconNames();
+        return loadIcons().then(() => iconNames());
       },
       description: "Lists every available Lucide icon name, sorted.",
       parameters: [],

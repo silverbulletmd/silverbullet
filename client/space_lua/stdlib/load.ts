@@ -6,6 +6,7 @@ import {
   LuaMultiRes,
   type LuaStackFrame,
   type LuaValue,
+  topCtx,
 } from "../runtime.ts";
 
 // Returns a function (callable chunk) or (nil, "error message") pair.
@@ -13,7 +14,7 @@ export function luaLoad(code: LuaValue, sf: LuaStackFrame): LuaValue {
   const s = typeof code === "string" ? code : String(code);
 
   try {
-    const block = parseBlock(s, sf.astCtx || {});
+    const block = parseBlock(s, topCtx(sf) || {});
     const globalEnvMaybe = sf.threadLocal.get("_GLOBAL");
 
     if (!globalEnvMaybe) {

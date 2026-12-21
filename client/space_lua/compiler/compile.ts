@@ -2,13 +2,12 @@
 // statements and expressions compile on first evaluation, functions inline
 // with the chunk that defines them.
 //
-// Every Lua function body becomes a JS *generator* function. Values are the
+// Functions that can suspend mid-body become JS generators. Values are the
 // Lua runtime values (LuaTable, LuaMultiRes, tagged floats, …; runtime.ts)
-// and every operation that is not provably synchronous goes through the
-// `aw(...)` pattern: if the result is a promise, the generator yields it and
-// the driver (rt.runCompiled) resumes it with the resolved value. Code that
-// never meets a promise therefore runs fully synchronously, and code that
-// does meets it without the caller noticing.
+// and `aw(...)` yields only promises. The driver resumes the generator with
+// the resolved value. A function without yields runs directly. A sole return
+// can use rt.tailResult to start the driver only if its final operation is
+// asynchronous (e.g. an arithmetic metamethod).
 //
 // Lua locals become JS `let` bindings (keeping their Lua names where they
 // can't clash); free variables resolve through the LuaEnv the function closed
@@ -33,6 +32,7 @@ import type {
 import {
   type CompiledLuaBody,
   type CompiledLuaExpr,
+  type CompiledLuaGenerator,
   installLuaCompiler,
   type LuaEnv,
   type LuaFunction,
@@ -47,9 +47,10 @@ import { withSourceMap } from "./sourcemap.ts";
 // ---------------------------------------------------------------------------
 // Public API
 
-export type BodyFactory = (env: LuaEnv) => CompiledLuaBody;
+export type BodyFactory = (env: LuaEnv) => CompiledLuaGenerator;
+type FunctionFactory = (env: LuaEnv) => CompiledLuaBody;
 
-const bodyCache = new WeakMap<LuaFunctionBody, BodyFactory>();
+const bodyCache = new WeakMap<LuaFunctionBody, FunctionFactory>();
 const chunkCache = new WeakMap<LuaBlock, BodyFactory>();
 const statementCache = new WeakMap<LuaStatement, BodyFactory>();
 const exprCache = new WeakMap<LuaExpression, CompiledLuaExpr>();
@@ -93,7 +94,11 @@ export function evalScript(script: string): any {
   }
 }
 
-function build(c: Compiler, src: string, label: string): BodyFactory {
+function build<T extends FunctionFactory>(
+  c: Compiler,
+  src: string,
+  label: string,
+): T {
   return evalFactory(`(ENV) => (${src})`, c.marks, label)(rt, c.pool.consts);
 }
 
@@ -168,7 +173,7 @@ export function runChunk(
   sf: LuaStackFrame,
 ): any {
   compilerStats.chunks++;
-  return rt.runChunk(factory(env)(sf, []), sf, ctx);
+  return rt.runChunk(factory(env)(sf), sf, ctx);
 }
 
 export const compilerStats = {
@@ -185,7 +190,7 @@ export const compilerStats = {
 export function compileFunction(
   body: LuaFunctionBody,
   name?: string,
-): BodyFactory {
+): FunctionFactory {
   let f = bodyCache.get(body);
   if (f) return f;
   compilerStats.compiled++;
@@ -300,7 +305,7 @@ export function evalStatement(
     return runChunk(compileChunk(s), s.ctx, env, sf);
   }
   compilerStats.statements++;
-  return rt.runChunk(compileStatement(s)(env)(sf, []), sf, s.ctx);
+  return rt.runChunk(compileStatement(s)(env)(sf), sf, s.ctx);
 }
 
 /**
@@ -319,6 +324,6 @@ export function luaSourceMapsEnabled(): boolean {
 // Lua functions compile lazily, on their first call (LuaFunction.call)
 installLuaCompiler({
   compile: (fn: LuaFunction) =>
-    compileFunction(fn.body, fn.info?.name)(fn.capturedEnv),
+    compileFunction(fn.body, fn.getName())(fn.capturedEnv),
   run: rt.runCompiled,
 });

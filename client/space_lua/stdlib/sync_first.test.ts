@@ -308,7 +308,7 @@ describe("a plain value when nothing async happens", () => {
     const [iter] = (call("pairs", t) as LuaMultiRes).values;
     expect(isPromise((iter as any).call(sf, t, null))).toBe(false);
     const next = call("each", arr());
-    expect(isPromise(next())).toBe(false);
+    expect(isPromise((next as any).call(sf))).toBe(false);
   });
 
   test("and a Promise once something they call returns one", async () => {

@@ -1,4 +1,4 @@
-import { loadIcons } from "../../../plug-api/ui/icons/registry.ts";
+import { iconsLoaded, loadIcons } from "../../../plug-api/ui/icons/registry.ts";
 import {
   type ParseTree,
   renderToText,
@@ -169,11 +169,7 @@ export function markdownSyscalls(client: ClientCore): SysCallMapping {
       returns: [{ type: "table", description: "An inline widget." }],
     },
     "markdown.markdownToHtml": {
-      callback: async (
-        _ctx,
-        text: string,
-        options: MarkdownRenderOptions = {},
-      ) => {
+      callback: (_ctx, text: string, options: MarkdownRenderOptions = {}) => {
         if (!options.resolveTagHref) {
           options.resolveTagHref = (tagName: string) => {
             return (
@@ -184,16 +180,19 @@ export function markdownSyscalls(client: ClientCore): SysCallMapping {
             );
           };
         }
+        const render = () => {
+          if (options.expand) {
+            const ctx = staticContextForClient(client, options, "page");
+            return renderMarkdownStatic(text, ctx);
+          }
+          return renderMarkdownToHtml(
+            parse(markdownLanguageWithUserExtensions(client), text),
+            options,
+          );
+        };
         // Rendered HTML is static: icons can't fill in after the fact
-        await loadIcons();
-        if (options.expand) {
-          const ctx = staticContextForClient(client, options, "page");
-          return renderMarkdownStatic(text, ctx);
-        }
-        return renderMarkdownToHtml(
-          parse(markdownLanguageWithUserExtensions(client), text),
-          options,
-        );
+        if (iconsLoaded()) return render();
+        return loadIcons().then(render);
       },
       description: "Renders Markdown text to HTML.",
       parameters: [

@@ -17,6 +17,7 @@ let loading: Promise<void> | undefined;
 let keywords: Promise<IconKeywords> | undefined;
 const listeners = new Set<() => void>();
 const warned = new Set<string>();
+const defaultSvgCache = new Map<string, string>();
 
 /** Where the full icon set comes from; without a call only core icons exist. */
 export function configureIcons(next: IconSource): void {
@@ -24,6 +25,7 @@ export function configureIcons(next: IconSource): void {
   loading = undefined;
   keywords = undefined;
   warned.clear();
+  defaultSvgCache.clear();
   if ("data" in next) {
     data = next.data;
     fullLoaded = true;
@@ -55,6 +57,7 @@ export function loadIcons(): Promise<void> {
         icons: { ...full.icons, ...CORE_ICONS.icons },
         aliases: { ...full.aliases, ...CORE_ICONS.aliases },
       };
+      defaultSvgCache.clear();
     } catch (e: any) {
       console.warn(`Could not load icons from ${url}: ${e.message}`);
     }
@@ -135,6 +138,11 @@ function renderSvg(
   node: IconNode,
   opts: IconSvgOptions = {},
 ): string {
+  const isDefault = opts.size === undefined && opts.class === undefined;
+  if (isDefault) {
+    const cached = defaultSvgCache.get(name);
+    if (cached !== undefined) return cached;
+  }
   const size = opts.size ?? 24;
   const cls = ["sb-icon", `lucide-${name}`, opts.class].filter(Boolean);
   const children = node
@@ -146,7 +154,9 @@ function renderSvg(
           .join("")}/>`,
     )
     .join("");
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="${escapeAttr(cls.join(" "))}" aria-hidden="true">${children}</svg>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="${escapeAttr(cls.join(" "))}" aria-hidden="true">${children}</svg>`;
+  if (isDefault) defaultSvgCache.set(name, svg);
+  return svg;
 }
 
 function placeholderSvg(opts: IconSvgOptions = {}): string {

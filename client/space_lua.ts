@@ -36,11 +36,11 @@ import {
   reconcileQuarantine,
 } from "./space_lua/quarantine.ts";
 import {
+  getLuaFunctionInfo,
   LuaEnv,
   LuaFunction,
   LuaRuntimeError,
   LuaStackFrame,
-  luaFunctionInfo,
 } from "./space_lua/runtime.ts";
 import { recordLuaSource } from "./space_lua/source_registry.ts";
 import { buildLuaEnv } from "./space_lua_api.ts";
@@ -590,13 +590,6 @@ export function resolveASTReference(ctx?: ASTCtx): Ref | null {
 }
 
 export function luaDefinitionRef(fn: unknown): Ref | null {
-  const info =
-    fn instanceof LuaFunction
-      ? fn.info
-      : typeof fn === "function"
-        ? (fn as typeof fn & { [luaFunctionInfo]?: LuaFunction["info"] })[
-            luaFunctionInfo
-          ]
-        : undefined;
+  const info = getLuaFunctionInfo(fn);
   return info?.kind === "lua" ? resolveASTReference(info.source) : null;
 }

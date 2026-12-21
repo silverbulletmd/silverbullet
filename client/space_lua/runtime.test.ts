@@ -160,3 +160,30 @@ test("singleResult unwraps multi-results and passes every other value through", 
   const inner = new LuaMultiRes([3, 4]);
   expect(singleResult(new LuaMultiRes([inner]))).toBe(inner);
 });
+
+test("flat multiple results need no copy, nested results expand one level", () => {
+  const pair = new LuaMultiRes([1, false]);
+  expect(pair.flatten()).toBe(pair);
+  const nested = new LuaMultiRes([pair, new LuaMultiRes([pair]), null]);
+  expect(nested.flatten().values).toEqual([1, false, pair, null]);
+  expect(nested.values[0]).toBe(pair);
+});
+
+test("environment metadata follows local declarations and reassignment", () => {
+  const parent = new LuaEnv();
+  parent.setLocal("n", 2, "int");
+  const child = new LuaEnv(parent);
+  child.setLocal("row", "first");
+  expect(child.getNumericType("n")).toBe("int");
+  child.setLocal("n", 3, "float");
+  expect(child.getNumericType("n")).toBe("float");
+  child.set("n", 4, undefined, "int");
+  expect(child.getNumericType("n")).toBe("int");
+  child.set("row", 5, undefined, "float");
+  expect(child.getNumericType("row")).toBe("float");
+  child.set("row", "second");
+  expect(child.getNumericType("row")).toBeUndefined();
+  child.setLocalConst("limit", 6, "int");
+  expect(child.getNumericType("limit")).toBe("int");
+  expect(() => child.set("limit", 7)).toThrow("const variable 'limit'");
+});

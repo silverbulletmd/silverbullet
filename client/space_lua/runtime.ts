@@ -105,7 +105,73 @@ type LuaThreadState = {
   pageScope?: PageScopeFrame;
   // Told what the evaluation's reads depend on (render evaluations only)
   track?: Tracker;
+  // Deferred compiled call frames: flat [ctxTable, ctxIndex, callee] triples
+  callStack?: any[];
+  // Active frame snapshot during an async generator resumption step
+  resumedFrame?: LuaStackFrame;
 };
+
+/** Materializes deferred compiled call frames onto a real LuaStackFrame chain. */
+export function materializeFrame(sf: LuaStackFrame): LuaStackFrame {
+  const ts = sf.threadState;
+  const cs = ts.callStack;
+  const csLen = cs?.length ?? 0;
+  if (sf.materialized) {
+    if (csLen <= sf.csDepth) return sf;
+    let cur = sf;
+    for (let k = sf.csDepth; k < csLen; k += 3) {
+      const q = cs![k];
+      const idx = cs![k + 1];
+      const ctx: ASTCtx = Array.isArray(q) ? q[idx] : q.ctx(idx);
+      cur = new LuaStackFrame(
+        cur.threadLocal,
+        ctx,
+        cur,
+        cs![k + 2],
+        ts,
+        k + 3,
+        true,
+      );
+    }
+    return cur;
+  }
+  const resumed = ts.resumedFrame;
+  if (csLen === 0 && !resumed) return sf;
+  let cur = resumed ?? sf;
+  for (let k = 0; k < csLen; k += 3) {
+    const q = cs![k];
+    const idx = cs![k + 1];
+    const ctx: ASTCtx = Array.isArray(q) ? q[idx] : q.ctx(idx);
+    cur = new LuaStackFrame(
+      cur.threadLocal,
+      ctx,
+      cur,
+      cs![k + 2],
+      ts,
+      k + 3,
+      true,
+    );
+  }
+  return cur;
+}
+
+export function topCtx(sf: LuaStackFrame): ASTCtx | null {
+  const ts = sf.threadState;
+  const cs = ts.callStack;
+  if (cs && cs.length > 0) {
+    const q = cs[cs.length - 3];
+    const idx = cs[cs.length - 2];
+    return Array.isArray(q) ? q[idx] : q.ctx(idx);
+  }
+  return ts.resumedFrame?.astCtx ?? sf.astCtx;
+}
+
+export function topFn(sf: LuaStackFrame): LuaFunction | undefined {
+  const ts = sf.threadState;
+  const cs = ts.callStack;
+  if (cs && cs.length > 0) return cs[cs.length - 1];
+  return ts.resumedFrame?.currentFunction ?? sf.currentFunction;
+}
 
 /** What `pageVars.get` and `pageVars.all` need from the evaluation calling them. */
 export type PageScopeFrame = {
@@ -300,8 +366,9 @@ export class LuaEnv implements ILuaSettable, ILuaGettable {
   variables = new Map<string, LuaValue>();
   readonly boundary: boolean;
 
-  private readonly consts = new Set<string>();
-  private readonly numericTypes = new Map<string, NumericType>();
+  // Per-row query environments rarely need either collection.
+  private consts?: Set<string>;
+  private numericTypes?: Map<string, NumericType>;
 
   constructor(
     public parent?: LuaEnv,
@@ -310,23 +377,22 @@ export class LuaEnv implements ILuaSettable, ILuaGettable {
     this.boundary = !!opts?.boundary;
   }
 
-  setLocal(name: string, value: LuaValue, numType?: NumericType) {
+  private store(name: string, value: LuaValue, numType?: NumericType) {
     this.variables.set(name, value);
     if (numType) {
-      this.numericTypes.set(name, numType);
-    } else if (this.numericTypes.size > 0) {
-      this.numericTypes.delete(name);
+      (this.numericTypes ??= new Map()).set(name, numType);
+    } else {
+      this.numericTypes?.delete(name);
     }
   }
 
+  setLocal(name: string, value: LuaValue, numType?: NumericType) {
+    this.store(name, value, numType);
+  }
+
   setLocalConst(name: string, value: LuaValue, numType?: NumericType) {
-    this.variables.set(name, value);
-    this.consts.add(name);
-    if (numType) {
-      this.numericTypes.set(name, numType);
-    } else if (this.numericTypes.size > 0) {
-      this.numericTypes.delete(name);
-    }
+    this.store(name, value, numType);
+    (this.consts ??= new Set()).add(name);
   }
 
   set(
@@ -336,31 +402,20 @@ export class LuaEnv implements ILuaSettable, ILuaGettable {
     numType?: NumericType,
   ): void {
     if (this.variables.has(key) || !this.parent || this.boundary) {
-      if (this.consts.has(key)) {
+      if (this.consts?.has(key)) {
         throw new LuaRuntimeError(
           `attempt to assign to const variable '${key}'`,
           sf || LuaStackFrame.lostFrame,
         );
       }
-      this.variables.set(key, value);
-      if (numType) {
-        this.numericTypes.set(key, numType);
-      } else if (this.numericTypes.size > 0) {
-        this.numericTypes.delete(key);
-      }
+      this.store(key, value, numType);
     } else {
       this.parent.set(key, value, sf, numType);
     }
   }
 
   getNumericType(name: string): NumericType | undefined {
-    if (this.numericTypes.has(name)) {
-      return this.numericTypes.get(name);
-    }
-    if (this.parent) {
-      return this.parent.getNumericType(name);
-    }
-    return undefined;
+    return this.numericTypes?.get(name) ?? this.parent?.getNumericType(name);
   }
 
   has(key: string): boolean {
@@ -422,6 +477,8 @@ export class LuaStackFrame {
     readonly parent?: LuaStackFrame,
     readonly currentFunction?: LuaFunction,
     readonly threadState: LuaThreadState = { closeStack: undefined },
+    readonly csDepth: number = 0,
+    readonly materialized: boolean = false,
   ) {}
 
   static createWithGlobalEnv(
@@ -436,22 +493,30 @@ export class LuaStackFrame {
   }
 
   withCtx(ctx: ASTCtx): LuaStackFrame {
+    const base = materializeFrame(this);
+    const csLen = base.threadState.callStack?.length ?? 0;
     return new LuaStackFrame(
-      this.threadLocal,
+      base.threadLocal,
       ctx,
-      this,
-      this.currentFunction,
-      this.threadState,
+      base,
+      base.currentFunction,
+      base.threadState,
+      csLen,
+      true,
     );
   }
 
   withFunction(fn: LuaFunction): LuaStackFrame {
+    const base = materializeFrame(this);
+    const csLen = base.threadState.callStack?.length ?? 0;
     return new LuaStackFrame(
-      this.threadLocal,
-      this.astCtx,
-      this.parent,
+      base.threadLocal,
+      base.astCtx,
+      base.parent,
       fn,
-      this.threadState,
+      base.threadState,
+      csLen,
+      true,
     );
   }
 }
@@ -474,11 +539,15 @@ export class LuaMultiRes {
     return this.values[0];
   }
 
-  // Takes an array of either LuaMultiRes or LuaValue and flattens them into a single LuaMultiRes
+  // Consumers only read the values. Most results are already flat, including iterator pairs.
   flatten(): LuaMultiRes {
-    const result: any[] = [];
-
-    for (const value of this.values) {
+    let i = 0;
+    while (i < this.values.length && !(this.values[i] instanceof LuaMultiRes))
+      i++;
+    if (i === this.values.length) return this;
+    const result = this.values.slice(0, i);
+    for (; i < this.values.length; i++) {
+      const value = this.values[i];
       if (value instanceof LuaMultiRes) {
         result.push(...value.values);
       } else {
@@ -519,7 +588,7 @@ export type LuaCompiler = {
   compile(fn: LuaFunction): CompiledLuaBody;
   run(
     fn: LuaFunction,
-    gen: CompiledLuaBody,
+    body: CompiledLuaBody,
     sf: LuaStackFrame,
     args: LuaValue[],
   ): LuaValue | Promise<LuaValue>;
@@ -546,14 +615,23 @@ export type CompiledLuaExpr = (
   sf: LuaStackFrame,
 ) => LuaValue | Promise<LuaValue>;
 
-export type CompiledLuaBody = (
+export type CompiledLuaGenerator = (
   sf: LuaStackFrame,
-  args: LuaValue[],
+  ...args: LuaValue[]
 ) => Generator<Promise<LuaValue>, LuaValue, LuaValue>;
+
+export type CompiledLuaBody =
+  | CompiledLuaGenerator
+  | {
+      direct: (sf: LuaStackFrame, ...args: LuaValue[]) => LuaValue;
+    };
 
 export class LuaFunction implements ILuaFunction {
   capturedEnv: LuaEnv;
-  info: LuaFunctionInfo;
+  private _info?: LuaFunctionInfo;
+  private _name?: string;
+  private _doc?: LuaFunctionDocumentation;
+  private _initInfo?: Partial<LuaFunctionInfo>;
   /**
    * Compiled body. Functions created by compiled code have it from the
    * start (and `body` holds only their signature); others compile on their
@@ -564,27 +642,65 @@ export class LuaFunction implements ILuaFunction {
   constructor(
     readonly body: LuaFunctionBody,
     closure: LuaEnv,
-    info: Partial<LuaFunctionInfo> = {},
+    info?: Partial<LuaFunctionInfo>,
   ) {
     this.capturedEnv = closure;
-    const documentation = body.documentation ?? {};
-    this.info = {
-      kind: "lua",
-      source: { ...body.ctx },
-      ...documentation,
-      ...info,
-      parameters:
-        info.parameters ??
-        documentation.parameters ??
-        body.parameters.map((name) => ({ name })),
-    };
+    this._initInfo = info;
+    this._name = info?.name;
+  }
+
+  get info(): LuaFunctionInfo {
+    let info = this._info;
+    if (info === undefined) {
+      const documentation = this.body.documentation ?? {};
+      const init = this._initInfo ?? {};
+      info = {
+        kind: "lua",
+        source: { ...this.body.ctx },
+        ...documentation,
+        ...init,
+        parameters:
+          init.parameters ??
+          documentation.parameters ??
+          this.body.parameters.map((name) => ({ name })),
+      };
+      if (this._name !== undefined) info.name ??= this._name;
+      if (this._doc && !info.description) {
+        info = { ...info, ...this._doc };
+      }
+      this._info = info;
+    }
+    return info;
+  }
+
+  set info(v: LuaFunctionInfo) {
+    this._info = v;
+  }
+
+  getName(): string | undefined {
+    return this._info ? this._info.name : (this._name ?? this._initInfo?.name);
+  }
+
+  setNameAndDoc(key: LuaValue, doc?: LuaFunctionDocumentation): void {
+    const info = this._info;
+    if (info) {
+      if (typeof key === "string") info.name ??= key;
+      if (doc && !info.description) this._info = { ...info, ...doc };
+      return;
+    }
+    if (typeof key === "string" && this._name === undefined) {
+      this._name = key;
+    }
+    if (doc && !this._doc && !this.body.documentation?.description) {
+      this._doc = doc;
+    }
   }
 
   call(sf: LuaStackFrame, ...args: LuaValue[]): Promise<LuaValue> | LuaValue {
     // Compiled on the first call
     this.compiled ??= luaCompiler.compile(this);
     const compiled = this.compiled;
-    const sfWithFn = sf.currentFunction === this ? sf : sf.withFunction(this);
+    const sfWithFn = topFn(sf) === this ? sf : sf.withFunction(this);
     const argsRP = rpAll(args as any[]);
     if (isPromise(argsRP)) {
       return argsRP.then((a) => luaCompiler.run(this, compiled, sfWithFn, a));
@@ -604,25 +720,87 @@ export class LuaFunction implements ILuaFunction {
 /** Called with a native function's converted arguments before it runs. */
 export type NativeCallObserver = (sf: LuaStackFrame, args: JSValue[]) => void;
 
+type RegisteredSyscallRef = {
+  callback: (...args: any[]) => any;
+  dependsOn?: (...args: any[]) => string[];
+};
+
+export type SyscallDispatch = {
+  readonly system: {
+    readonly syscallVersion: number;
+    readonly registeredSyscalls: Map<string, RegisteredSyscallRef>;
+  };
+  readonly name: string;
+  readonly cleanName: string;
+  reg: RegisteredSyscallRef;
+  ver: number;
+  readonly stringParams: readonly number[];
+  readonly ctx: Record<string, unknown>;
+  readonly checkWidgetArg: (v: unknown) => void;
+};
+
+const EMPTY_ARGS: any[] = [];
+
+export function isFastJSArg(v: any): boolean {
+  const t = typeof v;
+  return (
+    t === "string" ||
+    t === "number" ||
+    t === "boolean" ||
+    v === null ||
+    v === undefined
+  );
+}
+
+function refreshSyscall(d: SyscallDispatch): RegisteredSyscallRef {
+  if (d.system.syscallVersion !== d.ver) {
+    const reg = d.system.registeredSyscalls.get(d.name);
+    if (!reg) {
+      throw new Error(`Unregistered syscall ${d.name}`);
+    }
+    d.reg = reg;
+    d.ver = d.system.syscallVersion;
+  }
+  return d.reg;
+}
+
+function runSyscallDependsOn(
+  d: SyscallDispatch,
+  dependsOn: (...args: any[]) => string[],
+  sf: LuaStackFrame,
+  args: any[],
+): void {
+  const track = sf.threadState.track;
+  if (!track) return;
+  try {
+    for (const event of dependsOn(...args)) track(event);
+  } catch (e) {
+    console.error(`dependsOn of ${d.cleanName} failed`, e);
+  }
+}
+
 export class LuaNativeJSFunction implements ILuaFunction {
   readonly fn: (...args: JSValue[]) => JSValue;
   public info: LuaFunctionInfo;
   private readonly observe?: NativeCallObserver;
+  private readonly syscall?: SyscallDispatch;
 
   constructor(
     definition:
       | ((...args: JSValue[]) => JSValue)
       | (LuaFunctionDefinition<(...args: JSValue[]) => JSValue> & {
           observe?: NativeCallObserver;
+          syscall?: SyscallDispatch;
         }),
   ) {
     if (typeof definition === "function") {
       this.fn = definition;
       this.info = { kind: "builtin" };
     } else {
-      const { callback, observe, ...info } = definition;
+      const { callback, observe, syscall, ...info } = definition;
       this.fn = callback;
       this.observe = observe;
+      this.syscall = syscall;
       this.info = {
         kind: "builtin",
         ...info,
@@ -630,26 +808,189 @@ export class LuaNativeJSFunction implements ILuaFunction {
     }
   }
 
+  call0(sf: LuaStackFrame): Promise<LuaValue> | LuaValue {
+    const d = this.syscall;
+    if (d) {
+      const reg = refreshSyscall(d);
+      if (reg.dependsOn && sf.threadState.track) {
+        runSyscallDependsOn(d, reg.dependsOn, sf, EMPTY_ARGS);
+      }
+      return reg.callback(d.ctx);
+    }
+    this.observe?.(sf, EMPTY_ARGS);
+    return this.fn();
+  }
+
+  call1(sf: LuaStackFrame, a0: LuaValue): Promise<LuaValue> | LuaValue {
+    const fast0 = isFastJSArg(a0);
+    const j0 = fast0 ? a0 : luaValueToJS(a0, sf);
+    if (!fast0 && isPromise(j0)) {
+      return (j0 as Promise<any>).then((r0) =>
+        this.invokeResolved1(sf, r0, false),
+      );
+    }
+    return this.invokeResolved1(sf, j0, fast0);
+  }
+
+  private invokeResolved1(
+    sf: LuaStackFrame,
+    j0: JSValue,
+    allFast: boolean,
+  ): Promise<LuaValue> | LuaValue {
+    const d = this.syscall;
+    if (d) {
+      if (!allFast && d.stringParams.length > 0) {
+        for (let i = 0; i < d.stringParams.length; i++) {
+          if (d.stringParams[i] === 0) d.checkWidgetArg(j0);
+        }
+      }
+      const reg = refreshSyscall(d);
+      if (reg.dependsOn && sf.threadState.track) {
+        runSyscallDependsOn(d, reg.dependsOn, sf, [j0]);
+      }
+      return reg.callback(d.ctx, j0);
+    }
+    if (this.observe) this.observe(sf, [j0]);
+    return this.fn(j0);
+  }
+
+  call2(
+    sf: LuaStackFrame,
+    a0: LuaValue,
+    a1: LuaValue,
+  ): Promise<LuaValue> | LuaValue {
+    const fast0 = isFastJSArg(a0);
+    const fast1 = isFastJSArg(a1);
+    const j0 = fast0 ? a0 : luaValueToJS(a0, sf);
+    const j1 = fast1 ? a1 : luaValueToJS(a1, sf);
+    if ((!fast0 && isPromise(j0)) || (!fast1 && isPromise(j1))) {
+      return Promise.all([j0, j1]).then(([r0, r1]) =>
+        this.invokeResolved2(sf, r0, r1, false),
+      );
+    }
+    return this.invokeResolved2(sf, j0, j1, fast0 && fast1);
+  }
+
+  private invokeResolved2(
+    sf: LuaStackFrame,
+    j0: JSValue,
+    j1: JSValue,
+    allFast: boolean,
+  ): Promise<LuaValue> | LuaValue {
+    const d = this.syscall;
+    if (d) {
+      if (!allFast && d.stringParams.length > 0) {
+        for (let i = 0; i < d.stringParams.length; i++) {
+          const idx = d.stringParams[i];
+          if (idx === 0) d.checkWidgetArg(j0);
+          else if (idx === 1) d.checkWidgetArg(j1);
+        }
+      }
+      const reg = refreshSyscall(d);
+      if (reg.dependsOn && sf.threadState.track) {
+        runSyscallDependsOn(d, reg.dependsOn, sf, [j0, j1]);
+      }
+      return reg.callback(d.ctx, j0, j1);
+    }
+    if (this.observe) this.observe(sf, [j0, j1]);
+    return this.fn(j0, j1);
+  }
+
+  call3(
+    sf: LuaStackFrame,
+    a0: LuaValue,
+    a1: LuaValue,
+    a2: LuaValue,
+  ): Promise<LuaValue> | LuaValue {
+    const fast0 = isFastJSArg(a0);
+    const fast1 = isFastJSArg(a1);
+    const fast2 = isFastJSArg(a2);
+    const j0 = fast0 ? a0 : luaValueToJS(a0, sf);
+    const j1 = fast1 ? a1 : luaValueToJS(a1, sf);
+    const j2 = fast2 ? a2 : luaValueToJS(a2, sf);
+    if (
+      (!fast0 && isPromise(j0)) ||
+      (!fast1 && isPromise(j1)) ||
+      (!fast2 && isPromise(j2))
+    ) {
+      return Promise.all([j0, j1, j2]).then(([r0, r1, r2]) =>
+        this.invokeResolved3(sf, r0, r1, r2, false),
+      );
+    }
+    return this.invokeResolved3(sf, j0, j1, j2, fast0 && fast1 && fast2);
+  }
+
+  private invokeResolved3(
+    sf: LuaStackFrame,
+    j0: JSValue,
+    j1: JSValue,
+    j2: JSValue,
+    allFast: boolean,
+  ): Promise<LuaValue> | LuaValue {
+    const d = this.syscall;
+    if (d) {
+      if (!allFast && d.stringParams.length > 0) {
+        for (let i = 0; i < d.stringParams.length; i++) {
+          const idx = d.stringParams[i];
+          if (idx === 0) d.checkWidgetArg(j0);
+          else if (idx === 1) d.checkWidgetArg(j1);
+          else if (idx === 2) d.checkWidgetArg(j2);
+        }
+      }
+      const reg = refreshSyscall(d);
+      if (reg.dependsOn && sf.threadState.track) {
+        runSyscallDependsOn(d, reg.dependsOn, sf, [j0, j1, j2]);
+      }
+      return reg.callback(d.ctx, j0, j1, j2);
+    }
+    if (this.observe) this.observe(sf, [j0, j1, j2]);
+    return this.fn(j0, j1, j2);
+  }
+
   // Performs automatic conversion between Lua and JS values for arguments, but not for return values
   call(sf: LuaStackFrame, ...args: LuaValue[]): Promise<LuaValue> | LuaValue {
     // Avoid .map() allocation: convert in-place and check for promises
     const len = args.length;
     let hasAsync = false;
+    let allFast = true;
     for (let i = 0; i < len; i++) {
-      const converted = luaValueToJS(args[i], sf);
+      const a = args[i];
+      if (isFastJSArg(a)) continue;
+      allFast = false;
+      const converted = luaValueToJS(a, sf);
       args[i] = converted;
       if (!hasAsync && isPromise(converted)) {
         hasAsync = true;
       }
     }
     if (hasAsync) {
-      return Promise.all(args).then((jsArgs) => {
-        this.observe?.(sf, jsArgs);
-        return this.fn(...jsArgs);
-      });
+      return Promise.all(args).then((jsArgs) =>
+        this.invokeResolvedArgs(sf, jsArgs, false),
+      );
     }
-    this.observe?.(sf, args);
-    return this.fn(...args);
+    return this.invokeResolvedArgs(sf, args, allFast);
+  }
+
+  private invokeResolvedArgs(
+    sf: LuaStackFrame,
+    jsArgs: JSValue[],
+    allFast: boolean,
+  ): Promise<LuaValue> | LuaValue {
+    const d = this.syscall;
+    if (d) {
+      if (!allFast && d.stringParams.length > 0) {
+        for (let i = 0; i < d.stringParams.length; i++) {
+          d.checkWidgetArg(jsArgs[d.stringParams[i]]);
+        }
+      }
+      const reg = refreshSyscall(d);
+      if (reg.dependsOn && sf.threadState.track) {
+        runSyscallDependsOn(d, reg.dependsOn, sf, jsArgs);
+      }
+      return reg.callback(d.ctx, ...jsArgs);
+    }
+    this.observe?.(sf, jsArgs);
+    return this.fn(...jsArgs);
   }
 
   asString(): string {
@@ -696,6 +1037,22 @@ export class LuaBuiltinFunction implements ILuaFunction {
 
   toString(): string {
     return this.asString();
+  }
+}
+
+/** A compiled loop owns its result buffer. Calls from Lua must return independent results. */
+export class LuaPairIterator extends LuaBuiltinFunction {
+  constructor(
+    readonly next: (
+      sf: LuaStackFrame,
+      state: LuaValue,
+      control: LuaValue,
+      out: LuaMultiRes,
+    ) => LuaValue,
+  ) {
+    super((sf, state, control) =>
+      next(sf, state, control, new LuaMultiRes([null, null])),
+    );
   }
 }
 
@@ -939,7 +1296,7 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
     }
 
     const errSf = sf || LuaStackFrame.lostFrame;
-    const ctx = sf?.astCtx ?? EMPTY_CTX;
+    const ctx = sf ? (topCtx(sf) ?? EMPTY_CTX) : EMPTY_CTX;
     const k: LuaValue = key;
     const v: LuaValue = value;
 
@@ -992,6 +1349,10 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
       "'__newindex' chain too long; possible loop",
       errSf.withCtx(ctx),
     );
+  }
+
+  rawGetString(key: string): LuaValue | undefined {
+    return this.stringKeys[key];
   }
 
   rawGet(key: LuaValue): LuaValue | null {
@@ -1112,12 +1473,14 @@ export class LuaTable implements ILuaSettable, ILuaGettable {
 }
 
 /**
- * Lookup a key in a table or a metatable
+ * Lookup a key in a table or a metatable. `skipInitialRaw` avoids a second
+ * `rawGet` when the caller already checked `value.rawGet(key)` and missed.
  */
 export function luaIndexValue(
   value: LuaValue,
   key: LuaValue,
   sf?: LuaStackFrame,
+  skipInitialRaw = false,
 ): LuaValue | Promise<LuaValue> | null {
   // `nil` handling is done by luaGet() which has better context;
   // keep this defensive for direct callers.
@@ -1126,17 +1489,19 @@ export function luaIndexValue(
   }
 
   const errSf = sf || LuaStackFrame.lostFrame;
-  const ctx = sf?.astCtx ?? EMPTY_CTX;
+  const ctx = sf ? (topCtx(sf) ?? EMPTY_CTX) : EMPTY_CTX;
 
   let t: LuaValue = value;
 
   for (let loop = 0; loop < MAX_TAG_LOOP; loop++) {
     let mt: LuaTable | null;
     if (t instanceof LuaTable) {
-      const raw = t.rawGet(key);
-      if (raw !== undefined && raw !== null) {
-        if (isSqlNull(raw)) return null;
-        return raw;
+      if (!(skipInitialRaw && loop === 0)) {
+        const raw = t.rawGet(key);
+        if (raw !== undefined && raw !== null) {
+          if (isSqlNull(raw)) return null;
+          return raw;
+        }
       }
       mt = t.metatable;
       if (mt === null) {
@@ -1297,7 +1662,12 @@ export function luaLen(
       const mt = getMetatable(obj, sf || LuaStackFrame.lostFrame);
       const mm = mt ? mt.rawGet("__len") : null;
       if (mm !== undefined && mm !== null) {
-        const r = luaCall(mm, [obj], (sf?.astCtx ?? {}) as ASTCtx, sf);
+        const r = luaCall(
+          mm,
+          [obj],
+          (sf ? topCtx(sf) : null) ?? ({} as ASTCtx),
+          sf,
+        );
         if (isPromise(r)) {
           return (r as Promise<any>).then((v: any) => Number(singleResult(v)));
         }
@@ -1461,12 +1831,14 @@ export function luaTypeOf(val: any): LuaType | Promise<LuaType> {
 }
 
 export class LuaRuntimeError extends Error {
+  public sf: LuaStackFrame;
   constructor(
     override readonly message: string,
-    public sf: LuaStackFrame,
+    sf: LuaStackFrame,
     cause?: Error,
   ) {
     super(message, cause ? { cause } : undefined);
+    this.sf = materializeFrame(sf);
   }
 
   toPrettyString(code: string): string {
@@ -1740,10 +2112,75 @@ export function jsToLuaValue(value: any): any {
   return value;
 }
 
-const trackedCalls = new WeakMap<
+const convertedFunctions = new WeakMap<
   (...args: any[]) => any,
-  (track: Tracker | undefined, args: any[]) => any
+  { value: ILuaFunction; sf: LuaStackFrame }
 >();
+
+function invokeConvertedLua(
+  value: ILuaFunction,
+  sf: LuaStackFrame,
+  track: Tracker | undefined,
+  overridden: boolean,
+  args: any[],
+): any {
+  // A converted closure captures one frame forever; without a fresh
+  // thread state per call, every invocation would share one budget.
+  const boundaryBudget = boundaryBudgetFactory?.();
+  const callSf =
+    boundaryBudget === undefined && !overridden
+      ? sf
+      : new LuaStackFrame(sf.threadLocal, sf.astCtx, undefined, undefined, {
+          closeStack: undefined,
+          budget: boundaryBudget ?? sf.threadState.budget,
+          pageScope: sf.threadState.pageScope,
+          track: overridden ? track : sf.threadState.track,
+        });
+  // Marks this call's own budget (if any) done, so a Stop click that
+  // arrives after the call has already returned is a no-op rather than
+  // quarantining/disabling something that isn't running anymore.
+  const markFinished = () => {
+    if (boundaryBudget !== undefined) {
+      boundaryBudget.finished = true;
+    }
+  };
+  try {
+    const jsArgs = rpAll(args.map((v) => luaValueToJS(v, callSf)));
+    if (isPromise(jsArgs)) {
+      return luaValueToJS(
+        jsArgs
+          .then((jsArgs) => value.call(callSf, ...jsArgs))
+          .finally(markFinished),
+        callSf,
+      );
+    }
+    const result = value.call(callSf, ...jsArgs);
+    if (isPromise(result)) {
+      return luaValueToJS(
+        (result as Promise<any>).finally(markFinished),
+        callSf,
+      );
+    }
+    markFinished();
+    return luaValueToJS(result, callSf);
+  } catch (e) {
+    markFinished();
+    throw e;
+  }
+}
+
+export function getLuaFunctionInfo(fn: unknown): LuaFunctionInfo | undefined {
+  if (fn instanceof LuaFunction) return fn.info;
+  if (typeof fn === "function") {
+    const direct = (fn as { [luaFunctionInfo]?: LuaFunctionInfo })[
+      luaFunctionInfo
+    ];
+    if (direct) return direct;
+    const entry = convertedFunctions.get(fn as (...args: any[]) => any);
+    if (entry?.value instanceof LuaFunction) return entry.value.info;
+  }
+  return undefined;
+}
 
 /**
  * Calls `fn` with `track` as its thread's tracker when it is a converted Lua
@@ -1754,13 +2191,19 @@ export function callWithTracking(
   track: Tracker | undefined,
   ...args: any[]
 ): any {
-  const tracked = trackedCalls.get(fn);
-  if (!tracked) return fn(...args);
+  const entry = convertedFunctions.get(fn);
+  if (!entry) return fn(...args);
   // Closed once the call settles: closures it returns (event handlers) run
   // later on the same frame and must not report
   const tracker = openTracker(track);
   try {
-    const result = tracked(tracker.track, args);
+    const result = invokeConvertedLua(
+      entry.value,
+      entry.sf,
+      tracker.track,
+      true,
+      args,
+    );
     if (isPromise(result)) return result.finally(tracker.close);
     tracker.close();
     return result;
@@ -1783,65 +2226,13 @@ export function luaValueToJS(value: any, sf: LuaStackFrame): any {
     value instanceof LuaBuiltinFunction ||
     value?.[convertsToJSFunction] === true
   ) {
-    const invoke = (
-      track: Tracker | undefined,
-      overridden: boolean,
-      args: any[],
-    ) => {
-      // A converted closure captures one frame forever; without a fresh
-      // thread state per call, every invocation would share one budget.
-      const boundaryBudget = boundaryBudgetFactory?.();
-      const callSf =
-        boundaryBudget === undefined && !overridden
-          ? sf
-          : new LuaStackFrame(sf.threadLocal, sf.astCtx, undefined, undefined, {
-              closeStack: undefined,
-              budget: boundaryBudget ?? sf.threadState.budget,
-              pageScope: sf.threadState.pageScope,
-              track: overridden ? track : sf.threadState.track,
-            });
-      // Marks this call's own budget (if any) done, so a Stop click that
-      // arrives after the call has already returned is a no-op rather than
-      // quarantining/disabling something that isn't running anymore.
-      const markFinished = () => {
-        if (boundaryBudget !== undefined) {
-          boundaryBudget.finished = true;
-        }
-      };
-      try {
-        const jsArgs = rpAll(args.map((v) => luaValueToJS(v, callSf)));
-        if (isPromise(jsArgs)) {
-          return luaValueToJS(
-            jsArgs
-              .then((jsArgs) => (value as ILuaFunction).call(callSf, ...jsArgs))
-              .finally(markFinished),
-            callSf,
-          );
-        }
-        const result = (value as ILuaFunction).call(callSf, ...jsArgs);
-        if (isPromise(result)) {
-          return luaValueToJS(
-            (result as Promise<any>).finally(markFinished),
-            callSf,
-          );
-        }
-        markFinished();
-        return luaValueToJS(result, callSf);
-      } catch (e) {
-        markFinished();
-        throw e;
-      }
-    };
-    const fn = (...args: any[]) => invoke(undefined, false, args);
-    trackedCalls.set(fn, (track, args) => invoke(track, true, args));
+    const fn = (...args: any[]) =>
+      invokeConvertedLua(value, sf, undefined, false, args);
+    convertedFunctions.set(fn, { value, sf });
     if (value[convertsToJSFunction] === true) {
       // Read on use: such a function's info may change (a lazy placeholder
       // describes its real function once called)
       Object.defineProperty(fn, luaFunctionInfo, { get: () => value.info });
-    } else if (value instanceof LuaFunction) {
-      (fn as typeof fn & { [luaFunctionInfo]: LuaFunctionInfo })[
-        luaFunctionInfo
-      ] = value.info;
     }
     return fn;
   }

@@ -21,6 +21,7 @@ import {
   indexShape,
   isMultiCapable,
   isNilLiteral,
+  isPlainIntLit,
   literalType,
   nilCompare,
   Scope,
@@ -55,13 +56,13 @@ export abstract class ExpressionEmitter {
   }
 
   private indexK(e: LuaExpression & { object: LuaExpression }): string {
-    return this.pool.shapeK(e.ctx, SITE_INDEX, () => indexShape(e));
+    return this.pool.shapePair(e.ctx, SITE_INDEX, () => indexShape(e));
   }
 
-  /** luaUnaryApply's leading arguments for `e`: operator, kind, position. */
+  /** luaUnaryApply's leading arguments for `e`: operator, kind, position pair. */
   private unaryArgs(e: LuaUnaryExpression): string {
     const kind = astNumberKind(e.argument);
-    return `${JSON.stringify(e.operator)},${kind ? JSON.stringify(kind) : "undefined"},${this.pool.k(e.ctx)}`;
+    return `${JSON.stringify(e.operator)},${kind ? JSON.stringify(kind) : "undefined"},${this.pool.kPair(e.ctx)}`;
   }
 
   protected temp(fs: FnState): string {
@@ -83,8 +84,32 @@ export abstract class ExpressionEmitter {
   }
 
   /** Await, then truncate to one value (metamethods may return several). */
-  protected aw1(x: string): string {
+  protected aw1(x: string, tail = false): string {
+    if (tail) return `rt.tailResult(${x},sf)`;
     return `R(${this.awBare(x)})`;
+  }
+
+  /** Await a helper that already guarantees a single value (no R()). */
+  protected awSingle(x: string, tail = false): string {
+    if (tail) return `rt.tailAwait(${x},sf)`;
+    return `(${this.awBare(x)})`;
+  }
+
+  protected isDirectReturn(e: LuaExpression, fs: FnState): boolean {
+    return !!fs.directReturns?.has(e);
+  }
+
+  private isLiteral(e: LuaExpression): boolean {
+    return (
+      e.type === "Number" ||
+      e.type === "String" ||
+      e.type === "Boolean" ||
+      e.type === "Nil"
+    );
+  }
+
+  private isLocalVar(e: LuaExpression, scope: Scope): boolean {
+    return e.type === "Variable" && e.name !== "..." && !!scope.lookup(e.name);
   }
 
   /**
@@ -162,16 +187,19 @@ export abstract class ExpressionEmitter {
       case "PropertyAccess":
         if (this.isGlobalRead(e.object, scope, fs)) {
           // `string.format`, `table.insert`, …: one helper, one await
-          return this.aw1(
+          return this.awSingle(
             `$G(ENV,${JSON.stringify(e.object.name)},${JSON.stringify(e.property)},${this.indexK(e)},sf)`,
+            this.isDirectReturn(e, fs),
           );
         }
-        return this.aw1(
-          `I(${this.ex(e.object, scope, fs)},${JSON.stringify(e.property)},${this.indexK(e)},ENV,sf${this.localNameArg(e.object, scope)})`,
+        return this.awSingle(
+          `$p(${this.ex(e.object, scope, fs)},${JSON.stringify(e.property)},${this.indexK(e)},ENV,sf${this.localNameArg(e.object, scope)})`,
+          this.isDirectReturn(e, fs),
         );
       case "TableAccess":
-        return this.aw1(
+        return this.awSingle(
           `I(${this.ex(e.object, scope, fs)},${this.ex(e.key, scope, fs)},${this.indexK(e)},ENV,sf${this.localNameArg(e.object, scope)})`,
+          this.isDirectReturn(e, fs),
         );
       case "Binary":
         return this.binary(e, scope, fs);
@@ -191,7 +219,7 @@ export abstract class ExpressionEmitter {
         // FilteredCall and AggregateCall only mean something inside an
         // aggregate, which the query engine evaluates; anywhere else they
         // are an error, as in the interpreter
-        return `rt.raise(${JSON.stringify(`Unknown expression type ${e.type}`)},${this.pool.k(e.ctx)},sf)`;
+        return `rt.raise(${JSON.stringify(`Unknown expression type ${e.type}`)},${this.pool.kPair(e.ctx)},sf)`;
     }
   }
 
@@ -205,7 +233,7 @@ export abstract class ExpressionEmitter {
     const from = queryFrom(q);
     if (from.kind === "error") {
       // Raised when the query runs
-      return `rt.raise(${JSON.stringify(from.message)},${this.pool.k(from.ctx)},sf)`;
+      return `rt.raise(${JSON.stringify(from.message)},${this.pool.kPair(from.ctx)},sf)`;
     }
     const qk = this.pool.k(q);
     const c = this.temp(fs);
@@ -215,7 +243,7 @@ export abstract class ExpressionEmitter {
       parts.push(`${a}=[]`);
       for (const src of from.sources) {
         parts.push(
-          `${a}.push(${this.aw(`rt.crossJoinItems(${JSON.stringify(src.name)},${this.ex(src.expression, scope, fs)},${this.pool.k(from.ctx)},sf)`)})`,
+          `${a}.push(${this.aw(`rt.crossJoinItems(${JSON.stringify(src.name)},${this.ex(src.expression, scope, fs)},${this.pool.kPair(from.ctx)},sf)`)})`,
         );
       }
       parts.push(
@@ -300,7 +328,7 @@ export abstract class ExpressionEmitter {
     const v = scope.lookup(name);
     if (v) return v.js;
     if (name === "_CTX" && !fs.isChunk) return "sf.threadLocal";
-    return this.aw1(`$g(ENV,${JSON.stringify(name)},sf)`);
+    return this.awSingle(`$g(ENV,${JSON.stringify(name)},sf)`);
   }
 
   /**
@@ -314,43 +342,120 @@ export abstract class ExpressionEmitter {
     return "";
   }
 
+  private isSafePropCallArg(a: LuaExpression, scope: Scope): boolean {
+    if (this.isLiteral(a)) return true;
+    return (
+      a.type === "Variable" &&
+      a.name !== "..." &&
+      !!scope.lookup(a.name)?.safeOrder
+    );
+  }
+
   protected callRaw(
     fc: LuaFunctionCallExpression,
     scope: Scope,
     fs: FnState,
+    tail = false,
   ): string {
-    return this.mark(fc.ctx) + this.callRawInner(fc, scope, fs);
+    return this.mark(fc.ctx) + this.callRawInner(fc, scope, fs, tail);
   }
 
   private callRawInner(
     fc: LuaFunctionCallExpression,
     scope: Scope,
     fs: FnState,
+    tail = false,
   ): string {
     if (fc.orderBy && fc.orderBy.length > 0) {
       // Only aggregate calls take `order by`; the query engine evaluates those
-      return `rt.raise(${JSON.stringify("'order by' is not allowed in non-aggregate function calls")},${this.pool.k(fc.ctx)},sf)`;
+      return `rt.raise(${JSON.stringify("'order by' is not allowed in non-aggregate function calls")},${this.pool.kPair(fc.ctx)},sf)`;
     }
-    const ctx = this.pool.k(fc.ctx);
-    const fcK = this.pool.shapeK(
+    const ctx = this.pool.kPair(fc.ctx);
+    const fcK = this.pool.shapePair(
       fc.ctx,
       fc.name ? SITE_METHOD : SITE_CALL,
       () => callShape(fc),
     );
+    const wrap = (x: string) => (tail ? x : this.awBare(x));
     // A nil callee errors before the arguments are evaluated (`??` runs
     // $n/nilMethod, which throw, before the argument list)
     if (!fc.name) {
+      const args = fc.args;
+      if (
+        args.length <= 3 &&
+        (args.length === 0 || !isMultiCapable(args[args.length - 1]))
+      ) {
+        if (fc.prefix.type === "Variable" && fc.prefix.name !== "...") {
+          const v = scope.lookup(fc.prefix.name);
+          if (v?.directFn) {
+            const emitted = args.map((a) => this.ex(a, scope, fs));
+            const argStr = emitted.length ? `,${emitted.join(",")}` : "";
+            return wrap(
+              `D${args.length}(${v.js},${v.directFn}${argStr},${ctx},sf)`,
+            );
+          }
+        }
+        if (
+          fc.prefix.type === "PropertyAccess" &&
+          args.every((a) => this.isSafePropCallArg(a, scope))
+        ) {
+          const obj = this.ex(fc.prefix.object, scope, fs);
+          const key = JSON.stringify(fc.prefix.property);
+          const propK = this.pool.shapePair(fc.prefix.ctx, SITE_INDEX, () =>
+            indexShape(fc.prefix as any),
+          );
+          const localName = this.localNameArg(fc.prefix.object, scope);
+          const emitted = args.map((a) => this.ex(a, scope, fs));
+          const argStr = emitted.length ? `,${emitted.join(",")}` : "";
+          return wrap(
+            `P${args.length}(${obj},${key}${argStr},${propK},${fcK},${ctx},ENV,sf${localName})`,
+          );
+        }
+        const localName = this.localNameArg(fc.prefix, scope);
+        const callee = `${this.ex(fc.prefix, scope, fs)}??$n(${fcK},ENV,sf${localName})`;
+        const emitted = args.map((a) => this.ex(a, scope, fs));
+        const argStr = emitted.length ? `,${emitted.join(",")}` : "";
+        return wrap(`C${args.length}(${callee}${argStr},${ctx},sf)`);
+      }
       const localName = this.localNameArg(fc.prefix, scope);
-      return this.awBare(
-        `C(${this.ex(fc.prefix, scope, fs)}??$n(${fcK},ENV,sf${localName}),${this.exprList(fc.args, scope, fs)},${ctx},sf)`,
-      );
+      const callee = `${this.ex(fc.prefix, scope, fs)}??$n(${fcK},ENV,sf${localName})`;
+      return wrap(`C(${callee},${this.exprList(args, scope, fs)},${ctx},sf)`);
     }
     const o = this.temp(fs);
     const m = this.temp(fs);
     const name = JSON.stringify(fc.name);
     const localName = this.localNameArg(fc.prefix, scope);
-    const args = this.exprList(fc.args, scope, fs, [o]);
-    return `(${o}=${this.ex(fc.prefix, scope, fs)},${m}=${this.aw(`rt.method(${o},${name},${fcK},ENV,sf${localName})`)},${this.awBare(`C(${m}??rt.nilMethod(${o},${name},${ctx},sf),${args},${ctx},sf)`)})`;
+    const mArgs = fc.args;
+    let callExpr: string;
+    if (
+      mArgs.length <= 2 &&
+      (mArgs.length === 0 || !isMultiCapable(mArgs[mArgs.length - 1]))
+    ) {
+      const extra = mArgs.map((a) => this.ex(a, scope, fs));
+      const extraStr = extra.length ? `,${extra.join(",")}` : "";
+      callExpr = `C${mArgs.length + 1}(${m}??rt.nilMethod(${o},${name},${ctx},sf),${o}${extraStr},${ctx},sf)`;
+    } else {
+      callExpr = `C(${m}??rt.nilMethod(${o},${name},${ctx},sf),${this.exprList(mArgs, scope, fs, [o])},${ctx},sf)`;
+    }
+    return `(${o}=${this.ex(fc.prefix, scope, fs)},${m}=${this.aw(`rt.method(${o},${name},${fcK},ENV,sf${localName})`)},${wrap(callExpr)})`;
+  }
+
+  private isKnownInt(e: LuaExpression, scope: Scope): boolean {
+    while (e.type === "Parenthesized") e = e.expression;
+    if (isPlainIntLit(e)) return true;
+    if (e.type === "Variable" && e.name !== "...") {
+      return !!scope.lookup(e.name)?.isInt;
+    }
+    if (e.type === "Unary" && e.operator === "-") {
+      return this.isKnownInt(e.argument, scope);
+    }
+    if (
+      e.type === "Binary" &&
+      (e.operator === "+" || e.operator === "-" || e.operator === "*")
+    ) {
+      return this.isKnownInt(e.left, scope) && this.isKnownInt(e.right, scope);
+    }
+    return false;
   }
 
   private binary(
@@ -367,6 +472,23 @@ export abstract class ExpressionEmitter {
         ? `(T(${t}=${l})?${r}:${t})`
         : `(T(${t}=${l})?${t}:${r})`;
     }
+    if (this.isKnownInt(e.left, scope) && this.isKnownInt(e.right, scope)) {
+      if (op === "+") {
+        return `(${this.ex(e.left, scope, fs)}+${this.ex(e.right, scope, fs)})`;
+      }
+      if (op === "-" || op === "*") {
+        return `(${this.ex(e.left, scope, fs)}${op}${this.ex(e.right, scope, fs)}+0)`;
+      }
+      if (op === "<" || op === "<=" || op === ">" || op === ">=") {
+        return `(${this.ex(e.left, scope, fs)}${op}${this.ex(e.right, scope, fs)})`;
+      }
+      if (op === "==") {
+        return `(${this.ex(e.left, scope, fs)}===${this.ex(e.right, scope, fs)})`;
+      }
+      if (op === "~=" || op === "!=") {
+        return `(${this.ex(e.left, scope, fs)}!==${this.ex(e.right, scope, fs)})`;
+      }
+    }
     if (op === "==" || op === "~=" || op === "!=") {
       const other = isNilLiteral(e.right)
         ? e.left
@@ -374,26 +496,62 @@ export abstract class ExpressionEmitter {
           ? e.right
           : undefined;
       if (other) {
+        if (this.isLocalVar(other, scope)) {
+          return `(${nilCompare(op, this.ex(other, scope, fs))})`;
+        }
         const t = this.temp(fs);
         return `(${t}=${this.ex(other, scope, fs)},${nilCompare(op, t)})`;
       }
+      const helper = op === "==" ? "$e" : "$ne";
+      return this.awSingle(
+        `${helper}(${this.ex(e.left, scope, fs)},${this.ex(e.right, scope, fs)},${this.pool.kPair(e.ctx)},sf)`,
+        this.isDirectReturn(e, fs),
+      );
     }
-    const a = this.temp(fs);
-    const b = this.temp(fs);
+    const leftLit = this.isLiteral(e.left);
+    const rightLit = this.isLiteral(e.right);
+    const leftLocal = this.isLocalVar(e.left, scope);
+    const rightLocal = this.isLocalVar(e.right, scope);
+    const rightPure = rightLit || rightLocal;
+    const preParts: string[] = [];
+    let a: string;
+    if (leftLit || (leftLocal && rightPure)) {
+      a = this.ex(e.left, scope, fs);
+    } else {
+      a = this.temp(fs);
+      preParts.push(`${a}=${this.ex(e.left, scope, fs)}`);
+    }
+    let b: string;
+    if (rightPure) {
+      b = this.ex(e.right, scope, fs);
+    } else {
+      b = this.temp(fs);
+      preParts.push(`${b}=${this.ex(e.right, scope, fs)}`);
+    }
     const isArith = ["+", "-", "*", "/", "//", "%", "^"].includes(op);
     const lt = isArith ? literalType(e.left) : undefined;
     const rtp = isArith ? literalType(e.right) : undefined;
     const slow = this.aw1(
-      `$o(${JSON.stringify(op)},${a},${b},${JSON.stringify(lt)},${JSON.stringify(rtp)},${this.pool.k(e.ctx)},sf)`,
+      `$o(${JSON.stringify(op)},${a},${b},${JSON.stringify(lt)},${JSON.stringify(rtp)},${this.pool.kPair(e.ctx)},sf)`,
+      this.isDirectReturn(e, fs),
     );
-    const pre = `${a}=${this.ex(e.left, scope, fs)},${b}=${this.ex(e.right, scope, fs)}`;
+    const leftIntLit = isPlainIntLit(e.left);
+    const rightIntLit = isPlainIntLit(e.right);
+    const rightInt32NonZero =
+      rightIntLit &&
+      (e.right as Extract<LuaExpression, { type: "Number" }>).value !== 0 &&
+      (e.right as Extract<LuaExpression, { type: "Number" }>).value ===
+        ((e.right as Extract<LuaExpression, { type: "Number" }>).value | 0);
     const fast = binaryFastPath(
       op,
       a,
       b,
       lt === "float" || rtp === "float",
       () => this.temp(fs),
+      { leftIntLit, rightIntLit, rightInt32NonZero },
     );
+    if (preParts.length === 0) return fast ? `(${fast}:${slow})` : slow;
+    const pre = preParts.join(",");
     return fast ? `(${pre},${fast}:${slow})` : `(${pre},${slow})`;
   }
 
@@ -413,15 +571,26 @@ export abstract class ExpressionEmitter {
     }
     const arg = this.ex(e.argument, scope, fs);
     if (e.operator === "not") return `!T(${arg})`;
+    const slow = (value: string) =>
+      this.aw1(
+        `rt.luaUnaryApply(${this.unaryArgs(e)},${value},sf)`,
+        this.isDirectReturn(e, fs),
+      );
     if (e.operator === "#") {
+      if (this.isLocalVar(e.argument, scope)) {
+        return `(typeof ${arg}==="string"?${arg}.length:${arg} instanceof LuaTable&&${arg}.metatable===null?${arg}.length:${slow(arg)})`;
+      }
       const t = this.temp(fs);
-      return `(${t}=${arg},typeof ${t}==="string"?${t}.length:${t} instanceof LuaTable&&${t}.metatable===null?${t}.length:${this.aw1(`rt.luaUnaryApply(${this.unaryArgs(e)},${t},sf)`)})`;
+      return `(${t}=${arg},typeof ${t}==="string"?${t}.length:${t} instanceof LuaTable&&${t}.metatable===null?${t}.length:${slow(t)})`;
     }
     if (e.operator === "-") {
+      if (this.isLocalVar(e.argument, scope)) {
+        return `(${unaryMinusFastPath(arg)}:${slow(arg)})`;
+      }
       const t = this.temp(fs);
-      return `(${t}=${arg},${unaryMinusFastPath(t)}:${this.aw1(`rt.luaUnaryApply(${this.unaryArgs(e)},${t},sf)`)})`;
+      return `(${t}=${arg},${unaryMinusFastPath(t)}:${slow(t)})`;
     }
-    return this.aw1(`rt.luaUnaryApply(${this.unaryArgs(e)},${arg},sf)`);
+    return slow(arg);
   }
 
   private table(

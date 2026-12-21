@@ -7,11 +7,13 @@ import type {
 } from "../ast.ts";
 import { getBlockGotoMeta } from "../labels.ts";
 import { astNumberKind } from "../operators.ts";
+import { analyzeFunction, type FunctionAnalysis } from "./analysis.ts";
 import {
   cannotBeFunction,
   FnState,
   type GotoBlock,
   isMultiCapable,
+  isPlainIntLit,
   Names,
   Scope,
   tempDecl,
@@ -28,6 +30,12 @@ export class Compiler extends ExpressionEmitter {
   private gotoBlocks: GotoBlock[] = [];
   /** Does the current function contain a goto? Labels only matter then. */
   private fnHasGoto = false;
+  private analysis: FunctionAnalysis = {
+    immutableFns: new Set(),
+    knownInts: new Set(),
+    safeOrderBindings: new Set(),
+    safeOrderParams: new Set(),
+  };
   private readonly envLocals: boolean;
   /**
    * `envLocals`: statement mode (`compileStatement`): top-level `local`s are
@@ -56,7 +64,7 @@ export class Compiler extends ExpressionEmitter {
     return this.names.ident(base);
   }
 
-  /** Returns JS source of a generator function `function*(sf, args) {...}`. */
+  /** JS source for a CompiledLuaBody. Chunks always use the generator driver. */
   compileFunctionBody(
     body: LuaFunctionBody,
     parent: Scope | undefined,
@@ -66,8 +74,10 @@ export class Compiler extends ExpressionEmitter {
     // Labels and gotos belong to one function: nested bodies start afresh
     const outerGotoBlocks = this.gotoBlocks;
     const outerHasGoto = this.fnHasGoto;
+    const outerAnalysis = this.analysis;
     this.gotoBlocks = [];
     this.fnHasGoto = usesGotoStatement(body.block);
+    this.analysis = analyzeFunction(body);
     let labelError = "";
     if (this.fnHasGoto) {
       try {
@@ -75,7 +85,7 @@ export class Compiler extends ExpressionEmitter {
       } catch (e: any) {
         if (!(e && typeof e === "object" && "astCtx" in e)) throw e;
         // The interpreter reports this when the function starts running
-        labelError = `throw new rt.LuaRuntimeError(${JSON.stringify(e.message)},sf.withCtx(${this.pool.k(e.astCtx)}));`;
+        labelError = `rt.raise(${JSON.stringify(e.message)},${this.pool.kPair(e.astCtx)},sf);`;
       }
     }
     const params = body.parameters;
@@ -83,33 +93,65 @@ export class Compiler extends ExpressionEmitter {
     const fs = new FnState(isChunk, hasVarargs);
     const scope = new Scope(parent, fs);
     if (isChunk) this.chunkScope = scope;
-    const head: string[] = [];
+    const jsParams: string[] = ["sf"];
     const named = hasVarargs ? params.slice(0, -1) : params;
     for (let i = 0; i < named.length; i++) {
       const js = this.ident(named[i]);
-      scope.vars.set(named[i], { js, isConst: false });
-      head.push(`let ${js}=args[${i}]??null;`);
+      scope.vars.set(named[i], {
+        js,
+        isConst: false,
+        safeOrder: this.analysis.safeOrderParams.has(named[i]),
+      });
+      jsParams.push(`${js}=null`);
     }
     if (hasVarargs) {
-      head.push(
-        `const VA=args.length>${named.length}?args.slice(${named.length}):[];`,
-      );
+      jsParams.push("...VA");
+    }
+    const stmts = body.block.statements;
+    if (!isChunk && !this.fnHasGoto && !body.block.hasClose) {
+      this.markDirectTails(body.block, fs);
     }
     let bodySrc = labelError || this.block(body.block, scope, fs, false);
     // Running off the end returns no values (not one nil)
-    const stmts = body.block.statements;
-    if (!isChunk && stmts[stmts.length - 1]?.type !== "Return") {
+    const lastStmt = stmts[stmts.length - 1];
+    if (
+      !isChunk &&
+      lastStmt?.type !== "Return" &&
+      !(lastStmt && fs.directVoidCalls?.has(lastStmt))
+    ) {
       bodySrc += "return rt.NONE;";
     }
     this.gotoBlocks = outerGotoBlocks;
     this.fnHasGoto = outerHasGoto;
+    this.analysis = outerAnalysis;
     const temps = tempDecl(fs);
-    // Marked before `function*`: profilers report a function at its start
+    // Marked before the function: profilers report a function at its start
     const start = this.mark(body.ctx);
-    return withFnName(
+    const generator = isChunk || bodySrc.includes("yield");
+    const fn = withFnName(
       name,
-      `${start}function*(sf,args){let V,B;${temps}${head.join("")}${bodySrc}}`,
+      `${start}function${generator ? "*" : ""}(${jsParams.join(",")}){let V,B;${temps}${bodySrc}}`,
     );
+    return generator ? fn : `{direct:${fn}}`;
+  }
+
+  private markDirectTails(b: LuaBlock, fs: FnState): void {
+    if (b.hasClose) return;
+    const stmts = b.statements;
+    if (stmts.length === 0) return;
+    const last = stmts[stmts.length - 1];
+    if (last.type === "Return" && last.expressions.length === 1) {
+      (fs.directReturns ??= new Set()).add(last.expressions[0]);
+      return;
+    }
+    if (last.type === "FunctionCallStatement") {
+      (fs.directVoidCalls ??= new Set()).add(last);
+      return;
+    }
+    if (last.type === "If") {
+      for (const c of last.conditions) this.markDirectTails(c.block, fs);
+      if (last.elseBlock) this.markDirectTails(last.elseBlock, fs);
+    }
   }
 
   private block(
@@ -142,7 +184,7 @@ export class Compiler extends ExpressionEmitter {
   ): string {
     const dup = b.dupLabelError;
     if (dup && !this.fnHasGoto) {
-      return `throw new rt.LuaRuntimeError(${JSON.stringify(`label '${dup.name}' already defined`)},sf.withCtx(${this.pool.k(dup.ctx)}));`;
+      return `rt.raise(${JSON.stringify(`label '${dup.name}' already defined`)},${this.pool.kPair(dup.ctx)},sf);`;
     }
     const hasLabels =
       this.fnHasGoto && b.statements.some((st) => st.type === "Label");
@@ -229,11 +271,14 @@ ${out.join("\n")}
           return `{B=sf.threadState.budget;if(B&&--B.ticks<=0&&(V=rt.tick(B)))yield V;${gb.state}=${target};continue ${gb.loop};}`;
         }
         // Validated at compile time (getBlockGotoMeta), so unreachable
-        return `throw new rt.LuaRuntimeError(${JSON.stringify(`no visible label '${s.name}' for goto`)},sf.withCtx(${this.pool.k(s.ctx)}));`;
+        return `rt.raise(${JSON.stringify(`no visible label '${s.name}' for goto`)},${this.pool.kPair(s.ctx)},sf);`;
       }
       case "Block":
         return this.block(s, scope, fs);
       case "FunctionCallStatement":
+        if (fs.directVoidCalls?.has(s)) {
+          return `return rt.tailNone(${this.callRaw(s.call, scope, fs, true)},sf);`;
+        }
         return `${this.callRaw(s.call, scope, fs)};`;
       case "Local":
         return this.local(s, scope, fs);
@@ -244,7 +289,24 @@ ${out.join("\n")}
           return `ENV.setLocal(${name},null);ENV.setLocal(${name},${this.fnValue(s.body, scope, s.name)});`;
         }
         const js = this.ident(s.name);
-        scope.vars.set(s.name, { js, isConst: false });
+        if (this.analysis.immutableFns.has(s)) {
+          const jsD = this.ident("d");
+          scope.vars.set(s.name, {
+            js,
+            isConst: false,
+            directFn: jsD,
+            safeOrder: this.analysis.safeOrderBindings.has(s),
+          });
+          scope.hoist?.push(jsD, js);
+          const decl = scope.hoist ? "" : "let ";
+          const src = this.compileFunctionBody(s.body, scope, false, s.name);
+          return `${decl}${jsD},${js};${jsD}=${src};${js}=$m(${this.pool.signatureK(s.body)},ENV,${jsD},${JSON.stringify(s.name)});`;
+        }
+        scope.vars.set(s.name, {
+          js,
+          isConst: false,
+          safeOrder: this.analysis.safeOrderBindings.has(s),
+        });
         scope.hoist?.push(js);
         const decl = scope.hoist ? "" : "let ";
         return `${decl}${js}=null;${js}=${this.fnValue(s.body, scope, s.name)};`;
@@ -258,7 +320,7 @@ ${out.join("\n")}
       case "Break": {
         const label = fs.loopLabels[fs.loopLabels.length - 1];
         if (!label) {
-          return `throw new rt.LuaRuntimeError("break outside loop",sf.withCtx(${this.pool.k(s.ctx)}));`;
+          return `rt.raise("break outside loop",${this.pool.kPair(s.ctx)},sf);`;
         }
         return `break ${label};`;
       }
@@ -312,7 +374,7 @@ ${out.join("\n")}
     const out: string[] = [];
     for (const n of names) {
       if (n.attributes?.includes("const" as any) && exprs.length === 0) {
-        return `throw new rt.LuaRuntimeError(${JSON.stringify(`const variable '${n.name}' must be initialized`)},sf.withCtx(${this.pool.k(n.ctx)}));`;
+        return `rt.raise(${JSON.stringify(`const variable '${n.name}' must be initialized`)},${this.pool.kPair(n.ctx)},sf);`;
       }
     }
     const inEnv = this.envLocals && scope === this.chunkScope;
@@ -350,7 +412,7 @@ ${out.join("\n")}
       out.push(`${vals[i]}=${this.ex(exprs[i], scope, fs)};`);
       if (isClose(i)) {
         out.push(
-          `rt.luaMarkToBeClosed(sf,${vals[i]},${this.pool.k(names[i].ctx)});`,
+          `rt.markClose(sf,${vals[i]},${this.pool.kPair(names[i].ctx)});`,
         );
       }
     }
@@ -374,7 +436,12 @@ ${out.join("\n")}
         out.push(`${ref}??=null;`);
       } else {
         ref = this.ident(n.name);
-        scope.vars.set(n.name, { js: ref, isConst: readOnly });
+        scope.vars.set(n.name, {
+          js: ref,
+          isConst: readOnly,
+          isInt: this.analysis.knownInts.has(n),
+          safeOrder: this.analysis.safeOrderBindings.has(n),
+        });
         if (scope.hoist) {
           scope.hoist.push(ref);
           out.push(`${ref}=${vals[i]}??null;`);
@@ -392,7 +459,7 @@ ${out.join("\n")}
         );
       }
       if (isClose(i) && !markedEarly(i)) {
-        out.push(`rt.luaMarkToBeClosed(sf,${ref},${this.pool.k(n.ctx)});`);
+        out.push(`rt.markClose(sf,${ref},${this.pool.kPair(n.ctx)});`);
       }
     }
     return out.join("\n");
@@ -421,7 +488,12 @@ ${out.join("\n")}
       e.type === "FunctionDefinition";
     const ref = this.ident(n.name);
     const isConst = !!n.attributes?.includes("const" as any);
-    scope.vars.set(n.name, { js: ref, isConst });
+    scope.vars.set(n.name, {
+      js: ref,
+      isConst,
+      isInt: this.analysis.knownInts.has(n),
+      safeOrder: this.analysis.safeOrderBindings.has(n),
+    });
     let decl = "let ";
     if (scope.hoist) {
       scope.hoist.push(ref);
@@ -455,7 +527,7 @@ ${out.join("\n")}
     const out = [`${o}=${this.varRead(propNames[0], scope, fs)};`];
     for (let i = 1; i < propNames.length; i++) {
       out.push(
-        `if(!${o})rt.fnDefError(${JSON.stringify(displayName)},${JSON.stringify(propNames.slice(0, i).join("."))},${o},${this.pool.k(s.name.ctx)},sf);`,
+        `if(!${o})rt.fnDefError(${JSON.stringify(displayName)},${JSON.stringify(propNames.slice(0, i).join("."))},${o},${this.pool.kPair(s.name.ctx)},sf);`,
       );
       if (i < propNames.length - 1)
         out.push(
@@ -474,8 +546,9 @@ ${out.join("\n")}
     ctx: ASTCtx,
   ): string {
     return (
-      this.aw(`rt.assign(${object},${key},${value},${this.pool.k(ctx)},sf)`) +
-      ";"
+      this.aw(
+        `rt.assign(${object},${key},${value},${this.pool.kPair(ctx)},sf)`,
+      ) + ";"
     );
   }
 
@@ -488,7 +561,7 @@ ${out.join("\n")}
     const v = scope.lookup(name);
     if (v) {
       if (v.isConst) {
-        return `throw rt.constAssignError(${JSON.stringify(name)},${this.pool.k(ctx)},sf);`;
+        return `throw rt.constAssignError(${JSON.stringify(name)},${this.pool.kPair(ctx)},sf);`;
       }
       return `${v.js}=${value};`;
     }
@@ -501,6 +574,19 @@ ${out.join("\n")}
     fs: FnState,
   ): string {
     const out: string[] = [];
+    if (
+      s.variables.length === 1 &&
+      s.expressions.length === 1 &&
+      s.variables[0].type === "Variable" &&
+      cannotBeFunction(s.expressions[0])
+    ) {
+      return this.assignVar(
+        s.variables[0].name,
+        this.ex(s.expressions[0], scope, fs),
+        scope,
+        s.ctx,
+      );
+    }
     const doc = s.documentation ? this.pool.k(s.documentation) : "undefined";
     // Values first, then the lvalue objects/keys, then the stores — the
     // interpreter's order.
@@ -582,13 +668,21 @@ ${out.join("\n")}
     const isFloat =
       astNumberKind(s.start) === "float" ||
       (s.step ? astNumberKind(s.step) === "float" : false);
+    const isInt = this.analysis.knownInts.has(s);
     const label = this.ident("L");
     fs.loopLabels.push(label);
     const inner = new Scope(scope, fs);
     const js = this.ident(s.name);
-    inner.vars.set(s.name, { js, isConst: false });
+    inner.vars.set(s.name, {
+      js,
+      isConst: false,
+      isInt,
+      safeOrder: this.analysis.safeOrderBindings.has(s),
+    });
     const body = this.block(s.block, inner, fs);
     fs.loopLabels.pop();
+    const startLit = isPlainIntLit(s.start) ? s.start.value : undefined;
+    const endLit = isPlainIntLit(s.end) ? s.end.value : undefined;
     const stepLit =
       s.step === undefined
         ? 1
@@ -601,9 +695,26 @@ ${out.join("\n")}
         : stepLit > 0
           ? `${i}<=${en}`
           : `${i}>=${en}`;
-    return `${st}=rt.untagNumber(${this.ex(s.start, scope, fs)});
-${en}=rt.untagNumber(${this.ex(s.end, scope, fs)});
-${sp}=${s.step ? `rt.untagNumber(${this.ex(s.step, scope, fs)})` : "1"};if(${sp}===0)throw rt.forStepZero(${this.pool.k(s.ctx)},sf);
+    const startExpr =
+      startLit !== undefined
+        ? `${startLit}`
+        : `rt.untagNumber(${this.ex(s.start, scope, fs)})`;
+    const endExpr =
+      endLit !== undefined
+        ? `${endLit}`
+        : `rt.untagNumber(${this.ex(s.end, scope, fs)})`;
+    const stepExpr = s.step
+      ? isPlainIntLit(s.step)
+        ? `${s.step.value}`
+        : `rt.untagNumber(${this.ex(s.step, scope, fs)})`
+      : "1";
+    const stepCheck =
+      stepLit !== undefined && stepLit !== 0
+        ? ""
+        : `if(${sp}===0)throw rt.forStepZero(${this.pool.kPair(s.ctx)},sf);`;
+    return `${st}=${startExpr};
+${en}=${endExpr};
+${sp}=${stepExpr};${stepCheck}
 ${this.loopStart(ep)}
 ${label}:for(${i}=${st};${cond};${i}+=${sp}){${this.tick(ep)}
 let ${js}=${isFloat ? `rt.makeLuaFloat(${i})` : i};
@@ -617,13 +728,10 @@ ${body}
     fs: FnState,
   ): string {
     const it = this.temp(fs);
-    const f = this.temp(fs);
-    const state = this.temp(fs);
-    const control = this.temp(fs);
     const r = this.temp(fs);
     const ep = this.temp(fs);
     const close = this.closeTemps(fs);
-    const ctx = this.pool.k(s.ctx);
+    const ctx = this.pool.kPair(s.ctx);
     const label = this.ident("L");
     fs.loopLabels.push(label);
     const inner = new Scope(scope, fs);
@@ -636,14 +744,12 @@ ${body}
     fs.loopLabels.pop();
     const loop = `${this.loopStart(ep)}
 ${label}:while(true){${this.tick(ep)}
-${r}=rt.toArray(${this.aw(`C(${f},[${state},${control}],${ctx},sf)`)});if(${r}[0]===null||${r}[0]===undefined)break;
-${control}=${r}[0];
+if(!(${r}=${this.aw(`rt.forInNext(${it},${ctx},sf)`)}))break;
 ${decls.join("\n")}
 ${body}
 }`;
-    const prologue = `if(${it}[3]!==null)rt.luaMarkToBeClosed(sf,${it}[3],${ctx});`;
+    const prologue = `if(${it}.closing!==null)rt.markClose(sf,${it}.closing,${ctx});`;
     return `${it}=rt.forInIter(${this.exprList(s.expressions, scope, fs)},ENV,${ctx},sf);
-${f}=${it}[0];${state}=${it}[1];${control}=${it}[2];
 ${this.withClose(loop, close, prologue)}`;
   }
 }

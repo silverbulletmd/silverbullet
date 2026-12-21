@@ -4,6 +4,23 @@ export const programs: Record<string, string> = {
     local s = 0
     for i = 1, 200000 do s = s + i end
     assert(s == 20000100000)`,
+  "simple addition calls": `
+    local function add(a, b) return a + b end
+    local s = 0
+    for i = 1, 100000 do s = add(s, i) end
+    assert(s == 5000050000)`,
+  ipairs: `
+    local t = {}
+    for i = 1, 100000 do t[i] = i end
+    local s = 0
+    for _, v in ipairs(t) do s = s + v end
+    assert(s == 5000050000)`,
+  pairs: `
+    local t = {}
+    for i = 1, 100000 do t[i] = i end
+    local s = 0
+    for _, v in pairs(t) do s = s + v end
+    assert(s == 5000050000)`,
   "recursive fib(22)": `
     local function fib(n) if n < 2 then return n end return fib(n-1) + fib(n-2) end
     assert(fib(22) == 17711)`,

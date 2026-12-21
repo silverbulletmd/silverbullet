@@ -24,14 +24,22 @@ export class ConstantPool {
       this.fnBodies.length === 0
         ? ""
         : ` const $F = rt.bodies(Q, A, ${JSON.stringify(this.fnBodies.join(";"))});`;
-    return `const $P = rt.positions(ref, code, ${JSON.stringify(encodePositions(this.positions))}); const Q = $P.ctxs; const S = rt.sites($P, ${JSON.stringify(encodeSites(this.sites))});${fns}`;
+    return `const $P = rt.positions(ref, code, ${JSON.stringify(encodePositions(this.positions))}), Q = $P, S = rt.sites($P, ${JSON.stringify(encodeSites(this.sites))});${fns}`;
   }
 
   k(v: any): string {
     const i = this.ownPosition(v);
-    if (i !== undefined) return `Q[${i}]`;
+    if (i !== undefined) return `Q.ctx(${i})`;
     this.consts.push(v);
     return `A[${this.consts.length - 1}]`;
+  }
+
+  /** `(table, index)` pair for runtime helpers that resolve ctx lazily. */
+  kPair(v: any): string {
+    const i = this.ownPosition(v);
+    if (i !== undefined) return `Q,${i}`;
+    this.consts.push(v);
+    return `A,${this.consts.length - 1}`;
   }
 
   /**
@@ -66,12 +74,12 @@ export class ConstantPool {
   }
 
   /**
-   * A call or index shape for the node at `ctx`: in entry mode a site
-   * rebuilt from source on demand, else the shape itself as a constant.
+   * `(table, index)` pair for a call or index shape: in entry mode a site
+   * table entry rebuilt on demand, else a constant array entry.
    */
-  shapeK(ctx: ASTCtx, kind: SiteKind, shape: () => any): string {
+  shapePair(ctx: ASTCtx, kind: SiteKind, shape: () => any): string {
     const pos = this.ownPosition(ctx);
-    if (pos === undefined) return this.k(shape());
+    if (pos === undefined) return this.kPair(shape());
     const key = `${pos}:${kind}`;
     let i = this.siteIndex.get(key);
     if (i === undefined) {
@@ -79,7 +87,7 @@ export class ConstantPool {
       this.sites.push(pos, kind);
       this.siteIndex.set(key, i);
     }
-    return `S[${i}]`;
+    return `S,${i}`;
   }
 
   /**

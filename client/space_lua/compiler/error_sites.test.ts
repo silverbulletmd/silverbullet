@@ -275,7 +275,7 @@ describe("error sites", () => {
       const kinds = found.flatMap((s, i) => [i, s.kind]);
       const env = new LuaEnv();
       const sf = LuaStackFrame.createWithGlobalEnv(env);
-      const run = (S: LazyShape[]) => {
+      const run = (S: rt.SiteTable) => {
         const xy = found.findIndex(
           (s) => s.kind === SITE_INDEX && s.node.object.name === "x",
         );
@@ -284,9 +284,9 @@ describe("error sites", () => {
           (s) => s.kind === SITE_CALL && s.node.prefix.name === "f",
         );
         return [
-          messageOf(() => rt.index(null, "y", S[xy], env, sf)),
-          messageOf(() => rt.method(null, "c", S[method], env, sf)),
-          messageOf(() => rt.nilCall(S[call], env, sf)),
+          messageOf(() => rt.index(null, "y", S, xy, env, sf)),
+          messageOf(() => rt.method(null, "c", S, method, env, sf)),
+          messageOf(() => rt.nilCall(S, call, env, sf)),
         ];
       };
       expect(run(rt.sites(rt.positions("rt", code, flat), kinds))).toEqual([
@@ -311,13 +311,13 @@ describe("error sites", () => {
     try {
       const env = new LuaEnv();
       const sf = LuaStackFrame.createWithGlobalEnv(env);
-      const [method] = sites(positions("gone", undefined, [7, 14]), [
+      const S = rt.sites(positions("gone", undefined, [7, 14]), [
         0,
         SITE_METHOD,
       ]);
       let message: string | undefined;
       try {
-        void rt.method(null, "c", method, env, sf);
+        void rt.method(null, "c", S, 0, env, sf);
       } catch (e: any) {
         message = e.message;
       }
