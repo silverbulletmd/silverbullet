@@ -1608,11 +1608,14 @@ export class Client implements ClientCore {
     }
   }
 
+  /**
+   * Replaces a warm boot's cached tooling with the revalidated payload. Its
+   * scripts run first: the theme and fonts come from the config they set.
+   */
   async applyFreshTooling(tooling: Tooling): Promise<void> {
     this.toolingPayload = tooling;
-    await this.applySpaceTheme();
-    this.spaceStyles.load();
     await this.clientSystem.loadLuaScripts(tooling);
+    await this.loadCustomStyles();
   }
 
   /**

@@ -321,7 +321,10 @@ export class ClientSystem {
   /** Runs `tooling`'s scripts; without it, fetches `/.tooling` first. */
   async loadLuaScripts(tooling?: Tooling): Promise<void> {
     if (this.loadLuaScriptsInFlight) {
-      return this.loadLuaScriptsInFlight;
+      // A load already running may use older scripts than those passed in
+      if (!tooling) return this.loadLuaScriptsInFlight;
+      const next = () => this.loadLuaScripts(tooling);
+      return this.loadLuaScriptsInFlight.then(next, next);
     }
     this.loadLuaScriptsInFlight = this.loadLuaScriptsImpl(tooling).finally(
       () => {
