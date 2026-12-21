@@ -54,8 +54,8 @@ const reindexInProgressKey = ["$reindexInProgress"];
 const tagDecorationsKey = ["$tagDecorations"];
 
 // Bump this one every time a full reindex is needed
-// 16: slash templates gained displayName, icon, aliases and group
-const desiredIndexVersion = 16;
+// 17: co-mentions use resolved page names on both ends
+const desiredIndexVersion = 17;
 
 type TagDefinition = {
   tagPage?: string;

@@ -541,8 +541,9 @@ export async function indexRelations(
     true,
   );
 
-  emitCoMentions(ctx, tree);
+  // Both ends of a co-mention must use the same resolved refs as the original links.
   await resolvePageTargets(ctx, pageText);
+  emitCoMentions(ctx, tree);
 
   // A mention records the nickname only, as the namespaced identifier
   // `@<lowercased nickname>` (so @Bob and @bob converge). Which
@@ -827,7 +828,7 @@ function emitCoMentions(ctx: EmitCtx, tree: ParseTree): void {
   };
   const mentions: Mention[] = [];
   for (const rec of ctx.out) {
-    if (!isTextualEdge(rec)) continue;
+    if (rec.tag !== "relation" || !isTextualEdge(rec)) continue;
     if (rec.range === undefined) continue;
     const { items: itemAncestors, paragraphs: paragraphAncestors } =
       ancestorsFor(rec.range[0]);

@@ -1040,6 +1040,25 @@ test("a wiki link to an alias resolves to the page and records toAlias", async (
   expect(objects.filter((o) => o.tag === "ambiguous-link")).toEqual([]);
 });
 
+test("co-mentions use the same resolved endpoints as the links, including missing targets", async () => {
+  createMockSystem();
+  await indexFull("Projects/Plan", "---\naliases: [Old Plan]\n---\nPlan.\n");
+  const text = "See [[Old Plan]] and [[Trial]].";
+  const tree = parseMarkdown(text);
+  const objects = await indexRelations(
+    pageMeta("Linking"),
+    extractFrontMatter(tree),
+    tree,
+    text,
+  );
+  expect(
+    objects.filter((o) => o.kind === "co-mention").map((o) => [o.from, o.to]),
+  ).toEqual([
+    ["Projects/Plan", "Trial"],
+    ["Trial", "Projects/Plan"],
+  ]);
+});
+
 test("a markdown link to an alias stays exact", async () => {
   createMockSystem();
   await indexFull("Projects/Plan", "---\naliases: [Old Plan]\n---\nPlan.\n");
