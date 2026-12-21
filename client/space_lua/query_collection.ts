@@ -20,6 +20,7 @@ import type {
 } from "./ast.ts";
 import { evalExpression } from "./compiler/compile.ts";
 import { isWidgetValue } from "./fragment.ts";
+import { RowEnv } from "./query_env.ts";
 import { luaOp } from "./operators.ts";
 import { isPromise } from "./rp.ts";
 import {
@@ -136,6 +137,96 @@ function buildItemEnvLocal(
 }
 
 export { buildItemEnvLocal as buildItemEnv };
+
+/**
+ * Per-row environments for evaluating `exprs`. One env is reused row after
+ * row unless an expression could keep it beyond its row (a closure or a
+ * nested query might) or an earlier row is still evaluating; such rows get
+ * a fresh env.
+ */
+class RowEnvs {
+  private readonly shared?: RowEnv;
+  private busy = false;
+
+  constructor(
+    private readonly objectVariable: string | undefined,
+    private readonly parent: LuaEnv,
+    private readonly sf: LuaStackFrame,
+    exprs: LuaExpression[],
+  ) {
+    if (!exprs.some(mayCaptureEnv)) {
+      this.shared = new RowEnv(parent, sf, objectVariable);
+    }
+  }
+
+  /** An env for `row`, for loops that are done with each row before the next. */
+  envFor(row: any): LuaEnv {
+    return this.shared && !this.busy
+      ? this.shared.rebind(row)
+      : new RowEnv(this.parent, this.sf, this.objectVariable, row);
+  }
+
+  /** Runs `fn` with an env for `row`; a promise result holds it until settled. */
+  with<T>(row: any, fn: (env: LuaEnv) => T): T {
+    const shared = this.shared;
+    if (!shared || this.busy) return fn(this.envFor(row));
+    this.busy = true;
+    let result: T;
+    try {
+      result = fn(shared.rebind(row));
+    } catch (e) {
+      this.busy = false;
+      throw e;
+    }
+    if (isPromise(result)) {
+      return (result as Promise<unknown>).finally(() => {
+        this.busy = false;
+      }) as T;
+    }
+    this.busy = false;
+    return result;
+  }
+}
+
+/** Whether evaluating `expr` could keep a reference to its environment. */
+function mayCaptureEnv(expr: LuaExpression | undefined): boolean {
+  if (!expr) return false;
+  switch (expr.type) {
+    case "FunctionDefinition":
+    case "Query":
+      return true;
+    case "Parenthesized":
+    case "Memo":
+      return mayCaptureEnv(expr.expression);
+    case "Unary":
+      return mayCaptureEnv(expr.argument);
+    case "Binary":
+      return mayCaptureEnv(expr.left) || mayCaptureEnv(expr.right);
+    case "FunctionCall":
+      return mayCaptureEnv(expr.prefix) || expr.args.some(mayCaptureEnv);
+    case "FilteredCall":
+      return mayCaptureEnv(expr.call) || mayCaptureEnv(expr.filter);
+    case "AggregateCall":
+      return (
+        mayCaptureEnv(expr.call) ||
+        expr.orderBy.some(
+          (o) => typeof o.using === "object" || mayCaptureEnv(o.expression),
+        )
+      );
+    case "PropertyAccess":
+      return mayCaptureEnv(expr.object);
+    case "TableAccess":
+      return mayCaptureEnv(expr.object) || mayCaptureEnv(expr.key);
+    case "TableConstructor":
+      return expr.fields.some(
+        (f) =>
+          mayCaptureEnv(f.value) ||
+          (f.type === "DynamicField" && mayCaptureEnv(f.key)),
+      );
+    default:
+      return false;
+  }
+}
 
 export type LuaOrderBy = {
   expr: LuaExpression;
@@ -584,9 +675,21 @@ async function precomputeSortKeys(
   config: Config,
 ): Promise<any[][]> {
   const allKeys: any[][] = new Array(results.length);
+  // Grouped rows and rows carrying select results need the richer env
+  const rows =
+    !grouped && !selectResults
+      ? new RowEnvs(
+          objectVariable,
+          env,
+          sf,
+          orderBy.map((o) => o.expr),
+        )
+      : undefined;
   for (let i = 0; i < results.length; i++) {
     const item = results[i];
-    const itemEnv = mkEnv(objectVariable, item, env, sf);
+    const itemEnv = rows
+      ? rows.envFor(item)
+      : mkEnv(objectVariable, item, env, sf);
     if (selectResults) {
       const row = selectResults[i];
       if (row) {
@@ -733,18 +836,24 @@ export function planQuery(
   const { objectVariable, where } = query;
   const select = rowWise(query, config) ? query.select : undefined;
   const rest = select ? { ...query, select: undefined } : query;
-  const itemEnv = (value: any) =>
-    buildItemEnvLocal(objectVariable, value, env, sf);
+  // Each clause evaluated per row, in an env reused across rows when safe
+  const perRow = (
+    expr: LuaExpression,
+    evaluate: typeof evalExpression,
+  ): ((value: any) => LuaValue | Promise<LuaValue>) => {
+    const rows = new RowEnvs(objectVariable, env, sf, [expr]);
+    return (value) => rows.with(value, (e) => evaluate(expr, e, sf));
+  };
+  const whereOf = where && perRow(where, evalExpression);
   return {
     // Awaited only when a row's result is a promise: a scan whose
     // clauses are synchronous then costs no microtask per row
     matches: (value) => {
-      if (!where) return true;
-      const r = evalExpression(where, itemEnv(value), sf);
+      if (!whereOf) return true;
+      const r = whereOf(value);
       return isPromise(r) ? r.then((v) => !!v) : !!r;
     },
-    select:
-      select && ((value) => evalSelectExpression(select, itemEnv(value), sf)),
+    select: select && perRow(select, evalSelectExpression),
     finish: (rows) =>
       finishQuery(
         select ? normalizeSelectResults(rows) : rows,
@@ -813,9 +922,15 @@ async function finishQuery(
       .filter(Boolean);
 
     const groups = new Map<string | symbol, { key: any; items: any[] }>();
+    const rows = new RowEnvs(
+      query.objectVariable,
+      env,
+      sf,
+      groupByEntries.map((e) => e.expr),
+    );
 
     for (const item of results) {
-      const itemEnv = buildItemEnvLocal(query.objectVariable, item, env, sf);
+      const itemEnv = rows.envFor(item);
 
       const keyParts: any[] = [];
       const keyRecord: Record<string, any> = {};
