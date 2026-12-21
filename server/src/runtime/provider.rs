@@ -68,6 +68,11 @@ pub trait SpaceForwarder: Send + Sync {
     /// target (`X-Proxy-Header-*`). Served by the space's own proxy
     /// handler, so its egress policy and read-only mode apply unchanged.
     async fn proxy_as_space(&self, req: RuntimeHttpRequest) -> RuntimeHttpResponse;
+    /// The space's file events, as its `/.events` stream serves them; `None`
+    /// while the space has no router or no watcher.
+    fn file_events(&self) -> Option<tokio::sync::broadcast::Receiver<crate::watcher::FsEvent>> {
+        None
+    }
 }
 
 /// What a [`RuntimeProvider`] gets to build a space's runtime from.
@@ -105,6 +110,7 @@ struct Attached {
     /// The space's `/.proxy` handler alone, for the space's own requests,
     /// which have no person to authenticate as.
     proxy: Router,
+    events: Option<tokio::sync::broadcast::Sender<crate::watcher::FsEvent>>,
 }
 
 impl RouterForwarder {
@@ -129,6 +135,7 @@ impl RouterForwarder {
         state: Arc<crate::state::ServerState>,
         retired: &tokio::sync::watch::Sender<()>,
     ) {
+        let events = state.fs_events.clone();
         let proxy = Router::new()
             .route(
                 "/.proxy/{*path}",
@@ -138,6 +145,7 @@ impl RouterForwarder {
         *self.router.write().unwrap_or_else(|e| e.into_inner()) = Some(Attached {
             space: router,
             proxy,
+            events,
         });
         if tokio::runtime::Handle::try_current().is_err() {
             return;
@@ -325,6 +333,10 @@ impl SpaceForwarder for RouterForwarder {
                 &format!("invalid request: {e}"),
             ),
         }
+    }
+
+    fn file_events(&self) -> Option<tokio::sync::broadcast::Receiver<crate::watcher::FsEvent>> {
+        Some(self.attached()?.events?.subscribe())
     }
 }
 
@@ -534,6 +546,28 @@ mod tests {
         .expect("a change event for a.md");
         assert_eq!(origin.display_name.as_deref(), Some("river (Helper)"));
         assert_eq!(origin.source.as_deref(), Some("mcp"));
+    }
+
+    #[tokio::test]
+    async fn file_events_follow_the_space_watcher() {
+        crate::watcher::native_watcher_for_this_test();
+        let built = build();
+        let mut events = built
+            .space
+            .forwarder
+            .file_events()
+            .expect("an attached, watched space has file events");
+        let response = built
+            .space
+            .forwarder
+            .forward(&built.river, put("/.fs/c.md", "# C"))
+            .await;
+        assert_eq!(response.status, StatusCode::OK);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while events.recv().await.unwrap().name != "c.md" {}
+        })
+        .await
+        .expect("a change event for c.md");
     }
 
     #[tokio::test]
