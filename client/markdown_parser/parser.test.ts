@@ -248,6 +248,20 @@ test("Test table parser", () => {
   expect(wikiAlias!.children![0].text).toEqual("Alias");
 });
 
+test("Wiki link with an escaped pipe in a table cell", () => {
+  const text = "| A | B |\n|---|---|\n| [[Target\\|escaped alias]] | x |\n";
+  const tree = parseMarkdown(text);
+  expect(renderToText(tree)).toEqual(text);
+  const cells = collectNodesOfType(tree, "TableCell");
+  expect(cells.length).toBe(4);
+  const wl = findNodeOfType(cells[2], "WikiLink");
+  expect(wl).not.toBeUndefined();
+  expect(findNodeOfType(wl!, "WikiLinkPage")!.children![0].text).toBe("Target");
+  expect(findNodeOfType(wl!, "WikiLinkAlias")!.children![0].text).toBe(
+    "escaped alias",
+  );
+});
+
 const tableEdgeCases = `
 | Col A | Col B | Col C |
 |-------|-------|-------|

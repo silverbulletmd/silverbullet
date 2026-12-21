@@ -57,17 +57,17 @@ const WikiLink: MarkdownConfig = {
           return -1;
         }
 
-        const { leadingTrivia, stringRef, alias } = match.groups;
+        const { leadingTrivia, stringRef, pipe, alias } = match.groups;
         const endPos = pos + match[0].length;
         let aliasElts: any[] = [];
         if (alias) {
           const pipeStartPos = pos + leadingTrivia.length + stringRef.length;
           aliasElts = [
-            cx.elt("WikiLinkMark", pipeStartPos, pipeStartPos + 1),
+            cx.elt("WikiLinkMark", pipeStartPos, pipeStartPos + pipe.length),
             cx.elt(
               "WikiLinkAlias",
-              pipeStartPos + 1,
-              pipeStartPos + 1 + alias.length,
+              pipeStartPos + pipe.length,
+              pipeStartPos + pipe.length + alias.length,
             ),
           ];
         }
