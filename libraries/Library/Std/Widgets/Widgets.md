@@ -228,12 +228,40 @@ local function mentionSource(r)
   }
 end
 
+-- A snippet line below the mention (a child bullet) as a nested list item.
+-- Tasks stay real tasks: the snippet gave each a page@pos ref, kept as a
+-- small link so the checkbox writes back to its source page.
+local function mentionChild(line, sourcePage)
+  -- The snippet's marker for lines cut off past its limit
+  if line == "..." then return "  * …" end
+  local indent, body = line:match("^(%s+)(.*)$")
+  if not indent then return nil end
+  body = body:gsub("^[%*%-%+]%s+", ""):gsub("^%d+[%.%)]%s+", "")
+  local state, rest = body:match("^%[([^%]]+)%]%s+(.*)$")
+  if state then
+    local ref
+    ref, rest = rest:match("^%[%[([^%]|]+@%d+)%]%]%s*(.*)$")
+    if ref then
+      local summary = widget.markdownSummary(rest, { sourcePage = sourcePage })
+      return indent .. "* [" .. state .. "] " .. summary .. " " .. markdown.link(ref, "↗")
+    end
+  end
+  local summary = widget.markdownSummary(body, { sourcePage = sourcePage })
+  if summary.html == "" then return nil end
+  return indent .. "* " .. summary
+end
+
 local function linkedMentionsSummary(pageName)
   local rows = {}
   for _, r in ipairs(mentions(pageName)) do
-    local line = (r.snippet or ""):match("^[^\n]*")
+    local snippet = r.snippet or ""
+    local line = snippet:match("^[^\n]*")
     local summary = widget.markdownSummary(line, { sourcePage = r.page })
     table.insert(rows, "* " .. mentionSource(r) .. " — " .. summary)
+    for child in snippet:gmatch("\n([^\n]*)") do
+      local item = mentionChild(child, r.page)
+      if item then table.insert(rows, item) end
+    end
   end
   return table.concat(rows, "\n")
 end
