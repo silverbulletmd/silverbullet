@@ -40,6 +40,8 @@ These commands work on different types of content depending on where your cursor
 * `Outline: Move Right` (`Mod-. l`): indents the current element one level deeper
 * `Outline: Move Left` (`Mod-. h`): outdents the current element one level higher
 
+On desktop, you can also drag the `⋮` line handle beside a list item to reorder it among its siblings; clicking the handle still opens its menu. On touch devices, place the cursor in a list item and drag the `⋮` handle shown beside that line; tapping the grip does nothing.
+
 ## Folding
 * `Outline: Fold`: folds the current item’s children
 * `Outline: Unfold`: unfolds the current item’s children

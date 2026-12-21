@@ -1,6 +1,6 @@
 import { describe, expect, test, vi } from "vitest";
-import type { Client } from "../client.ts";
 import { loadConfig } from "../boot_config.ts";
+import type { Client } from "../client.ts";
 import { pageSpaceLua } from "../space_lua_blocks_test_util.ts";
 import {
   buttonLabel,
@@ -8,6 +8,7 @@ import {
   type MarkupButton,
   markupButtons,
   markupSurfaces,
+  touchLineHandleEnabled,
 } from "./markup_buttons.ts";
 
 // Parse the Std Lua once per file, not once per test
@@ -243,5 +244,46 @@ describe("markupSurfaces", () => {
       addTag: false,
       widget: true,
     });
+  });
+});
+
+describe("touchLineHandleEnabled", () => {
+  const enabled = (
+    options: {
+      isMobile?: boolean;
+      toggle?: boolean;
+      readOnlyMode?: boolean;
+      readOnlyState?: boolean;
+      lineHandle?: boolean;
+    } = {},
+  ) => {
+    const values: Record<string, unknown> = {
+      "markupBar.lineHandle": options.lineHandle,
+    };
+    const client = {
+      config: {
+        get: (path: string | string[], fallback: unknown) =>
+          values[[path].flat().join(".")] ?? fallback,
+      },
+      isReadOnlyMode: () => options.readOnlyMode ?? false,
+      ui: {
+        viewState: {
+          isMobile: options.isMobile ?? false,
+          uiOptions: { markupBar: options.toggle ?? true },
+        },
+      },
+    } as never;
+    return touchLineHandleEnabled(client, {
+      readOnly: options.readOnlyState ?? false,
+    });
+  };
+
+  test("only enables on touch-first editable views with the handle on", () => {
+    expect(enabled()).toBe(false);
+    expect(enabled({ isMobile: true })).toBe(true);
+    expect(enabled({ isMobile: true, toggle: false })).toBe(false);
+    expect(enabled({ isMobile: true, lineHandle: false })).toBe(false);
+    expect(enabled({ isMobile: true, readOnlyMode: true })).toBe(false);
+    expect(enabled({ isMobile: true, readOnlyState: true })).toBe(false);
   });
 });
