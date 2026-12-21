@@ -1,4 +1,5 @@
 import { expect, test } from "vitest";
+import type { Row } from "../types.ts";
 import {
   completeSegment,
   completionCandidate,
@@ -6,31 +7,67 @@ import {
   matchesTags,
   splitHashtags,
 } from "./phrase.ts";
-import type { Row } from "../types.ts";
 
 function row(tags?: unknown): Row {
   return { obj: { name: "x", tags }, primary: "x" };
 }
 
 test("splitHashtags separates tags from the ranking phrase", () => {
-  expect(splitHashtags("meeting")).toEqual({ tags: [], rest: "meeting" });
-  expect(splitHashtags("#work")).toEqual({ tags: ["work"], rest: "" });
+  expect(splitHashtags("meeting")).toEqual({
+    tags: [],
+    excludedTags: [],
+    rest: "meeting",
+  });
+  expect(splitHashtags("#work")).toEqual({
+    tags: ["work"],
+    excludedTags: [],
+    rest: "",
+  });
   expect(splitHashtags("#work notes #q3")).toEqual({
     tags: ["work", "q3"],
+    excludedTags: [],
+    rest: "notes",
+  });
+  expect(splitHashtags("#work !#archive notes !#<two words>")).toEqual({
+    tags: ["work"],
+    excludedTags: ["archive", "two words"],
     rest: "notes",
   });
   // Purely numeric isn't a tag in the markdown syntax, so it stays phrase.
-  expect(splitHashtags("#2024")).toEqual({ tags: [], rest: "#2024" });
+  expect(splitHashtags("#2024")).toEqual({
+    tags: [],
+    excludedTags: [],
+    rest: "#2024",
+  });
+  expect(splitHashtags("!#2024")).toEqual({
+    tags: [],
+    excludedTags: [],
+    rest: "!#2024",
+  });
   expect(splitHashtags("#<two words> plan")).toEqual({
     tags: ["two words"],
+    excludedTags: [],
     rest: "plan",
   });
 });
 
 test("splitHashtags leaves a bare hash alone", () => {
   // Not a tag by the markdown syntax, so it stays part of the phrase.
-  expect(splitHashtags("#")).toEqual({ tags: [], rest: "#" });
-  expect(splitHashtags("a # b")).toEqual({ tags: [], rest: "a # b" });
+  expect(splitHashtags("#")).toEqual({
+    tags: [],
+    excludedTags: [],
+    rest: "#",
+  });
+  expect(splitHashtags("!#")).toEqual({
+    tags: [],
+    excludedTags: [],
+    rest: "!#",
+  });
+  expect(splitHashtags("a # b")).toEqual({
+    tags: [],
+    excludedTags: [],
+    rest: "a # b",
+  });
 });
 
 test("matchesTags requires every tag, by prefix", () => {
@@ -47,6 +84,20 @@ test("matchesTags fails closed on rows with no tags", () => {
   expect(matchesTags(row([1, 2]), ["work"])).toBe(false);
   // ... but an untagged phrase still admits them.
   expect(matchesTags(row(undefined), [])).toBe(true);
+});
+
+test("matchesTags excludes rows matching excludedTags by prefix", () => {
+  expect(matchesTags(row(["work", "archive"]), [], ["archive"])).toBe(false);
+  expect(matchesTags(row(["work", "archived"]), [], ["arch"])).toBe(false);
+  expect(matchesTags(row(["work", "meeting"]), ["work"], ["archive"])).toBe(
+    true,
+  );
+  expect(matchesTags(row(["work", "archive"]), ["work"], ["archive"])).toBe(
+    false,
+  );
+  // Rows with no tags don't carry any excluded tag.
+  expect(matchesTags(row(undefined), [], ["archive"])).toBe(true);
+  expect(matchesTags(row(undefined), ["work"], ["archive"])).toBe(false);
 });
 
 test("folderPrefix uses the containing folder, or the page itself at the root", () => {
