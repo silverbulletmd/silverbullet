@@ -107,3 +107,11 @@ test("markdown widgets render as live children instead of failing", async () => 
     '<div><span class="rendered">**m**</span><span class="md">plain</span></div>',
   );
 });
+
+test("dom caches tag builders without polluting own keys", async () => {
+  const { el } = await domEnv();
+  const same = await el("dom.div == dom.div");
+  expect(same).toBe(true);
+  const keys = await el("table.keys(dom)");
+  expect(keys).not.toContain("div");
+});

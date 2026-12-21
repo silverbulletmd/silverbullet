@@ -90,3 +90,44 @@ test("widget.new { markdown = fragment } leaves the caller's fragment alone", as
   expect(w.rawGet("display")).toBe("block");
   expect(w.rawGet("parts")).toBe(f.rawGet("parts"));
 });
+
+test("widget.new validates static specs without calling jsonschema.validateObject", async () => {
+  const env = new LuaEnv(luaBuildStandardEnv());
+  let schemaCalls = 0;
+  env.set(
+    "jsonschema",
+    jsToLuaValue({
+      validateObject: () => {
+        schemaCalls++;
+        return null;
+      },
+    }),
+  );
+  const run = async (lua: string) => {
+    const block = parseBlock(lua);
+    await evalStatement(
+      block,
+      env,
+      LuaStackFrame.createWithGlobalEnv(env, block.ctx),
+    );
+  };
+  await run(await widgetScript());
+  await run(`
+    okHtml = widget.new { html = "<b>x</b>", display = "inline", cssClasses = { "a", "b" }, events = { click = function() end } }
+    okMd = widget.new { markdown = "hi", evaluate = false, sandbox = false, script = "" }
+    okDom = widget.new { html = {} }
+  `);
+  expect(schemaCalls).toBe(0);
+  await expect(run(`widget.new { display = "flex" }`)).rejects.toThrow(
+    /display/,
+  );
+  await expect(run(`widget.new { markdown = 123 }`)).rejects.toThrow(
+    /markdown/,
+  );
+  await expect(run(`widget.new { cssClasses = { 1 } }`)).rejects.toThrow(
+    /cssClasses/,
+  );
+  await expect(run(`widget.new { sandbox = "yes" }`)).rejects.toThrow(
+    /sandbox/,
+  );
+});
