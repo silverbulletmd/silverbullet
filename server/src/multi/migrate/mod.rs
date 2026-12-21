@@ -11,8 +11,8 @@ pub mod report;
 pub use blockers::{find_blockers, Blocker};
 pub use execute::{execute, pending_journal, resume, Journal, MigrationSecrets};
 pub use plan::{
-    compute_plan, default_edits, synthesize_space, AdminChoice, AdminPlan, LegacyEnv,
-    MigrationPlan, Move, PlanEdits, SingleSpaceSettings, Visitors,
+    compute_plan, default_edits, is_volume_folder, synthesize_space, AdminChoice, AdminPlan,
+    LegacyEnv, MigrationPlan, Move, PlanEdits, SingleSpaceSettings, Visitors,
 };
 pub use report::MigrationReport;
 
