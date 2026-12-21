@@ -176,7 +176,7 @@ impl CandleEmbedder {
         Ok(out)
     }
 
-    /// Hidden states `[batch, width, hidden]` and the padding mask `[batch, width]`.
+    /// Hidden states (only the first token for ModernBERT CLS) and the padding mask.
     pub(crate) fn hidden_batch(&self, batch: &[&[u32]]) -> candle_core::Result<(Tensor, Tensor)> {
         let device = Device::Cpu;
         let width = batch.iter().map(|w| w.len()).max().unwrap_or(0);
@@ -196,7 +196,7 @@ impl CandleEmbedder {
         let hidden = match &self.network {
             Network::Bert(m) => m.forward(&ids, &types, Some(&mask))?,
             Network::XlmRoberta(m) => m.forward(&ids, &mask, &types, None, None, None)?,
-            Network::ModernBert(m) => m.forward(&ids, &mask)?,
+            Network::ModernBert(m) => m.forward(&ids, &mask, self.spec.pooling == Pooling::Cls)?,
         };
         Ok((hidden, mask))
     }
@@ -557,6 +557,42 @@ mod tests {
         assert!(max_diff(&alone[0], &first) < 1e-5);
     }
 
+    fn check_cls(e: &CandleEmbedder, width: usize) {
+        let Network::ModernBert(model) = &e.network else {
+            unreachable!()
+        };
+        let ids = (0..2 * width).map(|i| (i % 7) as u32).collect::<Vec<_>>();
+        let mask = (0..2 * width)
+            .map(|i| u32::from(i < width + width / 2))
+            .collect::<Vec<_>>();
+        let tensor = |data| Tensor::from_vec(data, (2, width), &Device::Cpu).unwrap();
+        let (ids, mask) = (tensor(ids), tensor(mask));
+        let cls = |prune| {
+            model
+                .forward(&ids, &mask, prune)
+                .unwrap()
+                .narrow(1, 0, 1)
+                .unwrap()
+                .squeeze(1)
+                .unwrap()
+                .to_vec2::<f32>()
+                .unwrap()
+        };
+        let full = cls(false);
+        let fast = cls(true);
+        for (a, b) in full.iter().zip(&fast) {
+            assert!(max_diff(a, b) < 1e-4);
+        }
+    }
+
+    #[test]
+    fn pruning_local_layers_preserves_cls_with_padding() {
+        let (_dir, e) = tiny_with(Architecture::ModernBert, Pooling::Cls, "", "");
+        for width in [2, 3, 4, 16] {
+            check_cls(&e, width);
+        }
+    }
+
     #[test]
     fn tiny_model_is_deterministic() {
         let a = tempfile::tempdir().unwrap();
@@ -626,6 +662,7 @@ mod tests {
         let spec = crate::semantic::catalog::find("granite-embedding-97m-multilingual-r2").unwrap();
         let e =
             CandleEmbedder::load(spec.clone(), &Path::new(&root).join(spec.dir_name()), 2).unwrap();
+        e.pool.install(|| check_cls(&e, 256));
         let queries = e
             .embed(
                 &[
