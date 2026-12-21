@@ -10,7 +10,7 @@ ${pele.diagram(pele.relationGraph{
 })}
 
 # The three layers
-* [[Architecture/Client]]: one instance per browser tab, running editing, structured indexing, queries and extensions ([[Architecture/Editor|editor]], [[Architecture/Space Lua|Space Lua]], [[Architecture/Plugs|plugs]], [[Architecture/Syscalls|syscalls]], [[Architecture/Datastore|datastore]]).
+* [[Architecture/Client]]: one instance per browser tab, running editing, structured indexing, queries and extensions ([[Architecture/Editor|editor]], [[Architecture/Space Lua|Space Lua]] and its [[Architecture/Space Lua Compiler|compiler]], [[Architecture/Plugs|plugs]], [[Architecture/Syscalls|syscalls]], [[Architecture/Datastore|datastore]]).
 * [[Architecture/Service Worker]]: one instance per browser, providing an offline cache and [[Features/Sync]].
 * [[Architecture/Server]]: authentication, file access and reconciliation, server-backed search, revisions and optional runtime services.
 
@@ -32,5 +32,6 @@ Every box in the diagram is a page tagged `component`:
 * [[Architecture/Services|Services]]
 * [[Architecture/Space Files|Space Files]]
 * [[Architecture/Space Lua|Space Lua]]
+* [[Architecture/Space Lua Compiler|Space Lua Compiler]]
 * [[Architecture/Synced Files|Synced Files]]
 * [[Architecture/Syscalls|Syscalls]]

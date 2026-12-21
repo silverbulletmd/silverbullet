@@ -42,6 +42,8 @@ Space Lua **compiles to JavaScript**, and the interpreter is removed. A few deci
 2. **Code most pages never run is not loaded at boot.** A block marked `-- lazy: true` gets placeholders at boot and runs on first use ([[Reference/Space Lua#Definition loading]]). This is especially valuable for [[Reference/API/widgets]] that are significant is code size.
 
 # Implementation and architecture
+For a walkthrough of how the compiler works, see [[Architecture/Space Lua Compiler]].
+
 ## The compiler
 The compiler emits ordinary JavaScript functions for bodies that never need to pause. A function like `function add(a, b) return a + b end` can also run directly. Adding numbers finishes synchronously. If an `__add` metamethod returns a promise, the runtime starts a generator to wait for that result.
 
