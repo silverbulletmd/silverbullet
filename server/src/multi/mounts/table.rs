@@ -75,9 +75,12 @@ impl MountTable {
     }
 
     /// Paths that always stay in the host: config, index page, dot paths.
+    /// Names match ignoring case: a case-insensitive disk opens
+    /// `Library/Config.md` for `library/config.md`, so a mount must not serve
+    /// the source's file under another casing.
     pub fn host_only(&self, path: &str) -> bool {
-        CONFIG_FILES.contains(&path)
-            || path == self.index_file
+        CONFIG_FILES.iter().any(|file| file.eq_ignore_ascii_case(path))
+            || path.eq_ignore_ascii_case(&self.index_file)
             || path.split('/').any(|seg| seg.starts_with('.'))
     }
 
@@ -155,6 +158,15 @@ mod tests {
         }
         assert!(!t.host_only("Library/Other.md"));
         assert!(!t.host_only("Notes/index.md"));
+    }
+
+    #[test]
+    fn host_only_names_match_in_any_casing() {
+        let t = table(&[("a", "Library/")]);
+        for p in ["config.md", "Library/config.md", "Library/CONFIG.MD", "INDEX.md"] {
+            assert!(t.host_only(p), "{p}");
+            assert_eq!(t.owner(p), Owner::Host, "{p}");
+        }
     }
 
     #[test]

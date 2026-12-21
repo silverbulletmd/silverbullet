@@ -242,6 +242,15 @@ async fn source_config_index_and_dot_paths_are_not_mounted() {
         let (status, _) = f.send(&host, "GET", &format!("/{path}"), "").await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
     }
+    // A case-insensitive disk would open the source's files under these
+    // spellings; the source's view must hide them all the same.
+    let lib = f.inst(&f.lib);
+    let view = lib.source_view.as_ref().expect("source view");
+    for path in ["Library/config.md", "Library/CONFIG.md", "Library/home.md"] {
+        assert!(view.hides(path), "{path}");
+        let (status, _) = f.send(&host, "GET", &format!("/{path}"), "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
 }
 
 #[tokio::test]
