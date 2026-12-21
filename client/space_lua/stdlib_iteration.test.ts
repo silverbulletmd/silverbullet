@@ -100,3 +100,44 @@ test("ipairs reads live values and awaits __index, even with nested loops", asyn
     LuaStackFrame.createWithGlobalEnv(env),
   );
 });
+
+test.each(["pairs", "ipairs"])(
+  "%s awaits promise-valued table entries",
+  async (name) => {
+    const env = luaBuildStandardEnv();
+    env.set("items", new LuaTable([Promise.resolve(42)]));
+    await evalStatement(
+      parseBlock(`
+      for _, v in ${name}(items) do resolved = v == 42 end
+    `),
+      env,
+      LuaStackFrame.createWithGlobalEnv(env),
+    );
+    expect(env.get("resolved")).toBe(true);
+  },
+);
+
+test.each(["pairs", "each"])(
+  "%s observes __index installed during iteration",
+  async (name) => {
+    const env = luaBuildStandardEnv();
+    await evalStatement(
+      parseBlock(`
+      local items = {1, 2}
+      local n = 0
+      for ${name === "pairs" ? "_, v" : "v"} in ${name}(items) do
+        n = n + 1
+        if n == 1 then
+          setmetatable(items, {__index = function() return 7 end})
+          items[1], items[2] = nil, nil
+        else
+          observed = v
+        end
+      end
+    `),
+      env,
+      LuaStackFrame.createWithGlobalEnv(env),
+    );
+    expect(env.get("observed")).toBe(7);
+  },
+);

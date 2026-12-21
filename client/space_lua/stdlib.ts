@@ -144,11 +144,10 @@ const assertFunction = new LuaBuiltinFunction({
 /** ipairs' iterator: `t[i + 1]` and its index, or nil at the first nil */
 const ipairsAux = new LuaPairIterator((sf, t, i, out) => {
   const n = (isTaggedFloat(i) ? i.value : (i as number)) + 1;
-  if (t instanceof LuaTable && t.metatable === null) {
-    const v = t.rawGet(n);
-    return ipairsResult(out, n, v !== undefined && isSqlNull(v) ? null : v);
-  }
-  const v = luaGet(t, n, topCtx(sf), sf);
+  const v =
+    t instanceof LuaTable && t.metatable === null
+      ? t.g(n)
+      : luaGet(t, n, topCtx(sf), sf);
   if (isPromise(v))
     return v.then((value: LuaValue) => ipairsResult(out, n, value));
   return ipairsResult(out, n, v);
@@ -213,7 +212,6 @@ const pairsFunction = new LuaBuiltinFunction({
       }
     }
 
-    const plainTable = isLuaTable(t) && t.metatable === null;
     let i = 0;
     // Generic for passes the entire table as state on every iteration. Keep
     // the iterator Lua-native so that state is not deep-converted to JS.
@@ -224,14 +222,10 @@ const pairsFunction = new LuaBuiltinFunction({
       const key = keys[i];
       i++;
       try {
-        if (plainTable) {
-          const raw = (t as LuaTable).rawGet(key);
-          out.values[0] = key;
-          out.values[1] =
-            raw === undefined || raw === null || isSqlNull(raw) ? null : raw;
-          return out;
-        }
-        const value = luaGet(t, key, topCtx(sf), sf);
+        const value =
+          t instanceof LuaTable && t.metatable === null
+            ? t.g(key)
+            : luaGet(t, key, topCtx(sf), sf);
         out.values[0] = key;
         if (isPromise(value))
           return value.then((v: LuaValue) => {
@@ -268,18 +262,12 @@ export const eachFunction = new LuaBuiltinFunction({
   callback: (sf, ar: LuaTable | any[]) => {
     let i = 1;
     const length = (ar as any).length;
-    const plainTable = ar instanceof LuaTable && ar.metatable === null;
     return new LuaBuiltinFunction(() => {
       if (i > length) {
         return;
       }
       try {
-        if (plainTable) {
-          const raw = (ar as LuaTable).rawGet(i++);
-          return raw === undefined || raw === null || isSqlNull(raw)
-            ? null
-            : raw;
-        }
+        if (ar instanceof LuaTable && ar.metatable === null) return ar.g(i++);
         const result = luaGet(ar, i, topCtx(sf), sf);
         if (isPromise(result)) {
           return result.then((v: LuaValue) => {
