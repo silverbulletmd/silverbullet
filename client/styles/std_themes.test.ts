@@ -50,4 +50,31 @@ describe("Std theme pages", () => {
       counterpart: BUILTIN_LIGHT_THEME,
     });
   });
+
+  it("ship Obsidian-inspired light and dark counterparts", () => {
+    const dark = "Library/Std/Themes/Obsidian Dark";
+    const light = "Library/Std/Themes/Obsidian Light";
+    expect(
+      themeInfoFromFrontmatter(dark, frontmatter(readPage(dark))),
+    ).toMatchObject({
+      page: dark,
+      displayName: "Obsidian Dark",
+      scheme: "dark",
+      counterpart: light,
+    });
+    expect(
+      themeInfoFromFrontmatter(light, frontmatter(readPage(light))),
+    ).toMatchObject({
+      page: light,
+      displayName: "Obsidian Light",
+      scheme: "light",
+      counterpart: dark,
+    });
+    expect(readPage(dark)).toContain("```space-style");
+    expect(readPage(dark)).toContain("--root-background-color: #1e1e1e;");
+    expect(readPage(dark)).toContain("--ui-accent-color: #8b5cf6;");
+    expect(readPage(light)).toContain("```space-style");
+    expect(readPage(light)).toContain("--root-background-color: #ffffff;");
+    expect(readPage(light)).toContain("--ui-accent-color: #7c3aed;");
+  });
 });
