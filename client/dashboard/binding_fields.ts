@@ -1,4 +1,4 @@
-import type { Binding, VisibleSpace } from "./types.ts";
+import type { Binding, SpaceBinding } from "./types.ts";
 
 export type HostOption = {
   host: string;
@@ -176,7 +176,7 @@ export function bindingFromAddress(
 }
 
 export function hostOptions(
-  spaces: VisibleSpace[],
+  spaces: SpaceBinding[],
   currentId?: string,
 ): HostOption[] {
   return bindingHostOptions(spaces, undefined, currentId).custom;
@@ -198,7 +198,7 @@ function makeHostOption(
 }
 
 export function bindingHostOptions(
-  spaces: VisibleSpace[],
+  spaces: SpaceBinding[],
   primaryHost: string | undefined,
   currentId?: string,
 ): { primary: HostOption; custom: HostOption[] } {

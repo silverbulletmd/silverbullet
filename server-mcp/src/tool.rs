@@ -1,9 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde_json::{json, Value};
+use silverbullet_server::auth::access::AccessLevel;
 
 /// Always an MCP `CallToolResult` object.
 pub type ToolResult = Value;
@@ -13,6 +14,9 @@ pub type ToolResult = Value;
 pub struct Caller {
     pub username: String,
     pub credential: CallerCredential,
+    /// The label the person chose to mark this app's changes with; `None`
+    /// when they show as the person's own.
+    pub agent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,11 +25,11 @@ pub enum CallerCredential {
     /// Desktop's local user. A multi-space server never yields one: its
     /// `/.mcp` takes OAuth grants only, and it gives such a caller no spaces.
     Local,
-    /// An OAuth grant: the spaces the user consented to, and the credential
-    /// version the grant was made under.
+    /// An OAuth grant: the spaces the user consented to with the access
+    /// granted in each, and the credential version the grant was made under.
     Grant {
         grant_id: String,
-        spaces: BTreeSet<String>,
+        spaces: BTreeMap<String, AccessLevel>,
         credential_version: Option<String>,
     },
 }
@@ -35,6 +39,7 @@ impl Caller {
         Self {
             username: username.into(),
             credential: CallerCredential::Local,
+            agent: None,
         }
     }
 }

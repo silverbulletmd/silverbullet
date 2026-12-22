@@ -44,3 +44,26 @@ export function mcpUnavailableReason(
       return null;
   }
 }
+
+/**
+ * What `GET api/admin/server-info` reports under `chromeSandbox`: whether the
+ * Chrome runtime's browsers run inside Chrome's sandbox. `null` until the
+ * first browser launch decides it, and on servers without a Chrome runtime.
+ */
+export type ChromeSandbox =
+  | { status: "sandboxed" }
+  | { status: "unsandboxed"; reason: string };
+
+/** The line shown with the runtimes, or `null` while it is not known. */
+export function chromeSandboxLabel(
+  sandbox: ChromeSandbox | null | undefined,
+): string | null {
+  switch (sandbox?.status) {
+    case "sandboxed":
+      return "Chrome: sandboxed";
+    case "unsandboxed":
+      return `Chrome: not sandboxed: ${sandbox.reason}`;
+    default:
+      return null;
+  }
+}

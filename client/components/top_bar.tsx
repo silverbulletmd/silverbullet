@@ -12,6 +12,7 @@ export type ActionButton = {
   href?: string;
   mobile?: boolean;
   dropdown?: boolean;
+  pressed?: boolean;
   hasPopup?: boolean;
   expanded?: boolean;
 };
@@ -180,7 +181,7 @@ function SyncProgressIndicator({
             className="progress-ring"
             style={`background: conic-gradient(${color} ${percentage}%, var(--progress-background-color) 0);`}
           />
-          <div className="progress-hole">{percentage}</div>
+          <div className="progress-hole">{percentage}%</div>
         </div>
       </div>
     </div>
@@ -213,6 +214,7 @@ function ActionButtons({
               }
             }}
             title={actionButton.description}
+            aria-pressed={actionButton.pressed}
             className={actionButton.class}
             aria-haspopup={actionButton.hasPopup ? "menu" : undefined}
             aria-expanded={

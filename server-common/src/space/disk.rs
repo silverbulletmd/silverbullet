@@ -123,16 +123,30 @@ impl DiskSpacePrimitives {
     /// Symlinks are deliberately NOT resolved or blocked: linking an external
     /// file or folder into a space (e.g. `~/notes/shared -> /shared/docs`) is a
     /// supported workflow, so the OS follows symlinks on read/write as usual.
+    ///
+    /// On Windows it also refuses, as [`SpaceError::InvalidName`], every other
+    /// spelling NTFS maps onto a file (streams, trailing dots, device names,
+    /// 8.3 short names): the access checks above this layer compare request
+    /// paths lexically and would miss them.
     pub fn safe_path(&self, path: &str) -> Result<PathBuf, SpaceError> {
         let clean = Path::new(path);
 
         for component in clean.components() {
-            if !matches!(
-                component,
-                std::path::Component::Normal(_) | std::path::Component::CurDir
-            ) {
-                return Err(SpaceError::PathOutsideRoot);
+            match component {
+                std::path::Component::Normal(_name) => {
+                    #[cfg(windows)]
+                    if crate::space::windows_unsafe_component(&_name.to_string_lossy()) {
+                        return Err(SpaceError::InvalidName(path.to_string()));
+                    }
+                }
+                std::path::Component::CurDir => {}
+                _ => return Err(SpaceError::PathOutsideRoot),
             }
+        }
+
+        #[cfg(windows)]
+        if path.contains('~') && case::is_short_name_alias(&self.root_path, clean)? {
+            return Err(SpaceError::InvalidName(path.to_string()));
         }
 
         Ok(self.root_path.join(clean))
@@ -529,6 +543,7 @@ impl SpacePrimitives for DiskSpacePrimitives {
         Ok(Listing {
             files,
             folders: Some(folders),
+            ..Default::default()
         })
     }
 
@@ -750,6 +765,111 @@ mod plan_tests {
                 "safe_path({evil:?}) must be PathOutsideRoot"
             );
         }
+    }
+
+    /// Whether `dir` has an 8.3 short name for `long` (short names can be
+    /// off per volume), and what it is.
+    #[cfg(windows)]
+    fn short_name(dir: &Path, long: &str) -> Option<String> {
+        let out = std::process::Command::new("cmd")
+            .args(["/c", "dir", "/x", "/a"])
+            .arg(dir)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|line| {
+                let line = line.trim_end();
+                let rest = line.strip_suffix(long)?.trim_end();
+                let short = rest.rsplit(' ').next()?;
+                short.contains('~').then(|| short.to_string())
+            })
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn refuses_windows_aliases_of_existing_files() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("users.json"), "{}").unwrap();
+        std::fs::create_dir(dir.path().join("git-keys")).unwrap();
+        std::fs::write(dir.path().join("git-keys").join("sample"), "key").unwrap();
+        std::fs::create_dir(dir.path().join("Templates")).unwrap();
+        std::fs::write(dir.path().join("Templates").join("a.md"), "t").unwrap();
+        let sp = DiskSpacePrimitives::new(dir.path(), "").unwrap();
+
+        let mut aliases = vec![
+            "users.json.".to_string(),
+            "users.json ".to_string(),
+            "users.json...".to_string(),
+            "users.json::$DATA".to_string(),
+            "users.json:secret".to_string(),
+            "git-keys./sample".to_string(),
+            "git-keys /sample".to_string(),
+            "git-keys::$INDEX_ALLOCATION/sample".to_string(),
+            "CON.md".to_string(),
+            "nul".to_string(),
+            "a?b.md".to_string(),
+            "Test: Page.md".to_string(),
+        ];
+        if let Some(short) = short_name(dir.path(), "users.json") {
+            aliases.push(short.clone());
+            aliases.push(short.to_ascii_lowercase());
+        }
+        if let Some(short) = short_name(dir.path(), "Templates") {
+            aliases.push(format!("{short}/a.md"));
+        }
+
+        for alias in &aliases {
+            assert!(
+                matches!(sp.read_file(alias), Err(SpaceError::InvalidName(_))),
+                "read {alias:?} must be InvalidName"
+            );
+            assert!(
+                matches!(sp.get_file_meta(alias), Err(SpaceError::InvalidName(_))),
+                "meta {alias:?} must be InvalidName"
+            );
+            assert!(
+                matches!(
+                    sp.write_file(alias, b"pwned", None),
+                    Err(SpaceError::InvalidName(_))
+                ),
+                "write {alias:?} must be InvalidName"
+            );
+            assert!(
+                matches!(sp.delete_file(alias), Err(SpaceError::InvalidName(_))),
+                "delete {alias:?} must be InvalidName"
+            );
+        }
+        // The 8.3 write used to re-case users.json to its short name and
+        // overwrite it.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("users.json")).unwrap(),
+            "{}"
+        );
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let mut names = names;
+        names.sort();
+        assert_eq!(names, ["Templates", "git-keys", "users.json"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn genuine_tilde_names_still_work() {
+        let dir = tempdir().unwrap();
+        let sp = DiskSpacePrimitives::new(dir.path(), "").unwrap();
+        sp.write_file("Draft~2.md", b"draft", None).unwrap();
+        sp.write_file("Old~Notes/Page~1.md", b"page", None).unwrap();
+        assert_eq!(sp.read_file("Draft~2.md").unwrap().0, b"draft");
+        assert_eq!(sp.read_file("draft~2.md").unwrap().0, b"draft");
+        assert_eq!(sp.read_file("Old~Notes/Page~1.md").unwrap().0, b"page");
+        assert!(matches!(
+            sp.read_file("Missing~1.md"),
+            Err(SpaceError::NotFound)
+        ));
+        sp.delete_file("Draft~2.md").unwrap();
     }
 
     #[test]

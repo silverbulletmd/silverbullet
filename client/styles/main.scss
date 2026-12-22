@@ -20,13 +20,6 @@
 @use "../capture/capture";
 @use "keyboard_bar";
 @use "markup_bar";
-@use "workbench";
-@use "workbench_query";
-@use "workbench_data";
-@use "workbench_code";
-@use "workbench_overview";
-@use "workbench_libraries";
-@use "workbench_configuration";
 @use "panel_view";
 
 html,
@@ -37,6 +30,13 @@ body {
   width: 100%;
   overflow: hidden;
   background-color: var(--top-background-color);
+}
+
+// Page links in widgets and rendered Markdown are `a[data-ref]` without an
+// href, which browsers give no pointer by default (in the editor they show
+// the text cursor)
+a[data-ref] {
+  cursor: pointer;
 }
 
 #sb-root {

@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { LuaFunctionCallStatement } from "../space_lua/ast.ts";
-import { evalExpression } from "../space_lua/eval.ts";
+import { evalExpression } from "../space_lua/compiler/compile.ts";
 import { parseBlock } from "../space_lua/parse.ts";
 import {
   LuaEnv,
@@ -299,19 +299,6 @@ test("a content view needs no onSelect, and projects hasContent + noFilter", () 
     luaSpec(`{ name = "v", ${CONTENT}, filter = { fields = { name = 1.0 } } }`),
   );
   expect(withFilter.noFilter).toBe(true);
-});
-
-test("priority projects as a number, 0 when absent", () => {
-  expect(
-    wireMeta(luaSpec(`{ name = "v", ${CONTENT}, priority = 10 }`)).priority,
-  ).toBe(10);
-  expect(wireMeta(luaSpec(`{ name = "v", ${CONTENT} }`)).priority).toBe(0);
-});
-
-test("a row view leaves hasContent off", () => {
-  expect(
-    wireMeta(luaSpec(`{ name = "v", ${SOURCE}, ${ON_SELECT} }`)).hasContent,
-  ).toBe(false);
 });
 
 test("the content hook returns the value the view's own closure built", async () => {

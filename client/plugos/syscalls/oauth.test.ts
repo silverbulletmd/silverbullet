@@ -1,7 +1,7 @@
 import { beforeEach, expect, test, vi } from "vitest";
 
 const proxyFetch = vi.hoisted(() => vi.fn());
-vi.mock("../../space_lua/stdlib/net.ts", () => ({ proxyFetch }));
+vi.mock("./net.ts", () => ({ proxyFetch }));
 
 import { oauthSyscalls } from "./oauth.ts";
 

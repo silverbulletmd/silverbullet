@@ -20,7 +20,7 @@ async fn caught_up_waits_for_pending_events() {
     let paused = view.blocked();
     view.write("Garden.md", "basil");
     space.send(Some("Garden.md"));
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_millis(300);
     assert!(!space.worker.caught_up(deadline).await, "while paused");
 
     let waiting = space

@@ -86,7 +86,7 @@ Deprecated alias for system.invokeFunction.
 ## system.listAccounts
 `system.listAccounts()`
 
-Every account with access to this space, with the current user marked.
+Every account with access to this space, with the current user marked. Only members and admins see the full list; anyone else sees just themselves.
 
 ## system.listCommands
 `system.listCommands()`

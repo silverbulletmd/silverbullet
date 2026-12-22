@@ -5,6 +5,7 @@ Shared presentation for `widgets.board` and `widgets.calendar`: an item's colors
 
 ```space-lua
 -- priority: 30
+-- lazy: true
 dataKit = dataKit or {}
 
 local TONES = {

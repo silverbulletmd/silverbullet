@@ -29,10 +29,10 @@ pub fn routes(state: &Arc<ServerState>) -> Router<Arc<ServerState>> {
     Router::new()
         .route("/.search/status", get(handle_status))
         .route(
-            "/.search/query",
+            QUERY_PATH,
             post(handle_query).route_layer(middleware::from_fn(index_status_header)),
         )
-        .route("/.search/related", post(handle_related))
+        .route(RELATED_PATH, post(handle_related))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(middleware::map_response_with_state(
             state.clone(),
@@ -69,15 +69,8 @@ async fn index_status_header(request: Request, next: Next) -> Response {
     response
 }
 
-/// Search POSTs only read the space.
-pub(crate) fn is_read_post(path: &str) -> bool {
-    matches!(path, "/.search/query" | "/.search/related")
-}
-
-/// Every search endpoint refuses cross-origin cookie requests, reads included.
-pub(crate) fn needs_same_origin(path: &str) -> bool {
-    path.starts_with("/.search/")
-}
+pub(crate) const QUERY_PATH: &str = "/.search/query";
+pub(crate) const RELATED_PATH: &str = "/.search/related";
 
 /// A JSON body that, when it doesn't parse (a mode the backend doesn't have,
 /// an unknown field), is refused as `400 invalid` like any other bad query,

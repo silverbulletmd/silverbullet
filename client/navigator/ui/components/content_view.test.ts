@@ -9,7 +9,7 @@ import {
   buildTestEnv,
   testHost,
 } from "../../../markdown_renderer/compose_test_env.ts";
-import { evalExpression } from "../../../space_lua/eval.ts";
+import { evalExpression } from "../../../space_lua/compiler/compile.ts";
 import { makeFragment } from "../../../space_lua/fragment.ts";
 import { parseExpressionString } from "../../../space_lua/parse.ts";
 import { LuaStackFrame, type LuaTable } from "../../../space_lua/runtime.ts";

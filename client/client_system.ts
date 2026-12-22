@@ -4,26 +4,14 @@ import { BasenameIndex } from "@silverbulletmd/silverbullet/lib/resolve_path";
 import type { SilverBulletHooks } from "@silverbulletmd/silverbullet/type/manifest";
 import { builtinPlugPaths } from "../plugs/builtin_plugs.ts";
 import type { CaptureInvocationContext } from "./capture/invocation.ts";
-import type { Client } from "./client.ts";
-import { createCommandKeyBindings } from "./codemirror/editor_state.ts";
+import { type ClientCore, setBaseUrl, setClientConfig } from "./client_core.ts";
+import { clientCompiledBundles } from "./compiled_bundles.ts";
 import type { Config } from "./config.ts";
 import type { DataStore } from "./data/datastore.ts";
 import type { DataStoreMQ } from "./data/mq.datastore.ts";
 import type { ObjectIndex } from "./data/object_index.ts";
-import { registerEditorCommands } from "./editor_commands.ts";
 import type { EventInterest } from "./event_interest.ts";
 import { recordMark } from "./lib/perf.ts";
-import { setRevisionsAvailable } from "./navigator/builtins.ts";
-import { registerNavigatorCommands } from "./navigator/commands.ts";
-import { restoreDocks, setViewDefaults } from "./navigator/navigator.ts";
-import { clearScriptViews, setLuaEnvSource } from "./navigator/registry.ts";
-import {
-  mergeLegacyDocks,
-  normalizeViewDefaults,
-  type ViewDefaultsTable,
-} from "./navigator/view_defaults.ts";
-import { hiddenPageNames } from "./navigator/views/pages.ts";
-import { followRenames } from "./navigator/views/space_tree_order.ts";
 import { CodeWidgetHook } from "./plugos/hooks/code_widget.ts";
 import { CommandHook } from "./plugos/hooks/command.ts";
 import { DocumentEditorHook } from "./plugos/hooks/document_editor.ts";
@@ -31,13 +19,12 @@ import type { EventHook } from "./plugos/hooks/event.ts";
 import { MQHook } from "./plugos/hooks/mq.ts";
 import { PanelViewHook } from "./plugos/hooks/panel_view.ts";
 import { PlugNamespaceHook } from "./plugos/hooks/plug_namespace.ts";
-import { SlashCommandHook } from "./plugos/hooks/slash_command.ts";
+import type { SlashCommandHook } from "./plugos/hooks/slash_command.ts";
 import { SyscallHook } from "./plugos/hooks/syscall.ts";
 import { KVPrimitivesManifestCache } from "./plugos/manifest_cache.ts";
 import { WorkerSandbox } from "./plugos/sandboxes/worker_sandbox.ts";
 import assetSyscalls from "./plugos/syscalls/asset.ts";
 import { captureSyscalls } from "./plugos/syscalls/capture.ts";
-import { clientCodeWidgetSyscalls } from "./plugos/syscalls/client_code_widget.ts";
 import { clientStoreSyscalls } from "./plugos/syscalls/clientStore.ts";
 import { codeWidgetSyscalls } from "./plugos/syscalls/code_widget.ts";
 import {
@@ -48,7 +35,6 @@ import {
   dataStoreReadSyscalls,
   dataStoreWriteSyscalls,
 } from "./plugos/syscalls/datastore.ts";
-import { editorSyscalls } from "./plugos/syscalls/editor.ts";
 import { eventSyscalls } from "./plugos/syscalls/event.ts";
 import { sandboxFetchSyscalls } from "./plugos/syscalls/fetch.ts";
 import { iconSyscalls } from "./plugos/syscalls/icon.ts";
@@ -57,12 +43,7 @@ import { jsonschemaSyscalls } from "./plugos/syscalls/jsonschema.ts";
 import { languageSyscalls } from "./plugos/syscalls/language.ts";
 import { markdownSyscalls } from "./plugos/syscalls/markdown.ts";
 import { mqSyscalls } from "./plugos/syscalls/mq.ts";
-import { navigatorSyscalls } from "./plugos/syscalls/navigator.ts";
-import { oauthSyscalls } from "./plugos/syscalls/oauth.ts";
-import {
-  clientPageVarsDeps,
-  pageVarsSyscalls,
-} from "./plugos/syscalls/page_vars.ts";
+import { netSyscalls } from "./plugos/syscalls/net.ts";
 import { searchSyscalls } from "./plugos/syscalls/search.ts";
 import { serviceRegistrySyscalls } from "./plugos/syscalls/service_registry.ts";
 import { shellSyscalls } from "./plugos/syscalls/shell.ts";
@@ -70,10 +51,8 @@ import {
   spaceReadSyscalls,
   spaceWriteSyscalls,
 } from "./plugos/syscalls/space.ts";
-import { syncSyscalls } from "./plugos/syscalls/sync.ts";
 import { systemSyscalls } from "./plugos/syscalls/system.ts";
-import { themeSyscalls } from "./plugos/syscalls/theme.ts";
-import { System } from "./plugos/system.ts";
+import { type SysCallMapping, System } from "./plugos/system.ts";
 import { createServerSearch } from "./search/server_search.ts";
 import { ServiceRegistry } from "./service_registry.ts";
 import type { Space } from "./space.ts";
@@ -82,31 +61,38 @@ import {
   type LuaBudget,
   makeLuaBudget,
 } from "./space_lua/budget.ts";
-import { offerStopNotification } from "./space_lua/budget_ui.ts";
+import {
+  type BudgetNotifier,
+  offerStopNotification,
+} from "./space_lua/budget_ui.ts";
 import { fileChangedEvent } from "./space_lua/dependencies.ts";
 import { PageScopes, pageScopeChangedEvent } from "./space_lua/page_scope.ts";
-import { listQuarantined, unquarantine } from "./space_lua/quarantine.ts";
+import { unquarantine } from "./space_lua/quarantine.ts";
 import type { ILuaFunction } from "./space_lua/runtime.ts";
 import { setBoundaryBudgetFactory } from "./space_lua/runtime.ts";
 import { luaSyscalls } from "./space_lua/syscalls.ts";
+import { SCRIPTS_RELOADED } from "./navigator/refresh_triggers.ts";
 import { SpaceLuaEnvironment } from "./space_lua.ts";
 import type { Tooling } from "./tooling_fetch.ts";
 import type { Command } from "./types/command.ts";
-import {
-  querySlashCommand,
-  registerWorkbenchCommands,
-} from "./workbench/commands.tsx";
 
 const mqTimeout = 10000;
 const mqTimeoutRetry = 3;
 
-function resolveViewDefaults(config: Config): ViewDefaultsTable {
-  return mergeLegacyDocks(
-    normalizeViewDefaults(config.get("view.defaults", {})),
-    config.get("view.docks", {}),
-    config.get("navigator.docks", {}),
-  );
-}
+/**
+ * The editor's side of a `ClientSystem`, installed by `registerUiParts`. A
+ * headless client has none.
+ */
+export type ClientSystemUi = {
+  notifier: BudgetNotifier;
+  /** Syscalls that need the editor or the browser, registered by `init`. */
+  syscalls(): SysCallMapping[];
+  /** Pages search leaves out. */
+  hiddenPages(): Set<string>;
+  scriptsLoading(): void;
+  scriptsLoaded(): void;
+  refreshAfterIndex(): Promise<void>;
+};
 
 /**
  * Handles the extension-related mechanisms of the client by wrapping a PlugOS System object as well as Space Lua environments
@@ -126,7 +112,7 @@ const definitionKeys = new Set(["commands", "slashCommands", "codeWidgets"]);
 export class ClientSystem {
   system!: System<SilverBulletHooks>;
   commandHook!: CommandHook;
-  slashCommandHook!: SlashCommandHook;
+  slashCommandHook?: SlashCommandHook;
   namespaceHook!: PlugNamespaceHook;
   codeWidgetHook!: CodeWidgetHook;
   documentEditorHook!: DocumentEditorHook;
@@ -143,8 +129,8 @@ export class ClientSystem {
     { language: string; render: ILuaFunction }
   >();
   scriptsLoaded: boolean = false;
+  ui?: ClientSystemUi;
   private loadLuaScriptsInFlight: Promise<void> | undefined;
-  private lastNotifiedQuarantineRefs: string | null = null;
 
   readonly allKnownFiles = new BasenameIndex();
 
@@ -154,7 +140,7 @@ export class ClientSystem {
   public knownFilesLoaded: boolean = false;
 
   constructor(
-    private client: Client,
+    private client: ClientCore,
     protected mq: DataStoreMQ,
     public ds: DataStore,
     public eventHook: EventHook,
@@ -168,7 +154,28 @@ export class ClientSystem {
       ),
     });
 
-    this.spaceLuaEnv = new SpaceLuaEnvironment(this.system, this.client);
+    setBaseUrl(client.baseUrl);
+    setClientConfig(client.config);
+    const compiled = clientCompiledBundles(
+      client.bootConfig,
+      // A client without a DOM (ClientCore) has no localStorage
+      typeof localStorage !== "undefined" &&
+        !!localStorage.getItem("enableEncryption"),
+      // The read-only folders are the last listing's (`Client.writeAccess`)
+      (path) => !this.readOnlyMode && this.client.writeAccess(path).writable,
+      () => this.client.writeAccessKnown(),
+    );
+    // Compiled scripts stored by earlier versions; a cheap prefix scan once
+    // there are none left
+    ds.batchDeletePrefix(["luaCompiledScripts"]).catch((e) =>
+      console.warn("[Lua] Could not delete old compiled scripts:", e),
+    );
+    this.spaceLuaEnv = new SpaceLuaEnvironment(
+      this.system,
+      () => this.ui?.notifier,
+      compiled.bundles,
+      compiled.upload,
+    );
     this.pageScopes = new PageScopes({
       readPageText: async (name) => {
         try {
@@ -214,36 +221,6 @@ export class ClientSystem {
       !!this.client.bootConfig.disableServiceWorker,
       !!this.client.bootConfig.accountManaged,
     );
-    registerEditorCommands(client, this.commandHook);
-    const { builder } = registerWorkbenchCommands(client, this.commandHook);
-    const gitAvailable =
-      !!this.client.bootConfig.revisions &&
-      this.client.bootConfig.revisions !== "disabled";
-    const revisionsAvailable = !this.readOnlyMode && gitAvailable;
-    setRevisionsAvailable(revisionsAvailable, gitAvailable);
-    registerNavigatorCommands(
-      this.commandHook,
-      revisionsAvailable,
-      gitAvailable,
-    );
-    setViewDefaults(resolveViewDefaults(this.client.config));
-    this.commandHook.on({
-      commandsUpdated: (commandMap) => {
-        this.client.ui?.viewDispatch({
-          type: "update-commands",
-          commands: commandMap,
-        });
-        this.client.editorView.dispatch({
-          effects: this.client.commandKeyHandlerCompartment?.reconfigure(
-            createCommandKeyBindings(this.client),
-          ),
-        });
-      },
-    });
-
-    this.slashCommandHook = new SlashCommandHook(this.client);
-    this.slashCommandHook.addBuiltin(querySlashCommand(client, builder));
-
     this.mqHook = new MQHook(this.system, this.mq, this.client.config);
     this.system.addHook(this.mqHook);
 
@@ -268,15 +245,6 @@ export class ClientSystem {
 
     wirePerFileEvents(this.eventHook);
 
-    this.eventHook.addLocalListener("editor:init", () => restoreDocks());
-
-    // Renamed pages, documents and folders keep their place in the space tree
-    this.eventHook.addLocalListener(
-      "file:renamed",
-      (renames: { from: string; to: string }[]) =>
-        followRenames(renames).catch(console.error),
-    );
-
     setBoundaryBudgetFactory(() =>
       makeLuaBudget({
         busyLimitMs: BUSY_LIMIT_COMMAND_MS,
@@ -286,8 +254,10 @@ export class ClientSystem {
   }
 
   private offerStopBoundary(budget: LuaBudget) {
+    const notifier = this.ui?.notifier;
+    if (!notifier) return;
     offerStopNotification(
-      this.client.ui,
+      notifier,
       "A Lua script has been running for a while",
       budget,
     );
@@ -296,33 +266,24 @@ export class ClientSystem {
   init() {
     // Init is called after the editor is initialized, so we can safely add the command hook
     this.system.addHook(this.commandHook);
-    this.system.addHook(this.slashCommandHook);
+    if (this.slashCommandHook) this.system.addHook(this.slashCommandHook);
 
     // Client code reusing plug-facing helpers (the navigator's built-in
     // views) reaches syscalls through plug-api's late-bound global.
     (globalThis as any).syscall = (name: string, ...args: any[]) =>
       this.system.localSyscall(name, args);
 
-    setLuaEnvSource(() => this.spaceLuaEnv.env);
-
     const search = createServerSearch(this.client, {
-      hiddenPages: () =>
-        hiddenPageNames(
-          this.client.pageListSource === "index",
-          this.client.ui?.viewState.allPages ?? [],
-        ),
+      hiddenPages: () => this.ui?.hiddenPages() ?? new Set(),
     });
     this.system.registerSyscalls(
       [],
       eventSyscalls(this.eventHook, this.client),
-      editorSyscalls(this.client),
       spaceReadSyscalls(this.client),
-      pageVarsSyscalls(this.pageScopes, clientPageVarsDeps(this.client)),
-      systemSyscalls(client, this.readOnlyMode),
-      markdownSyscalls(client),
+      systemSyscalls(this.client, this.readOnlyMode),
+      markdownSyscalls(this.client),
       assetSyscalls(this.system),
       codeWidgetSyscalls(this.codeWidgetHook),
-      clientCodeWidgetSyscalls(this.client),
       languageSyscalls(),
       jsonschemaSyscalls(),
       indexSyscalls(this.objectIndex, this.client),
@@ -336,15 +297,14 @@ export class ClientSystem {
       captureSyscalls(() => this.captureContext, this.client),
       dataStoreReadSyscalls(this.ds, this),
       dataStoreWriteSyscalls(this.ds),
-      syncSyscalls(this.client),
       clientStoreSyscalls(this.ds),
-      themeSyscalls(this.client),
-      oauthSyscalls(this.client),
       configSyscalls(this.client.config),
       searchSyscalls(search),
       iconSyscalls(),
-      navigatorSyscalls(),
+      ...(this.ui?.syscalls() ?? []),
     );
+    // Plugs need the fetch permission; Space Lua has always had net.*
+    this.system.registerSyscalls(["fetch"], netSyscalls(this.client));
 
     if (!this.readOnlyMode) {
       this.system.registerSyscalls([], spaceWriteSyscalls(this.client));
@@ -361,7 +321,10 @@ export class ClientSystem {
   /** Runs `tooling`'s scripts; without it, fetches `/.tooling` first. */
   async loadLuaScripts(tooling?: Tooling): Promise<void> {
     if (this.loadLuaScriptsInFlight) {
-      return this.loadLuaScriptsInFlight;
+      // A load already running may use older scripts than those passed in
+      if (!tooling) return this.loadLuaScriptsInFlight;
+      const next = () => this.loadLuaScripts(tooling);
+      return this.loadLuaScriptsInFlight.then(next, next);
     }
     this.loadLuaScriptsInFlight = this.loadLuaScriptsImpl(tooling).finally(
       () => {
@@ -384,51 +347,34 @@ export class ClientSystem {
     }
     const scripts =
       (tooling ?? (await this.client.fetchTooling()))?.scripts ?? [];
+    // Boot's views render after this load; a reload's are already on screen
+    const reloading = this.scriptsLoaded;
     this.client.config.clear();
-    clearScriptViews();
+    this.ui?.scriptsLoading();
     try {
       await this.spaceLuaEnv.reload(scripts);
       // Only after a complete reload: a partial config would look like removed decorations
       this.objectIndex.reindexChangedTagDecorations().catch((e) => {
         console.error("Could not re-index pages for tag decorations:", e);
       });
+      this.objectIndex.announceScriptsLoaded().catch((e) => {
+        console.error("Error in an index:scriptsLoaded listener:", e);
+      });
     } catch (e: any) {
       console.error("Error loading Lua script:", e.message);
-    }
-
-    const disabled = listQuarantined();
-    if (disabled.length > 0) {
-      const notifiedKey = disabled.slice().sort().join(",");
-      if (notifiedKey !== this.lastNotifiedQuarantineRefs) {
-        this.lastNotifiedQuarantineRefs = notifiedKey;
-        this.client.ui.flashNotification(
-          `${disabled.length} Lua script${
-            disabled.length === 1 ? "" : "s"
-          } disabled: ${disabled.join(", ")}`,
-          "warning",
-          {
-            timeout: 0,
-            actions: [
-              {
-                name: "Re-enable",
-                run: () => void this.reEnableScripts(disabled),
-              },
-            ],
-          },
-        );
-      }
-    } else {
-      this.lastNotifiedQuarantineRefs = null;
     }
 
     this.applyScriptDefinitions();
     this.mqHook.throttledReloadQueues();
 
-    setViewDefaults(resolveViewDefaults(this.client.config));
-
     this.scriptsLoaded = true;
     recordMark("sb:scripts-loaded");
-    this.client.maybeDispatchWidgetsReady();
+    this.ui?.scriptsLoaded();
+    if (reloading) {
+      this.eventHook.dispatchEvent(SCRIPTS_RELOADED).catch((e) => {
+        console.error(`Error in a ${SCRIPTS_RELOADED} listener:`, e);
+      });
+    }
   }
 
   /**
@@ -469,7 +415,7 @@ export class ClientSystem {
     }
 
     this.commandHook.throttledBuildAllCommandsAndEmit();
-    this.slashCommandHook.throttledBuildAllCommands();
+    this.slashCommandHook?.throttledBuildAllCommands();
   }
 
   async loadPlugFromPath(path: string, lastModified: number) {
@@ -480,7 +426,7 @@ export class ClientSystem {
   }
 
   async reloadPlugsFromSpace(space: Space) {
-    console.log("(Re)loading plugs");
+    console.debug("(Re)loading plugs");
     await this.system.unloadAll();
 
     let allPlugs = await space.listPlugs();
@@ -583,12 +529,6 @@ export class ClientSystem {
 
   /** What `reloadState` does once scripts and styles are loaded. */
   public async refreshAfterIndex() {
-    await restoreDocks().catch((e) =>
-      console.error("Could not restore docked views:", e),
-    );
-    // Prewarmed widget results hold values (and closures) from the previous
-    // Lua environment; drop them so widgets render in the new one.
-    this.client.widgetCache.clearPrewarm();
-    this.client.rebuildEditorState({ rerenderWidgets: true });
+    await this.ui?.refreshAfterIndex();
   }
 }

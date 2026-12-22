@@ -59,7 +59,8 @@ test("the picker shows the model card, its download and stored models", () => {
       onRemove: () => {},
     }),
   );
-  expect(html).toContain("None (full-text search only)");
+  expect(html).toContain("Enable semantic search");
+  expect(html).not.toContain("<select");
   expect(html).toContain(
     'href="https://huggingface.co/intfloat/multilingual-e5-small"',
   );
@@ -73,7 +74,7 @@ test("the picker shows the model card, its download and stored models", () => {
   expect(html).not.toContain(">Remove<");
 });
 
-test("the picker lists the offered models in catalog order", () => {
+test("new setups use only the default while older installations can switch explicitly", () => {
   const granite = {
     id: "granite-embedding-97m-multilingual-r2",
     displayName: "Granite Embedding 97M Multilingual R2",
@@ -101,10 +102,26 @@ test("the picker lists the offered models in catalog order", () => {
       onRemove: () => {},
     }),
   );
-  const first = html.indexOf(">Granite Embedding 97M Multilingual R2<");
-  const second = html.indexOf(">Multilingual E5 Small<");
-  expect(first).toBeGreaterThan(-1);
-  expect(second).toBeGreaterThan(first);
+  expect(html).toContain(granite.displayName);
+  expect(html).not.toContain(e5.displayName);
+  expect(html).toMatch(/<input[^>]*checked/);
+  const view = (id: string | null) =>
+    render(
+      h(SearchModelPicker, {
+        model: { ...model, model: id, download: null },
+        busy: false,
+        onSelect: () => {},
+        onRemove: () => {},
+      }),
+    );
+  const off = view(null);
+  expect(off).toContain(granite.displayName);
+  expect(off).not.toContain(e5.displayName);
+  expect(off).not.toMatch(/<input[^>]*checked/);
+  const legacy = view(e5.id);
+  expect(legacy).toContain(e5.displayName);
+  expect(legacy).toContain(`Switch to ${granite.displayName}`);
+  expect(legacy).toMatch(/<input[^>]*checked/);
   expect(html).toContain("Download 220 MB · Memory about 490 MB");
   expect(html).toContain("License: Apache-2.0");
   expect(html).toContain("by IBM, Apache-2.0 license.");

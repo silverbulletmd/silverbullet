@@ -21,6 +21,7 @@ export async function renderRowMarkdown(
   client: Client,
   text: string,
   pageName = client.currentName(),
+  options: { shortWikiLinks?: boolean } = {},
 ): Promise<HTMLElement | undefined> {
   if (!text || !needsMarkdown(text)) return undefined;
   try {
@@ -40,7 +41,8 @@ export async function renderRowMarkdown(
       renderMarkdownToHtml(
         tree,
         {
-          shortWikiLinks: client.config.get("shortWikiLinks", true),
+          shortWikiLinks:
+            options.shortWikiLinks ?? client.config.get("shortWikiLinks", true),
           translateUrls: buildTranslateUrls(client),
         },
         client.ui.viewState.allPages,

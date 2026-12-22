@@ -10,6 +10,13 @@ jobs:
   build-linux:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Main and release tags sign the Windows binaries; the Azure federated
+    # credential trusts only this environment, whose deployment policy allows
+    # only those refs.
+    environment: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && 'windows-signing' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Setup repo
         uses: actions/checkout@v7
@@ -72,6 +79,69 @@ jobs:
             | sudo tar -xJf - -C /opt/freebsd-sysroot ./lib ./usr/lib ./usr/include
           make build-server-releases-freebsd
           make build-cli-releases-freebsd
+
+      # Log in just before signing: the GitHub OIDC assertion is short-lived.
+      - name: Log in to Azure for Windows signing
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Sign Windows binaries (Azure Artifact Signing)
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+        env:
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+          JSIGN_VERSION: "7.6"
+          JSIGN_SHA256: 6cf58aa080e7ff82656f320cff8d4a3bff30408df8766806dcba3740dd839fa5
+          # Microsoft Identity Verification Root Certificate Authority 2020:
+          # Windows trusts it, the runner's CA bundle does not.
+          MS_ROOT_URL: http://www.microsoft.com/pkiops/certs/Microsoft%20Identity%20Verification%20Root%20Certificate%20Authority%202020.crt
+          MS_ROOT_SHA256: 5367F20C7ADE0E2BCA790915056D086B720C33C1FA2A2661ACF787E3292E1270
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y osslsigncode
+          jsign="$RUNNER_TEMP/jsign.jar"
+          curl -fsSL -o "$jsign" "https://github.com/ebourg/jsign/releases/download/$JSIGN_VERSION/jsign-$JSIGN_VERSION.jar"
+          echo "$JSIGN_SHA256  $jsign" | sha256sum -c -
+
+          curl -fsSL -o "$RUNNER_TEMP/msroot.crt" "$MS_ROOT_URL"
+          fingerprint=$(openssl x509 -inform DER -in "$RUNNER_TEMP/msroot.crt" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d :)
+          [[ "$fingerprint" == "$MS_ROOT_SHA256" ]] || { echo "::error::Unexpected Microsoft root certificate: $fingerprint"; exit 1; }
+          ca="$RUNNER_TEMP/ca.pem"
+          { cat /etc/ssl/certs/ca-certificates.crt; openssl x509 -inform DER -in "$RUNNER_TEMP/msroot.crt"; } > "$ca"
+
+          token=$(az account get-access-token --resource https://codesigning.azure.net --query accessToken -o tsv)
+          echo "::add-mask::$token"
+          endpoint=${AZURE_SIGNING_ENDPOINT#https://}
+
+          for zip_file in silverbullet-server-windows-x86_64.zip sb-windows-x86_64.zip; do
+            echo "=== Signing $zip_file ==="
+            zip_file="$(pwd)/$zip_file"
+            work_dir=$(mktemp -d)
+            unzip -o "$zip_file" -d "$work_dir"
+            binary=$(ls "$work_dir")
+            java -jar "$jsign" \
+              --storetype TRUSTEDSIGNING \
+              --keystore "${endpoint%/}" \
+              --storepass "$token" \
+              --alias "$AZURE_SIGNING_ACCOUNT/$AZURE_SIGNING_PROFILE" \
+              --tsaurl http://timestamp.acs.microsoft.com \
+              --tsmode RFC3161 \
+              --name SilverBullet \
+              --url https://silverbullet.md \
+              "$work_dir/$binary"
+            report=$(osslsigncode verify -in "$work_dir/$binary" -CAfile "$ca" -TSA-CAfile "$ca" 2>&1) || { echo "$report"; exit 1; }
+            grep -q "Subject: CN=Caelum Zef Hemel," <<<"$report" || { echo "$report"; echo "::error::$binary is not signed by Caelum Zef Hemel"; exit 1; }
+            grep -q "Timestamp Server Signature verification: ok" <<<"$report" || { echo "$report"; echo "::error::$binary has no valid timestamp"; exit 1; }
+            echo "$binary: signed and verified"
+            rm "$zip_file"
+            (cd "$work_dir" && zip "$zip_file" "$binary")
+            rm -rf "$work_dir"
+          done
 
       - name: Upload release zips (linux/windows/freebsd)
         uses: actions/upload-artifact@v7

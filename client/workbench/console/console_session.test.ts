@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { PageScopes } from "../../space_lua/page_scope.ts";
 import {
   LuaEnv,
@@ -110,8 +110,7 @@ test("locals survive a space env reload and globals follow it", async () => {
 test("a runaway loop offers stop and logs a stopped row", async () => {
   const { session, log, toasts } = setup(50);
   const running = session.run("while true do end");
-  await new Promise((r) => setTimeout(r, 200));
-  expect(toasts).toHaveLength(1);
+  await vi.waitFor(() => expect(toasts).toHaveLength(1));
   toasts[0].o.actions.find((a: any) => a.name === "Stop").run();
   await running;
   expect(log.entries.at(-1)).toMatchObject({ kind: "stopped" });
@@ -155,6 +154,17 @@ test("expression errors carry the console ref and in-bounds offsets", async () =
   expect(err).toBeInstanceOf(LuaRuntimeError);
   expect(err.sf.astCtx?.ref).toBe("console#1");
   expect([err.sf.astCtx?.from, err.sf.astCtx?.to]).toEqual([0, 11]);
+});
+
+test("error() in an expression points inside the input, not the return prefix", async () => {
+  const { session, log } = setup();
+  await session.run('error("Help")');
+  const err = value(log.entries.at(-1)!) as LuaRuntimeError;
+  expect(err).toBeInstanceOf(LuaRuntimeError);
+  for (let sf = err.sf; sf; sf = sf.parent!) {
+    if (sf.astCtx?.from === undefined) break;
+    expect(sf.astCtx.from).toBeGreaterThanOrEqual(0);
+  }
 });
 
 test("syntax errors carry the console ref", async () => {

@@ -12,8 +12,17 @@ use silverbullet_server_common::page::is_library_page;
 
 use crate::{router::run_blocking, state::ServerState};
 
+/// Readable by anyone and authored only by the space's own members: a host
+/// mounting an anonymously writable source serves strangers' pages too.
+/// Sources are asked per request: they change without the host's rebuild.
 pub(crate) fn is_public(state: &ServerState) -> bool {
-    state.anonymous_readable && !state.anonymous_writable
+    state.anonymous_readable
+        && !state.anonymous_writable
+        && !state.mounts.as_ref().is_some_and(|mounts| {
+            mounts
+                .sources()
+                .any(|source| source.config.access() == crate::multi::config::SpaceAccess::Write)
+        })
 }
 
 pub(crate) fn origin(headers: &HeaderMap) -> Option<String> {

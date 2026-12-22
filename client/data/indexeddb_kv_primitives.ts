@@ -1,4 +1,4 @@
-import type { KvPrimitives, KvQueryOptions } from "./kv_primitives.ts";
+import type { LocalKvPrimitives, KvQueryOptions } from "./kv_primitives.ts";
 import { type IDBPDatabase, openDB } from "idb";
 
 import type { KV, KvKey } from "../../plug-api/types/datastore.ts";
@@ -19,7 +19,7 @@ export const idbStats = {
 };
 (globalThis as any).sbIdbStats = idbStats;
 
-export class IndexedDBKvPrimitives implements KvPrimitives {
+export class IndexedDBKvPrimitives implements LocalKvPrimitives {
   db!: IDBPDatabase<any>;
 
   constructor(private dbName: string) {}
@@ -55,9 +55,17 @@ export class IndexedDBKvPrimitives implements KvPrimitives {
   }
 
   async batchSet(entries: KV[]): Promise<void> {
-    idbStats.writes += entries.length;
+    return this.batchInsert([], entries, () => {});
+  }
+
+  async batchInsert(inserts: KV[], entries: KV[], guard: () => void) {
+    guard();
+    idbStats.writes += inserts.length + entries.length;
     const tx = this.db.transaction(objectStoreName, "readwrite");
     await Promise.all([
+      ...inserts.map(({ key, value }) =>
+        tx.store.add(value, this.buildKey(key)),
+      ),
       ...entries.map(({ key, value }) =>
         tx.store.put(value, this.buildKey(key)),
       ),

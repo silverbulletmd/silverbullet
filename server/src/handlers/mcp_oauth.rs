@@ -4,7 +4,6 @@
 //! the per-space `/.auth/*` flow: it issues only audience-bound MCP tokens and
 //! never the legacy ones space endpoints accept.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -23,14 +22,16 @@ use silverbullet_server_common::SpacePrimitives;
 use crate::auth::mcp::client_auth::{self, Credentials};
 use crate::auth::mcp::clients::{is_metadata_url, resolve_client, McpClient, DCR_PREFIX};
 use crate::auth::mcp::consent::{
-    authorization_redirect, complete_consent, ConsentApprover, ConsentDecision, ConsentRequest,
-    TOO_MANY_APPS,
+    authorization_redirect, complete_consent, default_label, ConsentApprover, ConsentDecision,
+    ConsentRequest, TOO_MANY_APPS,
 };
-use crate::auth::mcp::grants::{ClientKind, Grant, NewGrant, RotateError};
+use crate::auth::mcp::grants::{
+    ClientKind, Grant, GrantAccess, GrantAttribution, GrantSpace, NewGrant, RotateError,
+};
 use crate::auth::mcp::{
     authorization_server_metadata, canonical_mcp_url, canonical_origin, is_loopback_redirect,
-    protected_resource_metadata, redirect_allowed, McpAccessClaims, McpCodeGrant, McpOAuthState,
-    McpRefreshClaims, ACCESS_TTL_SECS, SCOPE,
+    protected_resource_metadata, redirect_allowed, Grantable, McpAccessClaims, McpCodeGrant,
+    McpOAuthState, McpRefreshClaims, ACCESS_TTL_SECS, SCOPE,
 };
 use crate::auth::oauth::verify_pkce;
 use crate::auth::{LoginManager, OAuthError};
@@ -135,10 +136,15 @@ impl ConsentApprover for SessionConsent {
         };
         let spaces: Vec<minijinja::Value> = st
             .accounts
-            .writable_spaces(&username)
+            .grantable_spaces(&username)
             .into_iter()
             .map(|space| {
-                minijinja::context! { id => space.id, name => space.name, shared => space.shared }
+                minijinja::context! {
+                    id => space.id,
+                    name => space.name,
+                    shared => space.shared,
+                    writable => space.writable,
+                }
             })
             .collect();
         let redirect_host = reqwest::Url::parse(&req.redirect_uri)
@@ -155,18 +161,6 @@ impl ConsentApprover for SessionConsent {
             McpClient::Cimd(meta) => meta.logo_uri.clone(),
             McpClient::Dcr(_) => None,
         };
-        let mut fields = vec![
-            ("response_type", "code".to_string()),
-            ("client_id", req.client.id().to_string()),
-            ("redirect_uri", req.redirect_uri.clone()),
-            ("code_challenge", req.code_challenge.clone()),
-            ("code_challenge_method", "S256".to_string()),
-            ("resource", req.resource.clone()),
-            ("scope", SCOPE.to_string()),
-        ];
-        if let Some(state) = &req.state {
-            fields.push(("state", state.clone()));
-        }
         self.render(
             StatusCode::OK,
             minijinja::context! {
@@ -175,12 +169,14 @@ impl ConsentApprover for SessionConsent {
                 host_prefix => "",
                 space_name => st.accounts.server_name(),
                 client_name => req.client.display_name(),
+                person => st.accounts.display_name(&username),
                 username => username,
                 verified_host => req.client.verified_host(),
                 redirect_host => redirect_host,
                 logo_uri => logo_uri,
                 spaces => spaces,
-                fields => fields,
+                label => default_label(&req.client.display_name(), req.client.verified_host()),
+                fields => authorize_fields(&req),
                 csrf_token => self.csrf.csrf_token(&self.session(headers)),
             },
         )
@@ -209,13 +205,23 @@ impl ConsentApprover for SessionConsent {
             );
         }
         let decision = match single(form, "decision") {
-            Ok(Some("approve")) => ConsentDecision::Approve {
-                username,
-                spaces: form
-                    .iter()
-                    .filter(|(name, _)| name == "space")
-                    .map(|(_, value)| value.clone())
-                    .collect(),
+            Ok(Some("switch")) => {
+                let page = form_urlencoded::Serializer::new(format!("{AUTHORIZE_PATH}?"))
+                    .extend_pairs(authorize_fields(&req))
+                    .finish();
+                return crate::handlers::oauth::switch_account(
+                    &self.csrf,
+                    headers,
+                    &st.accounts.login_url(&page),
+                );
+            }
+            Ok(Some("approve")) => match approval_from_form(form) {
+                Ok((spaces, attribution)) => ConsentDecision::Approve {
+                    username,
+                    spaces,
+                    attribution,
+                },
+                Err(message) => return self.error_page(StatusCode::BAD_REQUEST, message),
             },
             Ok(Some("deny")) => ConsentDecision::Deny,
             _ => {
@@ -227,6 +233,50 @@ impl ConsentApprover for SessionConsent {
             Err(error) => self.error_page(StatusCode::BAD_REQUEST, error.description()),
         }
     }
+}
+
+/// The authorize request `req` was made with: the consent form posts these
+/// back, and "use a different account" returns to them.
+fn authorize_fields(req: &ConsentRequest) -> Vec<(&'static str, String)> {
+    let mut fields = vec![
+        ("response_type", "code".to_string()),
+        ("client_id", req.client.id().to_string()),
+        ("redirect_uri", req.redirect_uri.clone()),
+        ("code_challenge", req.code_challenge.clone()),
+        ("code_challenge_method", "S256".to_string()),
+        ("resource", req.resource.clone()),
+        ("scope", SCOPE.to_string()),
+    ];
+    if let Some(state) = &req.state {
+        fields.push(("state", state.clone()));
+    }
+    fields
+}
+
+/// The ticked spaces with the access chosen for each (`access:<id>`, write
+/// when absent), and the label section. The label is checked by
+/// [`complete_consent`]; a disabled field is simply not posted.
+fn approval_from_form(
+    form: &[(String, String)],
+) -> Result<(Vec<GrantSpace>, GrantAttribution), &'static str> {
+    let mut spaces = Vec::new();
+    for (_, id) in form.iter().filter(|(name, _)| name == "space") {
+        let access = match single(form, &format!("access:{id}")) {
+            Ok(None | Some("write")) => GrantAccess::Write,
+            Ok(Some("read")) => GrantAccess::Read,
+            _ => return Err("Choose Read only or Read and write for each space."),
+        };
+        spaces.push(GrantSpace {
+            id: id.clone(),
+            access,
+        });
+    }
+    let show = matches!(single(form, "attribution_show"), Ok(Some("on")));
+    let label = single(form, "attribution_label")
+        .map_err(|_| "Give one name to show for this app.")?
+        .unwrap_or_default()
+        .to_string();
+    Ok((spaces, GrantAttribution { show, label }))
 }
 
 fn found(location: String) -> Response {
@@ -588,23 +638,13 @@ async fn exchange_code(
         ));
     }
     let credential_version = code.credential_version.clone();
-    // Only spaces still writable now.
-    let writable: HashSet<String> = st
-        .accounts
-        .writable_spaces(&code.username)
-        .into_iter()
-        .map(|space| space.id)
-        .collect();
+    // Only spaces the user can still open, and write access only where they
+    // can still write: a role can drop between consent and redeeming.
     let consented = !code.spaces.is_empty();
-    let mut spaces: Vec<String> = Vec::new();
-    for space in code.spaces {
-        if writable.contains(&space) && !spaces.contains(&space) {
-            spaces.push(space);
-        }
-    }
+    let spaces = Grantable::for_user(st.accounts.as_ref(), &code.username).clamp(code.spaces);
     if consented && spaces.is_empty() {
         return Err(OAuthError::InvalidGrant(
-            "none of the approved spaces is writable any more",
+            "none of the approved spaces is available any more",
         ));
     }
     let new_grant = NewGrant {
@@ -623,7 +663,7 @@ async fn exchange_code(
         resource: resource.to_string(),
         spaces,
         scope: SCOPE.into(),
-        access: "write".into(),
+        attribution: code.attribution,
         credential_version,
     };
     let store = st.clone();
@@ -797,7 +837,7 @@ fn token_pair(
             grant: grant.id.clone(),
             client_id: grant.client_id.clone(),
             scope: SCOPE.into(),
-            spaces: grant.spaces.clone(),
+            spaces: grant.spaces.iter().map(|space| space.id.clone()).collect(),
             token_use: String::new(),
         })
         .map_err(failed)?;
@@ -907,66 +947,4 @@ async fn blocking<T: Send + 'static>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const TEMPLATE: &str = include_str!("../../../client/html/authorize.html");
-
-    fn render(context: minijinja::Value) -> String {
-        let mut env = minijinja::Environment::new();
-        env.set_auto_escape_callback(|_| minijinja::AutoEscape::Html);
-        env.render_str(TEMPLATE, context).unwrap()
-    }
-
-    #[test]
-    fn legacy_authorize_page_still_renders() {
-        let page = render(minijinja::context! {
-            host_prefix => "/notes",
-            space_name => "Notes",
-            username => "writer-one",
-            device_name => "An application",
-            client_id => "silverbullet-cli",
-            client_name => "SilverBullet CLI",
-            redirect_uri => "http://127.0.0.1:5000/cb",
-            state => "s",
-            code_challenge => "c",
-            csrf_token => "t",
-            device_flow => false,
-        });
-        assert!(page.contains("href=\"/notes/.client/app.css\""), "{page}");
-        assert!(page.contains("src=\"/notes/.client/logo.png\""));
-        assert!(page.contains("<h1>Authorize access</h1>"));
-        assert!(page.contains("action=\"&#x2f;notes/.auth/authorize\""));
-        assert!(!page.contains("/.auth/central/assets"));
-    }
-
-    #[test]
-    fn mcp_error_page_uses_central_assets() {
-        let page = render(minijinja::context! {
-            asset_base => "/.auth/central/assets",
-            host_prefix => "",
-            mcp => true,
-            error => "Nope <b>",
-        });
-        assert!(page.contains("href=\"/.auth/central/assets/app.css\""));
-        assert!(page.contains("Nope &lt;b&gt;"));
-        assert!(!page.contains("<form"));
-    }
-
-    #[test]
-    fn repeated_parameters_are_refused() {
-        let pairs = parse_pairs(b"a=1&b=2&a=3&c=x%20y");
-        assert_eq!(single(&pairs, "a"), Err(()));
-        assert_eq!(single(&pairs, "b"), Ok(Some("2")));
-        assert_eq!(single(&pairs, "c"), Ok(Some("x y")));
-        assert_eq!(single(&pairs, "d"), Ok(None));
-    }
-
-    #[test]
-    fn challenge_must_be_an_s256_digest() {
-        assert!(valid_challenge(&crate::auth::oauth::challenge_for("v")));
-        assert!(!valid_challenge("short"));
-        assert!(!valid_challenge(&"a".repeat(42).replace('a', "+")));
-        assert!(!valid_challenge(&format!("{}=", "a".repeat(42))));
-    }
-}
+mod tests;

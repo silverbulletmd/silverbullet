@@ -29,6 +29,10 @@ pub struct ChromeConfig {
     pub user_data_dir: String,
     pub show: bool,
     pub log_console: bool,
+    /// Start Chrome without its sandbox (`runtime.chromeNoSandbox` in
+    /// `server.json`), where it would not work and a sandboxed launch does
+    /// not show it.
+    pub no_sandbox: bool,
 }
 
 impl ChromeConfig {
@@ -79,6 +83,7 @@ impl ChromeConfig {
             user_data_dir,
             show,
             log_console,
+            no_sandbox: false,
         })
     }
 }

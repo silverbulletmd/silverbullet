@@ -1,4 +1,5 @@
 import { Button } from "@silverbulletmd/silverbullet/ui";
+import type { ComponentChildren } from "preact";
 import type { Client } from "../../client.ts";
 import { LuaLineInput } from "../shared/lua_line_input.tsx";
 import type { AttributeType } from "./query_attributes.ts";
@@ -34,12 +35,18 @@ export function AttributeSelect({
   value,
   label = "Attribute",
   withTypes = true,
+  names,
+  children,
   onChange,
 }: {
   builder: QueryBuilder;
   value: string;
   label?: string;
   withTypes?: boolean;
+  /** The attributes to offer; by default every offered one */
+  names?: string[];
+  /** Choices listed before the attributes */
+  children?: ComponentChildren;
   onChange: (name: string) => void;
 }) {
   return (
@@ -49,10 +56,11 @@ export function AttributeSelect({
       value={value}
       onChange={(e) => onChange(e.currentTarget.value)}
     >
-      {builder.offeredAttributes().map((f) => (
-        <option key={f.name} value={f.name}>
-          {f.name}
-          {withTypes ? ` · ${TYPE_LABEL[builder.typeOf(f.name)]}` : ""}
+      {children}
+      {(names ?? builder.offeredAttributes().map((f) => f.name)).map((n) => (
+        <option key={n} value={n}>
+          {n}
+          {withTypes ? ` · ${TYPE_LABEL[builder.typeOf(n)]}` : ""}
         </option>
       ))}
     </select>

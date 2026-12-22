@@ -10,12 +10,26 @@ export const SCRIPT_STATUS_TITLES: Record<ScriptRecord["status"], string> = {
   failed: "Failed to load",
   stopped: "Stopped while loading; quarantined from the next load",
   quarantined: "Quarantined: skipped until re-enabled or edited",
+  lazy: "Lazy: waiting for first use of a name it defines",
 };
 
-export type ScriptFilter = "all" | "loaded" | "failed" | "quarantined" | "boot";
+export function scriptStatusTitle(r: ScriptRecord): string {
+  if (r.lazy && r.status === "loaded") {
+    return "Lazy: loaded on first use";
+  }
+  return SCRIPT_STATUS_TITLES[r.status];
+}
+
+export type ScriptFilter =
+  | "all"
+  | "loaded"
+  | "lazy"
+  | "failed"
+  | "quarantined"
+  | "boot";
 // A script stopped during this load is quarantined from the next one
 const FILTER_STATUSES: Record<
-  Exclude<ScriptFilter, "all" | "boot">,
+  Exclude<ScriptFilter, "all" | "boot" | "lazy">,
   ScriptStatus[]
 > = {
   loaded: ["loaded"],
@@ -26,6 +40,7 @@ const FILTER_STATUSES: Record<
 function matchesFilter(r: ScriptRecord, filter: ScriptFilter): boolean {
   if (filter === "all") return true;
   if (filter === "boot") return r.boot;
+  if (filter === "lazy") return r.lazy;
   return FILTER_STATUSES[filter].includes(r.status);
 }
 
@@ -44,13 +59,14 @@ export function scriptCounts(
   return {
     all: scripts.length,
     loaded: scripts.filter((r) => matchesFilter(r, "loaded")).length,
+    lazy: scripts.filter((r) => matchesFilter(r, "lazy")).length,
     failed: scripts.filter((r) => matchesFilter(r, "failed")).length,
     quarantined: scripts.filter((r) => matchesFilter(r, "quarantined")).length,
     boot: scripts.filter((r) => matchesFilter(r, "boot")).length,
   };
 }
 
-/** A quarantined script didn't run, so it has no time to show. */
+/** A quarantined or not yet loaded lazy script didn't run, so it has no time to show. */
 export function formatLoadTime(r: ScriptRecord): string {
   if (!hasRun(r)) return "–";
   return r.ms < 1 ? "<1 ms" : `${Math.round(r.ms)} ms`;

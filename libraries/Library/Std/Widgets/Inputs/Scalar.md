@@ -5,6 +5,7 @@ Scalar controls and shared text editing behavior. Internal implementation of [[L
 
 ```space-lua
 -- priority: 40
+-- lazy: true
 widgets = widgets or {}
 local linkSegments = widgets.inputCompletion.linkSegments
 local hasLinks = widgets.inputCompletion.hasLinks
@@ -342,8 +343,13 @@ local function pickerPair(cfg)
     title = cfg.label,
     ["aria-label"] = cfg.label,
     value = cfg.pickerValue,
-    onclick = function()
-      if picker.showPicker then pcall(function() picker.showPicker() end) end
+    onclick = function(e)
+      if not picker.showPicker then return end
+      pcall(function()
+        picker.showPicker()
+        -- In Firefox the same click would toggle the open picker closed.
+        if picker.matches(":open") then e.preventDefault() end
+      end)
     end,
     oninput = function(e)
       local picked = normalizePicked(e.target.value)

@@ -40,6 +40,9 @@ test("a read-only member cannot write or enter another space or administration",
     "Note",
   );
   await waitForEditorReady(page);
+  const checkbox = page.locator(".sb-checkbox input");
+  await expect(checkbox).toBeDisabled();
+  await expect(checkbox).not.toBeChecked();
   await page.locator(".cm-content").click();
   await page.keyboard.insertText("Forbidden edit");
   await expect(page.locator(".cm-content")).not.toContainText("Forbidden edit");

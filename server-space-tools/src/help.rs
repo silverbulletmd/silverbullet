@@ -109,14 +109,20 @@ impl Voice {
         folders_how: "read \"Name/\" to list one",
         read_agents: "read it",
         no_spaces: "(no spaces available)",
-        spaces_header: "| Space | id | Runtime |\n| --- | --- | --- |",
+        spaces_header: "| Space | id | Runtime | Description |\n| --- | --- | --- | --- |",
         space_row: |row| {
-            let runtime = if row.runtime.unwrap_or(true) {
+            let runtime = if row.read_only {
+                "no: read-only for this connection, so `write`, `edit`, `lua` and `screenshot` are refused"
+            } else if row.runtime.unwrap_or(true) {
                 "yes"
             } else {
                 "no: `lua` and `screenshot` are unavailable"
             };
-            format!("| {} | `{}` | {runtime} |", row.name, row.id)
+            let description = row.description.as_deref().map_or("-".into(), table_cell);
+            format!(
+                "| {} | `{}` | {runtime} | {description} |",
+                row.name, row.id
+            )
         },
         pick_space: "Pass a space's name (or id) as `space`.",
         operations: None,
@@ -175,6 +181,24 @@ pub struct SpaceRow {
     /// `None` when unknown without a connection (the CLI's table).
     pub runtime: Option<bool>,
     pub selected: bool,
+    /// What the space is for, when it has a description.
+    pub description: Option<String>,
+    /// The caller may read the space but not change it.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+const DESCRIPTION_CHARS: usize = 500;
+
+/// `text` as one markdown table cell: on one line, `|` escaped, and cut to
+/// [`DESCRIPTION_CHARS`].
+pub fn table_cell(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut cell: String = line.chars().take(DESCRIPTION_CHARS).collect();
+    if line.chars().count() > DESCRIPTION_CHARS {
+        cell.push('…');
+    }
+    cell.replace('|', "\\|")
 }
 
 /// `p.key` for a Lua identifier, `p["key"]` otherwise.
@@ -592,7 +616,33 @@ mod tests {
             location: Some(format!("/spaces/{id}")),
             runtime,
             selected,
+            description: None,
+            read_only: false,
         }
+    }
+
+    #[test]
+    fn mcp_overview_shows_descriptions_in_a_trailing_column() {
+        let mut with = row("u-1", "Kitchen", Some(true), false);
+        with.description = Some("Recipes | meal plans\nand shopping".into());
+        let without = row("u-2", "Work", Some(true), false);
+        let out = render_overview(&[with, without], None, &[], &Voice::MCP, "", None);
+        assert!(
+            out.contains("| Space | id | Runtime | Description |"),
+            "{out}"
+        );
+        assert!(
+            out.contains("| Kitchen | `u-1` | yes | Recipes \\| meal plans and shopping |"),
+            "{out}"
+        );
+        assert!(out.contains("| Work | `u-2` | yes | - |"), "{out}");
+    }
+
+    #[test]
+    fn long_descriptions_are_truncated_to_500_characters() {
+        assert_eq!(table_cell(&"é".repeat(600)).chars().count(), 501);
+        assert!(table_cell(&"a".repeat(600)).ends_with('…'));
+        assert_eq!(table_cell("short"), "short");
     }
 
     fn data() -> HelpData {
@@ -672,10 +722,10 @@ mod tests {
         let expected = "\
 # Spaces
 
-| Space | id | Runtime |
-| --- | --- | --- |
-| Alpha | `alpha-1` | yes |
-| Beta | `beta-2` | no: `lua` and `screenshot` are unavailable |
+| Space | id | Runtime | Description |
+| --- | --- | --- | --- |
+| Alpha | `alpha-1` | yes | - |
+| Beta | `beta-2` | no: `lua` and `screenshot` are unavailable | - |
 
 Pass a space's name (or id) as `space`.
 

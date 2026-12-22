@@ -313,6 +313,7 @@ fn member(role: MemberRole) -> MemberEntry {
         role,
         runtime_api: false,
         runtime_api_explicit: true,
+        listed: true,
         extra: Default::default(),
     }
 }
@@ -494,6 +495,16 @@ mod semantic {
 
     /// A data root with two spaces, `notes` opted in and `plain` not.
     fn boot(root: &std::path::Path, fake: &Arc<FakeEmbedder>) -> Arc<MultiManager> {
+        use silverbullet_server_search::semantic::size::SEMANTIC_MAX_PAGES;
+        boot_with_max_pages(root, fake, SEMANTIC_MAX_PAGES)
+    }
+
+    /// [`boot`] with semantic search's size limit lowered to `max_pages`.
+    fn boot_with_max_pages(
+        root: &std::path::Path,
+        fake: &Arc<FakeEmbedder>,
+        max_pages: u64,
+    ) -> Arc<MultiManager> {
         for (dir, page) in [("notes", "Fern.md"), ("plain", "Moss.md")] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
             std::fs::write(root.join(dir).join(page), "green fronds and mats\n").unwrap();
@@ -526,7 +537,8 @@ mod semantic {
         std::fs::write(root.join("server.json"), server.to_string()).unwrap();
         let mut deps = deps(root);
         deps.search = crate::search::SpaceSearch::in_root(crate::search::search_root(root))
-            .with_semantic(SemanticService::with_embedder(fake.clone()));
+            .with_semantic(SemanticService::with_embedder(fake.clone()))
+            .with_semantic_max_pages(max_pages);
         MultiManager::boot(root.to_path_buf(), deps, BTreeSet::new()).unwrap()
     }
 
@@ -639,16 +651,16 @@ mod semantic {
     /// its status says it has more pages than it is tuned for.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_semantic_space_above_the_limit_reports_the_warning() {
-        use silverbullet_server_search::semantic::size::SEMANTIC_MAX_PAGES;
+        const MAX: u64 = 3;
         let dir = tempfile::tempdir().unwrap();
         let notes = dir.path().join("notes");
         std::fs::create_dir_all(&notes).unwrap();
         // With `boot`'s Fern.md, one page over the limit.
-        for i in 0..SEMANTIC_MAX_PAGES {
+        for i in 0..MAX {
             std::fs::write(notes.join(format!("Orchard {i}.md")), "apple blossom\n").unwrap();
         }
         let fake = Arc::new(FakeEmbedder::new());
-        let m = boot(dir.path(), &fake);
+        let m = boot_with_max_pages(dir.path(), &fake, MAX);
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let s = status(&m, "notes").await;
@@ -656,7 +668,7 @@ mod semantic {
                 assert_eq!(s["backend"], "semantic");
                 assert_eq!(
                     s["reason"],
-                    "This space has more pages than semantic search is tuned for (5,000); results may be less relevant."
+                    "This space has more pages than semantic search is tuned for (3); results may be less relevant."
                 );
                 break;
             }

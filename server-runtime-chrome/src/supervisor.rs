@@ -223,6 +223,25 @@ impl OwnedBrowser {
             Err(_) => Err("stop browser timed out".into()),
         }
     }
+
+    /// Kills the browser process while others may still hold this handle, and
+    /// waits until it has exited. The process stays unreaped (so its pid stays
+    /// ours) until the last handle drops.
+    pub(crate) async fn kill_shared(&self) -> Result<(), String> {
+        let identity = self
+            .identity
+            .ok_or("stop browser: process id unknown, browser still in use")?;
+        let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT;
+        let mut signal = true;
+        while crate::metrics::kill_process(identity, signal) {
+            signal = false;
+            if tokio::time::Instant::now() >= deadline {
+                return Err("stop browser timed out".into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for OwnedBrowser {
@@ -231,15 +250,21 @@ impl Drop for OwnedBrowser {
     }
 }
 
+/// Starts a browser on `profile`, inside Chrome's sandbox when `sandbox`
+/// (see `SandboxChoice`, which decides).
 pub(crate) async fn launch_browser(
     config: &ChromeConfig,
     profile: &std::path::Path,
+    sandbox: bool,
 ) -> Result<OwnedBrowser, String> {
     let mut builder = BrowserConfig::builder()
         .chrome_executable(&config.chrome_path)
         .user_data_dir(profile)
-        .window_size(800, 600)
-        .no_sandbox()
+        .window_size(800, 600);
+    if !sandbox {
+        builder = builder.no_sandbox();
+    }
+    builder = builder
         .arg(("host-resolver-rules", "MAP *.runtime.localhost 127.0.0.1"))
         .args([
             "disable-dev-shm-usage",

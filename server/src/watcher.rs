@@ -17,6 +17,7 @@ use silverbullet_server_common::{FileMeta, SpaceError, SpacePrimitives};
 
 mod startup;
 
+use crate::auth::Actor;
 use crate::fs_guard::{ExpectedWrite, FsGuard};
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -48,7 +49,7 @@ pub struct RenameDetails {
 }
 
 impl FsEvent {
-    fn change(name: String, last_modified: i64) -> Self {
+    pub(crate) fn change(name: String, last_modified: i64) -> Self {
         Self {
             name,
             action: FsAction::Change,
@@ -131,6 +132,39 @@ pub struct EventOrigin {
     pub source: Option<String>,
 }
 
+impl EventOrigin {
+    /// A change `actor` made. One an MCP app made for them is always source
+    /// `mcp`, whatever the request declared.
+    pub(crate) fn by_actor(
+        actor: Actor,
+        client_id: Option<String>,
+        source: Option<String>,
+    ) -> Self {
+        let person = actor.full_name.or(actor.username);
+        let source = if actor.agent.is_some() {
+            Some("mcp".to_string())
+        } else {
+            source
+        };
+        EventOrigin {
+            kind: EventOriginKind::User,
+            display_name: attributed_name(person.as_deref(), actor.agent.as_deref()),
+            email: actor.email,
+            client_id,
+            source,
+        }
+    }
+}
+
+/// "Ada Lovelace (Notes Helper)", or just the label when there is no person
+/// name, as for Desktop's local user.
+pub fn attributed_name(person: Option<&str>, agent: Option<&str>) -> Option<String> {
+    match (person, agent) {
+        (Some(person), Some(agent)) => Some(format!("{person} ({agent})")),
+        (person, agent) => person.or(agent).map(str::to_string),
+    }
+}
+
 fn enrich_event(
     mut event: FsEvent,
     meta: Option<&FileMeta>,
@@ -172,13 +206,9 @@ fn enrich_event(
 
 fn origin_for(hit: Option<ExpectedWrite>) -> EventOrigin {
     match hit {
-        Some(expected) => EventOrigin {
-            kind: EventOriginKind::User,
-            display_name: expected.actor.full_name.or(expected.actor.username),
-            email: expected.actor.email,
-            client_id: expected.client_id,
-            source: expected.source,
-        },
+        Some(expected) => {
+            EventOrigin::by_actor(expected.actor, expected.client_id, expected.source)
+        }
         None => EventOrigin {
             kind: EventOriginKind::External,
             display_name: None,
@@ -1212,5 +1242,40 @@ mod tests {
         );
         let origin = origin_for(guard.lookup_expected_write("a.md", "hash1"));
         assert_eq!(origin.display_name.as_deref(), Some("ada"));
+    }
+
+    #[test]
+    fn origin_names_person_and_agent() {
+        let guard = FsGuard::default();
+        guard.record_expected_write(
+            "a.md",
+            "hash1",
+            Actor {
+                username: Some("ada".into()),
+                full_name: Some("Ada Lovelace".into()),
+                email: Some("ada@example.org".into()),
+                agent: Some("Notes Helper".into()),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        let origin = origin_for(guard.lookup_expected_write("a.md", "hash1"));
+        assert_eq!(
+            origin.display_name.as_deref(),
+            Some("Ada Lovelace (Notes Helper)")
+        );
+        assert_eq!(origin.source.as_deref(), Some("mcp"));
+        assert_eq!(origin.email.as_deref(), Some("ada@example.org"));
+    }
+
+    #[test]
+    fn attributed_name_without_person_is_the_label() {
+        assert_eq!(
+            attributed_name(None, Some("Notes Helper")).as_deref(),
+            Some("Notes Helper")
+        );
+        assert_eq!(attributed_name(Some("Ada"), None).as_deref(), Some("Ada"));
+        assert_eq!(attributed_name(None, None), None);
     }
 }

@@ -91,9 +91,19 @@ local function defineSlashTemplates()
   end
 end
 
-defineSlashTemplates()
+local defined = false
+local function ensureSlashTemplates()
+  if defined then return end
+  defined = true
+  defineSlashTemplates()
+end
+
+event.listen {
+  name = "index:scriptsLoaded",
+  run = ensureSlashTemplates
+}
 event.listen {
   name = "index:ready",
-  run = defineSlashTemplates
+  run = ensureSlashTemplates
 }
 ```

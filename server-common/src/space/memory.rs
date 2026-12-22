@@ -91,6 +91,7 @@ impl SpacePrimitives for MemorySpacePrimitives {
         Ok(Listing {
             files: self.fetch_file_list()?,
             folders: Some(self.folders.lock().unwrap().iter().cloned().collect()),
+            ..Default::default()
         })
     }
 

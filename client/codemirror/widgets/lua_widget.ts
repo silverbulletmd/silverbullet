@@ -6,6 +6,7 @@ export type { EventPayLoad } from "./widget_body.ts";
 
 import { encodeRef, type Ref } from "@silverbulletmd/silverbullet/lib/ref";
 import type { Client } from "../../client.ts";
+import type { WidgetMeta } from "../../widget_cache.ts";
 import {
   type PopupEntry,
   togglePopupMenu,
@@ -14,6 +15,7 @@ import { recordMeasure } from "../../lib/perf.ts";
 import { Disposers } from "../../lib/util.ts";
 import {
   disposeRendered,
+  type RenderContext,
   type RenderedValue,
   renderValue,
 } from "../../markdown_renderer/compose.ts";
@@ -21,7 +23,7 @@ import { liveContextForClient } from "../../markdown_renderer/compose_client.ts"
 import type { ViewValue } from "../../navigator/view_value.ts";
 import type { Tracker } from "../../space_lua/dependencies.ts";
 import { isLuaWidgetError } from "../../space_lua/render_lua_markdown.ts";
-import { activeWidgets } from "./code_widget.ts";
+import { queryWidgetCalls } from "../../workbench/query/query_widgets.ts";
 import { blockDirectiveAt } from "./block_directive.ts";
 import {
   bindMenu,
@@ -32,6 +34,7 @@ import {
   widgetMenusInMargin,
 } from "./block_menu.ts";
 import { type BlockSpan, blockSpanAt } from "./block_span.ts";
+import { activeWidgets } from "./code_widget.ts";
 import {
   copyValue,
   type DirectiveTarget,
@@ -66,14 +69,32 @@ export { OccurrenceKeys } from "../decoration_regions.ts";
  * includes the frame's border, so it is held as a border-box size: a
  * content-box min-height would add the border again and grow the widget.
  */
-function holdHeight(div: HTMLElement, height: number): void {
+export function holdHeight(div: HTMLElement, height: number): void {
   div.style.boxSizing = "border-box";
   div.style.minHeight = `${height}px`;
 }
 
+/**
+ * Give a widget that hasn't rendered yet the size it had last time: its
+ * height, and for a block its width too, centred like a table breaking out
+ * of the text column, so the frame doesn't widen when the content arrives.
+ * The wrapper must already hold `div`.
+ */
+export function holdSize(div: HTMLElement, meta: WidgetMeta): void {
+  if (meta.height > 0) holdHeight(div, meta.height);
+  if (meta.block && meta.width) {
+    div.style.width = `${meta.width}px`;
+    div.parentElement?.classList.add(heldWidthClass);
+  }
+}
+
+const heldWidthClass = "sb-lua-held-width";
+
 function releaseHeight(div: HTMLElement): void {
   div.style.minHeight = "";
   div.style.boxSizing = "";
+  div.style.width = "";
+  div.parentElement?.classList.remove(heldWidthClass);
 }
 
 export type LuaWidgetContent = ViewValue | WidgetObject | string;
@@ -279,7 +300,7 @@ export class LuaWidget extends WidgetType {
     return this.opts.cacheKey;
   }
 
-  private get cachesResult(): boolean {
+  get cachesResult(): boolean {
     const kind = this.opts.host.kind;
     // Editable DOM and its callbacks belong to a mount, never a source cache.
     return kind !== "panel" && kind !== "object";
@@ -311,7 +332,8 @@ export class LuaWidget extends WidgetType {
     }
   }
 
-  private prewarm(): Promise<LuaWidgetContent | null> {
+  /** The widget's result, computed once per cache key (see WidgetCache). */
+  prewarm(): Promise<LuaWidgetContent | null> {
     const { client, cacheKey, expressionText, callback } = this.opts;
     const page = client.currentName();
     return client.widgetCache.prewarmResult(cacheKey, (track) =>
@@ -359,9 +381,7 @@ export class LuaWidget extends WidgetType {
       innerDiv.className += cachedMeta.block
         ? " sb-lua-directive-block"
         : " sb-lua-directive-inline";
-      if (cachedMeta.height > 0) {
-        holdHeight(innerDiv, cachedMeta.height);
-      }
+      holdSize(innerDiv, cachedMeta);
     }
 
     const renderStart = performance.now();
@@ -541,6 +561,81 @@ export class LuaWidget extends WidgetType {
     return host.kind === "directive" && host.formula !== undefined && !luaError;
   }
 
+  /** What commit shows for `rendered`, and whether it shows as a block. */
+  private presentValue(
+    rendered: RenderedValue,
+    luaError: boolean,
+  ): { block: boolean; valueNode: HTMLElement } {
+    const host = this.opts.host;
+    const hideValue = this.hidesValue(luaError);
+    const block = rendered.block && !hideValue;
+    if (hideValue) disposeRendered(rendered.node);
+    const valueNode =
+      host.kind !== "directive" || !host.label
+        ? rendered.node
+        : hideValue
+          ? hiddenPageVar(host.label, host.formula!)
+          : labelPageVar(rendered.node, host.label, block);
+    return { block, valueNode };
+  }
+
+  /**
+   * The widget's result as toDOM would show it, rendered in `ctx` without
+   * mounting it, for measuring its height before it scrolls into view (see
+   * height_probe.ts). Undefined when there is nothing to measure: no result,
+   * or a view or sandbox, which only know their size once mounted.
+   */
+  async renderDetached(
+    ctx: RenderContext,
+  ): Promise<
+    { wrapper: HTMLElement; content: HTMLElement; block: boolean } | undefined
+  > {
+    if (!this.cachesResult) return;
+    let value = await this.prewarm();
+    const luaError = isLuaWidgetError(value);
+    const hideValue = this.hidesValue(luaError);
+    if (value === null || value === undefined) {
+      if (!this.renderEmpty && !hideValue) return;
+      value = { markdown: "nil", _isWidget: true };
+    }
+    const rendered = await renderValue(value, ctx);
+    if (
+      rendered.kind === "view" ||
+      rendered.kind === "sandbox" ||
+      rendered.node.querySelector("[data-sandbox-content], .sb-inline-view") ||
+      (rendered.empty && rendered.fromWidget && !hideValue)
+    ) {
+      disposeRendered(rendered.node);
+      return;
+    }
+    // Same classes, in the same order, as renderInto and commit set
+    const content = document.createElement("div");
+    content.classList.toggle("sb-lua-error", luaError);
+    if (rendered.chrome.cssClasses) {
+      content.className = rendered.chrome.cssClasses.join(" ");
+    }
+    const { block, valueNode } = this.presentValue(rendered, luaError);
+    content.classList.add(
+      block ? "sb-lua-directive-block" : "sb-lua-directive-inline",
+    );
+    const host = this.opts.host;
+    if (host.kind === "transclusion" && host.openRef) {
+      content.dataset.sbSource = encodeRef(host.openRef);
+    }
+    content.append(
+      this.wrap(block, valueNode, {
+        kind: rendered.kind,
+        bakeable: rendered.bakeable,
+        copyable: rendered.copyable,
+        luaError,
+      }),
+    );
+    const wrapper = document.createElement("span");
+    wrapper.className = "sb-lua-wrapper";
+    wrapper.append(content);
+    return { wrapper, content, block };
+  }
+
   private commit(
     div: HTMLElement,
     version: number,
@@ -550,8 +645,7 @@ export class LuaWidget extends WidgetType {
   ): void {
     const client = this.opts.client;
     this.scope.dispose();
-    const hideValue = this.hidesValue(luaError);
-    const block = rendered.block && !hideValue;
+    const { block, valueNode } = this.presentValue(rendered, luaError);
     // Reloads render into the same div, so replace the kind class rather than append
     div.classList.remove("sb-lua-directive-block", "sb-lua-directive-inline");
     div.classList.add(
@@ -571,13 +665,6 @@ export class LuaWidget extends WidgetType {
     if (host.kind === "transclusion" && host.openRef) {
       div.dataset.sbSource = encodeRef(host.openRef);
     }
-    if (hideValue) disposeRendered(rendered.node);
-    const valueNode =
-      host.kind !== "directive" || !host.label
-        ? rendered.node
-        : hideValue
-          ? hiddenPageVar(host.label, host.formula!)
-          : labelPageVar(rendered.node, host.label, block);
     disposeRendered(div);
     div.replaceChildren(this.wrap(block, valueNode, shown));
     this.registerMenu(div, block, shown);
@@ -589,6 +676,7 @@ export class LuaWidget extends WidgetType {
         client.widgetCache.setCachedWidgetMeta(this.opts.cacheKey, {
           height: div.offsetHeight,
           block: true,
+          width: div.offsetWidth,
         });
         client.editorView.requestMeasure();
       });
@@ -607,6 +695,7 @@ export class LuaWidget extends WidgetType {
       client.widgetCache.setCachedWidgetMeta(this.opts.cacheKey, {
         height: div.offsetHeight,
         block,
+        width: block ? div.offsetWidth : undefined,
       });
       // Skip during IME composition to avoid caret jumps, and while a
       // completion is open: setting the selection, even to where it is,
@@ -781,7 +870,10 @@ export class LuaWidget extends WidgetType {
     }
     const label =
       host.kind === "directive"
-        ? isQueryExpression(this.opts.expressionText)
+        ? isQueryExpression(
+            this.opts.expressionText,
+            queryWidgetCalls(this.opts.client),
+          )
           ? "Query"
           : "Expression"
         : host.kind === "transclusion"

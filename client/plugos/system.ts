@@ -36,11 +36,13 @@ export type SyscallDefinition = {
   dependsOn?: (...args: any[]) => string[];
 } & LuaFunctionDocumentation;
 
-type RegisteredSyscall = {
+export type RegisteredSyscall = {
   requiredPermissions: string[];
   callback: SyscallSignature;
   dependsOn?: (...args: any[]) => string[];
 } & LuaFunctionDocumentation;
+
+export const EMPTY_SYSCALL_CTX: SyscallContext = Object.freeze({});
 
 export type SystemOptions = {
   manifestCache?: ManifestCache<any>;
@@ -49,6 +51,7 @@ export type SystemOptions = {
 
 export class System<HookT> extends EventEmitter<SystemEvents<HookT>> {
   registeredSyscalls = new Map<string, RegisteredSyscall>();
+  syscallVersion = 0;
   protected plugs = new Map<string, Plug<HookT>>();
   protected enabledHooks = new Set<Hook<HookT>>();
 
@@ -100,6 +103,7 @@ export class System<HookT> extends EventEmitter<SystemEvents<HookT>> {
           see: `API/${namespace}`,
           ...metadata,
         });
+        this.syscallVersion++;
       }
     }
   }
@@ -133,6 +137,14 @@ export class System<HookT> extends EventEmitter<SystemEvents<HookT>> {
 
   localSyscall(name: string, args: any[]): Promise<any> {
     return this.syscall({}, name, args);
+  }
+
+  localSyscallSync(name: string, args: any[]): any {
+    const syscall = this.registeredSyscalls.get(name);
+    if (!syscall) {
+      throw Error(`Unregistered syscall ${name}`);
+    }
+    return syscall.callback(EMPTY_SYSCALL_CTX, ...args);
   }
 
   syscall(ctx: SyscallContext, name: string, args: any[]): Promise<any> {
@@ -188,7 +200,7 @@ export class System<HookT> extends EventEmitter<SystemEvents<HookT>> {
     if (this.plugs.has(manifest.name)) {
       this.unload(manifest.name);
     }
-    console.log("Activated plug", manifest.name);
+    console.debug("Activated plug", manifest.name);
     this.plugs.set(manifest.name, plug);
 
     await this.emit("plugLoaded", plug);

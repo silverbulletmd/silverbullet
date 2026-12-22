@@ -1,3 +1,10 @@
+import { isTaggedFloat } from "../numeric.ts";
+import {
+  argError as argErrorFor,
+  checkInteger as checkIntegerFor,
+  checkNumber as checkNumberFor,
+} from "./args.ts";
+
 // Supported specifiers set: [diuoxXaAfeEgGcspq%]
 // Supported flags set: [-+0# ]
 // Width and precision via digits or `*`
@@ -97,7 +104,7 @@ function parseSpec(
   }
 
   if (i >= len) {
-    throw new Error("invalid format (missing specifier)");
+    throw new Error(`invalid conversion '%${fmt.slice(start)}' to 'format'`);
   }
 
   return {
@@ -133,6 +140,14 @@ function addSign(s: string, flags: number): string {
   if (flags & FLAG_PLUS) return `+${s}`;
   if (flags & FLAG_SPACE) return ` ${s}`;
   return s;
+}
+
+/**
+ * Digits of a non-negative integer. Beyond 2^53 JS prints 17 significant
+ * digits and zeros; Lua prints every digit of the value.
+ */
+function intDigits(abs: number, base: number): string {
+  return abs < 2 ** 53 ? abs.toString(base) : BigInt(abs).toString(base);
 }
 
 function formatInt(n: number, spec: FormatSpec): string {
@@ -173,10 +188,10 @@ function formatInt(n: number, spec: FormatSpec): string {
     const bv = BigInt(v) + (1n << 64n);
     digits = bv.toString(base);
   } else if (unsigned) {
-    digits = v.toString(base);
+    digits = intDigits(v, base);
   } else {
     neg = v < 0;
-    digits = (neg ? -v : v).toString(base);
+    digits = intDigits(neg ? -v : v, base);
   }
 
   if (upper) digits = digits.toUpperCase();
@@ -209,6 +224,112 @@ function formatInt(n: number, spec: FormatSpec): string {
   return pad(result, spec.width, spec.flags, numPad);
 }
 
+// C's printf rounds the exact binary value of a double half to even. JS's
+// toFixed/toExponential are exact too, except that they round exact ties
+// up, and toFixed switches to exponent notation from 1e21. A tie at `p`
+// digits is exactly representable, so rounding to `p + 1` digits ends in 5:
+// only then, or past toFixed's range, take the exact (BigInt) path.
+
+/** Exact decimal expansion of a finite positive double: 0.digits × 10^point */
+function exactDecimal(abs: number): { digits: string; point: number } {
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, abs);
+  const bits = view.getBigUint64(0);
+  const biased = Number((bits >> 52n) & 0x7ffn);
+  let mant = bits & 0xfffffffffffffn;
+  let e: number;
+  if (biased === 0) {
+    e = -1074; // subnormal
+  } else {
+    mant |= 1n << 52n;
+    e = biased - 1075;
+  }
+  if (e >= 0) {
+    const digits = (mant << BigInt(e)).toString();
+    return { digits, point: digits.length };
+  }
+  // mant × 2^e = mant × 5^-e × 10^e
+  const digits = (mant * 5n ** BigInt(-e)).toString();
+  return { digits, point: digits.length + e };
+}
+
+/**
+ * Rounds 0.digits × 10^point to its first `keep` digits, half to even.
+ * A carry out of the top digit adds a digit and moves the point.
+ */
+function roundDigits(
+  digits: string,
+  point: number,
+  keep: number,
+): { digits: string; point: number } {
+  if (keep < 0) return { digits: "", point };
+  if (keep >= digits.length) return { digits, point };
+  const next = digits.charCodeAt(keep) - 48;
+  const up =
+    next > 5 ||
+    (next === 5 &&
+      (/[1-9]/.test(digits.slice(keep + 1)) ||
+        (keep > 0 && (digits.charCodeAt(keep - 1) - 48) % 2 === 1)));
+  const kept = digits.slice(0, keep).split("");
+  if (!up) return { digits: kept.join(""), point };
+  let i = keep - 1;
+  while (i >= 0 && kept[i] === "9") kept[i--] = "0";
+  if (i < 0) return { digits: `1${kept.join("")}`, point: point + 1 };
+  kept[i] = String.fromCharCode(kept[i].charCodeAt(0) + 1);
+  return { digits: kept.join(""), point };
+}
+
+/** %.<prec>f of a finite non-negative number */
+function toFixedC(abs: number, prec: number): string {
+  if (abs < 1e21 && prec < 100) {
+    const probe = abs.toFixed(prec + 1);
+    if (probe[probe.length - 1] !== "5") return abs.toFixed(prec);
+  }
+  if (abs === 0) return prec > 0 ? `0.${"0".repeat(prec)}` : "0";
+  const x = exactDecimal(abs);
+  const r = roundDigits(x.digits, x.point, x.point + prec);
+  let all = r.digits;
+  let point = r.point;
+  if (point < 1) {
+    all = "0".repeat(1 - point) + all;
+    point = 1;
+  }
+  all = all.padEnd(point + prec, "0");
+  const int = all.slice(0, point);
+  return prec > 0 ? `${int}.${all.slice(point, point + prec)}` : int;
+}
+
+/** %.<prec>e of a finite non-negative number, as mantissa and exponent */
+function toExponentialC(
+  abs: number,
+  prec: number,
+): { mant: string; exp: number } {
+  if (prec < 100) {
+    const probe = abs.toExponential(prec + 1);
+    if (probe[probe.indexOf("e") - 1] !== "5") {
+      const s = abs.toExponential(prec);
+      const i = s.indexOf("e");
+      return { mant: s.slice(0, i), exp: Number(s.slice(i + 1)) };
+    }
+  }
+  if (abs === 0) {
+    return { mant: prec > 0 ? `0.${"0".repeat(prec)}` : "0", exp: 0 };
+  }
+  const x = exactDecimal(abs);
+  const r = roundDigits(x.digits, x.point, prec + 1);
+  const d = r.digits.slice(0, prec + 1).padEnd(prec + 1, "0");
+  return {
+    mant: prec > 0 ? `${d[0]}.${d.slice(1)}` : d[0],
+    exp: r.point - 1,
+  };
+}
+
+/** C's exponent suffix: a sign and at least two digits */
+function expSuffix(exp: number): string {
+  const a = Math.abs(exp);
+  return `e${exp < 0 ? "-" : "+"}${a < 10 ? "0" : ""}${a}`;
+}
+
 function formatFloat(n: number, spec: FormatSpec): string {
   const code = spec.spec;
   const upper = code === 69 || code === 71 || code === 70;
@@ -237,28 +358,21 @@ function formatFloat(n: number, spec: FormatSpec): string {
 
   if (lower === 102) {
     // 'f'
-    body = abs.toFixed(prec);
+    body = toFixedC(abs, prec);
   } else if (lower === 101) {
     // 'e'
-    body = abs.toExponential(prec);
-    // Ensure exponent has at least 2 digits
-    body = ensureExpTwoDigits(body);
+    const e = toExponentialC(abs, prec);
+    body = `${e.mant}${expSuffix(e.exp)}`;
   } else {
     // 'g'
     const gPrec = prec === 0 ? 1 : prec;
-    if (abs === 0) {
-      body = "0";
+    // C rule: X is the exponent 'e' style would print (after rounding, 0
+    // for zero); use 'e' unless gPrec > X >= -4
+    const e = toExponentialC(abs, gPrec - 1);
+    if (e.exp < -4 || e.exp >= gPrec) {
+      body = `${e.mant}${expSuffix(e.exp)}`;
     } else {
-      // C rule: use 'e' if exponent < -4 or exponent >= precision
-      const exp = Math.floor(Math.log10(abs));
-      if (exp < -4 || exp >= gPrec) {
-        body = abs.toExponential(gPrec - 1);
-        body = ensureExpTwoDigits(body);
-      } else {
-        // Number of decimals = precision - (exponent + 1)
-        const decimals = gPrec - (exp + 1);
-        body = abs.toFixed(decimals);
-      }
+      body = toFixedC(abs, gPrec - 1 - e.exp);
     }
     // Strip trailing zeros unless '#' flag
     if (!(spec.flags & FLAG_HASH)) {
@@ -312,21 +426,6 @@ function findExpIndex(s: string): number {
     if (c === 101 || c === 69) return i; // 'e' or 'E'
   }
   return -1;
-}
-
-// Ensure exponent part has at least 2 digits
-function ensureExpTwoDigits(s: string): string {
-  const idx = findExpIndex(s);
-  if (idx === -1) return s;
-  // idx+1 is sign, idx+2... are digits
-  const signIdx = idx + 1;
-  if (signIdx >= s.length) return s;
-  const digitStart = signIdx + 1;
-  const expLen = s.length - digitStart;
-  if (expLen < 2) {
-    return `${s.slice(0, digitStart)}0${s.slice(digitStart)}`;
-  }
-  return s;
 }
 
 // Strip trailing zeros from '%g' output
@@ -574,7 +673,7 @@ function quoteString(s: string): string {
       // '"', '\\', '\n': backslash + literal char
       out += "\\";
       out += String.fromCharCode(c);
-    } else if (c < 32) {
+    } else if (c < 32 || c === 127) {
       const next = i + 1 < s.length ? s.charCodeAt(i + 1) : -1;
       const isNextDigit = next >= 48 && next <= 57;
       if (isNextDigit) {
@@ -609,24 +708,25 @@ function quoteFloat(n: number): string {
   return formatHexFloat(n, spec);
 }
 
-function formatQ(v: unknown): string {
+function formatQ(v: unknown, argNo: number): string {
   if (v === null || v === undefined) return "nil";
   if (v === true) return "true";
   if (v === false) return "false";
-
+  if (typeof v === "string") return quoteString(v);
+  if (isTaggedFloat(v)) return quoteFloat(v.value);
   if (typeof v === "number") {
-    if (v === 0 && 1 / v === -Infinity) return quoteFloat(v);
-    if (Number.isInteger(v) && Number.isFinite(v)) {
-      return v.toString();
+    if (Number.isInteger(v) && !(v === 0 && 1 / v === -Infinity)) {
+      // math.mininteger has no decimal literal (its negation overflows)
+      if (v === -(2 ** 63)) return "0x8000000000000000";
+      return (v < 0 ? "-" : "") + intDigits(Math.abs(v), 10);
     }
     return quoteFloat(v);
   }
-
-  return quoteString(String(v));
+  throw argError(argNo, "value has no literal form");
 }
 
 function formatChar(n: number): string {
-  return String.fromCharCode(n & 0x7f);
+  return String.fromCharCode(n & 0xff);
 }
 
 const objectIds = new WeakMap<WeakKey, number>();
@@ -663,6 +763,42 @@ function formatPointer(v: unknown, spec: FormatSpec): string {
   return pad(s, spec.width, spec.flags, false);
 }
 
+function argError(argNo: number, msg: string): Error {
+  return argErrorFor(argNo, "format", msg);
+}
+const checkNumber = (v: unknown, argNo: number) =>
+  checkNumberFor(v, argNo, "format");
+const checkInteger = (v: unknown, argNo: number) =>
+  checkIntegerFor(v, argNo, "format");
+
+/**
+ * The conversion each argument of `fmt` goes to, in order (42, `*`, for a
+ * `*` width or precision). string.format uses it to convert the `%s`
+ * arguments with tostring (which may run `__tostring`) before formatting.
+ */
+export function formatArgSpecs(fmt: string): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < fmt.length; i++) {
+    if (fmt.charCodeAt(i) !== 37) continue;
+    if (fmt.charCodeAt(i + 1) === 37) {
+      i++;
+      continue;
+    }
+    if (i + 1 >= fmt.length) break; // luaFormat raises
+    const { spec, end } = parseSpec(fmt, i + 1);
+    if (spec.width === -1) out.push(42);
+    if (spec.prec === -1) out.push(42);
+    out.push(spec.spec);
+    i = end;
+  }
+  return out;
+}
+
+/**
+ * Lua's string.format over Lua values: numbers may be tagged floats, numeric
+ * conversions take numbers or numeric strings, `%s` takes strings (other
+ * values are formatted with String: string.format converts them first).
+ */
 export function luaFormat(fmt: string, ...args: any[]): string {
   let out = "";
   let ai = 0; // arg index
@@ -681,7 +817,7 @@ export function luaFormat(fmt: string, ...args: any[]): string {
 
     i++;
     if (i >= len) {
-      throw new Error("invalid format (ends with '%')");
+      throw new Error("invalid conversion '%' to 'format'");
     }
 
     // '%%' into literal '%'
@@ -691,12 +827,18 @@ export function luaFormat(fmt: string, ...args: any[]): string {
       continue;
     }
 
+    const specStart = i;
     const { spec, end } = parseSpec(fmt, i);
     i = end + 1;
+    // Argument `ai` is Lua's argument #ai + 2 (the format is #1)
+    const next = (): any => {
+      if (ai >= args.length) throw argError(ai + 2, "no value");
+      return args[ai++];
+    };
 
     let width = spec.width;
     if (width === -1) {
-      width = Number(args[ai++]) || 0;
+      width = checkInteger(next(), ai + 1);
       if (width < 0) {
         spec.flags |= FLAG_MINUS;
         width = -width;
@@ -704,7 +846,7 @@ export function luaFormat(fmt: string, ...args: any[]): string {
       spec.width = width;
     }
     if (spec.prec === -1) {
-      let p = Number(args[ai++]) || 0;
+      let p = checkInteger(next(), ai + 1);
       if (p < 0) {
         spec.hasPrec = false;
         p = 0;
@@ -716,7 +858,7 @@ export function luaFormat(fmt: string, ...args: any[]): string {
     switch (code) {
       case 97:
       case 65: // 'a', 'A'
-        out += formatHexFloat(Number(args[ai++]), spec);
+        out += formatHexFloat(checkNumber(next(), ai + 1), spec);
         break;
       case 100:
       case 105:
@@ -724,7 +866,7 @@ export function luaFormat(fmt: string, ...args: any[]): string {
       case 111:
       case 120:
       case 88: // 'o', 'x', 'X'
-        out += formatInt(Number(args[ai++]), spec);
+        out += formatInt(checkInteger(next(), ai + 1), spec);
         break;
       case 102:
       case 101:
@@ -732,11 +874,11 @@ export function luaFormat(fmt: string, ...args: any[]): string {
       case 103:
       case 71:
       case 70: // 'g', 'G', 'F'
-        out += formatFloat(Number(args[ai++]), spec);
+        out += formatFloat(checkNumber(next(), ai + 1), spec);
         break;
       case 99: // 'c'
         out += pad(
-          formatChar(Number(args[ai++])),
+          formatChar(checkInteger(next(), ai + 1)),
           spec.width,
           spec.flags,
           false,
@@ -744,17 +886,20 @@ export function luaFormat(fmt: string, ...args: any[]): string {
         break;
       case 112: {
         // 'p'
-        out += formatPointer(args[ai++], spec);
+        out += formatPointer(next(), spec);
         break;
       }
       case 113: {
         // 'q'
-        out += formatQ(args[ai++]);
+        if (end !== specStart) {
+          throw new Error("specifier '%q' cannot have modifiers");
+        }
+        out += formatQ(next(), ai + 1);
         break;
       }
       case 115: {
         // 's'
-        let s = String(args[ai++]);
+        let s = String(next());
         if (spec.hasPrec && s.length > spec.prec) {
           s = s.slice(0, spec.prec);
         }
@@ -763,7 +908,7 @@ export function luaFormat(fmt: string, ...args: any[]): string {
       }
       default:
         throw new Error(
-          `invalid format specifier '${String.fromCharCode(code)}'`,
+          `invalid conversion '%${fmt.slice(specStart, end + 1)}' to 'format'`,
         );
     }
   }

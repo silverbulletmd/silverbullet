@@ -51,6 +51,9 @@ pub struct FeedEntry {
     /// content change shows rather than a whole new page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub renamed_from: Option<String>,
+    /// The name of the space this change belongs to, on a host's merged feed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
     /// Empty on deletes and renames: a rename's content change is counted
     /// on the edit entry under the new name.
     #[serde(flatten)]
@@ -104,9 +107,29 @@ pub fn recent_changes(
     cursor: Option<&str>,
     limit: usize,
 ) -> Result<Feed, FeedError> {
-    let limit = limit.max(1);
-    let chunk = (limit * 10).max(200);
-    let mut feed = walk::collect(store, cursor, limit, chunk)?;
+    let mut feed = walk_batch(store, cursor, limit)?;
     digests::fill(store, &mut feed.entries);
     Ok(feed)
+}
+
+/// The cursor a batch of `limit` from `cursor` ends at, without its digests.
+/// A batch is the start of any larger one from the same cursor (entries are
+/// listed in walk order, each once its burst is closed), so this is also
+/// where a larger batch's first `limit` entries end.
+pub fn cursor_after(
+    store: &RevisionStore,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<Option<String>, FeedError> {
+    Ok(walk_batch(store, cursor, limit)?.cursor)
+}
+
+fn walk_batch(
+    store: &RevisionStore,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<Feed, FeedError> {
+    let limit = limit.max(1);
+    let chunk = (limit * 10).max(200);
+    walk::collect(store, cursor, limit, chunk)
 }

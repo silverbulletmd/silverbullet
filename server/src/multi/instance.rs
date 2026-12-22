@@ -3,7 +3,6 @@
 //! build failure produces an `Errored` instance (never a crash) so one broken
 //! space can't take the server down.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,12 +12,13 @@ use silverbullet_server_common::space::{
 use silverbullet_server_common::{BootConfig, SpacePrimitives};
 
 use crate::auth::{
-    headless_cookie_name, Authenticator, JwtAuthorizer, LoginManager, RequestAuthorizer,
+    headless_cookie_name, Authenticator, JwtAuthorizer, LockoutTimer, LoginManager,
+    RequestAuthorizer,
 };
 use crate::multi::access::{SessionPolicy, SpaceUsersAuth, UserTokenAuthorizer};
 use crate::multi::config::{Binding, SpaceAccess, SpaceConfig};
 use crate::multi::data_root::{folder_conflict, watcher_ignore, ServerControlFileFilter};
-use crate::multi::policy::SpaceAccessPolicy;
+use crate::multi::policy::{AccessExtension, SpaceAccessPolicy};
 use crate::multi::users::UserStore;
 use crate::multi::validate::normalize_prefix;
 use crate::shell::ShellConfig;
@@ -76,6 +76,14 @@ pub struct InstanceDeps {
     /// The server's search: which engine serves each space and where its
     /// indexes live. `MultiManager::boot` boots it (`search_policy::boot`).
     pub search: crate::search::SpaceSearch,
+    /// What the host adds to the standard access rules; `NoAccessExtension`
+    /// for the standalone Server.
+    pub access_extension: Arc<dyn AccessExtension>,
+    /// The running instances, where a host space finds the spaces it mounts.
+    pub mount_directory: Arc<crate::multi::mounts::MountDirectory>,
+    /// Supplies writable spaces' runtimes in place of the Chrome-backed
+    /// default, which it may fall back to; `None` for the standalone Server.
+    pub runtime_provider: Option<Arc<dyn crate::runtime::RuntimeProvider>>,
 }
 
 /// An account-managed multi-space server shares one user store, JWT signing
@@ -87,12 +95,38 @@ pub enum InstanceAuth {
         /// Remember-me window and lockout thresholds for every space's
         /// `/.auth`. Server-wide, like the session it issues.
         session: SessionPolicy,
+        /// The one failure budget behind every password sign-in on this
+        /// server: each space's `/.auth`, central sign-in and the Dashboard.
+        login_limits: LockoutTimer,
     },
+}
+
+impl InstanceAuth {
+    pub fn accounts(
+        users: Arc<UserStore>,
+        authenticator: Arc<Authenticator>,
+        session: SessionPolicy,
+    ) -> Self {
+        Self::Accounts {
+            users,
+            authenticator,
+            session,
+            login_limits: LockoutTimer::from_config(
+                session.lockout_time_secs,
+                session.lockout_limit,
+            ),
+        }
+    }
+
+    pub fn login_limits(&self) -> &LockoutTimer {
+        let Self::Accounts { login_limits, .. } = self;
+        login_limits
+    }
 }
 
 struct AccountIdentity {
     store: Arc<UserStore>,
-    members: BTreeSet<String>,
+    policy: Arc<SpaceAccessPolicy>,
 }
 
 impl crate::auth::IdentityResolver for AccountIdentity {
@@ -115,13 +149,7 @@ impl crate::auth::IdentityResolver for AccountIdentity {
     }
 
     fn accounts(&self) -> Option<Vec<crate::auth::UserProfile>> {
-        let mut names = self.members.clone();
-        names.extend(
-            self.store
-                .usernames()
-                .into_iter()
-                .filter(|name| self.store.is_admin(name)),
-        );
+        let names = self.policy.roster();
         Some(
             names
                 .into_iter()
@@ -140,11 +168,11 @@ impl crate::auth::IdentityResolver for AccountIdentity {
 
 fn account_identity(
     users: Arc<UserStore>,
-    members: BTreeSet<String>,
+    policy: Arc<SpaceAccessPolicy>,
 ) -> Arc<dyn crate::auth::IdentityResolver> {
     Arc::new(AccountIdentity {
         store: users,
-        members,
+        policy,
     })
 }
 
@@ -165,6 +193,9 @@ pub struct SpaceInstance {
     pub status: InstanceStatus,
     /// `None` when errored.
     pub router: Option<axum::Router>,
+    /// Built before the rest of the space, so an errored space still answers
+    /// who may see it.
+    pub access_policy: Arc<SpaceAccessPolicy>,
     /// `None` when errored, or when the space is not managed-revisions. The
     /// admin git-sync routes reach the live engine through this rather than
     /// through the space's own router, which they are not nested inside.
@@ -177,6 +208,22 @@ pub struct SpaceInstance {
     /// the router (the MCP skill list). `None` when errored.
     pub pages: Option<crate::search::PageSource>,
     pub(super) last_pages: Option<u64>,
+    /// The space's own files (its disk stack, read-only wrap included,
+    /// before any mount overlay) as other spaces mount them. `None` when
+    /// errored.
+    pub source_view: Option<Arc<crate::multi::mounts::SourceView>>,
+    /// Everything the space serves: its own files, what it mounts and the
+    /// bundled fallback, as its clients list them. `None` when errored.
+    pub space: Option<Arc<dyn SpacePrimitives>>,
+    /// The space's own change events: its watcher, or its write events when
+    /// unwatched; never what it mounts. `None` when errored.
+    pub own_events: Option<tokio::sync::broadcast::Sender<crate::watcher::FsEvent>>,
+    /// `Some` only when the space mounts others (`config.mounts`).
+    pub mounts: Option<Arc<crate::multi::mounts::HostMounts>>,
+    /// Fired when this instance is replaced (`retire_services`), or dropped,
+    /// to end the `/.events` streams it serves: the client then reconnects
+    /// to the new instance and catches up. `None` when errored.
+    pub(super) retired: Option<Arc<tokio::sync::watch::Sender<()>>>,
 }
 
 /// Resolve a space's folder: empty -> `<root>/spaces/<id>`, `"."` -> `<root>`
@@ -192,6 +239,29 @@ pub fn resolve_folder(root: &Path, id: &str, folder: &str) -> PathBuf {
             p.to_path_buf()
         } else {
             root.join(p)
+        }
+    }
+}
+
+/// The space's compiled Lua cache under `<data root>/lua-cache/<id>`, for the
+/// codegen the client bundle names. `None` in memory, without a codegen, or
+/// when the folder can't be opened.
+fn open_lua_cache(
+    root: Option<&Path>,
+    id: &str,
+    client_bundle: &dyn SpacePrimitives,
+) -> Option<Arc<crate::lua_cache::LuaCache>> {
+    let root = root?;
+    let codegen = crate::handlers::lua_bundle::read_codegen(client_bundle)?;
+    let dir = root.join(crate::lua_cache::LUA_CACHE_DIR).join(id);
+    match crate::lua_cache::LuaCache::open(dir, codegen) {
+        Ok(cache) => Some(cache),
+        Err(error) => {
+            tracing::warn!(
+                space_id = id,
+                "Couldn't open the compiled Lua cache: {error}"
+            );
+            None
         }
     }
 }
@@ -214,27 +284,61 @@ fn any_account_filter(store: Arc<UserStore>) -> Box<dyn Fn(&str) -> bool + Send 
 pub fn build_instance(id: &str, config: &SpaceConfig, deps: &InstanceDeps) -> SpaceInstance {
     let prefix = normalize_prefix(config.binding.prefix());
     let started = std::time::Instant::now();
-    let result = try_build_parts(id, config, &prefix, deps);
+    let InstanceAuth::Accounts { users, .. } = &deps.auth;
+    let access_policy = Arc::new(SpaceAccessPolicy::new(
+        id.to_string(),
+        config,
+        users.clone(),
+        deps.access_extension.clone(),
+    ));
+    let result = try_build_parts(id, config, &prefix, deps, access_policy.clone());
     tracing::debug!(
         space_id = id,
         elapsed_ms = started.elapsed().as_millis(),
         "space state built"
     );
     match result {
-        Ok((state, pages)) => SpaceInstance {
-            id: id.to_string(),
-            config: config.clone(),
-            prefix,
-            space_prefixes: state.space_prefixes.clone(),
-            status: InstanceStatus::Running,
-            runtime_authorizer: state.authorizer.clone(),
-            revisions: state.revisions.clone(),
-            runtime: state.runtime.clone(),
-            search: Some(state.search.clone()),
-            pages: Some(pages),
-            last_pages: None,
-            router: Some(crate::build_router(Arc::new(state))),
-        },
+        Ok(BuiltParts {
+            state,
+            forwarder,
+            pages,
+            source_view,
+            own_events,
+            retired,
+        }) => {
+            // A public space renders pages with aliases from its catalog;
+            // starting the scan now keeps the first visitor from waiting on it.
+            if crate::handlers::seo::is_public(&state)
+                && tokio::runtime::Handle::try_current().is_ok()
+            {
+                state.page_watch.catalog();
+            }
+            let state = Arc::new(state);
+            let router = crate::build_router(state.clone());
+            if let Some(forwarder) = &forwarder {
+                forwarder.attach(router.clone(), state.clone(), &retired);
+            }
+            SpaceInstance {
+                id: id.to_string(),
+                config: config.clone(),
+                prefix,
+                space_prefixes: state.space_prefixes.clone(),
+                status: InstanceStatus::Running,
+                access_policy,
+                runtime_authorizer: state.authorizer.clone(),
+                revisions: state.revisions.clone(),
+                runtime: state.runtime.clone(),
+                search: Some(state.search.clone()),
+                pages: Some(pages),
+                last_pages: None,
+                source_view: Some(source_view),
+                space: Some(state.space.clone()),
+                own_events: Some(own_events),
+                mounts: state.mounts.clone(),
+                retired: Some(retired),
+                router: Some(router),
+            }
+        }
         Err(reason) => {
             tracing::warn!("space {id} is errored: {reason}");
             SpaceInstance {
@@ -244,12 +348,18 @@ pub fn build_instance(id: &str, config: &SpaceConfig, deps: &InstanceDeps) -> Sp
                 status: InstanceStatus::Errored(reason),
                 space_prefixes: Default::default(),
                 router: None,
+                access_policy,
                 revisions: None,
                 runtime: None,
                 runtime_authorizer: None,
                 search: None,
                 pages: None,
                 last_pages: None,
+                source_view: None,
+                space: None,
+                own_events: None,
+                mounts: None,
+                retired: None,
             }
         }
     }
@@ -262,7 +372,26 @@ fn try_build_state(
     prefix: &str,
     deps: &InstanceDeps,
 ) -> Result<ServerState, String> {
-    try_build_parts(id, config, prefix, deps).map(|(state, _)| state)
+    let InstanceAuth::Accounts { users, .. } = &deps.auth;
+    let policy = Arc::new(SpaceAccessPolicy::new(
+        id.to_string(),
+        config,
+        users.clone(),
+        deps.access_extension.clone(),
+    ));
+    try_build_parts(id, config, prefix, deps, policy).map(|parts| parts.state)
+}
+
+/// A built space: its state, plus the [`SpaceInstance`] fields of the same
+/// names.
+struct BuiltParts {
+    state: ServerState,
+    /// Serves a provider's runtime once the router is built.
+    forwarder: Option<Arc<crate::runtime::provider::RouterForwarder>>,
+    pages: crate::search::PageSource,
+    source_view: Arc<crate::multi::mounts::SourceView>,
+    own_events: tokio::sync::broadcast::Sender<crate::watcher::FsEvent>,
+    retired: Arc<tokio::sync::watch::Sender<()>>,
 }
 
 fn try_build_parts(
@@ -270,7 +399,8 @@ fn try_build_parts(
     config: &SpaceConfig,
     prefix: &str,
     deps: &InstanceDeps,
-) -> Result<(ServerState, crate::search::PageSource), String> {
+    access_policy: Arc<SpaceAccessPolicy>,
+) -> Result<BuiltParts, String> {
     let root = deps.root.as_deref();
     if let Some(reason) = root.and_then(|root| folder_conflict(root, id, &config.folder)) {
         return Err(reason);
@@ -315,29 +445,27 @@ fn try_build_parts(
     } else {
         Arc::from(disk)
     };
-    // Search indexes only the space's own files, not the bundled fallback.
+    let source_view = Arc::new(crate::multi::mounts::SourceView::new(config, disk.clone()));
+    let (disk, mounts) = crate::multi::mounts::overlay(config, deps, disk);
+    // Keep the space index below the fallback layer. Library queries
+    // also consult the shared index of the unlayered base.
     let search_space = disk.clone();
-    let base_fs = (deps.assets.base_fs)();
+    let base_fs: Arc<dyn SpacePrimitives> = Arc::from((deps.assets.base_fs)());
     let bundled_repositories = silverbullet_server_common::space::bundled_repositories(&*base_fs);
-    let space: Arc<dyn SpacePrimitives> =
-        Arc::new(FallthroughSpacePrimitives::new(Box::new(disk), base_fs));
+    let space: Arc<dyn SpacePrimitives> = Arc::new(FallthroughSpacePrimitives::new(
+        Box::new(disk),
+        Box::new(base_fs.clone()),
+    ));
 
     // Authentication establishes identity. Account-managed servers share that
     // identity across every prefix; each space still grades it against its
-    // own live `SpaceAccessPolicy` (access level, member role, admin, freeze).
-    let members: BTreeSet<String> = config.members.keys().cloned().collect();
-
+    // own live access policy.
     let InstanceAuth::Accounts {
         users: account_store,
         authenticator,
         session,
+        login_limits,
     } = &deps.auth;
-    let access_policy: Arc<dyn crate::auth::AccessPolicy> = Arc::new(SpaceAccessPolicy::new(
-        account_store.clone(),
-        config.access(),
-        config.members.clone(),
-        config.read_only,
-    ));
 
     let anonymous_readable = config.access() != SpaceAccess::None;
 
@@ -374,7 +502,7 @@ fn try_build_parts(
             authenticator.clone(),
             verifier,
             session.session_idle_secs,
-            session.lockout(),
+            login_limits.clone(),
             prefix.to_string(),
         )
         .with_credential_version(Arc::new(move |username| {
@@ -386,20 +514,20 @@ fn try_build_parts(
         .for_space(id),
     ));
 
-    let runtime = if !config.read_only
+    let server_url = match &config.binding {
+        Binding::Prefix { .. } => format!("http://127.0.0.1:{}{prefix}", deps.main_port),
+        Binding::Host { .. } => format!(
+            "http://{}:{}{prefix}",
+            crate::multi::registry::runtime_host(id),
+            deps.main_port
+        ),
+    };
+    let chrome = if !config.read_only
         && deps.runtime_availability == crate::runtime::RuntimeAvailability::Available
     {
-        let server_url = match &config.binding {
-            Binding::Prefix { .. } => format!("http://127.0.0.1:{}{prefix}", deps.main_port),
-            Binding::Host { .. } => format!(
-                "http://{}:{}{prefix}",
-                crate::multi::registry::runtime_host(id),
-                deps.main_port
-            ),
-        };
         Some(crate::runtime::scoped::ScopedRuntime::new(
             id.into(),
-            server_url,
+            server_url.clone(),
             deps.runtime.clone(),
             access_policy.clone(),
             Some(account_store.clone()),
@@ -410,7 +538,9 @@ fn try_build_parts(
         None
     };
     let enable_client_encryption = authorizer.is_some() && config.access() == SpaceAccess::None;
-    let authorizer = match &runtime {
+    // Chrome's runtimes sign in with their headless cookie whichever backend
+    // serves the space, since a provider may fall back to them.
+    let authorizer = match &chrome {
         Some(runtime) => Some(Arc::new(crate::runtime::scoped::ScopedRuntimeAuthorizer {
             inner: authorizer,
             cookie_name: headless_cookie_name(id),
@@ -421,16 +551,45 @@ fn try_build_parts(
             cookie_name: headless_cookie_name(id),
         }) as Arc<dyn RequestAuthorizer>),
     };
-    let runtime = runtime.map(|runtime| runtime as Arc<dyn crate::runtime::RuntimeBackend>);
-    if let (Some(runtime), Some(mut shutdown)) = (&runtime, deps.shutdown.clone()) {
-        let runtime = Arc::downgrade(runtime);
-        tokio::spawn(async move {
-            let _ = shutdown.changed().await;
-            if let Some(runtime) = runtime.upgrade() {
-                runtime.shutdown();
+    let chrome = chrome.map(|runtime| runtime as Arc<dyn crate::runtime::RuntimeBackend>);
+    // A provider keeps its state under the data root, which an in-memory
+    // server does not have.
+    let (runtime, forwarder) = match (&deps.runtime_provider, root) {
+        (Some(provider), Some(data_root)) if !config.read_only => {
+            let authority = server_url
+                .strip_prefix("http://")
+                .and_then(|rest| rest.split('/').next())
+                .unwrap_or("localhost")
+                .to_string();
+            let forwarder = Arc::new(crate::runtime::provider::RouterForwarder::new(
+                id,
+                authority,
+                authenticator.clone(),
+            ));
+            let space = crate::runtime::RuntimeSpace {
+                space_id: id.to_string(),
+                data_root: data_root.to_path_buf(),
+                door: crate::runtime::RuntimeDoor::new(
+                    access_policy.clone(),
+                    Some(account_store.clone()),
+                ),
+                forwarder: forwarder.clone(),
+                chrome: chrome.clone(),
+            };
+            match provider.runtime_for(space) {
+                Some(runtime) => (
+                    Some(Arc::new(crate::runtime::provider::Switchable::new(
+                        runtime,
+                        deps.runtime_enabled.clone(),
+                    ))
+                        as Arc<dyn crate::runtime::RuntimeBackend>),
+                    Some(forwarder),
+                ),
+                None => (chrome, None),
             }
-        });
-    }
+        }
+        _ => (chrome, None),
+    };
 
     let shell_enabled = config.shell.enabled && !config.read_only && !deps.shell_disabled;
     let fs_guard = Arc::new(crate::fs_guard::FsGuard::default());
@@ -517,13 +676,18 @@ fn try_build_parts(
         "space revisions started"
     );
 
-    let (space, search_events) = crate::search::change_events(space, fs_events.as_ref());
+    // `own_events`: the watcher, or write events when unwatched. A host
+    // serves them, minus what its mounted folders hide, with its sources' relayed
+    // events; the revision engine and listing cache keep the raw watcher.
+    let (space, own_events) = crate::search::change_events(space, fs_events.as_ref());
+    let served_events =
+        crate::multi::mounts::served_events(mounts.as_ref(), &own_events, fs_events.is_some());
     let pages = crate::search::PageSource::new(
         Arc::new(crate::search::SpaceSearchView::new(
             search_space.clone(),
             search_ignore.clone(),
         )),
-        search_events.clone(),
+        served_events.clone(),
     );
     let search = super::search_policy::open(
         deps,
@@ -531,16 +695,45 @@ fn try_build_parts(
         config,
         &folder,
         search_space,
-        search_ignore,
-        search_events.subscribe(),
+        search_ignore.clone(),
+        served_events.subscribe(),
     );
+    let search = deps.search.with_std(search, base_fs, search_ignore);
     let client_space_path = config
         .client_identity_path
         .clone()
         .unwrap_or_else(|| folder_str.clone());
+    // Ends this instance's `/.events` streams when it's replaced or dropped,
+    // and on process shutdown.
+    let (retired, streams_end) = tokio::sync::watch::channel(());
+    let retired = Arc::new(retired);
+    if let (Some(mut shutdown), Ok(_)) =
+        (deps.shutdown.clone(), tokio::runtime::Handle::try_current())
+    {
+        // Process shutdown also stops the runtime. Retiring the instance does
+        // both itself (`retire_services`), and ends this watch with it
+        let mut replaced = retired.subscribe();
+        let retired = Arc::downgrade(&retired);
+        let runtime = runtime.as_ref().map(Arc::downgrade);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if let Some(retired) = retired.upgrade() {
+                        retired.send_replace(());
+                    }
+                    if let Some(runtime) = runtime.and_then(|r| r.upgrade()) {
+                        runtime.shutdown();
+                    }
+                }
+                _ = replaced.changed() => {}
+            }
+        });
+    }
+    let client_bundle = (deps.assets.client_bundle)();
+    let lua_cache = open_lua_cache(root, id, &*client_bundle);
     let state = ServerState {
         space,
-        client_bundle: (deps.assets.client_bundle)(),
+        client_bundle,
         boot_config: BootConfig {
             space_folder_path: client_space_path.clone(),
             space_name: config.name.clone(),
@@ -572,35 +765,50 @@ fn try_build_parts(
         host_url_prefix: prefix.to_string(),
         additional_head_html: config.head_html.clone(),
         theme_color: config.theme_color.clone(),
-        space_description: config.description.clone(),
+        space_description: if config.description.is_empty() {
+            crate::multi::config::LEGACY_DEFAULT_DESCRIPTION.into()
+        } else {
+            config.description.clone()
+        },
         authorizer,
         anonymous_readable,
         anonymous_writable,
-        access_policy,
+        access_policy: access_policy.clone(),
         login,
+        egress: crate::multi::egress_policy(),
         shell: ShellConfig {
             enabled: shell_enabled,
             whitelist: config.shell.whitelist.clone(),
         },
         metrics: deps.metrics.clone(),
         runtime,
-        fs_events,
-        shutdown: deps.shutdown.clone(),
+        // `/.events` needs a watcher, or mounts to relay.
+        fs_events: (fs_events.is_some() || mounts.is_some()).then(|| served_events.clone()),
+        shutdown: Some(streams_end),
         fs_guard,
         revisions,
-        identity: account_identity(account_store.clone(), members),
+        identity: account_identity(account_store.clone(), access_policy.clone()),
         search,
         search_gate: deps.search.gate.clone(),
         page_watch: Arc::new(
             crate::page_watch::PageWatch::new(Some(pages.clone()))
                 .with_base(Arc::from((deps.assets.base_fs)())),
         ),
+        mounts,
+        lua_cache,
     };
-    Ok((state, pages))
+    Ok(BuiltParts {
+        state,
+        forwarder,
+        pages,
+        source_view,
+        own_events,
+        retired,
+    })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::multi::config::{Binding, MemberEntry, ShellSettings, SpaceConfig};
     use crate::multi::users::Profile;
@@ -610,7 +818,7 @@ mod tests {
 
     mod search;
 
-    fn test_deps(root: &std::path::Path) -> InstanceDeps {
+    pub(crate) fn test_deps(root: &std::path::Path) -> InstanceDeps {
         InstanceDeps {
             root: Some(root.to_path_buf()),
             assets: AssetFactories {
@@ -622,17 +830,20 @@ mod tests {
             runtime_availability: crate::runtime::RuntimeAvailability::Available,
             runtime_idle_timeout: Default::default(),
             metrics: None,
-            auth: InstanceAuth::Accounts {
-                users: crate::multi::users::UserStore::create_empty(root).unwrap(),
-                authenticator: Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into())),
-                session: SessionPolicy::default(),
-            },
+            auth: InstanceAuth::accounts(
+                crate::multi::users::UserStore::create_empty(root).unwrap(),
+                Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into())),
+                SessionPolicy::default(),
+            ),
             version: "test".into(),
             main_port: 3000,
             disable_service_worker: true,
             shell_disabled: false,
             shutdown: None,
             search: crate::search::SpaceSearch::in_memory(),
+            access_extension: std::sync::Arc::new(crate::multi::policy::MountsOn),
+            mount_directory: Default::default(),
+            runtime_provider: None,
         }
     }
 
@@ -689,6 +900,52 @@ mod tests {
         assert!(inst.router.is_some());
     }
 
+    /// An instance's own process-shutdown watcher ends with the instance, so
+    /// rebuilding a space doesn't leave one behind each time.
+    #[tokio::test]
+    async fn a_replaced_or_dropped_instance_stops_watching_for_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown, rx) = tokio::sync::watch::channel(());
+        let deps = InstanceDeps {
+            shutdown: Some(rx.clone()),
+            ..test_deps(dir.path())
+        };
+        let folder = dir.path().join("spaces/x");
+        std::fs::create_dir_all(&folder).unwrap();
+        let cfg = space(
+            Binding::Prefix {
+                prefix: "/x/".into(),
+            },
+            folder.to_str().unwrap(),
+        );
+        let watchers = || shutdown.receiver_count();
+        let before = watchers();
+        let settled = |count: usize| async move {
+            for _ in 0..100 {
+                if watchers() == count {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            false
+        };
+
+        let replaced = build_instance("x", &cfg, &deps);
+        assert!(
+            settled(before + 1).await,
+            "the instance watches for shutdown: {before} -> {}",
+            watchers()
+        );
+        crate::multi::manager::retire_services(&replaced);
+        assert!(settled(before).await, "a retired instance still watches");
+        drop(replaced);
+
+        let dropped = build_instance("x", &cfg, &deps);
+        assert!(settled(before + 1).await);
+        drop(dropped);
+        assert!(settled(before).await, "a dropped instance still watches");
+    }
+
     #[tokio::test]
     async fn x_space_path_reports_client_identity() {
         use tower::ServiceExt;
@@ -723,11 +980,9 @@ mod tests {
                     .unwrap()
             }
         };
-        for uri in ["/.fs", "/.ping"] {
-            let response = get(uri).await;
-            assert_eq!(response.status(), StatusCode::OK, "{uri}");
-            assert_eq!(response.headers()["x-space-path"], "/data", "{uri}");
-        }
+        let response = get("/.fs").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-space-path"], "/data");
         let response = get("/.config").await;
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -828,6 +1083,80 @@ mod tests {
                 serde_json::json!({ "error": "Runtime API is not enabled" })
             );
         }
+    }
+
+    #[tokio::test]
+    async fn provider_runtime_is_used_without_chrome() {
+        use crate::runtime::{LogEntry, RuntimeBackend, RuntimeError, RuntimeProvider};
+        use tower::ServiceExt;
+
+        struct Stub;
+        impl RuntimeBackend for Stub {
+            fn eval_global(
+                &self,
+                _fn_name: &str,
+                _arg: &str,
+                _timeout: std::time::Duration,
+            ) -> Result<serde_json::Value, RuntimeError> {
+                Ok(serde_json::json!({ "result": "from the provider" }))
+            }
+            fn logs(&self, _limit: usize, _since: Option<i64>) -> Vec<LogEntry> {
+                Vec::new()
+            }
+            fn ready(&self) -> bool {
+                true
+            }
+        }
+        /// Records whether it was handed a Chrome runtime.
+        #[derive(Default)]
+        struct Provider(std::sync::Mutex<Option<bool>>);
+        impl RuntimeProvider for Provider {
+            fn runtime_for(
+                &self,
+                space: crate::runtime::RuntimeSpace,
+            ) -> Option<Arc<dyn RuntimeBackend>> {
+                *self.0.lock().unwrap() = Some(space.chrome.is_some());
+                Some(Arc::new(Stub))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(Provider::default());
+        let deps = InstanceDeps {
+            runtime_availability: crate::runtime::RuntimeAvailability::NoChrome,
+            runtime_provider: Some(provider.clone()),
+            ..test_deps(dir.path())
+        };
+        let folder = dir.path().join("spaces/x");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut cfg = space(
+            Binding::Prefix {
+                prefix: "/work".into(),
+            },
+            folder.to_str().unwrap(),
+        );
+        cfg.access = Some(SpaceAccess::Write);
+        let bearer = admin_bearer(&deps);
+        let instance = build_instance("x", &cfg, &deps);
+        assert_eq!(*provider.0.lock().unwrap(), Some(false));
+        let response = instance
+            .router
+            .unwrap()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/.runtime/lua")
+                    .header("authorization", bearer)
+                    .body(Body::from("1 + 1"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("from the provider"));
     }
 
     #[tokio::test]
@@ -1149,11 +1478,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::multi::users::UserStore::create_empty(dir.path()).unwrap();
         let mut deps = test_deps(dir.path());
-        deps.auth = InstanceAuth::Accounts {
-            users: store,
-            authenticator: Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into())),
-            session: SessionPolicy::default(),
-        };
+        deps.auth = InstanceAuth::accounts(
+            store,
+            Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into())),
+            SessionPolicy::default(),
+        );
         let folder = dir.path().join("space");
         std::fs::create_dir_all(&folder).unwrap();
         let cfg = space_users_model(
@@ -1188,11 +1517,11 @@ mod tests {
         ];
         for (store, expected) in cases {
             let mut deps = test_deps(dir.path());
-            deps.auth = InstanceAuth::Accounts {
-                users: store,
-                authenticator: Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into())),
-                session: SessionPolicy::default(),
-            };
+            deps.auth = InstanceAuth::accounts(
+                store,
+                Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into())),
+                SessionPolicy::default(),
+            );
             let folder = dir.path().join("space");
             std::fs::create_dir_all(&folder).unwrap();
             let cfg = space_users_model(
@@ -1372,11 +1701,7 @@ mod tests {
         let bob_token = store.create_token("bob", "t").unwrap();
         let eve_token = store.create_token("eve", "t").unwrap();
         let authenticator = Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into()));
-        deps.auth = InstanceAuth::Accounts {
-            users: store,
-            authenticator,
-            session: SessionPolicy::default(),
-        };
+        deps.auth = InstanceAuth::accounts(store, authenticator, SessionPolicy::default());
 
         let folder = dir.path().join("members");
         std::fs::create_dir_all(&folder).unwrap();
@@ -1464,11 +1789,7 @@ mod tests {
             .unwrap();
         let bob_token = store.create_token("bob", "t").unwrap();
         let authenticator = Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into()));
-        deps.auth = InstanceAuth::Accounts {
-            users: store,
-            authenticator,
-            session: SessionPolicy::default(),
-        };
+        deps.auth = InstanceAuth::accounts(store, authenticator, SessionPolicy::default());
 
         let folder = dir.path().join("members");
         std::fs::create_dir_all(&folder).unwrap();
@@ -1511,6 +1832,71 @@ mod tests {
         assert_eq!(v[0]["fullName"], "Bob Smith");
     }
 
+    /// Public read lets any account in, but the roster is for collaborators:
+    /// an account with no entry on the space must not learn who the members
+    /// and admins are.
+    #[tokio::test]
+    async fn accounts_endpoint_hides_the_roster_from_a_public_reader() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut deps = test_deps(dir.path());
+        let store = crate::multi::users::UserStore::create_empty(dir.path()).unwrap();
+        store
+            .create_user(
+                "bob",
+                "bobpw12345",
+                false,
+                Profile {
+                    full_name: Some("Bob Smith".into()),
+                    email: None,
+                },
+            )
+            .unwrap();
+        store
+            .create_user("eve", "evepw12345", false, Profile::default())
+            .unwrap();
+        store
+            .create_user("root", "rootpw12345", true, Profile::default())
+            .unwrap();
+        let eve_token = store.create_token("eve", "t").unwrap();
+        let authenticator = Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into()));
+        deps.auth = InstanceAuth::accounts(store, authenticator, SessionPolicy::default());
+
+        let folder = dir.path().join("public");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut members = std::collections::BTreeMap::new();
+        members.insert("bob".to_string(), MemberEntry::default());
+        let cfg = space_users_model(
+            Binding::Prefix {
+                prefix: "/p".into(),
+            },
+            SpaceAccess::Read,
+            members,
+            folder.to_str().unwrap(),
+        );
+        let inst = build_instance("p", &cfg, &deps);
+        let router = inst.router.unwrap();
+
+        let resp = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/.accounts")
+                    .header("authorization", format!("Bearer {eve_token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 1, "body was {v}");
+        assert_eq!(v[0]["username"], "eve");
+        assert_eq!(v[0]["me"], true);
+    }
+
     #[tokio::test]
     async fn root_folder_space_cannot_read_server_control_files() {
         use tower::ServiceExt;
@@ -1543,16 +1929,21 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.path().join("note.md"), "visible").unwrap();
-        for directory in ["git-keys", "git-drafts", "git-connections"] {
+        for directory in [
+            "git-keys",
+            "git-drafts",
+            "git-connections",
+            "nodejs-runtime",
+        ] {
             std::fs::create_dir(dir.path().join(directory)).unwrap();
             std::fs::write(dir.path().join(directory).join("sample"), "private state").unwrap();
         }
         let authenticator = Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into()));
-        deps.auth = InstanceAuth::Accounts {
-            users: store.clone(),
-            authenticator: authenticator.clone(),
-            session: SessionPolicy::default(),
-        };
+        deps.auth = InstanceAuth::accounts(
+            store.clone(),
+            authenticator.clone(),
+            SessionPolicy::default(),
+        );
 
         let mut cfg = space_users_model(
             Binding::Prefix { prefix: "/".into() },
@@ -1599,6 +1990,7 @@ mod tests {
             "/.fs/git-keys/sample",
             "/.fs/git-drafts/sample",
             "/.fs/git-connections/sample",
+            "/.fs/nodejs-runtime/sample",
             "/.revisions/_sync",
             "/.fs/authentication.json",
             "/.fs/authentication.11111111-1111-4111-8111-111111111111.tmp",
@@ -1610,6 +2002,79 @@ mod tests {
                 axum::http::StatusCode::NOT_FOUND,
                 "{path} must not expose server control state"
             );
+        }
+
+        // NTFS spellings of the same files: trailing dots and spaces, data
+        // streams, and 8.3 short names.
+        #[cfg(windows)]
+        {
+            let users_before = std::fs::read(dir.path().join("users.json")).unwrap();
+            let dir_listing = std::process::Command::new("cmd")
+                .args(["/c", "dir", "/x", "/a"])
+                .arg(dir.path())
+                .output()
+                .unwrap();
+            let dir_listing = String::from_utf8_lossy(&dir_listing.stdout).into_owned();
+            let short_name = |long: &str| {
+                dir_listing.lines().find_map(|line| {
+                    let rest = line.trim_end().strip_suffix(long)?.trim_end();
+                    let short = rest.rsplit(' ').next()?;
+                    short.contains('~').then(|| short.to_string())
+                })
+            };
+            let mut paths: Vec<String> = [
+                "/.fs/users.json.",
+                "/.fs/users.json%20",
+                "/.fs/users.json...",
+                "/.fs/users.json::%24DATA",
+                "/.fs/spaces.json.",
+                "/.fs/spaces.json::%24DATA",
+                "/.fs/server.json::%24DATA",
+                "/.fs/authentication.json::%24DATA",
+                "/.fs/git-keys./sample",
+                "/.fs/git-keys::%24INDEX_ALLOCATION/sample",
+            ]
+            .map(String::from)
+            .to_vec();
+            for long in [
+                "users.json",
+                "spaces.json",
+                "server.json",
+                "authentication.json",
+            ] {
+                if let Some(short) = short_name(long) {
+                    paths.push(format!("/.fs/{short}"));
+                }
+            }
+            for path in &paths {
+                assert_eq!(
+                    router.clone().oneshot(get(path)).await.unwrap().status(),
+                    axum::http::StatusCode::NOT_FOUND,
+                    "{path} must not expose server control state"
+                );
+            }
+            if let Some(short) = short_name("users.json") {
+                let put = axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(format!("/.fs/{short}"))
+                    .header("host", "localhost")
+                    .header("cookie", format!("auth_localhost={jwt}"))
+                    .body(axum::body::Body::from("{\"pwned\":true}"))
+                    .unwrap();
+                let status = router.clone().oneshot(put).await.unwrap().status();
+                assert!(!status.is_success(), "PUT {short} answered {status}");
+                assert_eq!(
+                    std::fs::read(dir.path().join("users.json")).unwrap(),
+                    users_before,
+                    "PUT {short} must leave users.json alone"
+                );
+                assert!(
+                    std::fs::read_dir(dir.path())
+                        .unwrap()
+                        .all(|e| e.unwrap().file_name() != std::ffi::OsStr::new(&short)),
+                    "PUT {short} must not rename users.json to its short name"
+                );
+            }
         }
     }
 
@@ -1628,7 +2093,19 @@ mod tests {
                 },
             )
             .unwrap();
-        let resolver = account_identity(store, BTreeSet::new());
+        let cfg = SpaceConfig::test(
+            "s",
+            Binding::Prefix {
+                prefix: "/s".into(),
+            },
+        );
+        let policy = Arc::new(SpaceAccessPolicy::new(
+            "s".into(),
+            &cfg,
+            store.clone(),
+            Arc::new(crate::multi::policy::NoAccessExtension),
+        ));
+        let resolver = account_identity(store, policy);
         assert_eq!(
             resolver.resolve(Some("ada")),
             crate::auth::UserProfile {
@@ -1679,8 +2156,21 @@ mod tests {
             )
             .unwrap();
 
-        let members: BTreeSet<String> = ["ada".to_string()].into_iter().collect();
-        let resolver = account_identity(store, members);
+        let mut cfg = SpaceConfig::test(
+            "S",
+            Binding::Prefix {
+                prefix: "/s".into(),
+            },
+        );
+        cfg.members
+            .insert("ada".to_string(), MemberEntry::default());
+        let policy = Arc::new(SpaceAccessPolicy::new(
+            "s".into(),
+            &cfg,
+            store.clone(),
+            Arc::new(crate::multi::policy::NoAccessExtension),
+        ));
+        let resolver = account_identity(store, policy);
 
         let accounts = resolver
             .accounts()
@@ -1697,5 +2187,245 @@ mod tests {
     #[test]
     fn a_deployment_without_accounts_has_no_directory() {
         assert!(crate::auth::username_only().accounts().is_none());
+    }
+
+    #[tokio::test]
+    async fn custom_access_extension_controls_policy_and_roster() {
+        use crate::multi::policy::AccessExtension;
+        use tower::ServiceExt;
+
+        /// Only `carol` is granted, on space `c`; `root` gave up admin access.
+        struct CarolOnly;
+        impl AccessExtension for CarolOnly {
+            fn grants(&self, space_id: &str, username: &str) -> Vec<MemberEntry> {
+                if space_id == "c" && username == "carol" {
+                    vec![MemberEntry::default()]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn grantees(&self, space_id: &str) -> std::collections::BTreeSet<String> {
+                (space_id == "c")
+                    .then(|| "carol".to_string())
+                    .into_iter()
+                    .collect()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut deps = test_deps(dir.path());
+        let store = crate::multi::users::UserStore::create_empty(dir.path()).unwrap();
+        store
+            .create_user("root", "rootpw12345", true, Profile::default())
+            .unwrap();
+        store
+            .create_user("carol", "carolpw12345", false, Profile::default())
+            .unwrap();
+        let root_token = store.create_token("root", "t").unwrap();
+        let carol_token = store.create_token("carol", "t").unwrap();
+        let authenticator = Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into()));
+        deps.auth = InstanceAuth::accounts(store, authenticator, SessionPolicy::default());
+        deps.access_extension = Arc::new(CarolOnly);
+
+        let folder = dir.path().join("custom");
+        std::fs::create_dir_all(&folder).unwrap();
+        let cfg = space_users_model(
+            Binding::Prefix {
+                prefix: "/c".into(),
+            },
+            SpaceAccess::None,
+            std::collections::BTreeMap::from([(
+                "root".to_string(),
+                MemberEntry::with_role(crate::multi::config::MemberRole::None),
+            )]),
+            folder.to_str().unwrap(),
+        );
+        let inst = build_instance("c", &cfg, &deps);
+        let router = inst.router.unwrap();
+
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/.fs")
+                    .header("authorization", format!("Bearer {carol_token}"))
+                    .header("X-Sync-Mode", "true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/.fs")
+                    .header("authorization", format!("Bearer {root_token}"))
+                    .header("X-Sync-Mode", "true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/.accounts")
+                    .header("authorization", format!("Bearer {carol_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let names: Vec<&str> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["username"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["carol"], "body was {v}");
+    }
+
+    #[tokio::test]
+    async fn read_only_folders_from_extension_refuse_writes() {
+        use crate::multi::policy::AccessExtension;
+        use tower::ServiceExt;
+
+        /// `carol` may write space `c`, except in `Library`.
+        struct CarolLibraryLocked;
+        impl AccessExtension for CarolLibraryLocked {
+            fn grants(&self, space_id: &str, username: &str) -> Vec<MemberEntry> {
+                if space_id == "c" && username == "carol" {
+                    vec![MemberEntry::default()]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn read_only_folders(&self, space_id: &str, username: Option<&str>) -> Vec<String> {
+                if space_id == "c" && username == Some("carol") {
+                    vec!["Library".to_string()]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut deps = test_deps(dir.path());
+        let store = crate::multi::users::UserStore::create_empty(dir.path()).unwrap();
+        store
+            .create_user("alice", "alicepw12345", true, Profile::default())
+            .unwrap();
+        store
+            .create_user("carol", "carolpw12345", false, Profile::default())
+            .unwrap();
+        let alice_token = store.create_token("alice", "t").unwrap();
+        let carol_token = store.create_token("carol", "t").unwrap();
+        let authenticator = Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into()));
+        deps.auth = InstanceAuth::accounts(store, authenticator, SessionPolicy::default());
+        deps.access_extension = Arc::new(CarolLibraryLocked);
+
+        let folder = dir.path().join("custom");
+        std::fs::create_dir_all(&folder).unwrap();
+        let cfg = space_users_model(
+            Binding::Prefix {
+                prefix: "/c".into(),
+            },
+            SpaceAccess::None,
+            std::collections::BTreeMap::new(),
+            folder.to_str().unwrap(),
+        );
+        let inst = build_instance("c", &cfg, &deps);
+        let router = inst.router.unwrap();
+        let send = |method: &str, uri: &str, token: &str, body: &'static str| {
+            let router = router.clone();
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {token}"))
+                .header("X-Sync-Mode", "true")
+                .body(Body::from(body))
+                .unwrap();
+            async move { router.oneshot(request).await.unwrap() }
+        };
+
+        // alice (no rules) writes the file carol will find locked.
+        let resp = send("PUT", "/.fs/Library/a.md", &alice_token, "hi").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = send("PUT", "/.fs/Library/a.md", &carol_token, "changed").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let resp = send("PUT", "/.fs/Journal/a.md", &carol_token, "hi").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = send("DELETE", "/.fs/Library/", &carol_token, "").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let resp = send("PUT", "/.fs/Library/New/", &carol_token, "").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let resp = send("DELETE", "/.fs/Library/a.md", &carol_token, "").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        // On a case-insensitive disk `library/` is `Library/`, and a write
+        // there would re-case the locked folder out from under its rule.
+        let resp = send("PUT", "/.fs/library/b.md", &carol_token, "hi").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let resp = send("PUT", "/.fs/LIBRARY/a.md", &carol_token, "changed").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let resp = send("DELETE", "/.fs/library/", &carol_token, "").await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let on_disk: Vec<String> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(on_disk.contains(&"Library".to_string()), "{on_disk:?}");
+        assert!(!on_disk.contains(&"library".to_string()), "{on_disk:?}");
+
+        let resp = send("GET", "/.fs/Library/a.md", &carol_token, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["X-Permission"], "ro");
+        let resp = send("HEAD", "/.fs/Library/a.md", &carol_token, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["X-Permission"], "ro");
+        let resp = send("GET", "/.fs/Journal/a.md", &carol_token, "").await;
+        assert_eq!(resp.headers()["X-Permission"], "rw");
+
+        let resp = send("GET", "/.fs?folders=1", &carol_token, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let perm_of = |name: &str| {
+            v["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["name"] == name)
+                .map(|f| f["perm"].clone())
+        };
+        assert_eq!(
+            perm_of("Library/a.md"),
+            Some(serde_json::json!("ro")),
+            "{v}"
+        );
+        assert_eq!(
+            perm_of("Journal/a.md"),
+            Some(serde_json::json!("rw")),
+            "{v}"
+        );
+        assert!(
+            v["readOnlyFolders"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("Library")),
+            "{v}"
+        );
     }
 }

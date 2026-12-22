@@ -137,6 +137,18 @@ export const lazyLanguages: Record<string, () => Promise<Language>> = {
     StreamLanguage.define(
       (await import("@codemirror/legacy-modes/mode/powershell")).powerShell,
     ),
+  ps1: async () =>
+    StreamLanguage.define(
+      (await import("@codemirror/legacy-modes/mode/powershell")).powerShell,
+    ),
+  psm1: async () =>
+    StreamLanguage.define(
+      (await import("@codemirror/legacy-modes/mode/powershell")).powerShell,
+    ),
+  psd1: async () =>
+    StreamLanguage.define(
+      (await import("@codemirror/legacy-modes/mode/powershell")).powerShell,
+    ),
   perl: async () =>
     StreamLanguage.define(
       (await import("@codemirror/legacy-modes/mode/perl")).perl,
@@ -156,6 +168,14 @@ export const lazyLanguages: Record<string, () => Promise<Language>> = {
   vhdl: async () =>
     StreamLanguage.define(
       (await import("@codemirror/legacy-modes/mode/vhdl")).vhdl,
+    ),
+  gas: async () =>
+    StreamLanguage.define(
+      (await import("@codemirror/legacy-modes/mode/gas")).gas,
+    ),
+  "gas-arm": async () =>
+    StreamLanguage.define(
+      (await import("@codemirror/legacy-modes/mode/gas")).gasArm,
     ),
   dockerfile: async () =>
     StreamLanguage.define(

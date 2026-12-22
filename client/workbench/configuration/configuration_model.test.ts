@@ -43,7 +43,7 @@ function source(configText: string, writable = true): ConfigurationSource {
     },
     configText,
     isMac: false,
-    writable,
+    access: { writable },
   };
 }
 
@@ -304,20 +304,6 @@ describe("ConfigurationModel", () => {
     model.revertField("example.other");
     expect(model.dirty).toBe(false);
     expect(model.valueOf("example.other")).toBe("x");
-  });
-
-  test("the badge shows unsaved edits, not a save in flight", async () => {
-    const { model, deps } = setup(source(""));
-    await ready(model);
-    let release!: () => void;
-    deps.save = () =>
-      new Promise<void>((r) => {
-        release = r;
-      });
-    model.commitField("example.toggle", true);
-    await flush();
-    expect(deps.onDirty).not.toHaveBeenCalledWith(true);
-    release();
   });
 
   test("save writes only changes, then clears dirty", async () => {

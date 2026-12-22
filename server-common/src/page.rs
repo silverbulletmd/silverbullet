@@ -93,7 +93,8 @@ pub fn parse_page(text: &str) -> ParsedPage<'_> {
     ParsedPage { metadata, body }
 }
 
-fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
+/// A page's frontmatter YAML, if any, and the body after it.
+pub fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
     let Some(first) = text.lines().next() else {
         return (None, text);
     };
@@ -109,6 +110,139 @@ fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
         offset += line.len();
     }
     (None, text)
+}
+
+/// The page tags written in a page's body (see [`split_frontmatter`]), the way the index collects them
+/// (`extractFrontMatter` in `plugs/index/frontmatter.ts`): hashtags in a
+/// top-level paragraph whose lines, from the first, hold nothing but hashtags.
+/// The first line that starts with other text ends the run and keeps what was
+/// collected; a line mixing hashtags and text discards the paragraph.
+/// Fenced code, headings, lists, quotes and indented code are not paragraphs.
+pub fn body_tags(body: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    let mut fence: Option<&str> = None;
+    let mut in_paragraph = false;
+    let mut collecting = false;
+    let mut collected: Vec<String> = Vec::new();
+    let flush = |collected: &mut Vec<String>, keep: bool, tags: &mut Vec<String>| {
+        if keep {
+            tags.append(collected);
+        }
+        collected.clear();
+    };
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if let Some(marker) = fence {
+            if trimmed.starts_with(marker) {
+                fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            flush(&mut collected, collecting, &mut tags);
+            fence = Some(&trimmed[..3]);
+            in_paragraph = false;
+            collecting = false;
+            continue;
+        }
+        if trimmed.is_empty() {
+            flush(&mut collected, collecting, &mut tags);
+            in_paragraph = false;
+            collecting = false;
+            continue;
+        }
+        if !in_paragraph {
+            in_paragraph = true;
+            let indent = line.len() - trimmed.len();
+            collecting = indent < 4;
+        }
+        if !collecting {
+            continue;
+        }
+        match hashtag_line(trimmed) {
+            HashtagLine::Tags(found) => collected.extend(found),
+            HashtagLine::Text => {
+                // Text after the tag lines ends the run; text on the first
+                // line means the paragraph is no tag line at all.
+                let keep = !collected.is_empty();
+                flush(&mut collected, keep, &mut tags);
+                collecting = false;
+            }
+            HashtagLine::Mixed => {
+                flush(&mut collected, false, &mut tags);
+                collecting = false;
+            }
+        }
+    }
+    flush(&mut collected, collecting, &mut tags);
+    tags
+}
+
+enum HashtagLine {
+    /// Only hashtags (and whitespace).
+    Tags(Vec<String>),
+    /// Starts with something other than a hashtag.
+    Text,
+    /// Starts with a hashtag but has other text after it.
+    Mixed,
+}
+
+fn hashtag_line(line: &str) -> HashtagLine {
+    let mut found = Vec::new();
+    let mut rest = line.trim_start();
+    while !rest.is_empty() {
+        match hashtag_at(rest) {
+            Some((tag, len)) => {
+                found.push(tag);
+                rest = rest[len..].trim_start();
+            }
+            None => {
+                // `#a,` is a hashtag followed by text; `# Heading` is not a
+                // hashtag at all.
+                let hash_text = rest
+                    .strip_prefix('#')
+                    .is_some_and(|n| !n.is_empty() && !n.starts_with([' ', '\t', '#']));
+                return if found.is_empty() && !hash_text {
+                    HashtagLine::Text
+                } else {
+                    HashtagLine::Mixed
+                };
+            }
+        }
+    }
+    HashtagLine::Tags(found)
+}
+
+/// A hashtag at the start of `text` that runs up to whitespace or the end,
+/// as the editor's `tagRegex` reads it: its name and its length in bytes.
+fn hashtag_at(text: &str) -> Option<(String, usize)> {
+    let name = text.strip_prefix('#')?;
+    if let Some(inner) = name.strip_prefix('<') {
+        let end = inner.find('>')?;
+        let tag = &inner[..end];
+        if tag.is_empty() || tag.contains('\n') {
+            return None;
+        }
+        let len = 2 + end + 1;
+        let after = &text[len..];
+        if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+            return None;
+        }
+        return Some((tag.to_owned(), len));
+    }
+    const ALWAYS: &str = "!@#$%^&*(),.?\":{}|<>\\[]";
+    let end = name.find(char::is_whitespace).unwrap_or(name.len());
+    let token = &name[..end];
+    let first = token.trim_start_matches(|c: char| c.is_ascii_digit());
+    let mut chars = first.chars();
+    let lead = chars.next()?;
+    if lead.is_ascii_digit() || ALWAYS.contains(lead) || "';/–—".contains(lead) {
+        return None;
+    }
+    if chars.any(|c| ALWAYS.contains(c)) || token.ends_with('-') {
+        return None;
+    }
+    Some((token.to_owned(), 1 + end))
 }
 
 /// One ATX heading of a page's body.
@@ -281,6 +415,14 @@ fn paragraph_tags(mut text: &str) -> Option<Vec<&str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn body_tags_follows_the_index_rules() {
+        assert_eq!(body_tags("#a #b\n#c\nmore text\n\n#d,\n"), ["a", "b", "c"]);
+        assert_eq!(body_tags("#<two words>\n"), ["two words"]);
+        assert!(body_tags("#a\n#b text\n").is_empty());
+        assert!(body_tags("#1\n").is_empty());
+    }
 
     #[test]
     fn metadata_and_body() {

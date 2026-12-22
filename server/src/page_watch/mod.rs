@@ -174,4 +174,42 @@ mod tests {
             .collect();
         assert_eq!(pages, vec!["Library/Std/Docs/Querying".to_string()]);
     }
+
+    #[tokio::test]
+    async fn catalog_aliases_skip_meta_pages() {
+        use crate::link_resolve::{resolve_path, BasenameIndex};
+        use crate::search::{PageSource, SpaceSearchView};
+        use silverbullet_server_common::space::GitignoreMatcher;
+        use std::time::Duration;
+
+        let space = Arc::new(MemorySpacePrimitives::new());
+        for (path, text) in [
+            (
+                "Projects/Plan.md",
+                "---\naliases: [Old Plan, 429]\n---\n# Plan\n",
+            ),
+            (
+                "Library/Custom/Callout.md",
+                "---\ntags: meta/template/slash\naliases: [callout]\n---\n",
+            ),
+        ] {
+            space.write_file(path, text.as_bytes(), None).unwrap();
+        }
+        let watch = PageWatch::new(Some(PageSource::new(
+            Arc::new(SpaceSearchView::new(space, GitignoreMatcher::default())),
+            tokio::sync::broadcast::channel(4).0,
+        )));
+        let aliases = watch
+            .catalog()
+            .unwrap()
+            .aliases(Duration::from_secs(10))
+            .await
+            .expect("scanned");
+        let resolve = |name: &str| resolve_path(name, "", &BasenameIndex::new(), &aliases);
+        let plan = resolve("Old Plan.md");
+        assert!(plan.exists && plan.via_alias && !plan.ambiguous);
+        assert_eq!(plan.path, "Projects/Plan.md");
+        assert_eq!(resolve("429.md").path, "Projects/Plan.md");
+        assert!(!resolve("callout.md").exists);
+    }
 }

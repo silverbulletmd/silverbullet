@@ -9,40 +9,52 @@ widget = widget or {}
 
 widgets = widgets or {}
 
-local widgetSchema = {
-  type = "object",
-  properties = {
-    markdown = { type = "string"},
-    html = {
-      anyOf = {
-        -- HTMLElement
-        { type = "object"},
-        -- Plain HTML code
-        { type = "string" }
-      }
-    },
-    cssClasses = {
-      type = "array",
-      items = { type = "string" },
-    },
-    display = {
-      type = "string",
-      enum = {"block", "inline"}
-    },
-    events = {
-      type = "object",
-      additionalProperties = true
-    },
-    -- false renders markdown without evaluating it: Lua directives, custom
-    -- syntax and transclusions stay literal (for user- or agent-written text).
-    evaluate = { type = "boolean" },
-    -- A fragment: text parts and embedded widgets (from .., table.concat, templates)
-    parts = { type = "array" },
-    -- When true, html + script render inside an isolated sandbox iframe.
-    sandbox = { type = "boolean" },
-    script = { type = "string" },
-  }
-}
+local function validateWidgetSpec(spec)
+  if type(spec) ~= "table" then
+    error("widget.new: spec must be a table")
+  end
+  local markdown = spec.markdown
+  if markdown ~= nil and type(markdown) ~= "string" then
+    error("widget.new: markdown must be a string")
+  end
+  local html = spec.html
+  if html ~= nil then
+    local ht = type(html)
+    if ht ~= "string" and ht ~= "table" and ht ~= "userdata" then
+      error("widget.new: html must be a string or DOM element")
+    end
+  end
+  local cssClasses = spec.cssClasses
+  if cssClasses ~= nil then
+    if type(cssClasses) ~= "table" then
+      error("widget.new: cssClasses must be a table")
+    end
+    for _, cls in ipairs(cssClasses) do
+      if type(cls) ~= "string" then
+        error("widget.new: cssClasses entries must be strings")
+      end
+    end
+  end
+  local display = spec.display
+  if display ~= nil and display ~= "block" and display ~= "inline" then
+    error('widget.new: display must be "block" or "inline"')
+  end
+  if spec.events ~= nil and type(spec.events) ~= "table" then
+    error("widget.new: events must be a table")
+  end
+  if spec.evaluate ~= nil and type(spec.evaluate) ~= "boolean" then
+    error("widget.new: evaluate must be a boolean")
+  end
+  if spec.parts ~= nil and type(spec.parts) ~= "table" then
+    error("widget.new: parts must be a table")
+  end
+  if spec.sandbox ~= nil and type(spec.sandbox) ~= "boolean" then
+    error("widget.new: sandbox must be a boolean")
+  end
+  if spec.script ~= nil and type(spec.script) ~= "string" then
+    error("widget.new: script must be a string")
+  end
+end
 
 --- Creates a widget; a spec with `source` or `content` creates a live widget.
 --- @param spec table { markdown?: string|widget, html?: string|HTMLElement, display?: "block"|"inline", cssClasses?: string[], events?: table, evaluate?: boolean, sandbox?: boolean, script?: string, source?: any, content?: any }
@@ -59,10 +71,7 @@ function widget.new(spec)
     f.cssClasses = spec.cssClasses or f.cssClasses
     return f
   end
-  local validationResult = jsonschema.validateObject(widgetSchema, spec)
-  if validationResult then
-    error(validationResult)
-  end
+  validateWidgetSpec(spec)
   spec._isWidget = true
   return spec
 end

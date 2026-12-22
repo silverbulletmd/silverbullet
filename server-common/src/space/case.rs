@@ -246,6 +246,30 @@ fn find_entry(dir: &Path, name: &std::ffi::OsStr) -> std::io::Result<Option<std:
     Ok(case_insensitive_match)
 }
 
+/// Whether a component of `rel` holding `~` reaches an existing entry whose
+/// real name is different: an NTFS 8.3 short name (`USERS~1.JSO` for
+/// `users.json`). A name listed as itself, ASCII case aside, is genuine
+/// (`Draft~2.md`). Components past the first missing one can't exist, so the
+/// walk stops there; for a write that leaves the existing parent chain.
+#[cfg(windows)]
+pub(crate) fn is_short_name_alias(root: &Path, rel: &Path) -> std::io::Result<bool> {
+    let mut dir = root.to_path_buf();
+    for comp in rel.components() {
+        let name = comp.as_os_str();
+        let next = dir.join(name);
+        match std::fs::symlink_metadata(&next) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        if name.to_string_lossy().contains('~') && find_entry(&dir, name)?.is_none() {
+            return Ok(true);
+        }
+        dir = next;
+    }
+    Ok(false)
+}
+
 fn walk_true_relative(root: &Path, rel: &Path) -> std::io::Result<Option<PathBuf>> {
     let mut dir = root.to_path_buf();
     let mut resolved = PathBuf::new();

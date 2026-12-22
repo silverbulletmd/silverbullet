@@ -5,12 +5,15 @@ use std::future::Future;
 use std::pin::Pin;
 
 use crate::config::Config;
+use crate::multi::ExtensionsFactory;
 
 pub async fn run(
     hostname: Option<String>,
     port: Option<u16>,
     folder: Option<String>,
     single: bool,
+    product: &'static str,
+    extensions: ExtensionsFactory,
 ) -> Result<(), String> {
     if single {
         return Err(
@@ -20,7 +23,10 @@ pub async fn run(
                 .into(),
         );
     }
-    let config = Config::from_env(hostname, port, folder)?;
+    let config = Config {
+        product,
+        ..Config::from_env(hostname, port, folder)?
+    };
     tracing::info!("SilverBullet {}", crate::VERSION);
 
     let shutdown = Shutdown::install();
@@ -32,9 +38,13 @@ pub async fn run(
             .display()
     );
     match crate::boot::detect(&root, &|k| std::env::var(k).ok())? {
-        crate::boot::BootMode::Migrate => crate::boot::run_migrate_server(config, shutdown).await,
-        crate::boot::BootMode::Setup => crate::boot::run_setup_server(config, shutdown).await,
-        crate::boot::BootMode::Multi => crate::multi::run_multi(config, shutdown).await,
+        crate::boot::BootMode::Migrate => {
+            crate::boot::run_migrate_server(config, shutdown, extensions).await
+        }
+        crate::boot::BootMode::Setup => {
+            crate::boot::run_setup_server(config, shutdown, extensions).await
+        }
+        crate::boot::BootMode::Multi => crate::multi::run_multi(config, shutdown, extensions).await,
     }
 }
 
@@ -57,8 +67,13 @@ pub async fn run_publish(
 
     let shutdown = Shutdown::install();
     let source = crate::multi::StackSource::InMemory(crate::publish::publish_source(&settings));
-    let (router, _) =
-        crate::multi::build_multi_stack(&config, source, Some(shutdown.rx.clone())).await?;
+    let (router, _) = crate::multi::build_multi_stack(
+        &config,
+        source,
+        Some(shutdown.rx.clone()),
+        Box::new(crate::multi::NoExtension),
+    )
+    .await?;
     let url = match &config.unix_socket {
         Some(_) => listen_address(&config),
         None => format!("{}{}/", listen_address(&config), settings.url_prefix),
@@ -146,10 +161,13 @@ pub(crate) async fn serve_tcp(
         Some(line) => tracing::info!("{line}"),
         None => tracing::info!("SilverBullet is now running: {}", startup_url(host, port)),
     }
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown.future)
-        .await
-        .map_err(|e| format!("server error: {e}"))
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown.future)
+    .await
+    .map_err(|e| format!("server error: {e}"))
 }
 
 #[cfg(unix)]
@@ -166,10 +184,17 @@ pub(crate) async fn serve_unix(
         Some(line) => tracing::info!("{line}"),
         None => tracing::info!("SilverBullet is now running: unix://{path}"),
     }
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown.future)
-        .await
-        .map_err(|e| format!("server error: {e}"))
+    // A unix-socket client is a local process, usually a reverse proxy:
+    // report it as loopback so login limits can trust it like a local TCP
+    // proxy (`SB_TRUSTED_PROXIES=127.0.0.1`) and read X-Forwarded-For.
+    let loopback = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+    axum::serve(
+        listener,
+        router.layer(axum::Extension(axum::extract::ConnectInfo(loopback))),
+    )
+    .with_graceful_shutdown(shutdown.future)
+    .await
+    .map_err(|e| format!("server error: {e}"))
 }
 
 #[cfg(not(unix))]
@@ -201,31 +226,5 @@ async fn wait_for_os_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn startup_url_shows_localhost_for_default_loopback_binding() {
-        assert_eq!(
-            super::startup_url("127.0.0.1", 3000),
-            "http://localhost:3000"
-        );
-    }
-
-    #[test]
-    fn startup_url_preserves_other_bind_hosts() {
-        assert_eq!(super::startup_url("0.0.0.0", 4000), "http://0.0.0.0:4000");
-    }
-
-    #[test]
-    fn listen_address_names_the_unix_socket() {
-        let mut config =
-            crate::config::Config::from_env(None, Some(3000), Some("./notes".into())).unwrap();
-        config.unix_socket = None;
-        assert_eq!(super::listen_address(&config), "http://localhost:3000");
-        config.unix_socket = Some("sb.sock".into());
-        assert_eq!(super::listen_address(&config), "unix://sb.sock");
     }
 }

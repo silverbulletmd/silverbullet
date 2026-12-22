@@ -23,7 +23,7 @@ const all: DirectiveMenuCaps = {
 test("rendered: Edit source, query builder, Bake, Copy", () => {
   expect(labels(directiveMenuEntries("rendered", all))).toEqual([
     "Edit source",
-    "Edit in query builder",
+    "Edit in Workbench",
     "—",
     "Bake into page",
     "Copy as Markdown",
@@ -33,7 +33,7 @@ test("rendered: Edit source, query builder, Bake, Copy", () => {
 test("editing: Show result first, and no Copy", () => {
   expect(labels(directiveMenuEntries("editing", all))).toEqual([
     "Show result",
-    "Edit in query builder",
+    "Edit in Workbench",
     "—",
     "Bake into page",
   ]);
@@ -53,7 +53,10 @@ test("read-only leaves only Copy", () => {
 
 test("caps: a query[[…]] opens in the query builder; an assignment neither does nor bakes", () => {
   const client = (readOnly = false) =>
-    ({ isReadOnlyMode: () => readOnly }) as unknown as Client;
+    ({
+      isReadOnlyMode: () => readOnly,
+      config: { get: (_k: unknown, d: unknown) => d },
+    }) as unknown as Client;
   const caps = (expr: string, assignmentName?: string, readOnly = false) =>
     directiveMenuCaps(
       client(readOnly),
@@ -64,6 +67,8 @@ test("caps: a query[[…]] opens in the query builder; an assignment neither doe
   expect(caps(q).query).toBe(true);
   expect(caps(` ${q}`).query).toBe(true);
   expect(caps("1 + 2").query).toBe(false);
+  // Without a registered widget, a call around a query isn't one
+  expect(caps(`template.each(${q}, t)`).query).toBe(false);
   expect(caps(q, "open")).toMatchObject({ query: false, bake: false });
   expect(caps("1", undefined, true).edit).toBe(false);
 });

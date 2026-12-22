@@ -13,7 +13,7 @@ import {
 import { openCaptureStore } from "./capture/store.ts";
 import { EncryptedKvPrimitives } from "./data/encrypted_kv_primitives.ts";
 import { IndexedDBKvPrimitives } from "./data/indexeddb_kv_primitives.ts";
-import type { KvPrimitives } from "./data/kv_primitives.ts";
+import type { LocalKvPrimitives } from "./data/kv_primitives.ts";
 import { initLogger } from "./lib/logger.ts";
 import { cachesToDelete } from "./service_worker/cache_generations.ts";
 import { WorkerLogout } from "./service_worker/logout.ts";
@@ -24,7 +24,7 @@ import { fsEndpoint } from "./spaces/constants.ts";
 import { DataStoreSpacePrimitives } from "./spaces/datastore_space_primitives.ts";
 import { HttpSpacePrimitives } from "./spaces/http_space_primitives.ts";
 import { decodeSafetyText } from "./sync_recovery.ts";
-import { deleteToolingCaches } from "./tooling_cache.ts";
+import { deleteSpaceCaches } from "./tooling_cache.ts";
 import type {
   ServiceWorkerSourceMessage,
   ServiceWorkerTargetMessage,
@@ -104,7 +104,7 @@ const workerLogout = new WorkerLogout(
     proxyRouter.reset();
     await (await captureStore).destroy();
     // Must not stop the unregistration below
-    await deleteToolingCaches().catch((e) =>
+    await deleteSpaceCaches().catch((e) =>
       console.error("Could not delete cached Library pages:", e),
     );
     // @ts-expect-error: service worker API
@@ -182,7 +182,7 @@ self.addEventListener("message", async (event: any) => {
     }
     case "wipe-data": {
       await (await captureStore).clear();
-      await deleteToolingCaches().catch((e) =>
+      await deleteSpaceCaches().catch((e) =>
         console.error("Could not delete cached Library pages:", e),
       );
       if (proxyRouter.syncEngine) {
@@ -312,21 +312,27 @@ self.addEventListener("message", async (event: any) => {
       // Refreshed ahead of the configured check: a space added since this
       // worker booted must stop being answered locally right away.
       proxyRouter.setSpacePrefixes(config.spacePrefixes ?? []);
+      if (
+        proxyRouter.syncEngine &&
+        proxyRouter.syncEngine.owner !== config.shareOwnerId
+      ) {
+        proxyRouter.reset();
+      }
       if (isConfigured()) {
-        console.info(
-          "Service worker already configured, just updating configs",
+        console.debug(
+          "Service worker already configured: updating configs and syncing",
         );
-        proxyRouter.syncEngine!.setSyncConfig({
+        proxyRouter.pageAttached({
           syncDocuments: config.syncDocuments,
           syncIgnore: config.syncIgnore,
         });
 
         return;
       } else {
-        console.info("Service being configured with", config);
+        console.debug("Service being configured with", config);
       }
       if (configuring) {
-        console.info("Configuration already in progress, skipping");
+        console.debug("Configuration already in progress, skipping");
         return;
       }
       configuring = true;
@@ -363,9 +369,9 @@ self.addEventListener("message", async (event: any) => {
           }, 1000);
         }
 
-        let kv: KvPrimitives = new IndexedDBKvPrimitives(dbName);
+        let kv: LocalKvPrimitives = new IndexedDBKvPrimitives(dbName);
         await (kv as IndexedDBKvPrimitives).init();
-        console.log("Using IndexedDB database", dbName);
+        console.debug("Using IndexedDB database", dbName);
 
         if (encryptionKey) {
           kv = new EncryptedKvPrimitives(kv, encryptionKey);
@@ -398,15 +404,28 @@ self.addEventListener("message", async (event: any) => {
           undefined,
           clientId,
           "sync",
+          undefined,
+          config.shareOwnerId,
         );
 
-        const syncEngine = new SyncEngine(kv, local, remote);
+        const syncEngine = new SyncEngine(
+          kv,
+          local,
+          remote,
+          config.shareOwnerId,
+        );
         syncEngine.setSyncConfig({
           syncDocuments: config.syncDocuments,
           syncIgnore: config.syncIgnore,
         });
         const syncStartBegin = performance.now();
-        await syncEngine.start();
+        try {
+          await syncEngine.start();
+        } catch (e) {
+          syncEngine.stop();
+          broadcastMessage({ type: "sync-error", message: String(e) });
+          return;
+        }
 
         if (generation !== keyGeneration || workerLogout.active) {
           syncEngine.stop();
@@ -414,7 +433,7 @@ self.addEventListener("message", async (event: any) => {
         }
         syncDatabaseName = dbName;
         proxyRouter.configure(syncEngine);
-        console.log(
+        console.debug(
           `[Boot] service worker configured in ${Math.round(
             performance.now() - configureStart,
           )}ms (sync engine start: ${Math.round(
@@ -452,6 +471,13 @@ self.addEventListener("message", async (event: any) => {
             broadcastMessage({
               type: "suppressed-deletion",
               path,
+            });
+          },
+          writeRefused: (path, undone) => {
+            broadcastMessage({
+              type: "write-refused",
+              path,
+              undone,
             });
           },
           spaceSyncComplete: (operations) => {
@@ -501,7 +527,7 @@ function broadcastMessage(message: ServiceWorkerSourceMessage) {
         client.postMessage(message);
       });
       if (clients.length === 0) {
-        console.info(
+        console.debug(
           "No clients are listening for messages, dropping message",
           message,
         );
@@ -556,17 +582,17 @@ self.addEventListener("fetch", (event: any) => {
 });
 
 self.addEventListener("install", (event: any) => {
-  console.log("Installing service worker...");
+  console.debug("Installing service worker...");
   event.waitUntil(
     (async () => {
       const cache = await caches.open(CACHE_NAME);
-      console.log("Now pre-caching client files");
+      console.debug("Now pre-caching client files");
       await cache.addAll(
         Object.values<string>(precacheFiles).map(
           (url) => new Request(url, { cache: "reload" }),
         ),
       );
-      console.log(Object.keys(precacheFiles).length, "client files cached");
+      console.debug(Object.keys(precacheFiles).length, "client files cached");
       // @ts-expect-error: Force the waiting service worker to become the active service worker
       await self.skipWaiting();
     })(),
@@ -574,7 +600,7 @@ self.addEventListener("install", (event: any) => {
 });
 
 self.addEventListener("activate", (event: any) => {
-  console.log("Activating new service worker!");
+  console.debug("Activating new service worker!");
 
   if (!isConfigured()) {
     throttledServiceWorkerStarted();
@@ -594,7 +620,7 @@ self.addEventListener("activate", (event: any) => {
   );
 });
 
-console.log("Service worker loaded");
+console.debug("Service worker loaded");
 
 function isConfigured() {
   return !!proxyRouter.syncEngine;

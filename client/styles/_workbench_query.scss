@@ -113,6 +113,15 @@
     padding: 10px 12px;
     overflow-y: auto;
     border-right: 1px solid var(--ui-surface-border-color);
+
+    // Room to scroll the last clause up to the top: switching to a shorter
+    // set of options (Table's columns to List's) then keeps the row you
+    // clicked where it was, instead of the column clamping to its new end
+    &::after {
+      content: "";
+      grid-column: 1 / -1;
+      height: max(0px, calc(var(--sb-wbq-clauses-height, 0px) - 4em));
+    }
   }
 
   .sb-wbq-label {
@@ -140,12 +149,21 @@
     font-size: 12.5px;
   }
 
+  // Its select gives way before the ✕ after it wraps onto a line of its own
   .sb-wbq-narrow {
     display: inline-flex;
+    flex: 1 1 9em;
     align-items: center;
     gap: 6px;
+    min-width: 0;
     color: var(--subtle-color);
     font-size: 12px;
+
+    select {
+      flex: 1 1 auto;
+      min-width: 0;
+      max-width: 16em;
+    }
   }
 
   .sb-wbq-note {
@@ -412,6 +430,49 @@
     gap: 5px;
   }
 
+  // One column, card field or lane: a small card, the same for a plain
+  // table and the widgets
+  .sb-wbq-colcard {
+    padding: 5px 6px;
+    border: 1px solid var(--ui-surface-border-color);
+    border-radius: 6px;
+    background-color: var(--root-background-color);
+
+    > select,
+    > .sb-wbq-lua {
+      flex: 1 1 0;
+      width: auto;
+      min-width: 6em;
+    }
+
+    .sb-wbq-header {
+      flex: 1 1 100%;
+    }
+
+    > .sb-wbq-kind {
+      flex: none;
+      min-width: auto;
+    }
+  }
+
+  .sb-wbq-move {
+    display: inline-flex;
+    flex: none;
+    gap: 2px;
+  }
+
+  .sb-wbq-extras {
+    display: flex;
+    flex-wrap: wrap;
+    flex-basis: 100%;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .sb-wbq-extras:empty {
+    display: none;
+  }
+
   // An aggregate column: header, aggregate, attribute and ✕ on one line;
   // "sorted" and "only where" below
   .sb-wbq-aggcol {
@@ -438,60 +499,94 @@
     }
   }
 
-  // A table column on two lines: what it shows (kind, value) and its
-  // buttons, then its header, so neither text gets squeezed
-  .sb-wbq-tablecol {
-    display: grid;
-    grid-template-columns: max-content minmax(0, 1fr) auto auto auto;
-    padding-bottom: 5px;
-    border-bottom: 1px solid var(--ui-surface-border-color);
+  // Display as: the shared segmented control, whose picked choice keeps its
+  // label when the others collapse to icons
+  .sb-wbq-display {
+    // The whole line, not the bar's own width: the fit check measures this
+    // wrapper, and one that shrank with a collapsed bar never sees room again
+    flex: 1 1 100%;
+    max-width: 100%;
 
-    .sb-wbq-header,
-    select,
-    .sb-wbq-lua {
-      width: 100%;
-      min-width: 0;
+    .sb-segments-narrow .sb-segment-active .sb-segment-label {
+      display: inline;
     }
 
-    > .sb-wbq-header {
-      grid-row: 2;
-      grid-column: 1 / 3;
+    .sb-segment:disabled {
+      opacity: 0.45;
+      cursor: default;
     }
   }
 
-  .sb-wbq-seg {
-    display: inline-flex;
-    gap: 2px;
-    padding: 2px;
-    border-radius: 8px;
-    background-color: var(--ui-surface-section-background-color);
+  // A widget's options, one under another: label, control, what Auto does
+  .sb-wbq-wform {
+    display: grid;
+    gap: 12px;
+    width: 100%;
+    margin-top: 4px;
+  }
 
-    button {
-      padding: 2px 10px;
-      border: 0;
-      border-radius: 6px;
-      background: none;
-      color: var(--subtle-color);
-      cursor: pointer;
-      font: inherit;
-      font-size: 12.5px;
+  .sb-wbq-wopts {
+    display: grid;
+    gap: 12px;
+  }
 
-      &:disabled {
-        opacity: 0.45;
-        cursor: default;
-      }
+  .sb-wbq-wopt {
+    display: grid;
+    gap: 3px;
+    min-width: 0;
+
+    select {
+      width: 100%;
+      max-width: 18em;
     }
+  }
 
-    .sb-wbq-seg-on {
-      background-color: var(--root-background-color);
-      color: var(--root-color);
-    }
+  .sb-wbq-wopt-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .sb-wbq-wopt-label {
+    color: var(--subtle-color);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .sb-wbq-auto {
+    font-size: 12px;
+  }
+
+  .sb-wbq-more > summary {
+    margin-bottom: 6px;
+    color: var(--subtle-color);
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .sb-wbq-inlua {
+    display: grid;
+    gap: 4px;
   }
 
   button.sb-wbq-chip {
     border: 0;
     cursor: pointer;
     font-size: 12px;
+  }
+
+  .sb-wbq-checks {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+  }
+
+  .sb-wbq-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
   }
 
   .sb-wbq-chip-off {
@@ -584,10 +679,6 @@
     gap: 6px;
   }
 
-  .sb-wbq-banner {
-    color: var(--editor-link-color);
-    font-size: 12px;
-  }
 
   .sb-wbq-code {
     // About ten lines: the clauses and the preview keep their room
@@ -618,6 +709,11 @@
       overflow: visible;
       border-top: 1px solid var(--ui-surface-border-color);
       border-right: 0;
+
+      // Not a scroller of its own here: its height is its content's
+      &::after {
+        display: none;
+      }
     }
 
     .sb-wbq-preview {
@@ -627,13 +723,23 @@
       min-height: 200px;
     }
 
-    // Stays in view while the rest scrolls: its buttons are the way out
+    // Stays in view while the rest scrolls: its buttons are the way out.
+    // Full height (a scroll container's auto row would shrink to nothing) and
+    // opaque, over the content scrolling under it.
     .sb-wbq-bar {
       position: sticky;
       bottom: 0;
       z-index: 1;
       grid-row: auto;
       order: 3;
+      min-height: auto;
+      overflow-y: visible;
+      background:
+        linear-gradient(
+          var(--ui-surface-section-background-color),
+          var(--ui-surface-section-background-color)
+        ),
+        var(--root-background-color);
     }
   }
 

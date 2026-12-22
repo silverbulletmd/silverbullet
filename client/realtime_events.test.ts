@@ -462,6 +462,19 @@ describe("RealtimeEvents connection lifecycle", () => {
     rt.stop();
   });
 
+  it("tells onHistoryChanged listeners when the history moved", async () => {
+    const rt = new RealtimeEvents(hooks);
+    const listener = vi.fn();
+    rt.onHistoryChanged(listener);
+    rt.start("http://localhost/.events");
+    instances[0].onopen?.();
+
+    instances[0].emit("history", "{}");
+
+    expect(listener).toHaveBeenCalledTimes(1);
+    rt.stop();
+  });
+
   it("a malformed sync payload is dropped without throwing or notifying listeners", async () => {
     const rt = new RealtimeEvents(hooks);
     const listener = vi.fn();

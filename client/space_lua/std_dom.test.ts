@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, test } from "vitest";
 import { extractSpaceLuaFromPageText } from "../space_lua_blocks_test_util.ts";
-import { evalStatement } from "./eval.ts";
+import { evalStatement } from "./compiler/compile.ts";
 import { parseBlock } from "./parse.ts";
 import { jsToLuaValue, LuaEnv, LuaStackFrame } from "./runtime.ts";
 import { luaBuildStandardEnv } from "./stdlib.ts";
@@ -106,4 +106,12 @@ test("markdown widgets render as live children instead of failing", async () => 
   expect(div.outerHTML).toBe(
     '<div><span class="rendered">**m**</span><span class="md">plain</span></div>',
   );
+});
+
+test("dom caches tag builders without polluting own keys", async () => {
+  const { el } = await domEnv();
+  const same = await el("dom.div == dom.div");
+  expect(same).toBe(true);
+  const keys = await el("table.keys(dom)");
+  expect(keys).not.toContain("div");
 });

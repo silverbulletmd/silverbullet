@@ -6,9 +6,10 @@ import {
   findFrontmatter,
   findToolBlocks,
   isBootScript,
+  isLazyScript,
   isLibraryPage,
 } from "@silverbulletmd/silverbullet/lib/library_pages";
-import { parseMarkdown } from "./markdown_parser/parser.ts";
+import { parseMarkdownBlocks } from "./markdown_parser/parser.ts";
 
 export type ToolingFile = { path: string; lastModified: number; text: string };
 
@@ -20,6 +21,8 @@ export type ToolBlock = {
   priority: number;
   // Runs in the restricted boot pre-pass too (see bootBlocks)
   boot: boolean;
+  // Loads on first use, not at boot (never set on boot blocks)
+  lazy: boolean;
 };
 
 export function compareToolBlocks(a: ToolBlock, b: ToolBlock): number {
@@ -47,7 +50,7 @@ export function collectTooling(files: ToolingFile[]): {
     if (!isLibraryPage(page)) {
       continue;
     }
-    const tree = parseMarkdown(file.text);
+    const tree = parseMarkdownBlocks(file.text);
     // Unparseable frontmatter yields no tags, so it stays an ordinary page
     const theme = themeInfoFromFrontmatter(page, findFrontmatter(tree));
     if (theme && theme !== "invalid") {
@@ -62,6 +65,7 @@ export function collectTooling(files: ToolingFile[]): {
         code: block.code,
         priority: block.priority ?? 0,
         boot: isLua && isBootScript(page, block.code),
+        lazy: isLua && isLazyScript(page, block.code),
       };
       if (isLua) {
         scripts.push(entry);

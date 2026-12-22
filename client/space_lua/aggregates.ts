@@ -15,6 +15,7 @@ import {
   luaTruthy,
   luaValueToJS,
   type LuaValue,
+  singleResult,
 } from "./runtime.ts";
 import { isSqlNull } from "./sliq_null.ts";
 import type { LuaExpression, LuaOrderBy } from "./ast.ts";
@@ -689,7 +690,9 @@ export async function executeAggregate(
     }
   }
 
-  let state = await luaCall(spec.initialize, [ctx, ...extraArgs], noCtx, sf);
+  let state = singleResult(
+    await luaCall(spec.initialize, [ctx, ...extraArgs], noCtx, sf),
+  );
 
   const filteredItems: LuaValue[] = [];
   const len = items.length;
@@ -750,16 +753,20 @@ export async function executeAggregate(
     for (const argExpr of extraArgExprs) {
       iterExtraArgs.push(unboxValue(await evalExprFn(argExpr, itemEnv, sf)));
     }
-    state = await luaCall(
-      spec.iterate,
-      [state, value, ctx, ...iterExtraArgs],
-      noCtx,
-      sf,
+    state = singleResult(
+      await luaCall(
+        spec.iterate,
+        [state, value, ctx, ...iterExtraArgs],
+        noCtx,
+        sf,
+      ),
     );
   }
 
   if (spec.finish) {
-    state = await luaCall(spec.finish, [state, ctx, ...extraArgs], noCtx, sf);
+    state = singleResult(
+      await luaCall(spec.finish, [state, ctx, ...extraArgs], noCtx, sf),
+    );
   }
 
   return state;

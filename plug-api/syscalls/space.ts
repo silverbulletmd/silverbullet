@@ -317,7 +317,7 @@ export function getRevisionDiff(path: string, rev?: string): Promise<string> {
 
 /**
  * Lists the space-wide commit log.
- * @param before list commits older than this revision id
+ * @param before the previous result's `cursor`, to load older commits
  * @param q match commits whose message or author contains this phrase
  */
 export function getSpaceLog(before?: string, q?: string): Promise<SpaceLog> {

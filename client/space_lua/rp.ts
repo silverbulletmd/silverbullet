@@ -26,3 +26,25 @@ export function rpAll<T>(arr: RP<T>[]): RP<T[]> {
   }
   return arr as T[];
 }
+
+/**
+ * Runs `gen`, a generator written like an async function whose only yields
+ * are `isPromise(v) ? yield v : v` where the async function had `await v`:
+ * synchronously up to its first yield, then on from each Promise as it
+ * settles (a rejection is thrown in at the yield). Returns its result, or a
+ * Promise of it once it has yielded.
+ */
+export function rpRun<T>(gen: Generator<unknown, T, any>): RP<T> {
+  return rpStep(gen, gen.next());
+}
+
+function rpStep<T>(
+  gen: Generator<unknown, T, any>,
+  r: IteratorResult<unknown, T>,
+): RP<T> {
+  if (r.done) return r.value;
+  return Promise.resolve(r.value).then(
+    (v) => rpStep(gen, gen.next(v)),
+    (e) => rpStep(gen, gen.throw(e)),
+  );
+}

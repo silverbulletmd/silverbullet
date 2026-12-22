@@ -39,6 +39,12 @@ export async function syncFileCommand() {
 }
 
 export async function spaceSyncComplete(message: { operations: number }) {
+  // The ring reports a cycle that is running, so the cycle's own end is what
+  // retires it. updateSyncStatus hides at >= 99%, but it only hears about
+  // files that actually moved: a first sync whose last live percentage was 75
+  // would otherwise leave "75%" on screen for the watchdog's five seconds,
+  // claiming a sync that has already finished.
+  await editor.hideProgress("sync");
   if (message.operations > 0) {
     await space.listFiles();
   }

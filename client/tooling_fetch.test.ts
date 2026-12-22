@@ -2,8 +2,9 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 import { collectTooling, type ToolingFile } from "./tooling.ts";
-import { bootToolingCache, deleteToolingCaches } from "./tooling_cache.ts";
+import { bootToolingCache, deleteSpaceCaches } from "./tooling_cache.ts";
 import {
+  type CachedTooling,
   fetchTooling,
   resolveBootTooling,
   type Tooling,
@@ -32,12 +33,31 @@ test("fetchTooling collects the payload's blocks in collectTooling order", async
   const tooling = await fetchTooling(fetchFn);
 
   expect(requested).toEqual([".tooling"]);
-  expect(tooling.files).toEqual(files);
   expect(tooling.scripts.map((s) => s.ref)).toEqual([
     "Library/Z@0",
     "Library/Config@0",
   ]);
-  expect(tooling).toEqual({ ...collectTooling(files), files });
+  expect(tooling).toEqual(collectTooling(files));
+});
+
+test("fetchTooling reuses pre-parsed cached tooling on 304 Not Modified", async () => {
+  const cached: CachedTooling = {
+    v: 2,
+    etag: '"abc123"',
+    tooling: { ...collectTooling(fixture), etag: '"abc123"' },
+  };
+  let seenHeaders: HeadersInit | undefined;
+  let seenCache: RequestCache | undefined;
+  const fetchFn = (async (_url: string, init?: RequestInit) => {
+    seenHeaders = init?.headers;
+    seenCache = init?.cache;
+    return new Response(null, { status: 304, headers: { etag: '"abc123"' } });
+  }) as typeof fetch;
+
+  const tooling = await fetchTooling(fetchFn, { cached });
+  expect(seenHeaders).toEqual({ "If-None-Match": '"abc123"' });
+  expect(seenCache).toBe("no-store");
+  expect(tooling).toEqual(cached.tooling);
 });
 
 test("fetchTooling rejects a failed response", async () => {
@@ -58,9 +78,9 @@ test("a stalled fetch gives up", async () => {
   await expect(fetchTooling(fetchFn, 20)).rejects.toThrow();
 });
 
-const fetched = (files: ToolingFile[]): Tooling => ({
+const fetched = (files: ToolingFile[], etag?: string): Tooling => ({
   ...collectTooling(files),
-  files,
+  ...(etag ? { etag } : {}),
 });
 const failed = new TypeError("Failed to fetch");
 
@@ -71,32 +91,43 @@ test("a failed fetch at boot with no cached copy boots without tooling", async (
   error.mockRestore();
 });
 
-function memoryCache(files?: ToolingFile[]) {
+function memoryCache(entry?: CachedTooling) {
   const cache = {
-    files,
-    read: async () => cache.files,
-    write: async (files: ToolingFile[]) => {
-      cache.files = files;
+    entry,
+    writes: 0,
+    read: async () => cache.entry,
+    write: async (next: CachedTooling) => {
+      cache.writes++;
+      cache.entry = next;
     },
   };
   return cache satisfies ToolingCache;
 }
 
 test("a failed fetch at boot falls back to the cached payload", async () => {
-  const cache = memoryCache(fixture);
+  const cached: CachedTooling = {
+    v: 2,
+    etag: '"e1"',
+    tooling: fetched(fixture, '"e1"'),
+  };
+  const cache = memoryCache(cached);
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
-  expect(await resolveBootTooling(failed, cache)).toEqual(fetched(fixture));
+  expect(await resolveBootTooling(failed, cache)).toEqual(cached.tooling);
   warn.mockRestore();
 });
 
-test("a good fetch at boot replaces the cached payload", async () => {
-  const cache = memoryCache([]);
+test("a good fetch at boot replaces the cached payload and skips write when ETag is unchanged", async () => {
+  const cache = memoryCache();
 
-  expect((await resolveBootTooling(fetched(fixture), cache))?.files).toEqual(
-    fixture,
-  );
-  expect(cache.files).toEqual(fixture);
+  const first = fetched(fixture, '"e1"');
+  expect(await resolveBootTooling(first, cache)).toEqual(first);
+  expect(cache.writes).toBe(1);
+  expect(cache.entry?.tooling).toEqual(first);
+
+  // Matching ETag skips redundant cache write
+  expect(await resolveBootTooling(first, cache, cache.entry)).toEqual(first);
+  expect(cache.writes).toBe(1);
 });
 
 /** Cache Storage that records which caches boot opens. */
@@ -147,8 +178,8 @@ test("with client encryption, boot neither writes nor reads the cache", async ()
       true,
     );
 
-    expect((await resolveBootTooling(fetched(fixture), cache))?.files).toEqual(
-      fixture,
+    expect(await resolveBootTooling(fetched(fixture), cache)).toEqual(
+      fetched(fixture),
     );
     expect(await resolveBootTooling(failed, cache)).toBeUndefined();
     await new Promise((r) => setTimeout(r, 0));
@@ -168,14 +199,16 @@ test("with client encryption, boot neither writes nor reads the cache", async ()
   }
 });
 
-test("deleteToolingCaches removes only tooling caches", async () => {
+test("deleteSpaceCaches removes only per-space caches", async () => {
   const { names } = stubCaches([
     "silverbullet.https://a/.tooling",
+    "silverbullet.https://a/.lua-bundles",
+    "silverbullet.https://a/.lua-modules",
     "silverbullet.https://b/.tooling",
     "sb-precache-1",
   ]);
   try {
-    await deleteToolingCaches();
+    await deleteSpaceCaches();
     expect(names()).toEqual(["sb-precache-1"]);
   } finally {
     vi.unstubAllGlobals();

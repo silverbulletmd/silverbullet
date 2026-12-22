@@ -18,7 +18,7 @@ import {
 } from "../../markdown_renderer/compose_test_env.ts";
 import { newView } from "../../navigator/view_value.ts";
 import { EventHook } from "../../plugos/hooks/event.ts";
-import { evalExpression } from "../../space_lua/eval.ts";
+import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import { parseExpressionString } from "../../space_lua/parse.ts";
 import { LuaStackFrame, type LuaTable } from "../../space_lua/runtime.ts";
 
@@ -142,6 +142,7 @@ const VIEW = (rows: boolean) => ({
 function fakeClient(extra: Record<string, unknown> = {}) {
   return {
     isReadOnlyMode: () => false,
+    config: { get: (_k: unknown, d: unknown) => d },
     widgetCache: {
       prewarmResult: (_key: string, fn: () => Promise<unknown>) => fn(),
       triggers: () => [],

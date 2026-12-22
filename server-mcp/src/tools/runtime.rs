@@ -194,7 +194,7 @@ impl Tools {
         let index_note = self.retry_pending_reload(caller, space).await;
         let ops::Rendered {
             text: rendered,
-            had_html,
+            had_widgets,
             lint,
             index,
         } = ops::read_rendered(&self.api(caller, space), &name, RUN_OPTIONS, STILL_USABLE).await?;
@@ -214,9 +214,9 @@ impl Tools {
                 lines.len()
             ));
         }
-        if had_html {
+        if had_widgets {
             sections.push(
-                "Widgets are shown as their text; use `screenshot` to see how they look."
+                "Widgets are left out as [widget]; use `screenshot` to see how they look."
                     .to_owned(),
             );
         }

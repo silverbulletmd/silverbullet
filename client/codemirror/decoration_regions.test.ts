@@ -279,9 +279,14 @@ function step(
   });
 }
 
+// The full seed counts run with SB_SLOW_TESTS=1; the default gate runs fewer.
+const SLOW = process.env.SB_SLOW_TESTS === "1";
+const EDIT_SEEDS = SLOW ? 12 : 4;
+const PARTIAL_PARSE_SEEDS = SLOW ? 4 : 2;
+
 test("incremental decorations match a full rebuild through random edits", () => {
   let incremental = 0;
-  for (let seed = 1; seed <= 12; seed++) {
+  for (let seed = 1; seed <= EDIT_SEEDS; seed++) {
     const rnd = random(seed);
     let state = EditorState.create({
       doc: sample,
@@ -296,14 +301,14 @@ test("incremental decorations match a full rebuild through random edits", () => 
     }
   }
   // Most edits stay within their blocks; the fallback must not dominate
-  expect(incremental).toBeGreaterThan(12 * 120 * 0.5);
+  expect(incremental).toBeGreaterThan(EDIT_SEEDS * 120 * 0.5);
 }, 60_000);
 
 test("incremental decorations match a rebuild while the parse is partial", () => {
   // Longer than an editor state parses up front
   const doc = sample.repeat(20);
   let incremental = 0;
-  for (let seed = 1; seed <= 4; seed++) {
+  for (let seed = 1; seed <= PARTIAL_PARSE_SEEDS; seed++) {
     const rnd = random(seed);
     let state = EditorState.create({
       doc,
@@ -319,7 +324,7 @@ test("incremental decorations match a rebuild while the parse is partial", () =>
       expectMatchesRebuild(state, `seed ${seed} step ${n}`);
     }
   }
-  expect(incremental).toBeGreaterThan(4 * 120 * 0.5);
+  expect(incremental).toBeGreaterThan(PARTIAL_PARSE_SEEDS * 120 * 0.5);
 }, 60_000);
 
 test("an edit that reshapes later blocks rebuilds through them", () => {

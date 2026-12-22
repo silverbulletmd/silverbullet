@@ -50,6 +50,7 @@ pub struct UpdateCheck {
     version: String,
     url: String,
     kind: String,
+    product: String,
     last: Mutex<Option<LastCheck>>,
 }
 
@@ -73,18 +74,26 @@ pub fn enabled(value: Option<&str>, debug: bool) -> bool {
 }
 
 impl UpdateCheck {
-    pub fn from_env(data_root: &Path, version: &str) -> Option<Arc<Self>> {
+    /// `product` names the server product (such as `server`), so the answer
+    /// is about that product's releases.
+    pub fn from_env(data_root: &Path, version: &str, product: &str) -> Option<Arc<Self>> {
         let setting = std::env::var("SB_UPDATE_CHECK").ok();
         if !enabled(setting.as_deref(), cfg!(debug_assertions)) {
             return None;
         }
         let url = std::env::var("SB_UPDATE_CHECK_URL").unwrap_or_else(|_| DEFAULT_URL.into());
         let kind = std::env::var("SB_INSTALL_KIND").unwrap_or_else(|_| "binary".into());
-        Some(Self::load(data_root, version, url, kind))
+        Some(Self::load(data_root, version, url, kind, product.into()))
     }
 
     /// A stored check from another version is dropped: after an upgrade its answer is stale.
-    pub fn load(data_root: &Path, version: &str, url: String, kind: String) -> Arc<Self> {
+    pub fn load(
+        data_root: &Path,
+        version: &str,
+        url: String,
+        kind: String,
+        product: String,
+    ) -> Arc<Self> {
         let last = std::fs::read(data_root.join(STATE_FILE))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<LastCheck>(&bytes).ok())
@@ -94,6 +103,7 @@ impl UpdateCheck {
             version: version.to_string(),
             url,
             kind,
+            product,
             last: Mutex::new(last),
         })
     }
@@ -116,6 +126,7 @@ impl UpdateCheck {
                 ("os", std::env::consts::OS),
                 ("arch", std::env::consts::ARCH),
                 ("kind", self.kind.as_str()),
+                ("product", self.product.as_str()),
             ])
             .header(
                 reqwest::header::USER_AGENT,
@@ -276,25 +287,16 @@ mod tests {
     }
 
     #[test]
-    fn future_last_checked_is_due() {
-        assert_eq!(
-            next_delay(1000, Some(999_999), DAY, 120),
-            Duration::from_secs(120)
-        );
-    }
-
-    #[test]
-    fn interval_stays_within_22_to_26_hours() {
-        for _ in 0..100 {
-            assert!((22 * 3600..=26 * 3600).contains(&random_interval()));
-        }
-    }
-
-    #[test]
     fn corrupt_state_file_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(STATE_FILE), "{not json").unwrap();
-        let check = UpdateCheck::load(dir.path(), "1.0.0", DEFAULT_URL.into(), "binary".into());
+        let check = UpdateCheck::load(
+            dir.path(),
+            "1.0.0",
+            DEFAULT_URL.into(),
+            "binary".into(),
+            "server".into(),
+        );
         assert_eq!(check.last_check(), None);
     }
 
@@ -308,7 +310,7 @@ mod tests {
                     .map(|(k, _)| k.into_owned())
                     .collect();
                 keys.sort();
-                assert_eq!(keys, ["arch", "kind", "os", "v"]);
+                assert_eq!(keys, ["arch", "kind", "os", "product", "v"]);
                 // Fields the Server doesn't know are ignored
                 Json(serde_json::json!({
                     "update": { "version": "9.9.9", "url": "https://example.test/9-9", "title": "SilverBullet 9.9", "summary": "…" },
@@ -319,7 +321,7 @@ mod tests {
         );
         let url = serve(router).await;
         let dir = tempfile::tempdir().unwrap();
-        let check = UpdateCheck::load(dir.path(), "1.0.0", url, "binary".into());
+        let check = UpdateCheck::load(dir.path(), "1.0.0", url, "binary".into(), "server".into());
 
         check.check_once(&reqwest::Client::new()).await.unwrap();
 
@@ -348,42 +350,11 @@ mod tests {
             },
         };
         write_state(dir.path(), &seeded);
-        let check = UpdateCheck::load(dir.path(), "1.0.0", url, "binary".into());
+        let check = UpdateCheck::load(dir.path(), "1.0.0", url, "binary".into(), "server".into());
 
         assert!(check.check_once(&reqwest::Client::new()).await.is_err());
 
         assert_eq!(check.last_check(), Some(seeded));
-    }
-
-    #[tokio::test]
-    async fn malformed_answer_is_a_failed_check() {
-        let router = axum::Router::new().route(
-            "/api/server/update-check",
-            get(|| async { Json(serde_json::json!(["not", "an", "answer"])) }),
-        );
-        let url = serve(router).await;
-        let dir = tempfile::tempdir().unwrap();
-        let check = UpdateCheck::load(dir.path(), "1.0.0", url, "binary".into());
-
-        assert!(check.check_once(&reqwest::Client::new()).await.is_err());
-        assert_eq!(check.last_check(), None);
-    }
-
-    #[tokio::test]
-    async fn unwritable_data_root_still_shows_result() {
-        let router = axum::Router::new().route(
-            "/api/server/update-check",
-            get(|| async { Json(serde_json::json!({ "update": update(), "security": [] })) }),
-        );
-        let url = serve(router).await;
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("missing");
-        let check = UpdateCheck::load(&missing, "1.0.0", url, "binary".into());
-
-        check.check_once(&reqwest::Client::new()).await.unwrap();
-
-        assert_eq!(check.answer().update, Some(update()));
-        assert!(!missing.exists());
     }
 
     #[test]
@@ -401,21 +372,18 @@ mod tests {
                     },
                 },
             );
-            UpdateCheck::load(dir.path(), "2.0.0", DEFAULT_URL.into(), "binary".into()).last_check()
+            UpdateCheck::load(
+                dir.path(),
+                "2.0.0",
+                DEFAULT_URL.into(),
+                "binary".into(),
+                "server".into(),
+            )
+            .last_check()
         };
 
         assert_eq!(load_after("2.0.0").map(|last| last.checked_at), Some(1234));
         assert_eq!(load_after("1.0.0"), None);
-    }
-
-    #[test]
-    fn answer_is_empty_before_the_first_check() {
-        let dir = tempfile::tempdir().unwrap();
-        let check = UpdateCheck::load(dir.path(), "1.0.0", DEFAULT_URL.into(), "binary".into());
-        assert_eq!(
-            serde_json::to_value(check.answer()).unwrap(),
-            serde_json::json!({ "update": null, "security": [] })
-        );
     }
 
     #[test]

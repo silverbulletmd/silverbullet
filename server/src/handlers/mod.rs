@@ -6,11 +6,13 @@ pub mod control;
 pub mod events;
 pub mod fs;
 pub mod help;
+pub mod lua_bundle;
 pub mod mcp_oauth;
 pub mod merge;
 pub mod notice_page;
 pub mod oauth;
 pub mod proxy;
+pub mod pull;
 pub mod revisions;
 pub mod runtime;
 pub mod search;
@@ -48,7 +50,11 @@ pub(crate) fn http_date(ms: i64) -> String {
 /// server failures; the error message is preserved in the body.
 pub(crate) fn space_error_response(e: SpaceError) -> Response {
     let (status, body) = match &e {
-        SpaceError::NotFound => (StatusCode::NOT_FOUND, "404 page not found\n".to_string()),
+        // An unstorable or aliased name reads like a missing file, so a probe
+        // learns nothing about what it might have reached.
+        SpaceError::NotFound | SpaceError::InvalidName(_) => {
+            (StatusCode::NOT_FOUND, "404 page not found\n".to_string())
+        }
         SpaceError::PathOutsideRoot => (StatusCode::FORBIDDEN, e.to_string()),
         SpaceError::Unauthorized => (StatusCode::UNAUTHORIZED, e.to_string()),
         SpaceError::ReadOnly(_) => (StatusCode::FORBIDDEN, e.to_string()),

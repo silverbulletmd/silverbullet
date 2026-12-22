@@ -403,8 +403,21 @@ describe("HttpSpacePrimitives folders", () => {
     expect(await space().fetchListing()).toEqual({
       files: [file],
       folders: ["Projects"],
+      readOnlyFolders: [],
     });
     expect(calls[0].url).toBe("http://x/.fs?folders=1");
+  });
+
+  test("fetchListing tells no read-only folders from unknown ones", async () => {
+    // The server leaves the field out when there are none
+    stubFetch(200, JSON.stringify({ files: [file], folders: [] }));
+    expect((await space().fetchListing()).readOnlyFolders).toEqual([]);
+    // An unsynced service worker doesn't know them yet
+    stubFetch(
+      200,
+      JSON.stringify({ files: [file], folders: [], readOnlyFolders: null }),
+    );
+    expect(await space().fetchListing()).not.toHaveProperty("readOnlyFolders");
   });
 
   test("fetchListing reports no folder support for an old server's plain array", async () => {

@@ -1,5 +1,6 @@
 #![allow(dead_code)] // each test binary uses a different subset
 
+use silverbullet_server::multi::policy::AccessExtension;
 use silverbullet_server_common::starter_kits::PreparedStarter;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -12,16 +13,19 @@ use axum::http::{HeaderMap, Request, StatusCode};
 use axum::Router;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
+use silverbullet_server::auth::access::AccessLevel;
 use silverbullet_server::auth::mcp::cimd::CimdFetcher;
 use silverbullet_server::auth::mcp::clients::ClientRegistry;
-use silverbullet_server::auth::mcp::grants::{ClientKind, GrantStore, NewGrant};
+use silverbullet_server::auth::mcp::grants::{
+    ClientKind, GrantAccess, GrantAttribution, GrantSpace, GrantStore, NewGrant,
+};
 use silverbullet_server::auth::mcp::{
     McpAccessClaims, McpAccountHost, McpCodeGrant, McpOAuthState, ACCESS_TTL_SECS, SCOPE,
 };
 use silverbullet_server::auth::oauth::{challenge_for, CodeStore};
 use silverbullet_server::auth::{Authenticator, BrowserSessions, LoginManager};
 use silverbullet_server::handlers::mcp_oauth::{self, SessionConsent};
-use silverbullet_server::multi::access::{AnyUserAuth, SessionPolicy};
+use silverbullet_server::multi::access::AnyUserAuth;
 use silverbullet_server::multi::config::SpaceConfig;
 use silverbullet_server::multi::dispatch::build_main_router;
 use silverbullet_server::multi::instance::{AssetFactories, InstanceAuth, InstanceDeps};
@@ -31,7 +35,9 @@ use silverbullet_server::runtime::fullpage::FullPageShot;
 use silverbullet_server::runtime::{LogEntry, RuntimeBackend, RuntimeError, RuntimeSnapshot};
 use silverbullet_server_common::space::memory::MemorySpacePrimitives;
 use silverbullet_server_common::{FileMeta, SpaceError, SpacePrimitives};
-use silverbullet_server_mcp::{mcp_router_gated, Caller, CallerCredential, MultiHost, Tools};
+use silverbullet_server_mcp::{
+    mcp_router_gated, Authenticate, Caller, CallerCredential, MultiHost, Tools,
+};
 use tower::ServiceExt;
 
 /// The `Host` the OAuth tests call the server on.
@@ -244,23 +250,49 @@ pub struct Fixture {
     _dir: tempfile::TempDir,
 }
 
+/// The standalone Server's access rules, with mounts on.
+struct MountsOn;
+
+impl AccessExtension for MountsOn {
+    fn mounts_enabled(&self) -> bool {
+        true
+    }
+    fn check_mounts(
+        &self,
+        _: &str,
+        _: &[silverbullet_server::multi::config::MountConfig],
+        _: &[silverbullet_server::multi::config::MountConfig],
+    ) -> Vec<silverbullet_server::multi::validate::FieldError> {
+        Vec::new()
+    }
+}
+
 impl Fixture {
     pub fn new() -> Self {
-        Self::build(None, Vec::new())
+        Self::build(None, Vec::new(), Arc::new(MountsOn))
+    }
+
+    /// Like `new`, with `extension` adding to every space's access rules.
+    pub fn with_access_extension(extension: Arc<dyn AccessExtension>) -> Self {
+        Self::build(None, Vec::new(), extension)
     }
 
     /// Like `new`, with a scripted runtime in every space.
     pub fn with_runtime(script: Arc<Script>) -> Self {
-        Self::build(Some(script), Vec::new())
+        Self::build(Some(script), Vec::new(), Arc::new(MountsOn))
     }
 
     /// Like `with_runtime`, with `bundled` (`(path, bytes)`) as every space's
     /// read-only base layer, as a server serves `Library/Std`.
     pub fn with_runtime_and_bundled(script: Arc<Script>, bundled: Vec<(String, Vec<u8>)>) -> Self {
-        Self::build(Some(script), bundled)
+        Self::build(Some(script), bundled, Arc::new(MountsOn))
     }
 
-    fn build(script: Option<Arc<Script>>, bundled: Vec<(String, Vec<u8>)>) -> Self {
+    fn build(
+        script: Option<Arc<Script>>,
+        bundled: Vec<(String, Vec<u8>)>,
+        access_extension: Arc<dyn AccessExtension>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         // Hashing the passwords is the expensive part: do it once per test
         // binary and copy the resulting `users.json` into each fixture.
@@ -315,17 +347,16 @@ impl Fixture {
             runtime_availability: silverbullet_server::runtime::RuntimeAvailability::Available,
             runtime_idle_timeout: Default::default(),
             metrics: None,
-            auth: InstanceAuth::Accounts {
-                users: users.clone(),
-                authenticator: authenticator.clone(),
-                session: Default::default(),
-            },
+            auth: InstanceAuth::accounts(users.clone(), authenticator.clone(), Default::default()),
             version: "fixture".into(),
             main_port: 3000,
             disable_service_worker: true,
             shell_disabled: true,
             shutdown: None,
             search: silverbullet_server::search::SpaceSearch::in_memory(),
+            access_extension,
+            mount_directory: Default::default(),
+            runtime_provider: None,
         };
         let manager = MultiManager::boot(
             dir.path().into(),
@@ -388,8 +419,9 @@ impl Fixture {
     pub fn caller(&self, name: &str) -> Caller {
         let spaces: Vec<String> = self
             .host
-            .writable_spaces(name)
+            .grantable_spaces(name)
             .into_iter()
+            .filter(|space| space.writable)
             .map(|space| space.id)
             .collect();
         let spaces: Vec<&str> = spaces.iter().map(String::as_str).collect();
@@ -408,11 +440,28 @@ impl Fixture {
         spaces: &[&str],
         resource: &str,
     ) -> (String, Caller) {
+        let spaces: Vec<(&str, GrantAccess)> =
+            spaces.iter().map(|id| (*id, GrantAccess::Write)).collect();
+        self.grant_with(name, &spaces, GrantAttribution::default(), resource)
+    }
+
+    /// An access token for `resource` backed by a fresh grant of `spaces`,
+    /// each with its own access, and the caller `/.mcp` authenticates it as.
+    pub fn grant_with(
+        &self,
+        name: &str,
+        spaces: &[(&str, GrantAccess)],
+        attribution: GrantAttribution,
+        resource: &str,
+    ) -> (String, Caller) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let spaces: Vec<String> = spaces.iter().map(|s| s.to_string()).collect();
+        let agent = attribution
+            .show
+            .then(|| attribution.label.clone())
+            .filter(|label| !label.is_empty());
         let grant = self
             .grants
             .create(
@@ -427,9 +476,15 @@ impl Fixture {
                     verified_host: None,
                     redirect_host: "localhost".into(),
                     resource: resource.into(),
-                    spaces: spaces.clone(),
+                    spaces: spaces
+                        .iter()
+                        .map(|(id, access)| GrantSpace {
+                            id: id.to_string(),
+                            access: *access,
+                        })
+                        .collect(),
                     scope: SCOPE.into(),
-                    access: "write".into(),
+                    attribution,
                     credential_version: self.users.credential_version(name),
                 },
                 now,
@@ -447,7 +502,7 @@ impl Fixture {
                 grant: grant.id.clone(),
                 client_id: grant.client_id.clone(),
                 scope: SCOPE.into(),
-                spaces: spaces.clone(),
+                spaces: spaces.iter().map(|(id, _)| id.to_string()).collect(),
                 token_use: String::new(),
             })
             .unwrap();
@@ -455,11 +510,29 @@ impl Fixture {
             username: name.into(),
             credential: CallerCredential::Grant {
                 grant_id: grant.id,
-                spaces: spaces.into_iter().collect(),
+                spaces: spaces
+                    .iter()
+                    .map(|(id, access)| {
+                        let level = match access {
+                            GrantAccess::Read => AccessLevel::Read,
+                            GrantAccess::Write => AccessLevel::Write,
+                        };
+                        (id.to_string(), level)
+                    })
+                    .collect(),
                 credential_version: grant.credential_version,
             },
+            agent,
         };
         (token, caller)
+    }
+
+    /// The caller `/.mcp` authenticates `token` as right now, on [`HOST`].
+    pub fn authenticate(&self, token: &str) -> Caller {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HOST.parse().unwrap());
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        self.host.authenticate(&headers).unwrap()
     }
 }
 
@@ -509,7 +582,7 @@ impl Fixture {
                 store: self.users.clone(),
             }),
             48,
-            SessionPolicy::default().lockout(),
+            silverbullet_server::auth::LockoutTimer::from_config(60, 10),
             prefix.to_string(),
         )
         .with_credential_version(Arc::new(move |username| {
@@ -637,7 +710,14 @@ impl TestClient {
                 redirect_uri: REDIRECT.into(),
                 code_challenge: challenge_for(&self.verifier),
                 resource: RESOURCE.into(),
-                spaces: spaces.iter().map(|s| s.to_string()).collect(),
+                spaces: spaces
+                    .iter()
+                    .map(|id| GrantSpace {
+                        id: id.to_string(),
+                        access: GrantAccess::Write,
+                    })
+                    .collect(),
+                attribution: GrantAttribution::default(),
                 credential_version: env.state.accounts.credential_version(user),
             },
             env.now(),

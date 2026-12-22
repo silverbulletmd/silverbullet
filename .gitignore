@@ -36,3 +36,6 @@ AGENTS.md
 # Rust workspace build artifacts (Cargo.lock is intentionally tracked — this
 # workspace produces binaries)
 /target
+
+# Coverage reports (npm run test:coverage:lua)
+/coverage/

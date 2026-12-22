@@ -2,6 +2,7 @@ import type { Path } from "@silverbulletmd/silverbullet/lib/ref";
 import { editor, space, system } from "@silverbulletmd/silverbullet/syscalls";
 import type { FeedEntry } from "@silverbulletmd/silverbullet/type/revisions";
 import { ANONYMOUS_USERNAME } from "../../accounts.ts";
+import { type Batch, Pager } from "./pager.ts";
 import {
   type ChangeRow,
   entryDescription,
@@ -10,19 +11,16 @@ import {
   rowDescription,
   toRows,
 } from "./recent_changes_rows.ts";
-import { type Batch, Pager } from "./pager.ts";
 import { type DiffLine, openPreview, parseDiff } from "./revision_preview.ts";
 import {
   describeFailure,
   exactTime,
-  HISTORY_DOCKS,
   loadMoreRows,
-  REVISIONS_CHANGED_EVENT,
   timeChip,
 } from "./revisions.ts";
+import { recentChangesViewMeta } from "./revisions_meta.ts";
 import {
   type BuiltinView,
-  baseMeta,
   type Decoration,
   EXPAND_ROW,
   NoticeError,
@@ -97,6 +95,7 @@ function decorations(row: ChangeRow): Decoration[] | undefined {
   if (!entry) return undefined;
   const chips: Decoration[] = [timeChip(entry.timestamp * 1000)];
   if (row.peopleText) chips.push({ text: row.peopleText, position: "right" });
+  if (entry.space) chips.push({ text: entry.space, position: "right" });
   const change = changeText(entry);
   if (change) chips.push({ text: change, position: "right" });
   return chips;
@@ -168,25 +167,7 @@ async function preview(
 }
 
 export const recentChangesView: BuiltinView<ChangeRow> = {
-  meta: baseMeta({
-    title: "Recent Changes",
-    placeholder: "Filter by page or person",
-    mode: "tree",
-    dock: DOCK,
-    supportedDocks: HISTORY_DOCKS,
-    expandAll: true,
-    foldersFirst: false,
-    hasRowIcon: true,
-    tallRows: true,
-    refreshOn: ["file:changed", "file:deleted", REVISIONS_CHANGED_EVENT],
-    refreshOnOpen: true,
-    search: "client",
-    // Page names and people, not the headings in the description.
-    filterFields: {
-      primary: { weight: 1.0, segments: true },
-      people: 0.8,
-    },
-  }),
+  meta: recentChangesViewMeta,
   row: {
     primary: (row) => (row.name === MORE ? "Load more…" : row.label),
     label: (row) => (row.name === MORE ? "Load more…" : row.label),

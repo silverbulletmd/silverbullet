@@ -5,6 +5,7 @@ import * as sass from "sass";
 
 import { patchBundledJS } from "../client/plugos/plug_compile.ts";
 import { writeIconAssets } from "./build_icons.ts";
+import { buildLuaStdBundle } from "./build_lua_std.ts";
 
 export async function buildClient(): Promise<void> {
   // esbuild never prunes its outdir: without this, every build's content-hashed
@@ -13,9 +14,20 @@ export async function buildClient(): Promise<void> {
   await mkdir("client_bundle/client", { recursive: true });
   await mkdir("client_bundle/base_fs", { recursive: true });
 
+  // Compiled Space Lua of the bundled libraries, immutable and content-hashed
+  const codegen = await luaCodegenHash();
+  const std = await buildLuaStdBundle("libraries", codegen);
+  const stdPath = `.client/${std.fileName}`;
+
   console.log("Now ESBuilding the client and service workers...");
 
   const baseBuildConfig: esbuild.BuildOptions = {
+    // Compiled Space Lua bundles are used only by a client of the same code
+    // generation, and the Std bundle's path (client/compiled_bundles.ts)
+    define: {
+      __SB_LUA_CODEGEN_HASH__: JSON.stringify(codegen),
+      __SB_LUA_STD_BUNDLE__: JSON.stringify(stdPath),
+    },
     outdir: "client_bundle/client",
     absWorkingDir: process.cwd(),
     bundle: true,
@@ -129,6 +141,20 @@ export async function buildClient(): Promise<void> {
   }
 
   await copyAssets("client_bundle/client/.client");
+  await writeFile(`client_bundle/client/${stdPath}`, std.body, "utf-8");
+  // Lazy Std blocks' chunks: in `.client/`, so precached like the bundle
+  for (const chunk of std.chunks) {
+    await writeFile(
+      `client_bundle/client/.client/${chunk.fileName}`,
+      chunk.body,
+      "utf-8",
+    );
+  }
+  await writeFile(
+    "client_bundle/client/.client/lua-codegen.json",
+    JSON.stringify({ codegen, std: stdPath }),
+    "utf-8",
+  );
   await injectPreloads(
     "client_bundle/client/.client/index.html",
     clientMetafile!,
@@ -160,6 +186,7 @@ async function copyAssets(dist: string) {
     ["main.scss", "main.css"],
     ["app.scss", "app.css"],
     ["components_bundle.scss", "components.css"],
+    ["workbench_bundle.scss", "workbench.css"],
   ]) {
     const scss = await readFile(`client/styles/${entry}`, "utf-8");
     const compiled = sass.compileString(scss, {
@@ -197,11 +224,6 @@ async function injectPreloads(indexPath: string, metafile: esbuild.Metafile) {
       (path) =>
         `<link rel="modulepreload" href="${path.slice(outdir.length)}" />`,
     );
-  // Must match fetchTooling()'s request (same-origin credentials, no custom
-  // headers), or the browser fetches it a second time.
-  links.push(
-    `<link rel="preload" href=".tooling" as="fetch" crossorigin="anonymous" />`,
-  );
   const html = await readFile(indexPath, "utf-8");
   const marker = "<!-- sb:preloads -->";
   if (!html.includes(marker)) {
@@ -265,4 +287,29 @@ const isMain = process.argv[1] === fileURLToPath(import.meta.url);
 if (isMain) {
   await buildClient();
   await esbuild.stop();
+}
+
+// The cache ABI includes the parser, emitted helpers and the rules that classify a block.
+// Hash the reachable bundle so adding a dependency outside space_lua also invalidates it.
+export async function luaCodegenHash(): Promise<string> {
+  const { createHash } = await import("node:crypto");
+  const result = await esbuild.build({
+    stdin: {
+      contents: `
+ export {compileChunkEntry, bundleSource, chunkModuleSource} from "./client/space_lua/compiler/chunk_entry.ts";
+ export {analyzeDefines, encodeDefines} from "./client/space_lua/compiler/defines.ts";
+ export {parseBlock} from "./client/space_lua/parse.ts";
+ export {isLazyScript} from "./plug-api/lib/library_pages.ts";
+ `,
+      resolveDir: process.cwd(),
+    },
+    bundle: true,
+    format: "esm",
+    write: false,
+    minify: true,
+  });
+  return createHash("sha256")
+    .update(result.outputFiles[0].contents)
+    .digest("hex")
+    .slice(0, 16);
 }

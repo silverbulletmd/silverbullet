@@ -8,6 +8,7 @@ import {
   PasswordInput,
   Select,
   UrlPrefixInput,
+  Loading,
 } from "@silverbulletmd/silverbullet/ui";
 import { useEffect, useRef, useState } from "preact/hooks";
 import {
@@ -118,7 +119,7 @@ export function MigrateFlow() {
     return loadError.length > 0 ? (
       <FieldErrors errors={loadError} />
     ) : (
-      <p>Loading…</p>
+      <Loading />
     );
   }
   const current = view(status);

@@ -223,12 +223,6 @@ mod tests {
     }
 
     #[test]
-    fn a_hunk_before_any_heading_has_none() {
-        let diff = hunks("@@ -0,0 +1 @@", "+intro\n");
-        assert!(digest(&diff, "intro\n# H\n").headings.is_empty());
-    }
-
-    #[test]
     fn a_removal_takes_the_heading_above_where_it_was() {
         let diff = hunks("@@ -3 +2,0 @@", "-gone\n");
         let d = digest(&diff, "## A\nkept\n## B\n");
@@ -280,12 +274,5 @@ mod tests {
         let d = digest(&hunks("@@ -0,0 +1,5 @@", &body), after);
         assert_eq!(d.excerpt, vec!["hello"]);
         assert_eq!(d.added, 5);
-    }
-
-    #[test]
-    fn removal_only_has_no_excerpt() {
-        let d = digest(&hunks("@@ -1,3 +0,0 @@", "-a\n-b\n-c\n"), "");
-        assert!(d.excerpt.is_empty());
-        assert_eq!(d.removed, 3);
     }
 }

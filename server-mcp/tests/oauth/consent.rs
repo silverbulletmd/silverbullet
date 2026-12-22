@@ -1,7 +1,7 @@
 //! The consent page (`/.auth/mcp/authorize`).
 
 use super::*;
-use silverbullet_server::auth::mcp::grants::MAX_GRANTS_PER_USER;
+use silverbullet_server::auth::mcp::grants::{GrantAttribution, MAX_GRANTS_PER_USER};
 use support::REDIRECT;
 
 const STATE: &str = "fixture-state-42";
@@ -281,7 +281,7 @@ async fn consent_signed_out_redirects_to_login_with_full_return_url() {
 }
 
 #[tokio::test]
-async fn consent_lists_only_writable_spaces_marks_shared_and_shows_note() {
+async fn consent_lists_readable_spaces_marks_shared_and_shows_note() {
     let fixture = Fixture::new();
     let solo = team(&fixture);
     let open = fixture.space(
@@ -308,6 +308,27 @@ async fn consent_lists_only_writable_spaces_marks_shared_and_shows_note() {
         body.contains("Test Client wants to use SilverBullet as writer-one"),
         "{body}"
     );
+    assert!(body.contains("data-person=\"writer-one\""), "{body}");
+
+    // The preview names the person as their changes will: by full name.
+    fixture
+        .users
+        .set_profile(
+            "writer-one",
+            silverbullet_server::multi::users::Profile {
+                full_name: Some("Writer One".into()),
+                email: None,
+            },
+        )
+        .unwrap();
+    let named = consent_get(&app, &path, Some(&fixture.browser_cookie("writer-one"))).await;
+    assert!(
+        named
+            .body
+            .contains("data-person=\"Writer One\">Writer One (Test Client)"),
+        "{}",
+        named.body
+    );
     for space in [&solo, &open] {
         assert!(
             body.contains(&format!(
@@ -316,8 +337,12 @@ async fn consent_lists_only_writable_spaces_marks_shared_and_shows_note() {
             "{body}"
         );
     }
-    assert!(!body.contains(&readonly));
-    assert!(!body.contains("Reading"));
+    // A space the person can only read is offered with Read only.
+    let reading = body.find(&format!("name=\"access:{readonly}\"")).unwrap();
+    let options = &body[reading..reading + body[reading..].find("</select>").unwrap()];
+    assert!(options.contains("value=\"read\" selected"), "{options}");
+    assert!(!options.contains("value=\"write\""), "{options}");
+    assert!(body.contains(&format!("name=\"access:{solo}\"")));
     assert_eq!(body.matches("sb-consent-shared\"").count(), 1);
     let open_row = body.find(&format!("value=\"{open}\"")).unwrap();
     assert!(
@@ -343,10 +368,10 @@ async fn consent_lists_only_writable_spaces_marks_shared_and_shows_note() {
 
     let shown = consent_get(&app, &path, Some(&fixture.browser_cookie("reader"))).await;
     assert_eq!(shown.status, StatusCode::OK);
-    assert!(!shown.body.contains("name=\"space\""));
-    assert!(shown.body.contains(
-        "You cannot change any space on this server, so the app will have no space to use."
-    ));
+    assert!(shown.body.contains(&format!(
+        "type=\"checkbox\" name=\"space\" value=\"{readonly}\" checked"
+    )));
+    assert!(!shown.body.contains(&solo));
     assert!(!shown.body.contains("manual"));
 }
 
@@ -533,6 +558,59 @@ async fn deny_redirects_with_access_denied() {
 }
 
 #[tokio::test]
+async fn switch_account_signs_out_and_returns_to_this_page() {
+    let fixture = Fixture::new();
+    let space = team(&fixture);
+    let env = fixture.oauth();
+    let app = fixture.app(&env);
+    let client = mcp_client(&app).await;
+    let params = authorize_params(&client.client_id);
+
+    let shown = consent_get(
+        &app,
+        &authorize_path(&params),
+        Some(&fixture.browser_cookie("writer-one")),
+    )
+    .await;
+    let approve_at = shown.body.find("value=\"approve\"").unwrap();
+    let switch_at = shown
+        .body
+        .find("name=\"decision\" value=\"switch\"")
+        .expect("a switch account button");
+    // Enter in a field submits with the first button: it must stay Allow.
+    assert!(approve_at < switch_at);
+    assert!(shown.body.contains("Not writer-one?"), "{}", shown.body);
+
+    let posted = decide(&app, &fixture, &params, "writer-one", "switch", &[&space]).await;
+    assert_eq!(posted.status, StatusCode::FOUND, "{}", posted.body);
+    let location = posted.location.unwrap();
+    assert!(
+        location.starts_with("/.dashboard/login?next="),
+        "{location}"
+    );
+    let next = query_of(&location)["next"].clone();
+    let (path, _) = next.split_once('?').unwrap();
+    assert_eq!(path, "/.auth/mcp/authorize");
+    let expected: std::collections::HashMap<String, String> = params.into_iter().collect();
+    assert_eq!(query_of(&next), expected);
+    assert!(fixture.grants.list_for_user("writer-one").is_empty());
+}
+
+#[tokio::test]
+async fn switch_account_needs_csrf() {
+    let fixture = Fixture::new();
+    let env = fixture.oauth();
+    let app = fixture.app(&env);
+    let client = mcp_client(&app).await;
+    let mut form = authorize_params(&client.client_id);
+    form.push(("csrf_token".into(), "bogus".into()));
+    form.push(("decision".into(), "switch".into()));
+    let cookie = fixture.browser_cookie("writer-one");
+    let posted = consent_post(&app, &form, Some(&cookie)).await;
+    assert_eq!(posted.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn approve_requires_csrf() {
     let fixture = Fixture::new();
     let space = team(&fixture);
@@ -714,4 +792,229 @@ async fn code_from_before_a_sign_in_change_is_refused() {
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
     assert_eq!(reply.body["error"], "invalid_grant");
     assert!(fixture.grants.list_for_user("writer-one").is_empty());
+}
+
+#[tokio::test]
+async fn consent_does_not_count_member_admins_as_sharers() {
+    // `keeper` is an admin with their own write entry on "Pair"; admins never
+    // make a space shared, so neither space is marked.
+    let fixture = Fixture::new();
+    let with_admin = fixture.space(
+        "Pair",
+        "/pair",
+        "none",
+        json!({"writer-one": {"role": "write"}, "keeper": {"role": "write"}}),
+    );
+    fixture.space(
+        "Solo",
+        "/solo",
+        "none",
+        json!({"writer-one": {"role": "write"}}),
+    );
+    let env = fixture.oauth();
+    let app = fixture.app(&env);
+    let client = mcp_client(&app).await;
+    let path = authorize_path(&authorize_params(&client.client_id));
+
+    let shown = consent_get(&app, &path, Some(&fixture.browser_cookie("writer-one"))).await;
+    let body = &shown.body;
+    assert_eq!(body.matches("sb-consent-shared\"").count(), 0, "{body}");
+    assert!(body.contains(&format!("value=\"{with_admin}\"")), "{body}");
+}
+
+/// Opens the consent page as `user` and approves with exactly `fields`
+/// (space ticks, access choices, attribution) besides the hidden ones.
+async fn approve_with(
+    app: &axum::Router,
+    fixture: &Fixture,
+    params: &[(String, String)],
+    user: &str,
+    fields: &[(&str, &str)],
+) -> Page {
+    let cookie = fixture.browser_cookie(user);
+    let shown = consent_get(app, &authorize_path(params), Some(&cookie)).await;
+    assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
+    let mut form = params.to_vec();
+    form.push(("csrf_token".into(), csrf_from(&shown.body)));
+    form.push(("decision".into(), "approve".into()));
+    for (name, value) in fields {
+        form.push((name.to_string(), value.to_string()));
+    }
+    consent_post(app, &form, Some(&cookie)).await
+}
+
+#[tokio::test]
+async fn consent_stores_access_per_space_and_label() {
+    let fixture = Fixture::new();
+    let space = team(&fixture);
+    let reading = fixture.space(
+        "Reading",
+        "/reading",
+        "none",
+        json!({"writer-one": {"role": "read"}}),
+    );
+    let env = fixture.oauth();
+    let app = fixture.app(&env);
+    let client = mcp_client(&app).await;
+    let params = authorize_params(&client.client_id);
+    let read_access = format!("access:{reading}");
+    let team_access = format!("access:{space}");
+    let posted = approve_with(
+        &app,
+        &fixture,
+        &params,
+        "writer-one",
+        &[
+            ("space", &space),
+            ("space", &reading),
+            (&team_access, "write"),
+            (&read_access, "read"),
+            ("attribution_show", "on"),
+            ("attribution_label", "  Notes Helper "),
+        ],
+    )
+    .await;
+    assert_eq!(posted.status, StatusCode::FOUND, "{}", posted.body);
+    let query = query_of(&posted.location.unwrap());
+    let reply = client.exchange(&app, &query["code"]).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+    let grants = fixture.grants.list_for_user("writer-one");
+    assert_eq!(grants.len(), 1);
+    assert_eq!(
+        grants[0].spaces,
+        [
+            GrantSpace {
+                id: space.clone(),
+                access: GrantAccess::Write
+            },
+            GrantSpace {
+                id: reading.clone(),
+                access: GrantAccess::Read
+            },
+        ]
+    );
+    assert_eq!(
+        grants[0].attribution,
+        GrantAttribution {
+            show: true,
+            label: "Notes Helper".into()
+        }
+    );
+
+    // With the box unticked the label field is disabled and not posted; the
+    // grant keeps the app's name for when the person turns it on later.
+    let posted = approve_with(&app, &fixture, &params, "writer-one", &[("space", &space)]).await;
+    let query = query_of(&posted.location.unwrap());
+    assert_eq!(
+        client.exchange(&app, &query["code"]).await.status,
+        StatusCode::OK
+    );
+    let grants = fixture.grants.list_for_user("writer-one");
+    assert_eq!(
+        grants[0].attribution,
+        GrantAttribution {
+            show: false,
+            label: "Test Client".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn empty_label_with_show_on_is_refused() {
+    let fixture = Fixture::new();
+    let space = team(&fixture);
+    let env = fixture.oauth();
+    let app = fixture.app(&env);
+    let client = mcp_client(&app).await;
+    let params = authorize_params(&client.client_id);
+    let long = "n".repeat(41);
+    for label in [
+        "   ",
+        long.as_str(),
+        "Helper\nCo-authored-by: Ada",
+        "Notes <ada@example.org>",
+        "Notes\u{1f}Helper",
+    ] {
+        let posted = approve_with(
+            &app,
+            &fixture,
+            &params,
+            "writer-one",
+            &[
+                ("space", &space),
+                ("attribution_show", "on"),
+                ("attribution_label", label),
+            ],
+        )
+        .await;
+        assert_eq!(posted.status, StatusCode::BAD_REQUEST, "{label:?}");
+        assert_eq!(posted.location, None);
+        assert!(
+            posted.body.contains("1 to 40 characters"),
+            "{}",
+            posted.body
+        );
+    }
+    // Missing altogether, with the box ticked.
+    let posted = approve_with(
+        &app,
+        &fixture,
+        &params,
+        "writer-one",
+        &[("space", &space), ("attribution_show", "on")],
+    )
+    .await;
+    assert_eq!(posted.status, StatusCode::BAD_REQUEST);
+    assert!(fixture.grants.list_for_user("writer-one").is_empty());
+}
+
+#[tokio::test]
+async fn exchange_clamps_write_on_space_no_longer_writable() {
+    let fixture = Fixture::new();
+    let space = team(&fixture);
+    let gone = fixture.space(
+        "Gone",
+        "/gone",
+        "none",
+        json!({"writer-one": {"role": "write"}}),
+    );
+    let env = fixture.oauth();
+    let app = fixture.app(&env);
+    let client = mcp_client(&app).await;
+    let params = authorize_params(&client.client_id);
+    let team_access = format!("access:{space}");
+    let gone_access = format!("access:{gone}");
+    let posted = approve_with(
+        &app,
+        &fixture,
+        &params,
+        "writer-one",
+        &[
+            ("space", &space),
+            ("space", &gone),
+            (&team_access, "write"),
+            (&gone_access, "write"),
+        ],
+    )
+    .await;
+    assert_eq!(posted.status, StatusCode::FOUND, "{}", posted.body);
+    set_role(&fixture, &space, "writer-one", "read");
+    set_role(&fixture, &gone, "writer-one", "none");
+
+    let query = query_of(&posted.location.unwrap());
+    let reply = client.exchange(&app, &query["code"]).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(
+        claims(reply.body["access_token"].as_str().unwrap())["spaces"],
+        json!([space])
+    );
+    let grants = fixture.grants.list_for_user("writer-one");
+    assert_eq!(
+        grants[0].spaces,
+        [GrantSpace {
+            id: space.clone(),
+            access: GrantAccess::Read
+        }]
+    );
 }

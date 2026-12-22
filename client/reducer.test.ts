@@ -108,3 +108,30 @@ describe("pick-many dialog", () => {
     ).toBe(2);
   });
 });
+
+describe("choose dialog", () => {
+  const options = {
+    title: "Pick",
+    choices: [{ id: "a", label: "A" }],
+  };
+  const callback = () => {};
+
+  test("hide-choose only clears the matching dialog", () => {
+    const shown = reducer(
+      {} as unknown as AppViewState,
+      {
+        type: "show-choose",
+        id: 2,
+        options,
+        callback,
+      } as Action,
+    );
+    expect(shown.choose).toEqual({ id: 2, options, callback });
+    expect(
+      reducer(shown, { type: "hide-choose", id: 1 } as Action).choose?.id,
+    ).toBe(2);
+    expect(
+      reducer(shown, { type: "hide-choose", id: 2 } as Action).choose,
+    ).toBeUndefined();
+  });
+});

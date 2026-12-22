@@ -14,6 +14,7 @@ use silverbullet_server_common::space::GitignoreMatcher;
 use silverbullet_server_common::SpacePrimitives;
 use silverbullet_server_search::semantic::catalog::ModelSpec;
 use silverbullet_server_search::semantic::download::{ModelStore, StoredModel};
+use silverbullet_server_search::semantic::size::SEMANTIC_MAX_PAGES;
 use silverbullet_server_search::semantic::{inference, SemanticBackend, SemanticService};
 use silverbullet_server_search::FullTextBackend;
 use silverbullet_server_search::SpaceView;
@@ -36,6 +37,7 @@ pub use silverbullet_server_search::SpaceSearchView;
 /// The directory search keeps its files in (`indexes/`, `models/`).
 pub use silverbullet_server_search::SearchRoot;
 
+mod bundled;
 mod events;
 mod index_root;
 pub mod policy;
@@ -62,8 +64,9 @@ pub fn search_root(data_root: &Path) -> SearchRoot {
 }
 
 /// A space's engine: the full-text index at `location`, or, with
-/// `semantic` (the server's service and the space's id, under which its
-/// semantic index outlives instance rebuilds), a `SemanticBackend` holding
+/// `semantic` (the server's service, the space's id, under which its
+/// semantic index outlives instance rebuilds, and the page count above which
+/// its status warns), a `SemanticBackend` holding
 /// that full-text index and the space's semantic index (both under
 /// `location`). `name` names the space in log lines. `space` is what the
 /// indexes read and `ignore` its `SB_SPACE_IGNORE` matcher (see
@@ -80,10 +83,10 @@ pub(crate) fn engine(
     ignore: GitignoreMatcher,
     location: Location,
     events: broadcast::Receiver<FsEvent>,
-    semantic: Option<(Arc<SemanticService>, &str)>,
+    semantic: Option<(Arc<SemanticService>, &str, u64)>,
 ) -> Arc<dyn SearchBackend> {
     let view: Arc<dyn SpaceView> = Arc::new(SpaceSearchView::new(space, ignore));
-    let Some((service, id)) = semantic else {
+    let Some((service, id, max_pages)) = semantic else {
         return Arc::new(FullTextBackend::new(
             name,
             location,
@@ -100,7 +103,7 @@ pub(crate) fn engine(
         change_feed(events),
     ));
     let space = service.attach(id, name, location, view.clone(), semantic_feed);
-    Arc::new(SemanticBackend::new(fulltext, space, view))
+    Arc::new(SemanticBackend::new(fulltext, space, view).with_max_pages(max_pages))
 }
 
 /// A space's own pages as its indexes read them (no bundled fallback, the
@@ -190,11 +193,15 @@ pub struct SpaceSearch {
     semantic: Arc<RwLock<Option<Arc<SemanticService>>>>,
     /// How [`SpaceSearch::boot`] and [`SpaceSearch::set_model`] start one.
     factory: ServiceFactory,
+    bundled: Arc<std::sync::OnceLock<bundled::StdIndex>>,
     /// What [`SpaceSearch::open`] last decided for each space id: what its
     /// running engine does.
     opened: Arc<Mutex<HashMap<String, SemanticSpaceState>>>,
     /// Spaces whose index directory is being removed: opening one waits.
     removals: Removals,
+    /// The size limit of semantic search ([`SEMANTIC_MAX_PAGES`]); tests
+    /// lower it ([`SpaceSearch::with_semantic_max_pages`]).
+    pub(crate) semantic_max_pages: u64,
 }
 
 impl SpaceSearch {
@@ -211,8 +218,20 @@ impl SpaceSearch {
                 let models = silverbullet_server_search::semantic::e2e::store(spec, models);
                 SemanticService::start_on(spec.clone(), models, inference::THREADS)
             }),
+            bundled: Arc::default(),
             opened: Arc::default(),
             removals: Removals::default(),
+            semantic_max_pages: SEMANTIC_MAX_PAGES,
+        }
+    }
+
+    /// Lowers the size limit of semantic search, so a test needs only a few
+    /// pages to cross it.
+    #[cfg(test)]
+    pub(crate) fn with_semantic_max_pages(self, max: u64) -> SpaceSearch {
+        SpaceSearch {
+            semantic_max_pages: max,
+            ..self
         }
     }
 
@@ -308,6 +327,9 @@ impl SpaceSearch {
         let mut semantic = self.semantic.write().unwrap();
         if semantic.as_ref().map(|s| s.model().id) == spec.map(|s| s.id) {
             return false;
+        }
+        if let Some(index) = self.bundled.get() {
+            index.drop_semantic();
         }
         if let Some(old) = semantic.take() {
             old.shutdown();

@@ -84,6 +84,22 @@ pub struct CookieOptions {
 }
 
 /// Build a `Set-Cookie` header *value* (`name=value; attributes…`).
+/// The `Set-Cookie` value that deletes the browser session cookie scoped to
+/// `session_prefix` on this request's host.
+pub fn session_cookie_removal(headers: &HeaderMap, session_prefix: &str) -> String {
+    set_cookie_value(
+        &scoped_auth_cookie_name(&request_host(headers), session_prefix),
+        "",
+        &CookieOptions {
+            path: format!("{session_prefix}/"),
+            max_age_secs: Some(0),
+            http_only: true,
+            secure: is_secure_request(headers),
+            same_site: "Lax",
+        },
+    )
+}
+
 pub fn set_cookie_value(name: &str, value: &str, opts: &CookieOptions) -> String {
     let mut s = format!(
         "{name}={value}; Path={}; SameSite={}",

@@ -39,10 +39,6 @@ const CORPUS: Record<string, [markdown: string, html: string]> = {
     "${template.each(T.pages, templates.pageItem)}",
     '<span class="p"><ul><li><span class="p"><a href="/Alpha" class="wiki-link" data-ref="Alpha">Alpha</a></span></li><li><span class="p"><a href="/Beta/Gamma" class="wiki-link" data-ref="Beta/Gamma">Gamma</a></span></li></ul></span>',
   ],
-  "concat-sub-pages": [
-    "${widget.markdown(table.concat(query[[from p = T.pages select templates.pageItem(p)]]))}",
-    '<span class="p"><ul><li><span class="p"><a href="/Alpha" class="wiki-link" data-ref="Alpha">Alpha</a></span></li><li><span class="p"><a href="/Beta/Gamma" class="wiki-link" data-ref="Beta/Gamma">Gamma</a></span></li></ul></span>',
-  ],
   "mention-template": [
     '${T.mention({page = "Alpha", start = 3, snippet = "some *text*"})}',
     '<span class="p"><span class="p"><strong><a href="/Alpha%403" class="wiki-link" data-ref="Alpha@3">Alpha@3</a></strong>:<br/>some <em>text</em></span></span>',

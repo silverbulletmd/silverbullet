@@ -48,9 +48,46 @@ export type GroupColumn = {
 
 export type ListSelect = { template: string } | { custom: string };
 
+export type OptionValue =
+  | string
+  | number
+  | boolean
+  | OptionValue[]
+  | OptionRecord;
+
+export type OptionRecord = { [key: string]: OptionValue };
+
+export function isRecord(v: OptionValue | undefined): v is OptionRecord {
+  return typeof v === "object" && !Array.isArray(v);
+}
+
+/** An option the form can't edit, kept as the Lua source it was read as */
+export class LuaSource {
+  constructor(readonly source: string) {}
+}
+
+export type WidgetSelect = {
+  mode: "widget";
+  widget: string;
+  /** Copied from the definition so text can be generated if it disappears */
+  call: string;
+  /** In the order they were read (new ones last), so editing keeps the layout */
+  options: Record<string, OptionValue | LuaSource>;
+};
+
+/** An option's value as the form sees it: undefined when unset or Lua-only */
+export function formValue(
+  sel: WidgetSelect,
+  key: string,
+): OptionValue | undefined {
+  const v = sel.options[key];
+  return v instanceof LuaSource ? undefined : v;
+}
+
 export type QuerySelect =
   | { mode: "table"; columns: TableColumn[] }
-  | { mode: "list"; list: ListSelect };
+  | { mode: "list"; list: ListSelect }
+  | WidgetSelect;
 
 export type QueryModel = {
   source: QuerySource;

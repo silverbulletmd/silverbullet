@@ -1,5 +1,5 @@
 import { clearLogoutState } from "./logout_state.ts";
-import { deleteToolingCaches } from "./tooling_cache.ts";
+import { deleteSpaceCaches } from "./tooling_cache.ts";
 export async function deleteLocalSpaceData(): Promise<void> {
   const keys = Array.from({ length: localStorage.length }, (_, index) =>
     localStorage.key(index),
@@ -15,7 +15,7 @@ export async function deleteLocalSpaceData(): Promise<void> {
   }
   if (typeof sessionStorage !== "undefined") sessionStorage.clear();
   // Must not stop the database deletion below
-  await deleteToolingCaches().catch((e) =>
+  await deleteSpaceCaches().catch((e) =>
     console.error("Could not delete cached Library pages:", e),
   );
   const databases = await indexedDB.databases();

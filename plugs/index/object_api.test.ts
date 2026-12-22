@@ -1,5 +1,5 @@
 import { beforeEach, expect, test } from "vitest";
-import { evalStatement } from "../../client/space_lua/eval.ts";
+import { evalStatement } from "../../client/space_lua/compiler/compile.ts";
 import { parseBlock } from "../../client/space_lua/parse.ts";
 import {
   LuaEnv,
@@ -677,7 +677,6 @@ test("a Date made in Space Lua reaches object.update as a Date and is written as
     ast,
     new LuaEnv(G),
     LuaStackFrame.createWithGlobalEnv(G, ast.ctx),
-    false,
   );
   expect((received[0][1] as { due: unknown }).due).toBeInstanceOf(Date);
   expect(await read("Projects/Apollo")).toBe(

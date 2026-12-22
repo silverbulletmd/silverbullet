@@ -4,9 +4,23 @@
 use argon2::password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 
+/// The hasher: argon2id with the crate's default params. Unit tests use the
+/// cheapest params instead, since hundreds of them create accounts;
+/// [`verify_password`] reads the params from the PHC string either way.
+fn hasher() -> Argon2<'static> {
+    #[cfg(test)]
+    {
+        use argon2::{Algorithm, Params, Version};
+        let params = Params::new(Params::MIN_M_COST, 1, 1, None).expect("argon2 params");
+        Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+    }
+    #[cfg(not(test))]
+    Argon2::default()
+}
+
 /// Hash a plaintext password to an argon2id PHC string (default params).
 pub fn hash_password(plain: &str) -> Result<String, String> {
-    Argon2::default()
+    hasher()
         .hash_password(plain.as_bytes())
         .map(|h| h.to_string())
         .map_err(|e| format!("password hashing failed: {e}"))

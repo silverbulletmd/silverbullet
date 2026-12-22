@@ -1,20 +1,20 @@
 import { expect, test } from "vitest";
-import { evalExpression } from "./eval.ts";
-import { parseExpressionString } from "./parse.ts";
-import {
-  LuaEnv,
-  LuaNativeJSFunction,
-  LuaStackFrame,
-  callWithTracking,
-  luaValueToJS,
-} from "./runtime.ts";
-import { luaBuildStandardEnv } from "./stdlib.ts";
+import { evalExpression } from "./compiler/compile.ts";
 import {
   fileChangedEvent,
   openTracker,
   tagChangedEvent,
 } from "./dependencies.ts";
+import { parseExpressionString } from "./parse.ts";
 import { renderThread } from "./render_thread.ts";
+import {
+  callWithTracking,
+  LuaEnv,
+  LuaNativeJSFunction,
+  LuaStackFrame,
+  luaValueToJS,
+} from "./runtime.ts";
+import { luaBuildStandardEnv } from "./stdlib.ts";
 
 function envWithProbe() {
   const env = new LuaEnv(luaBuildStandardEnv());

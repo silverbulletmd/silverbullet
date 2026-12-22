@@ -169,11 +169,7 @@ pub(crate) fn dashboard_ui_path(path: &str) -> bool {
     }) {
         return false;
     }
-    matches!(
-        parts.as_slice(),
-        ["new" | "users" | "login" | "profile" | "settings" | "status"] | ["users", _]
-    ) || (parts.len() == 1 && uuid::Uuid::parse_str(parts[0]).is_ok())
-        || (parts.len() == 2 && parts[1] == "git" && uuid::Uuid::parse_str(parts[0]).is_ok())
+    !matches!(parts[0], "api" | "assets")
 }
 
 async fn dashboard_origin(
@@ -366,17 +362,20 @@ mod tests {
             runtime_idle_timeout: Default::default(),
             runtime: Arc::new(|_| None),
             metrics: None,
-            auth: InstanceAuth::Accounts {
-                users: crate::multi::users::UserStore::create_empty(root).unwrap(),
-                authenticator: Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into())),
-                session: SessionPolicy::default(),
-            },
+            auth: InstanceAuth::accounts(
+                crate::multi::users::UserStore::create_empty(root).unwrap(),
+                Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into())),
+                SessionPolicy::default(),
+            ),
             version: "test".into(),
             main_port: 3000,
             disable_service_worker: true,
             shell_disabled: false,
             shutdown: None,
             search: crate::search::SpaceSearch::in_memory(),
+            access_extension: std::sync::Arc::new(crate::multi::policy::MountsOn),
+            mount_directory: Default::default(),
+            runtime_provider: None,
         }
     }
 
@@ -709,11 +708,11 @@ mod tests {
             .create_user("keeper", "fixture-password", true, Default::default())
             .unwrap();
         let token = users.create_token("keeper", "fixture").unwrap();
-        dependencies.auth = InstanceAuth::Accounts {
+        dependencies.auth = InstanceAuth::accounts(
             users,
-            authenticator: Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into())),
-            session: SessionPolicy::default(),
-        };
+            Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into())),
+            SessionPolicy::default(),
+        );
         let m = MultiManager::boot(dir.path().into(), dependencies, Default::default()).unwrap();
         m.create(
             SpaceConfig {
@@ -1253,7 +1252,19 @@ mod tests {
         ] {
             assert!(dashboard_ui_path(path), "{path}");
         }
-        assert!(!dashboard_ui_path("/.dashboard/elsewhere"));
-        assert!(!dashboard_ui_path("/.dashboard/admin"));
+        assert!(!dashboard_ui_path("/.dashboard/api/spaces"));
+        assert!(!dashboard_ui_path("/.dashboard/assets/dashboard.js"));
+        assert!(!dashboard_ui_path("/.dashboard/a/../b"));
+    }
+
+    #[test]
+    fn dashboard_ui_path_accepts_nested_extension_paths() {
+        for path in [
+            "/.dashboard/groups",
+            "/.dashboard/groups/abc",
+            "/.dashboard/groups/new",
+        ] {
+            assert!(dashboard_ui_path(path), "{path}");
+        }
     }
 }

@@ -8,7 +8,10 @@ import {
   invalidManagedBlockMessage,
   SCHEMAS_BLOCK,
 } from "../../../config_management/config_block.ts";
-import { CONFIG_PAGE } from "../../../config_management/config_page.ts";
+import {
+  CONFIG_PAGE,
+  CONFIG_PATH,
+} from "../../../config_management/config_page.ts";
 import {
   defineStatement,
   type JsonSchema,
@@ -19,6 +22,7 @@ import { objectVar } from "../../query/query_model.ts";
 import { loadAttributes, SAMPLE_LIMIT } from "../../query/query_source.ts";
 import { copyText, openRef } from "../../shared/action.ts";
 import { BlockNote } from "../../shared/block_ui.tsx";
+import { readOnlyNote } from "../../shared/write_access.ts";
 import type { DataModel } from "../data_model.ts";
 import { IconPicker } from "../icon_picker.tsx";
 import { sourceForEntry } from "../sources.ts";
@@ -169,6 +173,18 @@ export function SchemaView({
         suggested = name;
         continue;
       }
+      const note = readOnlyNote(
+        client.writeAccess(`${name}.md`),
+        "This space is read-only.",
+      );
+      if (note) {
+        await editor.flashNotification(
+          `Couldn't create ${name}: ${note}`,
+          "error",
+        );
+        suggested = name;
+        continue;
+      }
       await space.writePage(name, pageTemplateText(tag, schemaFor(rows)));
       await openRef(client, { path: `${name}.md` });
       return;
@@ -217,7 +233,7 @@ export function SchemaView({
                 href="#"
                 onClick={(e) => {
                   e.preventDefault();
-                  void openRef(client, { path: `${CONFIG_PAGE}.md` });
+                  void openRef(client, { path: CONFIG_PATH });
                 }}
               >
                 {CONFIG_PAGE}
@@ -255,7 +271,9 @@ export function SchemaView({
         ) : null}
       </div>
       {!schemas.writable && schemas.ready ? (
-        <BlockNote>{READ_ONLY_NOTE}</BlockNote>
+        <BlockNote>
+          {readOnlyNote(schemas.access ?? { writable: false }, READ_ONLY_NOTE)}
+        </BlockNote>
       ) : null}
       {schemas.loadError ? (
         <div className="sb-wb-cfg-error">{schemas.loadError}</div>
@@ -267,7 +285,7 @@ export function SchemaView({
             href="#"
             onClick={(e) => {
               e.preventDefault();
-              void openRef(client, { path: `${CONFIG_PAGE}.md` });
+              void openRef(client, { path: CONFIG_PATH });
             }}
           >
             Open {CONFIG_PAGE}
@@ -399,7 +417,7 @@ export function SchemaView({
             href="#"
             onClick={(e) => {
               e.preventDefault();
-              void openRef(client, { path: `${CONFIG_PAGE}.md` });
+              void openRef(client, { path: CONFIG_PATH });
             }}
           >
             {CONFIG_PAGE}

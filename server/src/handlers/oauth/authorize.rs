@@ -10,7 +10,10 @@ use axum::response::{IntoResponse, Response};
 use axum::Form;
 use serde::Deserialize;
 
-use super::{auth_not_enabled, consent_page, enc, session_cookie, session_username};
+use super::{
+    auth_not_enabled, consent_page, enc, session_cookie, session_username, sign_in_location,
+    switch_account,
+};
 use crate::auth::client_id::ClientId;
 use crate::auth::oauth::{validate_redirect_uri, CodeGrant};
 use crate::state::ServerState;
@@ -73,8 +76,11 @@ pub async fn handle_authorize_get(
     let Some(username) = session_username(&state, &headers, "/.auth/authorize", Some(&query))
     else {
         let from = format!("{}/.auth/authorize?{}", login.host_url_prefix(), query);
-        let location = format!("{}/.auth?from={}", login.host_url_prefix(), enc(&from));
-        return (StatusCode::FOUND, [("location", location)]).into_response();
+        return (
+            StatusCode::FOUND,
+            [("location", sign_in_location(&login, &from))],
+        )
+            .into_response();
     };
 
     let csrf = login.csrf_token(&session_cookie(&headers, &login));
@@ -111,6 +117,25 @@ pub struct AuthorizeDecision {
     pub decision: String,
 }
 
+impl AuthorizeDecision {
+    /// The authorize request this decision answers, as a query string.
+    fn query(&self) -> String {
+        [
+            ("response_type", "code"),
+            ("client_id", &self.client_id),
+            ("redirect_uri", &self.redirect_uri),
+            ("state", &self.state),
+            ("code_challenge", &self.code_challenge),
+            ("code_challenge_method", "S256"),
+            ("device_name", &self.device_name),
+        ]
+        .iter()
+        .map(|(name, value)| format!("{name}={}", enc(value)))
+        .collect::<Vec<_>>()
+        .join("&")
+    }
+}
+
 pub async fn handle_authorize_post(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -129,6 +154,14 @@ pub async fn handle_authorize_post(
     let expected = login.csrf_token(&session_cookie(&headers, &login));
     if !crate::auth::config::constant_time_eq(expected.as_bytes(), form.csrf_token.as_bytes()) {
         return (StatusCode::BAD_REQUEST, "Invalid CSRF token").into_response();
+    }
+    if form.decision == "switch" {
+        let from = format!(
+            "{}/.auth/authorize?{}",
+            login.host_url_prefix(),
+            form.query()
+        );
+        return switch_account(&login, &headers, &sign_in_location(&login, &from));
     }
 
     // RFC 6749 §4.1.2: append with `&` when redirect_uri already carries a
@@ -306,6 +339,34 @@ mod tests {
         let loc = resp.headers()["location"].to_str().unwrap();
         assert!(loc.starts_with("http://127.0.0.1:51234/cb?code="), "{loc}");
         assert!(loc.contains("state=xyz"), "{loc}");
+    }
+
+    #[tokio::test]
+    async fn switching_account_signs_out_and_returns_to_this_page() {
+        let (state, cookie) = login_state();
+        let page = body_text(get(state.clone(), &authorize_url(CB), Some(&cookie)).await).await;
+        let approve_at = page.find("value=\"approve\"").unwrap();
+        let switch_at = page
+            .find("name=\"decision\" value=\"switch\"")
+            .expect("a switch account button");
+        assert!(approve_at < switch_at, "Enter must keep submitting Approve");
+        assert!(page.contains("Not alice?"), "{page}");
+
+        let body = approve_body(&state, &cookie, false)
+            .await
+            .replace("decision=deny", "decision=switch");
+        let resp = device_post(state.clone(), "/.auth/authorize", body, Some(&cookie)).await;
+        let from = format!(
+            "/.auth/authorize?response_type=code&client_id={}&redirect_uri={}\
+             &state=xyz&code_challenge={}&code_challenge_method=S256&device_name=Test",
+            enc("silverbullet-app"),
+            enc(CB),
+            enc(&crate::auth::oauth::challenge_for("verifier-abc")),
+        );
+        assert_switched_to_sign_in(&resp, &from);
+        // The page it returns to is the consent page again.
+        let back = get(state, &from, Some(&cookie)).await;
+        assert_eq!(back.status(), StatusCode::OK);
     }
 
     #[tokio::test]

@@ -6,15 +6,22 @@
     <link rel="icon" type="image/png" href="{{ assets | safe }}/favicon-96x96.png" sizes="96x96" />
     <link rel="stylesheet" href="{{ assets | safe }}/app.css" />
     <title>{% if mcp %}Connect an app{% else %}Authorize access{% endif %} — {{ space_name }}</title>
+    <style>
+      .sb-consent-switch { background: none; border: 0; padding: 0; font: inherit; color: inherit; text-decoration: underline; cursor: pointer; }
+    </style>
     {% if mcp %}
     <style>
       .sb-consent-heading { display: flex; align-items: center; gap: 0.75rem; }
       .sb-consent-heading img { flex: 0 0 auto; width: 48px; height: 48px; border-radius: 8px; object-fit: contain; }
       .sb-consent-spaces { list-style: none; padding: 0; margin: 0.5rem 0; }
-      .sb-consent-spaces li { margin-block: 0.4rem; }
+      .sb-consent-spaces li { margin-block: 0.4rem; display: flex; align-items: center; gap: 0.75rem; }
+      .sb-consent-spaces li > label { flex: 1; min-width: 0; margin-top: 0; }
+      .sb-consent-spaces select.sb-consent-access { flex: none; width: auto; max-width: 13rem; }
       .sb-consent-spaces .sb-badge { display: inline; margin-left: 0.4rem; }
       .sb-consent-fieldset { border: 0; padding: 0; margin: 0; }
       .sb-consent-fieldset legend { padding: 0; font-weight: 600; }
+      .sb-consent-label { display: flex; align-items: center; gap: 0.5rem; margin-block: 0.4rem; }
+      .sb-consent-label .sb-input { flex: 1; }
     </style>
     {% endif %}
   </head>
@@ -52,7 +59,7 @@
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
           {% if spaces %}
           <fieldset class="sb-consent-fieldset">
-            <legend>Spaces it can read and change</legend>
+            <legend>Spaces it can use</legend>
             <ul class="sb-consent-spaces">
               {% for space in spaces %}
               <li>
@@ -60,6 +67,14 @@
                   <input class="sb-checkbox" type="checkbox" name="space" value="{{ space.id }}" checked />
                   <span>{{ space.name }}{% if space.shared %}<span class="sb-badge sb-consent-shared">shared</span>{% endif %}</span>
                 </label>
+                <select class="sb-select sb-consent-access" name="access:{{ space.id }}" aria-label="Access to {{ space.name }}">
+                  {% if space.writable %}
+                  <option value="write" selected>Read and write</option>
+                  <option value="read">Read only</option>
+                  {% else %}
+                  <option value="read" selected>Read only</option>
+                  {% endif %}
+                </select>
               </li>
               {% endfor %}
             </ul>
@@ -68,13 +83,42 @@
             Pages in shared spaces can steer the app: anyone who can edit them can write instructions it may follow, including skill pages tagged <code>meta/skill</code>.
           </p>
           {% else %}
-          <p>You cannot change any space on this server, so the app will have no space to use.</p>
+          <p>You cannot open any space on this server, so the app will have no space to use.</p>
           {% endif %}
+          <fieldset class="sb-consent-fieldset">
+            <legend>How changes are shown</legend>
+            <label class="sb-checkbox-field-line">
+              <input class="sb-checkbox" type="checkbox" id="sb-attribution-show" name="attribution_show" value="on" checked />
+              <span>Mark changes made by this app</span>
+            </label>
+            <label class="sb-consent-label">
+              Shown as
+              <input class="sb-input" id="sb-attribution-label" name="attribution_label" value="{{ label }}" maxlength="40" autocomplete="off" />
+            </label>
+            <p class="sb-help-text">Changes will show as <strong id="sb-attribution-preview" data-person="{{ person }}">{{ person }} ({{ label }})</strong></p>
+          </fieldset>
+          <script>
+            (() => {
+              const show = document.getElementById("sb-attribution-show");
+              const label = document.getElementById("sb-attribution-label");
+              const preview = document.getElementById("sb-attribution-preview");
+              const person = preview.dataset.person;
+              const update = () => {
+                label.disabled = !show.checked;
+                const text = label.value.trim();
+                preview.textContent = show.checked && text ? `${person} (${text})` : person;
+              };
+              show.addEventListener("change", update);
+              label.addEventListener("input", update);
+              update();
+            })();
+          </script>
           <p class="sb-help-text">Only allow this if you just started connecting an app you trust.</p>
           <div class="row">
             <button type="submit" name="decision" value="approve" class="sb-button-primary">Allow</button>
             <button type="submit" name="decision" value="deny" class="sb-button">Cancel</button>
           </div>
+          <p class="sb-help-text">Not {{ username }}? <button type="submit" name="decision" value="switch" formnovalidate class="sb-consent-switch">Use a different account</button></p>
         </form>
         {% else %}
         <h1>Authorize access</h1>
@@ -82,6 +126,11 @@
         <form method="get" action="{{ host_prefix }}/.auth/device">
           <label>Code shown by the application <input class="sb-input" name="user_code" required autocomplete="off" /></label>
           <button type="submit" class="sb-button-primary">Continue</button>
+        </form>
+        <form method="post" action="{{ host_prefix }}/.auth/device">
+          <input type="hidden" name="user_code" value="" />
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+          <p class="sb-help-text">Not {{ username }}? <button type="submit" name="decision" value="switch" formnovalidate class="sb-consent-switch">Use a different account</button></p>
         </form>
         {% else %}
         <p>
@@ -126,6 +175,7 @@
               Cancel
             </button>
           </div>
+          <p class="sb-help-text">Not {{ username }}? <button type="submit" name="decision" value="switch" formnovalidate class="sb-consent-switch">Use a different account</button></p>
         </form>
         {% endif %}
         {% endif %}

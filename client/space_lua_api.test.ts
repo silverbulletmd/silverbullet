@@ -1,5 +1,12 @@
 import { expect, test } from "vitest";
+import { Config } from "./config.ts";
+import { configSyscalls } from "./plugos/syscalls/config.ts";
 import { System } from "./plugos/system.ts";
+import { evalExpression } from "./space_lua/compiler/compile.ts";
+import { WIDGET_AS_TEXT_MESSAGE } from "./space_lua/fragment.ts";
+import { parseExpressionString } from "./space_lua/parse.ts";
+import { renderThread } from "./space_lua/render_thread.ts";
+import { isPromise } from "./space_lua/rp.ts";
 import {
   type ILuaFunction,
   LuaEnv,
@@ -8,11 +15,6 @@ import {
 } from "./space_lua/runtime.ts";
 import { luaBuildStandardEnv } from "./space_lua/stdlib.ts";
 import { exposeSyscalls } from "./space_lua_api.ts";
-import { evalExpression } from "./space_lua/eval.ts";
-import { parseExpressionString } from "./space_lua/parse.ts";
-import { renderThread } from "./space_lua/render_thread.ts";
-import { Config } from "./config.ts";
-import { configSyscalls } from "./plugos/syscalls/config.ts";
 
 test("documented syscalls retain metadata when exposed to Lua", async () => {
   const system = new System();
@@ -112,4 +114,104 @@ test("config.unset removes fields merged from Lua", async () => {
   expect(Object.keys(def)).toEqual(["run"]);
   expect(await def.run()).toBe("hi");
   expect(await run("config.unset == config.unset")).toBe(true);
+});
+
+test("synchronous syscalls return plain values without wrapping in a Promise", () => {
+  const system = new System<any>();
+  system.registerSyscalls([], {
+    "sync.add": {
+      callback: (_ctx, a: number, b: number) => a + b,
+    },
+    "lua:sync.frame": {
+      callback: (ctx, x: number) => (ctx.sf ? x * 2 : -1),
+    },
+  });
+  const env = new LuaEnv(luaBuildStandardEnv());
+  exposeSyscalls(env, system);
+  const sf = LuaStackFrame.createWithGlobalEnv(env);
+
+  const r1 = evalExpression(parseExpressionString("sync.add(2, 3)"), env, sf);
+  expect(isPromise(r1)).toBe(false);
+  expect(r1).toBe(5);
+
+  const r2 = evalExpression(parseExpressionString("sync.frame(7)"), env, sf);
+  expect(isPromise(r2)).toBe(false);
+  expect(r2).toBe(14);
+});
+
+test("re-registering a syscall after exposeSyscalls refreshes the cached handler", () => {
+  const system = new System<any>();
+  system.registerSyscalls([], {
+    "swap.val": { callback: () => "v1" },
+    "lua:swap.luaVal": { callback: () => "l1" },
+  });
+  const env = new LuaEnv(luaBuildStandardEnv());
+  exposeSyscalls(env, system);
+  const sf = LuaStackFrame.createWithGlobalEnv(env);
+
+  expect(evalExpression(parseExpressionString("swap.val()"), env, sf)).toBe(
+    "v1",
+  );
+  expect(evalExpression(parseExpressionString("swap.luaVal()"), env, sf)).toBe(
+    "l1",
+  );
+
+  system.registerSyscalls([], {
+    "swap.val": { callback: () => "v2" },
+    "lua:swap.luaVal": { callback: () => "l2" },
+  });
+  expect(evalExpression(parseExpressionString("swap.val()"), env, sf)).toBe(
+    "v2",
+  );
+  expect(evalExpression(parseExpressionString("swap.luaVal()"), env, sf)).toBe(
+    "l2",
+  );
+});
+
+test("string-typed syscall parameters still reject widget values on fast and slow paths", () => {
+  const system = new System<any>();
+  system.registerSyscalls([], {
+    "str.one": {
+      callback: (_ctx, s: string) => s,
+      parameters: [{ name: "s", type: "string" }],
+    },
+    "str.five": {
+      callback: (
+        _ctx,
+        _a: number,
+        _b: number,
+        _c: number,
+        _d: number,
+        s: string,
+      ) => s,
+      parameters: [
+        { name: "a", type: "number" },
+        { name: "b", type: "number" },
+        { name: "c", type: "number" },
+        { name: "d", type: "number" },
+        { name: "s", type: "string" },
+      ],
+    },
+  });
+  const env = new LuaEnv(luaBuildStandardEnv());
+  exposeSyscalls(env, system);
+  const sf = LuaStackFrame.createWithGlobalEnv(env);
+
+  expect(() =>
+    evalExpression(
+      parseExpressionString('str.one({ _isWidget = true, markdown = "x" })'),
+      env,
+      sf,
+    ),
+  ).toThrow(WIDGET_AS_TEXT_MESSAGE);
+
+  expect(() =>
+    evalExpression(
+      parseExpressionString(
+        'str.five(1, 2, 3, 4, { _isWidget = true, markdown = "x" })',
+      ),
+      env,
+      sf,
+    ),
+  ).toThrow(WIDGET_AS_TEXT_MESSAGE);
 });

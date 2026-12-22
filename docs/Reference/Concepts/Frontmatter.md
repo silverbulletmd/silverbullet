@@ -45,7 +45,11 @@ While SilverBullet allows arbitrary metadata to be added to pages, there are a f
 
 * `name`: the indexed page name comes from its filename. Do not use frontmatter to rename an ordinary page. Some specialized formats, such as [[Development/Library Development|library manifests]], use a `name` key as installation metadata. Follow that format’s instructions.
 * `displayName` (`string`): very similar in effect as `aliases` but will use this name for the page in certain contexts.
-* `aliases` (`array of strings`): allow you to specify a list of alternative names for this page, which can be used to navigate or link to this page
+* `aliases` (`array of strings`): allow you to specify a list of alternative names for this page, which can be used to navigate or link to this page:
+  * A [[Link|wiki link]] or [[Transclusions|transclusion]] to an alias opens this page, counts as a backlink, and shows up in Linked Mentions. A real page with that name always wins over an alias, see [[Link#Link resolution]].
+  * Opening the URL or a bookmark of an alias redirects to this page.
+  * Aliases on pages tagged `meta` or `meta/…` don’t resolve links or URLs. They still work in the page picker, completion and the slash menu.
+  * When you rename a page that pages you can’t edit link to (such as read-only pages), SilverBullet asks whether to keep the old name as an alias, so those links keep working.
 * `tags` (`array of strings` or `string`): an alternative (and perhaps preferred) way to assign [[Reference/Tag]] to a page. There are various ways to define these:
   ```yaml
   tags: tag1, tag2 # with commas

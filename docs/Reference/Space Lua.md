@@ -48,6 +48,30 @@ Some configuration has to apply before syncing, indexing or the first render: `c
 tag.define { name = "book" }
 ```
 
+A block that only defines functions doesn't need to run at boot. Mark it **lazy** with a `-- lazy: true` comment line, and it is loaded on first use of any name it defines:
+
+```space-lua
+-- lazy: true
+myWidgets = myWidgets or {}
+
+function myWidgets.greeting(name)
+  return "Hello, " .. name
+end
+```
+
+Boot doesn't run this block. It puts a placeholder at `myWidgets.greeting` instead, and the first call loads and runs the whole block, then calls the real function. The names a block defines are the globals its top-level statements assign (`function a.b()`, `name = ...`, `a.b = ...`); assignments inside functions, loops or conditionals don't count, and locals stay private. A namespace guard like `myWidgets = myWidgets or {}` makes `myWidgets` a shared table, so placeholders go on the names inside it. The block keeps its place in the load order: a block with a lower priority that defines the same name still overrides it, and loading the lazy block later never overwrites that override.
+
+Use lazy loading for functions and tables assigned directly, such as `kit.labels = { "Open", "Closed" }`. A block runs at boot if it has no exports or assigns a plain value, a computed value or a guarded table with defaults (for example `colors = colors or { red = 42 }`) to an exported name. An empty namespace guard like `kit = kit or {}` is fine.
+
+Keep these details in mind when writing lazy blocks.
+
+* `pairs` over a namespace, like `pairs(myWidgets)`, sees placeholders from blocks that haven't loaded yet.
+* If initialization fails, SilverBullet restores the exported names so the next use can retry. Other side effects can still persist.
+* Two lazy blocks whose top-level code needs each other can fail to load: keep uses of another block's names inside functions.
+* While a lazy block's top-level code runs, its definitions replace any override of the same name, for all code (other code running meanwhile, and lazy blocks it loads); the override is back once the block has loaded.
+* Registrations belong in an eager block. Lint warns about a registration call at the top level of a lazy block (any `define`, `defineSomething` or `listen` on a namespace: `command.define`, `tag.define`, `config.defineCategory`, `event.listen` and the like), about a lazy block that defines no names (nothing could ever load it), and about exports that require eager initialization.
+* Boot wins: a block that is also a boot block (`-- boot: true`, or any block on [[^Library/Config]]) runs at boot, and lint warns that `-- lazy: true` has no effect there.
+
 It is possible to **control load order** of Space Lua scripts using the special `-- priority: <number>` comment in Space Lua code. For instance:
 
 ```space-lua
@@ -105,7 +129,6 @@ This mechanism is often used in conjunction with [[Space Lua/Integrated Query]] 
 Because `${...}` expressions are evaluated live, their output only exists inside SilverBullet, the markdown file just holds the source. If you want a page to render correctly *outside* SilverBullet too (on GitHub, in another editor), see [[Baked Sections]]: it writes a `${...}` expression’s rendered output into the page as plain markdown, while keeping it updatable.
 
 ## Page variables
-#maturity/experimental
 
 A `${...}` can also define a _page variable_ with `${name = expression}`. It shows its value, and any other `${...}` on the same page can use the name. This turns a page into a kind of work sheet (think: spreadsheet or Python notebook).
 

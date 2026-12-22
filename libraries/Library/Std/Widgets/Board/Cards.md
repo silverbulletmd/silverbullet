@@ -6,6 +6,7 @@ Card rendering and controls for `widgets.board`: title/subtitle resolution, defa
 
 ```space-lua
 -- priority: 25
+-- lazy: true
 boardKit = boardKit or {}
 
 -- Card cells have no table role; an empty editable one shows a quiet dash

@@ -22,14 +22,15 @@ import type { TabProps } from "../tab.ts";
 import {
   filterScripts,
   formatLoadTime,
-  SCRIPT_STATUS_TITLES,
   type ScriptFilter,
   scriptCounts,
+  scriptStatusTitle,
 } from "./scripts.ts";
 
 const FILTERS: { value: ScriptFilter; label: string }[] = [
   { value: "all", label: "All" },
   { value: "loaded", label: "Loaded" },
+  { value: "lazy", label: "Lazy" },
   { value: "failed", label: "Failed" },
   { value: "quarantined", label: "Quarantined" },
   { value: "boot", label: "Boot" },
@@ -37,6 +38,9 @@ const FILTERS: { value: ScriptFilter; label: string }[] = [
 
 const BOOT_TITLE =
   "Runs early, before the client starts (`-- boot: true` or Library/Config)";
+const LAZY_PENDING_TITLE =
+  "Declared `-- lazy: true`; waiting for first use of a name it defines";
+const LAZY_LOADED_TITLE = "Declared `-- lazy: true`; loaded on first use";
 
 /** What rows need besides their record; stable across renders. */
 type RowContext = {
@@ -119,6 +123,18 @@ export function ScriptsView({ client, focusTarget }: TabProps) {
           <span>
             {scripts.length} script{scripts.length === 1 ? "" : "s"}
           </span>
+          {(() => {
+            const lazyScripts = scripts.filter((s) => s.lazy);
+            if (lazyScripts.length === 0) return null;
+            const lazyLoaded = lazyScripts.filter(
+              (s) => s.status !== "lazy",
+            ).length;
+            return (
+              <span>
+                {lazyScripts.length} lazy ({lazyLoaded} loaded)
+              </span>
+            );
+          })()}
           <span>{Math.round(load.ms)} ms total</span>
           <span>loaded {new Date(load.loadedAt).toLocaleTimeString()}</span>
         </div>
@@ -142,12 +158,23 @@ function ScriptRow({
         block={record}
         label={label}
         status={record.status}
-        statusTitle={SCRIPT_STATUS_TITLES[record.status]}
+        statusTitle={scriptStatusTitle(record)}
         numbers={[record.priority, formatLoadTime(record)]}
         marker={
           record.boot ? (
             <span className="sb-wb-chip" title={BOOT_TITLE}>
               boot
+            </span>
+          ) : record.lazy ? (
+            <span
+              className="sb-wb-chip"
+              title={
+                record.status === "lazy"
+                  ? LAZY_PENDING_TITLE
+                  : LAZY_LOADED_TITLE
+              }
+            >
+              {record.status === "lazy" ? "lazy" : "lazy · loaded"}
             </span>
           ) : null
         }

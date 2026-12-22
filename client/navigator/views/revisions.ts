@@ -15,17 +15,36 @@ import type {
 } from "@silverbulletmd/silverbullet/type/revisions";
 import { loadGitSyncStatus } from "../../git_sync_status.ts";
 import { syncStatusText } from "../../sync_notification.ts";
-import { expandRefreshTriggers } from "../refresh_triggers.ts";
 import { type Batch, Pager } from "./pager.ts";
 import { type DiffLine, openPreview, parseDiff } from "./revision_preview.ts";
 import {
+  HISTORY_DOCKS,
+  REVISIONS_CHANGED_EVENT,
+  SYNC_CONFLICT,
+  SYNC_ERROR,
+  SYNC_PAUSED,
+} from "./revisions_constants.ts";
+import {
+  gitConflictsViewMeta,
+  gitStatusViewMeta,
+  pageHistoryViewMeta,
+  spaceLogViewMeta,
+} from "./revisions_meta.ts";
+import {
   type BuiltinView,
-  baseMeta,
   type Decoration,
   EXPAND_ROW,
   NoticeError,
   type SourceCtx,
 } from "./types.ts";
+
+export {
+  HISTORY_DOCKS,
+  REVISIONS_CHANGED_EVENT,
+  SYNC_CONFLICT,
+  SYNC_ERROR,
+  SYNC_PAUSED,
+};
 
 const STATUS_ICONS: Record<FileStatus, string> = {
   added: "file-plus",
@@ -47,10 +66,7 @@ const disabled = () =>
     "This space doesn't keep revisions.",
   );
 
-export const SYNC_CONFLICT = (n: number) =>
-  `Sync paused — ${n} ${n === 1 ? "page has" : "pages have"} conflicting changes.`;
-export const SYNC_ERROR = "Sync failed — check the space's git settings.";
-export const SYNC_PAUSED = (reason: string) => `Sync paused — ${reason}.`;
+const DOCK = "rhs";
 
 /** Row name for the synthetic sync-status header; never a real commit rev. */
 const SYNC_HEADER = "@sync";
@@ -75,12 +91,6 @@ export function describeFailure(e: unknown): Error {
   if (status === 404) return disabled();
   return new Error(OFFLINE);
 }
-
-/** Commits changed without any file changing, so nothing else would refresh. */
-export const REVISIONS_CHANGED_EVENT = "revisions:snapshot";
-
-const DOCK = "rhs";
-export const HISTORY_DOCKS = ["rhs", "lhs", "bhs", "modal"];
 
 type Credited = { author: string; coAuthors?: string[] };
 
@@ -306,23 +316,7 @@ function peekRevision(
 }
 
 export const pageHistoryView: BuiltinView<RevisionRow> = {
-  meta: baseMeta({
-    title: "Page History",
-    noFilter: true,
-    mode: "tree",
-    dock: DOCK,
-    supportedDocks: HISTORY_DOCKS,
-    expandAll: true,
-    expansionScope: "page",
-    foldersFirst: false,
-    hasRowIcon: true,
-    refreshOn: expandRefreshTriggers([
-      "navigate",
-      "edit",
-      REVISIONS_CHANGED_EVENT,
-    ]),
-    refreshOnOpen: true,
-  }),
+  meta: pageHistoryViewMeta,
   row: {
     primary: (obj) =>
       obj.name === MORE
@@ -365,6 +359,8 @@ type LogRow = {
   timestamp?: number;
   added?: number;
   removed?: number;
+  /** The commit's space, on a log merged from mounted spaces. */
+  space?: string;
   /** Set only on the synthetic sync-status rows this view prepends -- never
    * on a real commit or file row. */
   sync?: "header" | "path";
@@ -457,6 +453,7 @@ async function fetchSpaceLogPage(
       timestamp: c.timestamp,
       added: c.added,
       removed: c.removed,
+      space: c.space,
     });
     for (const f of c.files) {
       rows.push({
@@ -471,7 +468,12 @@ async function fetchSpaceLogPage(
       });
     }
   }
-  return { items: rows, more: log.more, cursor: log.commits.at(-1)?.rev };
+  return {
+    items: rows,
+    more: log.more,
+    // A server that predates `cursor` pages a plain log by its last rev.
+    cursor: log.cursor ?? log.commits.at(-1)?.rev,
+  };
 }
 
 const spaceLog = new Pager((phrase: string, before?: string) =>
@@ -508,18 +510,7 @@ function previewLogFile(
 }
 
 export const spaceLogView: BuiltinView<LogRow> = {
-  meta: baseMeta({
-    title: "Space History",
-    placeholder: "Search commit message or author",
-    mode: "tree",
-    dock: DOCK,
-    supportedDocks: HISTORY_DOCKS,
-    foldersFirst: false,
-    hasRowIcon: true,
-    refreshOn: ["file:changed", "file:deleted", REVISIONS_CHANGED_EVENT],
-    refreshOnOpen: true,
-    search: "source",
-  }),
+  meta: spaceLogViewMeta,
   row: {
     primary: (obj) => logRowLabel(obj),
     label: (obj) => logRowLabel(obj),
@@ -529,6 +520,7 @@ export const spaceLogView: BuiltinView<LogRow> = {
       if (obj.message && obj.authorLabel) {
         chips.push({ text: obj.authorLabel, position: "right" });
       }
+      if (obj.space) chips.push({ text: obj.space, position: "right" });
       chips.push(...(commitDecorations(obj) ?? []));
       return chips.length > 0 ? chips : undefined;
     },
@@ -604,14 +596,7 @@ function gitStatusRow(
 }
 
 export const gitStatusView: BuiltinView<LogRow> = {
-  meta: baseMeta({
-    title: "Git status",
-    mode: "list",
-    dock: DOCK,
-    noFilter: true,
-    refreshOn: [REVISIONS_CHANGED_EVENT],
-    refreshOnOpen: true,
-  }),
+  meta: gitStatusViewMeta,
   row: {
     primary: (row) => row.message ?? "Git status",
     icon: () => "git-branch",
@@ -704,17 +689,7 @@ async function downloadConflict(
 }
 
 export const gitConflictsView: BuiltinView<ConflictRow> = {
-  meta: baseMeta({
-    title: "Git conflicts",
-    emptyText:
-      "No unresolved Git conflicts. Open Git status for sync progress.",
-    dock: DOCK,
-    mode: "list",
-    noFilter: true,
-    limit: 10000,
-    refreshOn: ["file:changed", "file:deleted", REVISIONS_CHANGED_EVENT],
-    refreshOnOpen: true,
-  }),
+  meta: gitConflictsViewMeta,
   row: {
     primary: (row) => row.path,
     description: (row) =>

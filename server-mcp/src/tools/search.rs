@@ -1,17 +1,20 @@
 use axum::http::{header, HeaderName, Method};
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use silverbullet_server_search::{
+    fulltext::PASSAGES_PER_PAGE, limits::MAX_RESULTS, Match, QueryResult,
+};
 
 use super::args::{input_schema, Count, SPACE};
-use super::reply::{Outcome, Reply};
+use super::reply::{Outcome, Reply, ToolError};
 use super::{annotations, Tools};
 use server_space_tools::ops::{IndexStatus, AWAIT_INDEX_HEADER};
 
 use crate::host::SpaceRequest;
 use crate::tool::{Caller, ToolDef};
 
-const MAX_LIMIT: usize = 50;
+const MAX_ALTERNATIVES: usize = 2;
 const DEFAULT_LIMIT: usize = 20;
 
 #[derive(Deserialize, JsonSchema)]
@@ -19,20 +22,35 @@ const DEFAULT_LIMIT: usize = 20;
 pub(super) struct SearchArgs {
     #[schemars(description = SPACE)]
     space: String,
-    /// What to search for.
     text: String,
     mode: Option<Mode>,
-    /// Maximum number of pages (default 20).
-    #[schemars(range(max = MAX_LIMIT))]
+    #[schemars(length(max = MAX_ALTERNATIVES))]
+    alternatives: Option<Vec<String>>,
+    scope: Option<Scope>,
+    /// Only these exact page names (omit .md).
+    include: Option<Vec<String>>,
+    /// Skip these page names.
+    exclude: Option<Vec<String>>,
+    /// Pages across all queries (default 20).
+    #[schemars(range(max = MAX_RESULTS))]
     limit: Option<Count>,
 }
 
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum Scope {
+    Pages,
+    Library,
+    All,
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum Mode {
     Words,
     Phrase,
     Semantic,
+    Related,
 }
 
 impl Mode {
@@ -41,6 +59,7 @@ impl Mode {
             Mode::Words => "words",
             Mode::Phrase => "phrase",
             Mode::Semantic => "semantic",
+            Mode::Related => "related",
         }
     }
 
@@ -57,9 +76,7 @@ pub(super) fn definitions() -> Vec<ToolDef> {
     vec![ToolDef {
         name: "search",
         title: "Search pages",
-        description: "Full-text search over a space's pages. Modes: \"words\" (default; all words, any \
-            order), \"phrase\" (exact phrase) and \"semantic\" (by meaning, where the space has it). \
-            Returns matching passages with their page, line and heading."
+        description: "Find passages. Default semantic where enabled, else words (all, then relaxed). Use phrase for wording. Only scope library includes built-in Library/Std code. Related takes a page name as text, no alternatives or include."
             .into(),
         input_schema: input_schema::<SearchArgs>(),
         annotations: annotations(true, false, true),
@@ -68,10 +85,15 @@ pub(super) fn definitions() -> Vec<ToolDef> {
 
 /// The query, asking the space to let its index catch up with file changes
 /// first, so a search right after a write sees it.
-fn query_request(body: &Value) -> SpaceRequest {
+fn query_request(body: &Value, related: bool) -> SpaceRequest {
     SpaceRequest {
         method: Method::POST,
-        path_and_query: "/.search/query".into(),
+        path_and_query: if related {
+            "/.search/related"
+        } else {
+            "/.search/query"
+        }
+        .into(),
         body: body.to_string().into_bytes(),
         headers: vec![
             (header::CONTENT_TYPE, "application/json".to_owned()),
@@ -93,36 +115,183 @@ fn collapse(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn render(result: &Value) -> String {
-    let items = result["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let mut lines: Vec<String> = items
-        .iter()
-        .map(|item| {
-            format!(
-                "{} — {}",
-                item["page"].as_str().unwrap_or_default(),
-                collapse(item["excerpt"].as_str().unwrap_or_default())
-            )
-        })
-        .collect();
-    if lines.is_empty() {
-        lines.push("No matches.".into());
-    }
-    if let Some(total) = result["total"].as_u64() {
-        if total as usize > items.len() {
-            lines.push(format!(
-                "({} of {total} matching pages shown; raise limit for more)",
-                items.len()
-            ));
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Passage<'a> {
+    #[serde(flatten)]
+    hit: &'a Match,
+    source_ref: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    queries: Vec<usize>,
+}
+
+impl<'a> Passage<'a> {
+    fn new(hit: &'a Match, queries: Vec<usize>) -> Self {
+        let source_ref = if hit.name_only {
+            hit.page.clone()
+        } else {
+            format!("{}@{}", hit.page, hit.pos)
+        };
+        Self {
+            hit,
+            source_ref,
+            queries,
         }
     }
-    if result["partial"] == true {
-        lines.push("(partial results: the search ran out of time)".into());
+}
+
+// Interleave pages first, then passages within each page. A long first hit
+// must not crowd out the other phrasings before their first result.
+fn merge(results: &[QueryResult], limit: usize) -> (Vec<Passage<'_>>, usize, bool) {
+    if let [result] = results {
+        let items = result
+            .items
+            .iter()
+            .map(|hit| Passage::new(hit, Vec::new()))
+            .collect();
+        return (items, result.total, false);
     }
-    if let Some(notice) = result["notice"].as_str() {
-        lines.push(notice.to_owned());
+    let groups: Vec<_> = results
+        .iter()
+        .map(|r| {
+            r.items
+                .chunk_by(|a, b| a.page == b.page)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut pages = Vec::new();
+    let mut lower_bound = false;
+    let mut total = 0;
+    for (r, group) in results.iter().zip(&groups) {
+        total = total.max(r.total);
+        lower_bound |= group.len() < r.total;
     }
-    lines.join("\n")
+    for rank in 0..limit {
+        for group in &groups {
+            if let Some(hits) = group.get(rank) {
+                let name = &hits[0].page;
+                if !pages.contains(&name) {
+                    pages.push(name);
+                }
+            }
+        }
+    }
+    let mut items = Vec::new();
+    total = total.max(pages.len());
+    for page in pages.into_iter().take(limit) {
+        let lists: Vec<_> = groups
+            .iter()
+            .map(|g| {
+                g.iter()
+                    .find(|h| &h[0].page == page)
+                    .copied()
+                    .unwrap_or_default()
+            })
+            .collect();
+        let mut selected: Vec<Passage> = Vec::new();
+        for rank in 0..lists.iter().map(|l| l.len()).max().unwrap_or(0) {
+            for (i, list) in lists.iter().enumerate() {
+                let Some(hit) = list.get(rank) else { continue };
+                if let Some(found) = selected.iter_mut().find(|p| {
+                    p.hit.line == hit.line
+                        && p.hit.name_only == hit.name_only
+                        && p.hit.excerpt == hit.excerpt
+                }) {
+                    if !found.queries.contains(&(i + 1)) {
+                        found.queries.push(i + 1);
+                    }
+                    if found.hit.relaxed && !hit.relaxed {
+                        *found = Passage::new(hit, std::mem::take(&mut found.queries));
+                    }
+                } else if selected.len() < PASSAGES_PER_PAGE {
+                    selected.push(Passage::new(hit, vec![i + 1]));
+                }
+            }
+        }
+        items.extend(selected);
+    }
+    (items, total, lower_bound)
+}
+
+fn answer(queries: &[&str], results: &[QueryResult], limit: usize, notes: Vec<&str>) -> Reply {
+    let (items, total, lower_bound) = merge(results, limit);
+    let partial = results.iter().any(|r| r.partial);
+    let mut notices = Vec::new();
+    for notice in results.iter().filter_map(|r| r.notice.as_deref()) {
+        if !notices.contains(&notice) {
+            notices.push(notice);
+        }
+    }
+    let notice = (!notices.is_empty()).then(|| notices.join(" "));
+    let mut lines = Vec::new();
+    let mut shown = 0;
+    let mut last = None;
+    if queries.len() > 1 {
+        for (i, query) in queries.iter().enumerate() {
+            lines.push(format!("Q{}: {}", i + 1, collapse(query)));
+        }
+    }
+    for item in &items {
+        let hit = item.hit;
+        if last != Some(&hit.page) {
+            shown += 1;
+            last = Some(&hit.page);
+        }
+        let mut location = if hit.name_only {
+            "name only".to_owned()
+        } else {
+            format!("L{}", hit.line)
+        };
+        if let Some(h) = &hit.heading {
+            location.push_str(&format!(" · {}", collapse(h)));
+        }
+        if hit.relaxed {
+            location.push_str(" · relaxed");
+        }
+        for q in &item.queries {
+            location.push_str(&format!(" Q{q}"));
+        }
+        lines.push(format!(
+            "[[{}]] — {} ({location})",
+            item.source_ref,
+            collapse(&hit.excerpt)
+        ));
+    }
+    if items.is_empty() && !partial {
+        lines.push("No matches.".into());
+    }
+    if total > shown {
+        let qualifier = if lower_bound { "at least " } else { "" };
+        let hint = if limit < MAX_RESULTS {
+            "raise limit or narrow the search"
+        } else {
+            "narrow the search or exclude reviewed pages"
+        };
+        lines.push(format!(
+            "({shown} of {qualifier}{total} matching pages shown; {hint})"
+        ));
+    }
+    if partial {
+        lines.push("Partial results.".into());
+    }
+    if let Some(n) = &notice {
+        lines.push(n.clone());
+    }
+    let mut data = json!({"items":items, "total":total,"partial":partial,"notice":notice});
+    if queries.len() > 1 {
+        data["queries"] = json!(queries);
+    }
+    if lower_bound {
+        data["totalIsLowerBound"] = json!(true);
+    }
+    let mut reply = Reply::text(lines.join("\n"));
+    if !notes.is_empty() {
+        data["indexNotes"] = json!(notes);
+        for note in notes {
+            reply.push_text(note);
+        }
+    }
+    reply.with_structured(data)
 }
 
 impl Tools {
@@ -132,29 +301,77 @@ impl Tools {
             text,
             mode,
             limit,
+            scope,
+            include,
+            exclude,
+            alternatives,
         } = args;
-        let limit = limit.map_or(DEFAULT_LIMIT, |Count(n)| n).min(MAX_LIMIT);
-        if text.trim().is_empty() {
-            return Err("\"text\" must not be empty".into());
+        let limit = limit.map_or(DEFAULT_LIMIT, |Count(n)| n).min(MAX_RESULTS);
+        let alternatives = alternatives.unwrap_or_default();
+        if alternatives.len() > MAX_ALTERNATIVES {
+            return Err("pass at most two alternatives".into());
         }
-        let mut body = json!({ "query": text, "limit": limit });
-        if let Some(mode) = mode {
+        let mut queries = vec![text.as_str()];
+        for q in &alternatives {
+            if !queries.contains(&q.as_str()) {
+                queries.push(q);
+            }
+        }
+        if queries.iter().any(|q| q.trim().is_empty()) {
+            return Err("text and alternatives must not be empty".into());
+        }
+        let related = mode == Some(Mode::Related);
+        if related && (include.is_some() || !alternatives.is_empty()) {
+            return Err("related takes one page name without include or alternatives".into());
+        }
+        let mut body = json!({"limit":limit});
+        if let Some(scope) = scope {
+            body["scope"] = json!(scope);
+        }
+        if let Some(exclude) = exclude {
+            body["exclude"] = json!(exclude);
+        }
+        if let Some(include) = include {
+            body["include"] = json!(include);
+        }
+        if let Some(mode) = mode.filter(|_| !related) {
             body["mode"] = json!(mode.backend());
         }
+        let mut results = Vec::new();
+        let mut notes = Vec::new();
+        for q in &queries {
+            body[if related { "page" } else { "query" }] = json!(q);
+            let (result, index) = self.search_one(caller, &space, mode, &body).await?;
+            results.push(result);
+            if let Some(note) = index.note() {
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
+        }
+        Ok(answer(&queries, &results, limit, notes))
+    }
 
+    async fn search_one(
+        &self,
+        caller: &Caller,
+        space: &str,
+        mode: Option<Mode>,
+        body: &Value,
+    ) -> Result<(QueryResult, IndexStatus), ToolError> {
         let response = self
             .host
-            .request(caller, &space, query_request(&body))
+            .request(
+                caller,
+                space,
+                query_request(body, mode == Some(Mode::Related)),
+            )
             .await
             .map_err(|e| e.to_string())?;
         if response.status.is_success() {
-            let result: Value = serde_json::from_slice(&response.body)
+            let result = serde_json::from_slice(&response.body)
                 .map_err(|_| "search returned an unreadable response")?;
-            let mut reply = Reply::text(render(&result));
-            if let Some(note) = IndexStatus::from_headers(&response.headers).note() {
-                reply.push_text(note);
-            }
-            return Ok(reply.with_structured(result));
+            return Ok((result, IndexStatus::from_headers(&response.headers)));
         }
 
         let error: Value = serde_json::from_slice(&response.body).unwrap_or_default();
@@ -171,7 +388,7 @@ impl Tools {
                 "invalid" | "unsupported" | "unavailable" | "mode_unavailable"
             );
         if asked_for_mode || matches!(code, "unavailable" | "mode_unavailable") {
-            let modes = self.available_modes(caller, &space).await;
+            let modes = self.available_modes(caller, space).await;
             if let (Some(mode), Some(modes)) = (mode.map(Mode::as_str), &modes) {
                 if !modes.iter().any(|m| m == mode) {
                     return Err(format!(
@@ -200,13 +417,15 @@ impl Tools {
         let response = self.host.request(caller, space, request).await.ok()?;
         let status: Value = serde_json::from_slice(&response.body).ok()?;
         let modes = status["capabilities"]["modes"].as_array()?;
-        Some(
-            modes
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|m| tool_mode(m).to_owned())
-                .collect(),
-        )
+        let mut available: Vec<_> = modes
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|m| tool_mode(m).to_owned())
+            .collect();
+        if status["capabilities"]["related"] == true {
+            available.push("related".into());
+        }
+        Some(available)
     }
 }
 
@@ -215,17 +434,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn render_lists_page_and_passage() {
-        let text = render(&json!({
-            "items": [{"page": "Garden/Ferns", "excerpt": "water the\n  ferns weekly"}],
-            "total": 3, "partial": false,
-        }));
-        assert!(text.starts_with("Garden/Ferns — water the ferns weekly"));
-        assert!(text.contains("1 of 3 matching pages shown"));
-    }
-
-    #[test]
-    fn render_without_items() {
-        assert_eq!(render(&json!({"items": [], "total": 0})), "No matches.");
+    fn incomplete_empty_search_preserves_notices_in_both_views() {
+        let result = QueryResult {
+            partial: true,
+            notice: Some("Index building".into()),
+            ..Default::default()
+        };
+        let r =
+            super::super::reply::into_result(Ok(answer(&["fern"], &[result], 20, vec!["behind"])));
+        let text = r["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("Index building")
+                && !text.contains("No matches")
+                && !text.contains("time")
+        );
+        assert_eq!(r["structuredContent"]["indexNotes"], json!(["behind"]));
     }
 }

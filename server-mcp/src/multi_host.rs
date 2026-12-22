@@ -1,17 +1,16 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use axum::http::header;
+use axum::http::{header, StatusCode};
 use silverbullet_server::auth::access::{AccessLevel, AccessPolicy};
 use silverbullet_server::auth::mcp::grants::GrantStore;
 use silverbullet_server::auth::mcp::{
     canonical_mcp_url, resource_metadata_url, GrantableSpace, McpAccountHost, SCOPE,
 };
-use silverbullet_server::auth::Authenticator;
+use silverbullet_server::auth::{Authenticator, McpOrigin};
 use silverbullet_server::multi::config::Binding;
 use silverbullet_server::multi::instance::SpaceInstance;
-use silverbullet_server::multi::manager::{MultiManager, VisibleSpace};
-use silverbullet_server::multi::policy::SpaceAccessPolicy;
+use silverbullet_server::multi::manager::MultiManager;
 use silverbullet_server::multi::users::UserStore;
 
 use crate::host::{forward, HostError, McpHost, SpaceInfo, SpaceRequest, SpaceResponse};
@@ -49,30 +48,18 @@ impl MultiHost {
         self
     }
 
-    /// Computed from the live config on every call so role changes apply at once.
-    fn policy(&self, instance: &SpaceInstance) -> SpaceAccessPolicy {
-        let config = &instance.config;
-        SpaceAccessPolicy::new(
-            self.users.clone(),
-            config.access(),
-            config.members.clone(),
-            config.read_only,
-        )
-    }
-
-    fn writable(&self, instance: &SpaceInstance, username: &str) -> bool {
-        self.policy(instance).level_for(Some(username)) == AccessLevel::Write
-    }
-
-    /// Whether `caller` may use `instance` now: the user can write to it and
-    /// the grant covers it. Only grants are honored here, since `/.mcp` on a
-    /// multi-space server authenticates nothing else.
-    fn allowed(&self, caller: &Caller, instance: &SpaceInstance) -> bool {
-        let granted = match &caller.credential {
-            CallerCredential::Grant { spaces, .. } => spaces.contains(&instance.id),
-            CallerCredential::Local => false,
+    /// What `caller` may do in `instance` now: the access the grant gives it,
+    /// but no more than the user's own, and `None` when the grant doesn't
+    /// cover it or the user can no longer read it. Only grants are honored
+    /// here, since `/.mcp` on a multi-space server authenticates nothing else.
+    fn allowed(&self, caller: &Caller, instance: &SpaceInstance) -> Option<AccessLevel> {
+        let CallerCredential::Grant { spaces, .. } = &caller.credential else {
+            return None;
         };
-        granted && self.writable(instance, &caller.username)
+        let granted = *spaces.get(&instance.id)?;
+        let own = instance.access_policy.level_for(Some(&caller.username));
+        let level = granted.min(own);
+        (level >= AccessLevel::Read).then_some(level)
     }
 
     fn primary_url(&self) -> Option<String> {
@@ -111,13 +98,20 @@ impl MultiHost {
             return Err(AuthFailure::InsufficientScope);
         }
         oauth.grants.touch(&grant.id, now);
+        let agent = grant.attribution.show.then_some(grant.attribution.label);
+        let spaces = grant
+            .spaces
+            .into_iter()
+            .map(|space| (space.id, space.access.into()))
+            .collect();
         Ok(Caller {
             username: grant.username,
             credential: CallerCredential::Grant {
                 grant_id: grant.id,
-                spaces: grant.spaces.into_iter().collect(),
+                spaces,
                 credential_version: grant.credential_version,
             },
+            agent,
         })
     }
 
@@ -143,19 +137,27 @@ impl MultiHost {
             .map_err(|_| unavailable())
     }
 
-    /// The spaces `username` can write to now, by name:
-    /// what `spaces` lists and what consent offers.
-    fn writable_listing(&self, username: &str) -> Vec<(VisibleSpace, Arc<SpaceInstance>)> {
-        let admin = self.users.is_admin(username);
-        self.manager
-            .list_accessible(username, admin)
-            .into_iter()
-            .filter_map(|space| {
-                let instance = self.manager.instance(&space.id)?;
-                self.writable(&instance, username)
-                    .then_some((space, instance))
-            })
-            .collect()
+    /// The space `caller` asked for and what it may do there, or
+    /// `NotAvailable` when it may do nothing.
+    fn resolve(
+        &self,
+        caller: &Caller,
+        space: &str,
+    ) -> Result<(Arc<SpaceInstance>, AccessLevel), HostError> {
+        let not_available =
+            || HostError::NotAvailable(format!("space \"{space}\" is not available"));
+        let instance = self.manager.instance(space).ok_or_else(not_available)?;
+        let level = self.allowed(caller, &instance).ok_or_else(not_available)?;
+        Ok((instance, level))
+    }
+
+    /// What `request` attaches to the forwarded request: the label, and the
+    /// effective level as a cap when it is below write, so the space itself
+    /// refuses changes. Public so tests can check it.
+    #[doc(hidden)]
+    pub fn forward_origin(&self, caller: &Caller, space: &str) -> Result<McpOrigin, HostError> {
+        let (_, level) = self.resolve(caller, space)?;
+        Ok(origin(caller, level))
     }
 }
 
@@ -196,24 +198,27 @@ impl McpAccountHost for MultiHost {
         )
     }
 
-    fn writable_spaces(&self, username: &str) -> Vec<GrantableSpace> {
-        self.writable_listing(username)
+    fn grantable_spaces(&self, username: &str) -> Vec<GrantableSpace> {
+        self.manager
+            .grantable(username, self.users.is_admin(username))
             .into_iter()
-            .map(|(space, instance)| {
-                // Admins can write to every space, so counting them would mark
-                // every space shared.
-                let policy = self.policy(&instance);
+            .map(|(space, instance, level)| {
+                // Admins can write to every space by default, and creating a
+                // space makes its admin a member, so counting them would mark
+                // nearly every space shared.
+                let policy = &instance.access_policy;
                 let shared = policy.level_for(None) == AccessLevel::Write
-                    || instance.config.members.keys().any(|member| {
-                        member != username
-                            && self.users.is_enabled(member)
-                            && !self.users.is_admin(member)
-                            && policy.level_for(Some(member)) == AccessLevel::Write
+                    || policy.roster().into_iter().any(|u| {
+                        u != username
+                            && self.users.is_enabled(&u)
+                            && !self.users.is_admin(&u)
+                            && policy.level_for(Some(&u)) == AccessLevel::Write
                     });
                 GrantableSpace {
                     id: space.id,
                     name: space.name,
                     shared,
+                    writable: level == AccessLevel::Write,
                 }
             })
             .collect()
@@ -238,6 +243,13 @@ impl McpAccountHost for MultiHost {
         self.manager.server_name()
     }
 
+    fn display_name(&self, username: &str) -> String {
+        self.users
+            .profile(username)
+            .and_then(|profile| profile.full_name)
+            .unwrap_or_else(|| username.to_string())
+    }
+
     fn primary_url(&self) -> Option<String> {
         MultiHost::primary_url(self)
     }
@@ -246,20 +258,31 @@ impl McpAccountHost for MultiHost {
 #[async_trait]
 impl McpHost for MultiHost {
     fn spaces(&self, caller: &Caller) -> Vec<SpaceInfo> {
-        self.writable_listing(&caller.username)
+        let admin = self.users.is_admin(&caller.username);
+        self.manager
+            .list_openable(&caller.username, admin)
             .into_iter()
-            .filter(|(_, instance)| self.allowed(caller, instance))
-            .map(|(space, instance)| {
-                let runtime = self.manager.runtime_enabled()
+            .filter_map(|space| {
+                let instance = self.manager.instance(&space.id)?;
+                let level = self.allowed(caller, &instance)?;
+                let read_only = level < AccessLevel::Write;
+                // The runtime needs write access, which a read-only space lacks.
+                let runtime = !read_only
+                    && self.manager.runtime_enabled()
                     && instance.runtime.is_some()
-                    && self
-                        .policy(&instance)
+                    && instance
+                        .access_policy
                         .runtime_allowed(Some(&caller.username));
-                SpaceInfo {
+                let description =
+                    Some(instance.config.description.clone()).filter(|d| !d.is_empty());
+                Some(SpaceInfo {
                     id: space.id,
                     name: space.name,
                     runtime,
-                }
+                    description,
+                    listed: space.listed,
+                    read_only,
+                })
             })
             .collect()
     }
@@ -270,12 +293,7 @@ impl McpHost for MultiHost {
         space: &str,
         req: SpaceRequest,
     ) -> Result<SpaceResponse, HostError> {
-        let not_available =
-            || HostError::NotAvailable(format!("space \"{space}\" is not available"));
-        let instance = self.manager.instance(space).ok_or_else(not_available)?;
-        if !self.allowed(caller, &instance) {
-            return Err(not_available());
-        }
+        let (instance, level) = self.resolve(caller, space)?;
         let Some(router) = instance.router.clone() else {
             return Err(HostError::Unavailable(format!(
                 "space \"{space}\" is unavailable"
@@ -292,7 +310,22 @@ impl McpHost for MultiHost {
         };
 
         let bearer = self.forward_bearer(caller, space)?;
-        forward(router, &host, &bearer, req).await
+        let response = forward(router, &host, &bearer, origin(caller, level), req).await?;
+        // Below write, the cap is what the space refuses changes for.
+        if response.status == StatusCode::FORBIDDEN && level < AccessLevel::Write {
+            return Err(HostError::ReadOnly(format!(
+                "Space \"{}\" is read-only for this connection.",
+                instance.config.name
+            )));
+        }
+        Ok(response)
+    }
+}
+
+fn origin(caller: &Caller, level: AccessLevel) -> McpOrigin {
+    McpOrigin {
+        agent: caller.agent.clone(),
+        level_cap: (level < AccessLevel::Write).then_some(level),
     }
 }
 

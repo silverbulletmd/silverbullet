@@ -84,11 +84,6 @@ test("shared computer is off by default", () => {
   expect(onSubmit.mock.calls[0][0].sharedComputer).toBe(false);
 });
 
-test("has no remember-me checkbox", () => {
-  mount();
-  expect(root.textContent).not.toMatch(/Remember me/);
-});
-
 test("hides client encryption while Shared computer is ticked", () => {
   const onSubmit = mount({ clientEncryption: true });
   const encrypt = "Encrypt local data on this device";

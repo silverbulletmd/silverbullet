@@ -1,0 +1,48 @@
+name: Feature request
+description: Suggest a new feature or a change to how SilverBullet works.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion. Start with the problem you're trying to solve, not just the solution: that's what helps us figure out the right fix.
+
+        Many things can already be built with Space Lua, and rough ideas are better discussed on the [community forum](https://community.silverbullet.md) before they become an issue.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you file
+      options:
+        - label: I searched [existing issues](https://github.com/silverbulletmd/silverbullet/issues?q=is%3Aissue) and this hasn't been requested yet.
+          required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      description: What are you trying to do, and what gets in the way today?
+      placeholder: When I X, I have to Y  which is annoying because Y
+    validations:
+      required: true
+
+  - type: dropdown
+    id: impact
+    attributes:
+      label: How much does this affect you?
+      description: Be honest. This helps decide what to work on first, and not every request can be the top priority.
+      options:
+        - Nice to have
+        - It's annoying, but I have a workaround
+        - It gets in my way regularly, and there's no good workaround
+        - It stops me from using SilverBullet for something important
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: What would you like to happen?
+      description: Describe the feature as you imagine it. Mockups or examples are welcome.
+    validations:
+      required: true

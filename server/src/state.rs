@@ -120,6 +120,10 @@ pub struct ServerState {
     /// `authorizer == None` (an open server). Shares the `Authenticator` with
     /// the `authorizer` via `Arc`.
     pub login: Option<Arc<crate::auth::LoginManager>>,
+    /// What `/.proxy` may reach: refuses internal addresses unless the host is
+    /// in `proxy.allowHosts`. Shared by every space of a multi-space server so a
+    /// change to the allow list applies at once.
+    pub egress: Arc<silverbullet_server_common::egress::EgressPolicy>,
     /// Shell-execution policy for `/.shell`.
     pub shell: ShellConfig,
     /// Request metrics. `None` disables counting and `/metrics`.
@@ -130,7 +134,8 @@ pub struct ServerState {
     /// `None` (non-disk backend or watcher unavailable) -> the endpoint 404s
     /// and clients fall back to polling.
     pub fs_events: Option<tokio::sync::broadcast::Sender<crate::watcher::FsEvent>>,
-    /// Fires once when the process begins shutting down. `/.events` races its
+    /// Fires once when the process begins shutting down (for a multi-space
+    /// instance, also when the instance is replaced). `/.events` races its
     /// SSE stream against this so the response body ends and graceful
     /// shutdown can drain the connection instead of waiting on it forever.
     /// `None` (the default for tests and embedders that manage their own
@@ -155,4 +160,28 @@ pub struct ServerState {
     pub search_gate: Arc<silverbullet_server_search::Gate>,
     /// The space's own pages followed for `GET /.help`.
     pub page_watch: Arc<crate::page_watch::PageWatch>,
+    /// The spaces this space mounts, when it mounts any (multi-space servers
+    /// only); `space` then already serves their files.
+    pub mounts: Option<Arc<crate::multi::mounts::HostMounts>>,
+    /// Compiled Space Lua uploaded by clients, served as bundles on
+    /// `/.lua-bundle`. `None` without a data root or when the client bundle
+    /// names no codegen; the endpoints then answer 404.
+    pub lua_cache: Option<Arc<crate::lua_cache::LuaCache>>,
+}
+
+impl ServerState {
+    /// Identifies whose copy of this space a client holds: the served space
+    /// path and the account. Sent as `shareOwnerId` in `/.config` and as
+    /// `X-SilverBullet-Owner` on sync responses, so a replica never mixes
+    /// accounts.
+    pub(crate) fn share_owner_id(&self, actor: &crate::auth::Actor) -> String {
+        silverbullet_server_common::revision::sha256_hex(
+            format!(
+                "{}\0{}",
+                self.client_space_path,
+                actor.username.as_deref().unwrap_or("single-user")
+            )
+            .as_bytes(),
+        )
+    }
 }

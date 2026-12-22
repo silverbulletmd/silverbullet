@@ -6,6 +6,7 @@ Each filterable column's filter control in the table widget (its cells are [[Lib
 
 ```space-lua
 -- priority: 25
+-- lazy: true
 tableKit = tableKit or {}
 
 local function filterKind(column)

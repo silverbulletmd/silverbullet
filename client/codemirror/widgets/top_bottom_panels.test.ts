@@ -49,3 +49,40 @@ test("a page slot runs no view until widgets are ready", async () => {
   await new Promise((r) => setTimeout(r, 0));
   expect(renderPageSlot).toHaveBeenCalledTimes(1);
 });
+
+test("a slot measured since is rebuilt for its height, keeping its views mounted", () => {
+  let height = -1;
+  const cached = {
+    widgetCache: { getCachedWidgetHeight: () => height },
+  } as any;
+  const before = new NavPageSlotWidget(cached, "page-bottom", "slot:c", true);
+  const dom = before.toDOM();
+  height = 300;
+  const after = new NavPageSlotWidget(cached, "page-bottom", "slot:c", true);
+  // Unequal, so CodeMirror reads its estimatedHeight again...
+  expect(after.eq(before)).toBe(false);
+  // ...but the views already mounted stay
+  expect(after.updateDOM(dom)).toBe(true);
+  const loading = new NavPageSlotWidget(cached, "page-bottom", "slot:c", false);
+  expect(loading.updateDOM(dom)).toBe(false);
+});
+
+// A changed decoration at the top would redraw the frontmatter form beside it
+test("only the bottom slot is rebuilt for a height, and only once it's known", () => {
+  let height = -1;
+  const cached = {
+    widgetCache: { getCachedWidgetHeight: () => height },
+  } as any;
+  const top = new NavPageSlotWidget(cached, "page-top", "slot:d", true);
+  const bottom = new NavPageSlotWidget(cached, "page-bottom", "slot:e", true);
+  height = 300;
+  expect(
+    new NavPageSlotWidget(cached, "page-top", "slot:d", true).eq(top),
+  ).toBe(true);
+  const measured = new NavPageSlotWidget(cached, "page-bottom", "slot:e", true);
+  expect(measured.eq(bottom)).toBe(false);
+  height = 320;
+  expect(
+    new NavPageSlotWidget(cached, "page-bottom", "slot:e", true).eq(measured),
+  ).toBe(true);
+});

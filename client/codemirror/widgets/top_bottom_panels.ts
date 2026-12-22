@@ -11,7 +11,7 @@ import { isViewValue } from "../../navigator/view_value.ts";
 import { decoratorStateField, widgetRenderMode } from "../util.ts";
 import { activeWidgets, type DomWidget } from "./code_widget.ts";
 import { LuaWidget, type LuaWidgetContent } from "./lua_widget.ts";
-import { trackRender } from "./render_settle.ts";
+import { beforeDeadline, trackRender } from "./render_settle.ts";
 
 class ArrayWidget extends WidgetType {
   public dom?: HTMLElement;
@@ -140,12 +140,52 @@ class ArrayWidget extends WidgetType {
 // instance, which never mounted: teardown has to find the one that did.
 const slotOwners = new WeakMap<HTMLElement, NavPageSlotWidget>();
 
+/**
+ * A slot rendered off-screen to measure it (height_probe.ts), kept mounted so
+ * the editor adopts it when it draws the slot, rather than render its views,
+ * and run their queries, a second time.
+ */
+type ParkedSlot = {
+  cacheKey: string;
+  div: HTMLElement;
+  names: string[];
+  settled: boolean;
+  // Adopted or discarded: no longer the measurer's to unmount
+  taken: boolean;
+  // The adopting widget's, once adopted
+  onSettled?: () => void;
+};
+let parked: ParkedSlot | undefined;
+
+/** Unmounts the slot kept from measuring, if the editor never drew it. */
+export function discardParkedSlot(): void {
+  if (!parked) return;
+  parked.taken = true;
+  unmountPageSlot(parked.div);
+  parked.div.remove();
+  parked = undefined;
+}
+
+function takeParkedSlot(cacheKey: string): ParkedSlot | undefined {
+  if (parked?.cacheKey !== cacheKey) return undefined;
+  const slot = parked;
+  slot.taken = true;
+  parked = undefined;
+  return slot;
+}
+
 /** A page slot: every navigator view whose resolved dock is this slot. */
 export class NavPageSlotWidget extends WidgetType implements DomWidget {
   public dom?: HTMLElement;
   private host?: HTMLElement;
   private destroyed = false;
   private measureTimer?: ReturnType<typeof setTimeout>;
+  // Whether the bottom slot's height was known when this was built.
+  // CodeMirror reads estimatedHeight only for a changed decoration: once the
+  // slot is measured off-screen (height_probe.ts), the next build compares
+  // unequal, so it reads it again. Only then: a changed decoration at the top
+  // redraws the frontmatter form beside it, and a drawn slot needs no estimate
+  private readonly measured: boolean;
 
   constructor(
     readonly client: Client,
@@ -154,6 +194,9 @@ export class NavPageSlotWidget extends WidgetType implements DomWidget {
     readonly ready: boolean,
   ) {
     super();
+    this.measured =
+      slot === "page-bottom" &&
+      client.widgetCache.getCachedWidgetHeight(cacheKey) >= 0;
   }
 
   override get estimatedHeight(): number {
@@ -161,24 +204,95 @@ export class NavPageSlotWidget extends WidgetType implements DomWidget {
   }
 
   toDOM(): HTMLElement {
-    const div = document.createElement("div");
+    const adopted = this.ready ? takeParkedSlot(this.cacheKey) : undefined;
+    const div = adopted?.div ?? document.createElement("div");
     div.className = `sb-page-slot sb-page-slot-${this.slot}`;
 
     const cachedHeight = this.client.widgetCache.getCachedWidgetHeight(
       this.cacheKey,
     );
-    if (cachedHeight > 0) {
+    if (cachedHeight > 0 && !adopted?.settled) {
       div.style.minHeight = `${cachedHeight}px`;
     }
 
     this.dom = div;
     slotOwners.set(div, this);
     activeWidgets.add(this);
-    if (this.ready) this.mount(div);
+    if (adopted) this.adopt(adopted);
+    else if (this.ready) this.mount(div);
     return div;
   }
 
   invalidatePrewarm(): void {}
+
+  /**
+   * Renders the slot's views into `container` (a hidden copy of the editor's
+   * content, see height_probe.ts) and caches the slot's height once they have
+   * all settled, if that is by `deadline`. The views stay mounted, settled or
+   * not, for the editor to adopt when it draws this slot, until the next
+   * `discardParkedSlot`.
+   */
+  async measureDetached(
+    container: HTMLElement,
+    deadline: number,
+  ): Promise<void> {
+    if (!this.ready) return;
+    discardParkedSlot();
+    const div = document.createElement("div");
+    div.className = `sb-page-slot sb-page-slot-${this.slot}`;
+    container.append(div);
+    const own: ParkedSlot = {
+      cacheKey: this.cacheKey,
+      div,
+      names: [],
+      settled: false,
+      taken: false,
+    };
+    try {
+      const views = await beforeDeadline(pageSlotViews(this.slot), deadline);
+      if (!views) return;
+      own.names = views.map((view) => view.name);
+      parked = own;
+      const settled = new Promise<true>((resolve) =>
+        renderPageSlot(div, views, this.slot, this.client, () => {
+          own.settled = true;
+          if (own.onSettled) own.onSettled();
+          // As `measure` does: once what settling set off has laid out
+          else setTimeout(() => resolve(true), 0);
+        }),
+      );
+      if (!(await beforeDeadline(settled, deadline))) return;
+      if (parked !== own) return;
+      this.client.widgetCache.setCachedWidgetMeta(this.cacheKey, {
+        height: div.clientHeight,
+        block: true,
+      });
+    } finally {
+      // Out of the hidden copy, still mounted
+      if (parked === own) div.remove();
+      else if (!own.taken) {
+        unmountPageSlot(div);
+        div.remove();
+      }
+    }
+  }
+
+  /** Takes over a slot rendered while measuring, settled or still loading. */
+  private adopt(slot: ParkedSlot): void {
+    const host = slot.div;
+    this.host = host;
+    slot.onSettled = () => this.measure();
+    if (slot.settled) this.measure();
+    // Views opened or closed since are rendered in place; the rest keep
+    // their state, so they don't load again
+    trackRender(pageSlotViews(this.slot))
+      .then((views) => {
+        if (this.destroyed || this.host !== host) return;
+        const names = views.map((view) => view.name);
+        if (names.join("\n") !== slot.names.join("\n")) this.mount(host);
+      })
+      .catch(console.error);
+  }
 
   // `reloadAllWidgets` empties `dom` and appends `div` after this resolves, so
   // the old Preact root must be unmounted here, before its DOM disappears.
@@ -243,7 +357,18 @@ export class NavPageSlotWidget extends WidgetType implements DomWidget {
     return (
       other instanceof NavPageSlotWidget &&
       other.cacheKey === this.cacheKey &&
-      other.ready === this.ready
+      other.ready === this.ready &&
+      other.measured === this.measured
+    );
+  }
+
+  /** A height now known alone keeps the mounted slot (see `measured`). */
+  override updateDOM(dom: HTMLElement): boolean {
+    const owner = slotOwners.get(dom);
+    return (
+      owner !== undefined &&
+      owner.cacheKey === this.cacheKey &&
+      owner.ready === this.ready
     );
   }
 }

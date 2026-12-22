@@ -8,12 +8,16 @@ const safetyPrefix: KvKey = ["$sync", "safety"];
 const defaultMaxAgeMs = 7 * 24 * 60 * 60 * 1000;
 const defaultMaxBytes = 50 * 1024 * 1024;
 
+export function baseEntry(hash: string, data: Uint8Array) {
+  return { key: [...basePrefix, hash], value: data };
+}
+
 export class BaseStore {
   constructor(private kv: KvPrimitives) {}
 
   async putBase(data: Uint8Array): Promise<string> {
     const hash = await hashSHA256(data);
-    await this.kv.batchSet([{ key: [...basePrefix, hash], value: data }]);
+    await this.kv.batchSet([baseEntry(hash, data)]);
     return hash;
   }
 

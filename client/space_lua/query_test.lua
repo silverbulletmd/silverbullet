@@ -3586,3 +3586,23 @@ do
   ]]
   assertEquals(#rows, 1)
 end
+
+-- 103. A group can start with a float, and a float row has no fields
+do
+  local r = query [[
+    from
+      {2.0, 3.5}
+    group by
+      _
+    select {
+      k = key,
+      v = value,
+    }
+    order by
+      k
+  ]]
+  assertEquals(#r, 2)
+  assertEquals(r[1].k, 2)
+  assertEquals(r[1].v, nil)
+  assertEquals(r[2].k, 3.5)
+end

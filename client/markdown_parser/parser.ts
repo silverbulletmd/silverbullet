@@ -3,6 +3,7 @@ import { styleTags, tags as t } from "@lezer/highlight";
 import {
   type Line,
   type MarkdownConfig,
+  type MarkdownParser,
   Strikethrough,
   Subscript,
   Superscript,
@@ -22,7 +23,7 @@ import {
 } from "./constants.ts";
 import { HTMLBlockParsing } from "./html_block.ts";
 import { ConflictMarkers } from "./conflict_marker.ts";
-import { parse } from "./parse_tree.ts";
+import { lezerToParseTree, parse } from "./parse_tree.ts";
 import type { ParseTree } from "@silverbulletmd/silverbullet/lib/tree";
 import { scanLuaDirectiveEnd } from "../space_lua/directive_scan.ts";
 import { parseAssignmentDirective } from "../space_lua/assignment_directive.ts";
@@ -56,17 +57,17 @@ const WikiLink: MarkdownConfig = {
           return -1;
         }
 
-        const { leadingTrivia, stringRef, alias } = match.groups;
+        const { leadingTrivia, stringRef, pipe, alias } = match.groups;
         const endPos = pos + match[0].length;
         let aliasElts: any[] = [];
         if (alias) {
           const pipeStartPos = pos + leadingTrivia.length + stringRef.length;
           aliasElts = [
-            cx.elt("WikiLinkMark", pipeStartPos, pipeStartPos + 1),
+            cx.elt("WikiLinkMark", pipeStartPos, pipeStartPos + pipe.length),
             cx.elt(
               "WikiLinkAlias",
-              pipeStartPos + 1,
-              pipeStartPos + 1 + alias.length,
+              pipeStartPos + pipe.length,
+              pipeStartPos + pipe.length + alias.length,
             ),
           ];
         }
@@ -605,4 +606,24 @@ export function buildExtendedMarkdownLanguage(
 
 export function parseMarkdown(text: string, offset?: number): ParseTree {
   return parse(extendedMarkdownLanguage, text, offset);
+}
+
+let blockParser: MarkdownParser | undefined;
+
+/**
+ * Block structure only, without inline content: code blocks, frontmatter and
+ * comments come out as `parseMarkdown` finds them, since inline parsing
+ * never changes where blocks start or end, at well under half the cost.
+ */
+export function parseMarkdownBlocks(text: string): ParseTree {
+  if (!blockParser) {
+    const parser = extendedMarkdownLanguage.parser as MarkdownParser;
+    // Not in @lezer/markdown's typings, but what `configure` removes by
+    const { inlineNames } = parser as unknown as {
+      inlineNames: readonly string[];
+    };
+    blockParser = parser.configure({ remove: inlineNames.filter(Boolean) });
+  }
+  text = text.replaceAll("\r", "");
+  return lezerToParseTree(text, blockParser.parse(text).topNode);
 }

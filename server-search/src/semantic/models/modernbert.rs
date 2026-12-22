@@ -4,6 +4,7 @@
 // - `hidden_activation` from config.json (GeGLU with "gelu", SwiGLU with "silu"),
 //   where upstream hardcodes GeGLU;
 // - weights with or without the `model.` prefix (a `ModernBertModel` checkpoint has none);
+// - CLS pooling can skip tokens outside the last local layers’ receptive field.
 // - the rotary tables cover at most `MAX_ROPE_POSITIONS` positions (windows are short).
 //! ModernBERT
 //!
@@ -206,24 +207,14 @@ impl ModernBertLayer {
         })
     }
 
-    fn forward(
-        &self,
-        xs: &Tensor,
-        global_attention_mask: &Tensor,
-        local_attention_mask: &Tensor,
-    ) -> Result<Tensor> {
+    fn forward(&self, xs: &Tensor, attention_mask: &Tensor, keep: usize) -> Result<Tensor> {
         let residual = xs.clone();
         let normed = match &self.attn_norm {
             Some(norm) => xs.apply(norm)?,
             None => xs.clone(),
         };
-        let attention_mask = if self.uses_local_attention {
-            &global_attention_mask.broadcast_add(local_attention_mask)?
-        } else {
-            global_attention_mask
-        };
         let xs = self.attn.forward(&normed, attention_mask)?;
-        let xs = (xs + residual)?;
+        let xs = (xs + residual)?.narrow(1, 0, keep)?.contiguous()?;
         let mlp_out = xs.apply(&self.mlp_norm)?.apply(&self.mlp)?;
         xs + mlp_out
     }
@@ -323,14 +314,35 @@ impl ModernBert {
     }
 
     /// `ids` and `mask` (1 token, 0 padding) are `[batch, seq]`.
-    pub fn forward(&self, ids: &Tensor, mask: &Tensor) -> Result<Tensor> {
+    pub fn forward(&self, ids: &Tensor, mask: &Tensor, cls_only: bool) -> Result<Tensor> {
         let seq_len = ids.dim(1)?;
-        let global_attention_mask = prepare_4d_attention_mask(mask)?;
-        let local_attention_mask =
-            get_local_attention_mask(seq_len, self.local_attention_size / 2, ids.device())?;
+        let radius = self.local_attention_size / 2;
+        let global = prepare_4d_attention_mask(mask)?;
+        let local = if seq_len > radius + 1 {
+            global.broadcast_add(&get_local_attention_mask(seq_len, radius, ids.device())?)?
+        } else {
+            global.clone()
+        };
+        // After the last global layer, only tokens within one more radius
+        // per remaining local layer can affect the first token. The MLP
+        // and normalization operate independently on each token.
+        let last_global = self.layers.iter().rposition(|l| !l.uses_local_attention);
         let mut xs = ids.apply(&self.word_embeddings)?.apply(&self.norm)?;
-        for layer in self.layers.iter() {
-            xs = layer.forward(&xs, &global_attention_mask, &local_attention_mask)?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            let width = xs.dim(1)?;
+            let attention = if !layer.uses_local_attention {
+                &global
+            } else if width == seq_len {
+                &local
+            } else {
+                &local.narrow(2, 0, width)?.narrow(3, 0, width)?
+            };
+            let keep = if cls_only && last_global.is_some_and(|last| i >= last) {
+                width.min(1 + radius * (self.layers.len() - i - 1))
+            } else {
+                width
+            };
+            xs = layer.forward(&xs, attention, keep)?;
         }
         xs.apply(&self.final_norm)
     }

@@ -28,6 +28,7 @@ regex = { workspace = true }
 chrono = { workspace = true }
 percent-encoding = { workspace = true }
 form_urlencoded = "1"
+ipnet = "2"
 pulldown-cmark = { workspace = true }
 minijinja = { workspace = true }
 prometheus = { workspace = true }

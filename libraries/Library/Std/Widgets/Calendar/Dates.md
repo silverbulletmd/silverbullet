@@ -5,6 +5,7 @@ Entry discovery for `widgets.calendar`, built on [[Library/Std/Widgets/Inputs/Sc
 
 ```space-lua
 -- priority: 25
+-- lazy: true
 calendarKit = calendarKit or {}
 
 local model = dataKit.model

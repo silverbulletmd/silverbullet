@@ -1,5 +1,6 @@
-import { EditorState, Transaction } from "@codemirror/state";
+import { ChangeSet, EditorState, Transaction } from "@codemirror/state";
 import { describe, expect, it } from "vitest";
+import { diffAndPrepareChanges } from "./cm_util.ts";
 import {
   buildPresenceLabelElement,
   expirePresence,
@@ -7,6 +8,7 @@ import {
   externalSource,
   externalUndoField,
   originLabel,
+  presenceAnchor,
 } from "./external_presence.ts";
 
 describe("originLabel", () => {
@@ -240,4 +242,44 @@ describe("externalUndoField", () => {
     // clear pendingRedo for addToHistory:false transactions.
     expect(tr.state.field(externalUndoField).pendingUndo).toHaveLength(1);
   });
+});
+
+describe("presenceAnchor", () => {
+  // Applies `base` -> `disk` the way an external reload does and returns the
+  // new doc with a `|` where the newest hunk's caret and label anchor.
+  function labelAt(base: string, disk: string): string {
+    const state = EditorState.create({
+      doc: base,
+      extensions: [externalPresenceField],
+    }).update({
+      changes: ChangeSet.of(diffAndPrepareChanges(base, disk), base.length),
+      annotations: externalSource.of("bob"),
+    }).state;
+    const { hunks } = state.field(externalPresenceField);
+    const pos = presenceAnchor(state.doc, hunks[hunks.length - 1]);
+    const doc = state.doc.toString();
+    return doc.slice(0, pos) + "|" + doc.slice(pos);
+  }
+
+  it.each([
+    [
+      "typing mid-line",
+      "hello world\n",
+      "hello big world\n",
+      "hello big |world\n",
+    ],
+    [
+      "a new paragraph between two others",
+      "one\n\ntwo\n",
+      "one\n\nnew para\n\ntwo\n",
+      "one\n\nnew para|\n\ntwo\n",
+    ],
+    ["deleting a line", "a\nb\nc\n", "a\nc\n", "a|\nc\n"],
+    ["deleting the first line", "a\nb\n", "b\n", "|b\n"],
+  ])(
+    "sits at the end of the changed text for %s",
+    (_name, base, disk, expected) => {
+      expect(labelAt(base, disk)).toBe(expected);
+    },
+  );
 });

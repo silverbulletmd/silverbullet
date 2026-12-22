@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { evalStatement } from "../space_lua/eval.ts";
+import { evalStatement } from "../space_lua/compiler/compile.ts";
 import { parseBlock } from "../space_lua/parse.ts";
 import { LuaEnv, LuaStackFrame } from "../space_lua/runtime.ts";
 import { luaBuildStandardEnv } from "../space_lua/stdlib.ts";

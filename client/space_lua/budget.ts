@@ -22,6 +22,8 @@ export type LuaBudget = {
   busyMs: number;
   yieldCount: number;
   awaited: boolean;
+  /** Bumped by compiled code on every resume after a user-level await. */
+  awaitEpoch?: number;
   stopped: boolean;
   /** Set once the invocation this budget was created for has completed. */
   finished: boolean;

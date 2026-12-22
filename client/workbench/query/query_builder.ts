@@ -4,7 +4,13 @@
  */
 import type { AttributeInfo } from "./query_attributes.ts";
 import type { QuerySource } from "./query_from.ts";
-import { attributeType, emptyModel, type QueryModel } from "./query_model.ts";
+import {
+  attributeType,
+  emptyModel,
+  LuaSource,
+  type QueryModel,
+  type WidgetSelect,
+} from "./query_model.ts";
 import type { OperatorType } from "./query_ops.ts";
 
 /**
@@ -35,6 +41,7 @@ export class QueryBuilder {
   /** The empty query a picked tag started with, which fresh attributes rebuild */
   private blank: QueryModel | null = null;
   private snapshot: Snapshot | null = null;
+  private widgets = new Map<string, WidgetSelect>();
   private listeners = new Set<() => void>();
 
   subscribe(fn: () => void): () => void {
@@ -72,8 +79,25 @@ export class QueryBuilder {
     if (opts.undoable) {
       this.snapshot = { model: this.model, attributes: this.attributes };
     }
-    this.model = fn(this.model);
+    this.setModel(fn(this.model));
     this.changed();
+  }
+
+  /** Every model swap goes through here, so leaving a widget never loses its options */
+  private setModel(next: QueryModel | null): void {
+    const before = this.model?.select;
+    if (
+      before?.mode === "widget" &&
+      !(next?.select.mode === "widget" && next.select.widget === before.widget)
+    ) {
+      this.widgets.set(before.widget, before);
+    }
+    this.model = next;
+  }
+
+  /** What the widget's options were when the query last left it */
+  rememberedWidget(name: string): WidgetSelect | undefined {
+    return this.widgets.get(name);
   }
 
   setEditing(editing: boolean): void {
@@ -91,7 +115,15 @@ export class QueryBuilder {
     const old = this.model;
     const edited = !!old && old !== this.pristine;
     this.snapshot = edited ? { model: old, attributes: this.attributes } : null;
-    this.model = this.pristine = this.blank = emptyModel(source, attributes);
+    this.pristine = this.blank = emptyModel(source, attributes);
+    this.setModel(this.pristine);
+    // Lua-only options may refer to attributes the new tag lacks
+    for (const [name, w] of this.widgets) {
+      const options = Object.fromEntries(
+        Object.entries(w.options).filter(([, v]) => !(v instanceof LuaSource)),
+      );
+      this.widgets.set(name, { ...w, options });
+    }
     this.attributes = attributes;
     this.resets++;
     this.changed();
@@ -106,10 +138,11 @@ export class QueryBuilder {
     const m = this.model;
     if (!m) return;
     this.snapshot = { model: m, attributes: this.attributes };
-    this.model =
+    this.setModel(
       m === this.blank
         ? (this.pristine = this.blank = emptyModel(source, attributes))
-        : { ...m, source };
+        : { ...m, source },
+    );
     this.attributes = attributes;
     this.resets++;
     this.changed();
@@ -119,7 +152,10 @@ export class QueryBuilder {
   openModel(model: QueryModel, attributes: AttributeInfo[]): void {
     if (this.model)
       this.snapshot = { model: this.model, attributes: this.attributes };
-    this.model = this.pristine = model;
+    this.pristine = model;
+    this.setModel(model);
+    // Another query's options aren't this one's to bring back
+    this.widgets.clear();
     this.attributes = attributes;
     this.resets++;
     this.changed();
@@ -147,7 +183,7 @@ export class QueryBuilder {
 
   undo(): boolean {
     if (!this.snapshot) return false;
-    this.model = this.snapshot.model;
+    this.setModel(this.snapshot.model);
     this.attributes = this.snapshot.attributes;
     this.snapshot = null;
     this.resets++;

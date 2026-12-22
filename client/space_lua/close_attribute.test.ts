@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
-import { isPromise } from "./rp.ts";
+import { evalStatement } from "./compiler/compile.ts";
 import { parseBlock } from "./parse.ts";
-import { evalStatement } from "./eval.ts";
+import { isPromise } from "./rp.ts";
 import { LuaEnv, LuaRuntimeError, LuaStackFrame } from "./runtime.ts";
 import { luaBuildStandardEnv } from "./stdlib.ts";
 
@@ -10,7 +10,7 @@ async function evalBlock(code: string, env?: LuaEnv): Promise<LuaEnv> {
   const G = luaBuildStandardEnv();
   const base = env ?? new LuaEnv(G);
   const sf = LuaStackFrame.createWithGlobalEnv(G, ast.ctx);
-  const r = evalStatement(ast, base, sf, false);
+  const r = evalStatement(ast, base, sf);
 
   if (isPromise(r)) {
     await r;
@@ -25,7 +25,7 @@ async function runAndCatch(code: string, ref = "close_attribute.lua") {
   const sf = LuaStackFrame.createWithGlobalEnv(G, ast.ctx);
 
   try {
-    const r = evalStatement(ast, env, sf, false);
+    const r = evalStatement(ast, env, sf);
     if (isPromise(r)) {
       await r;
     }
@@ -43,7 +43,7 @@ async function runAndCatchEnv(code: string, ref = "close_attribute.lua") {
   let err: unknown = null;
 
   try {
-    const r = evalStatement(ast, env, sf, false);
+    const r = evalStatement(ast, env, sf);
     if (isPromise(r)) {
       await r;
     }
@@ -558,7 +558,7 @@ test("close: async __close awaited on error unwind", async () => {
 
   let e: unknown = null;
   try {
-    const r = evalStatement(ast, env, sf, false);
+    const r = evalStatement(ast, env, sf);
     if (isPromise(r)) {
       await r;
     }
@@ -982,7 +982,7 @@ test("close: async close error reported; later closers still run", async () => {
 
     let err: unknown = null;
     try {
-      const r = evalStatement(ast, env, sf, false);
+      const r = evalStatement(ast, env, sf);
       if (isPromise(r)) await r;
     } catch (x) {
       err = x;

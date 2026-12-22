@@ -54,6 +54,24 @@ test("reset releases storage and sync references without deleting local files", 
   ).toBe("Saved draft");
 });
 
+test("a page attaching to a running worker updates the sync config and syncs the whole space", () => {
+  // The worker kept running while its pages were away (another space was
+  // open), so the server may have moved on: waiting for the next timed cycle
+  // would leave the returning page stale for up to a minute.
+  const router = new ProxyRouter("", "http://localhost/", {});
+  const calls: string[] = [];
+  router.syncEngine = {
+    setSyncConfig(config: { syncDocuments: boolean }) {
+      calls.push(`config:${config.syncDocuments}`);
+    },
+    requestSpaceSync() {
+      calls.push("spaceSync");
+    },
+  } as any;
+  router.pageAttached({ syncDocuments: true, syncIgnore: "" });
+  expect(calls).toEqual(["config:true", "spaceSync"]);
+});
+
 test.each([
   "/notes/.client/auth.js",
   "/notes/.client/client.js",
@@ -661,12 +679,14 @@ test("a chunk from the previous build is served from the previous generation's c
   }
 });
 
-function routerWithFolders() {
+function routerWithFolders(readOnlyFolders: string[] | "unknown" = []) {
   const router = new ProxyRouter("", "http://localhost/", {});
   const local = new DataStoreSpacePrimitives(new MemoryKvPrimitives());
   let spaceSyncs = 0;
   router.localSpacePrimitives = local;
   router.syncEngine = {
+    readOnlyFolders:
+      readOnlyFolders === "unknown" ? undefined : readOnlyFolders,
     snapshot: { nonSyncedFiles: new Map() },
     requestSpaceSync: () => spaceSyncs++,
   } as any;
@@ -702,6 +722,21 @@ test("the local listing includes folders only when asked for", async () => {
   const listing = await (await request("GET", "/.fs?folders=1")).json();
   expect(listing.files.map((f: any) => f.name)).toEqual(["Projects/Plan.md"]);
   expect(listing.folders).toEqual(["Projects"]);
+});
+
+test("the folder listing passes on the server's read-only folders", async () => {
+  const { request } = routerWithFolders(["Shared"]);
+  const listing = await (await request("GET", "/.fs?folders=1")).json();
+  expect(listing.readOnlyFolders).toEqual(["Shared"]);
+  const { request: plain } = routerWithFolders();
+  expect(
+    (await (await plain("GET", "/.fs?folders=1")).json()).readOnlyFolders,
+  ).toEqual([]);
+  // Before its first full sync the worker doesn't know them
+  const { request: unsynced } = routerWithFolders("unknown");
+  expect(
+    (await (await unsynced("GET", "/.fs?folders=1")).json()).readOnlyFolders,
+  ).toBeNull();
 });
 
 test("file listing skips non-synced entries without meta", async () => {
@@ -776,4 +811,20 @@ test("DELETE of a synced file queues it for an immediate sync", async () => {
   expect(resp.status).toBe(200);
   expect(deleted).toEqual(["Note.md"]);
   expect(requestFileSync).toHaveBeenCalledWith("Note.md", { type: "local" });
+});
+
+test("an interrupted sync cannot supply an authoritative offline listing", async () => {
+  const router = new ProxyRouter("", "http://localhost/", {});
+  const local = new DataStoreSpacePrimitives(new MemoryKvPrimitives());
+  await local.writeFile("a.md", new Uint8Array([1]));
+  router.configure({
+    local,
+    initialSyncPending: true,
+    snapshot: {
+      files: new Map([["a.md", [1, 1]]]),
+      nonSyncedFiles: new Map(),
+    },
+    on: () => {},
+  } as any);
+  expect((await router.handleFileListing()).status).toBe(503);
 });

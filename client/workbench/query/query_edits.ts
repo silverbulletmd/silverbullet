@@ -12,6 +12,7 @@ import {
   type QueryModel,
   type TableColumn,
   tableColumns,
+  type WidgetSelect,
 } from "./query_model.ts";
 import {
   type AttributeFilter,
@@ -19,6 +20,7 @@ import {
   withOperator,
 } from "./query_ops.ts";
 import { type QueryTemplate, templatesFor } from "./query_templates.ts";
+import type { QueryWidgetDef } from "./query_widgets.ts";
 
 export type Dropped = {
   filters: number;
@@ -71,7 +73,12 @@ export function changeOperator(
 
 // ---- Group By
 
-export function addGroupKey(m: QueryModel, attribute: string): QueryModel {
+/** Grouped results are always a table, so a widget gives way to one of every attribute */
+export function addGroupKey(
+  m: QueryModel,
+  attribute: string,
+  attributes: AttributeInfo[],
+): QueryModel {
   if (m.group.includes(attribute)) return m;
   // Key columns come first, in key order
   const keys = m.groupColumns.filter((c) => c.kind === "key").length;
@@ -82,7 +89,11 @@ export function addGroupKey(m: QueryModel, attribute: string): QueryModel {
     kind: "key",
     attribute,
   });
-  return { ...m, group: [...m.group, attribute], groupColumns };
+  const base =
+    m.select.mode === "widget"
+      ? changeSelectMode(m, "table", attributes, [])
+      : m;
+  return { ...base, group: [...m.group, attribute], groupColumns };
 }
 
 export function removeGroupKey(m: QueryModel, attribute: string): QueryModel {
@@ -148,10 +159,26 @@ export function changeGroupColumn(
  */
 export function changeSelectMode(
   m: QueryModel,
-  mode: "table" | "list",
+  mode: "table" | "list" | { widget: QueryWidgetDef },
   attributes: AttributeInfo[],
   templates: QueryTemplate[],
+  remembered?: WidgetSelect,
 ): QueryModel {
+  if (typeof mode === "object") {
+    const { widget } = mode;
+    if (m.select.mode === "widget" && m.select.widget === widget.name) {
+      return m;
+    }
+    return {
+      ...m,
+      select: remembered ?? {
+        mode: "widget",
+        widget: widget.name,
+        call: widget.call,
+        options: {},
+      },
+    };
+  }
   if (mode === m.select.mode) return m;
   if (mode === "table") {
     return { ...m, select: { mode, columns: tableColumns(attributes) } };

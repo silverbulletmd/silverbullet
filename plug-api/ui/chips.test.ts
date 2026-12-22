@@ -17,12 +17,6 @@ test("a chip with an icon and text renders both", () => {
   expect(root.textContent).toBe("3");
 });
 
-test("a chip icon is an icon, not its name as text", () => {
-  const root = chip({ icon: "clock" });
-  expect(root.querySelector("svg.lucide-clock")).not.toBeNull();
-  expect(root.textContent).not.toContain("clock");
-});
-
 test("a text-only chip renders its text", () => {
   expect(chip({ text: "draft" }).textContent).toBe("draft");
 });

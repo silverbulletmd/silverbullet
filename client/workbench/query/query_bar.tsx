@@ -11,7 +11,7 @@ import type { ConsoleSession } from "../console/console_session.ts";
 import { copyText } from "../shared/action.ts";
 import { highlightLua } from "../shared/highlight_lua.ts";
 import type { QueryBuilder } from "./query_builder.ts";
-import { insertRange } from "./query_target.ts";
+import { cursorAfter, insertRange } from "./query_target.ts";
 import { generateQuery } from "./query_text.ts";
 
 /** Whether the target is a query opened from a page, which the bar replaces */
@@ -39,9 +39,16 @@ export function insertQuery(
     view.state.doc.length,
     view.state.selection.main.head,
   );
+  const after = cursorAfter(
+    view.state.doc.sliceString(to, to + 1),
+    from + text.length,
+  );
   view.dispatch({
-    changes: { from, to, insert: text },
-    selection: { anchor: from + text.length },
+    changes: [
+      { from, to, insert: text },
+      ...(after.insert ? [{ from: to, insert: after.insert }] : []),
+    ],
+    selection: { anchor: after.anchor },
   });
   if (elsewhere) {
     client.ui.flashNotification(
@@ -145,13 +152,6 @@ export function QueryBar({
           </button>
         ) : null}
       </div>
-      {target ? (
-        <div className="sb-wbq-banner">
-          {replacing(builder)
-            ? `Update page replaces the query you opened on ${target.page}.`
-            : `Insert at cursor goes where you typed /Query… on ${target.page}.`}
-        </div>
-      ) : null}
       {open ? <Highlighted code={text} /> : null}
     </section>
   );

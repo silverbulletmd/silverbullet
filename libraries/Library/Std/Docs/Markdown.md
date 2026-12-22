@@ -12,6 +12,8 @@ A file `Projects/Orchard.md` is the page `Projects/Orchard`. The `read`, `write`
 * `[[Projects/Orchard#Decisions]]` links to a heading.
 * `[[Projects/Orchard@123]]` is a position reference. Positions are UTF-16 offsets and move when the page is edited.
 
+When writing new prose, link the first useful mention of an existing project, decision, source or dependency. Verify its page name with a search or listing. Keep the reason beside the link so someone following a backlink can understand the connection. For example, `We postponed [[Projects/Orchard|planting]] because the [[Water Test]] showed high salinity.` Only link both when both matter. Leave incidental nouns and repeated mentions as text. Respect established conventions for intentional missing links and typed attributes. Avoid creating pages, adding frontmatter or relinking unrelated prose just to build a graph.
+
 Backlinks are computed: do not maintain duplicate backlink lists. Renaming a page with the editor's `Page: Rename` command (or by editing the page name in the top bar) updates all references to it. Creating a page under a new name with `write` and deleting the old one does not, so for a rename ask the user to use the rename command, or find inbound links with a `lua` query (see the Querying page) and update them deliberately.
 
 Use ATX headings (`#`, `##`). The page name already is the title, so start with a summary and keep `#` for sections. Prefer `*` bullets and one source line per prose paragraph; do not hard-wrap. These are authoring defaults, not parser requirements, so match what the space does. Use frontmatter delimiters for YAML rather than decorative horizontal rules.

@@ -1,4 +1,4 @@
-import { closeSearchPanel } from "@codemirror/search";
+import { toggleTouchMode } from "./codemirror/editing/touch_mode.ts";
 import { runScopeHandlers } from "@codemirror/view";
 import { getNameFromPath } from "@silverbulletmd/silverbullet/lib/ref";
 import type {
@@ -12,6 +12,7 @@ import { h, render as preactRender } from "preact";
 import { useEffect, useMemo, useReducer, useState } from "preact/hooks";
 import { isMacLike, keyboardHint } from "../plug-api/lib/shortcut.ts";
 import type {
+  ChooseOptions,
   ChooseVersionOptions,
   PickManyOptions,
 } from "../plug-api/syscalls/editor.ts";
@@ -23,12 +24,14 @@ import {
 import type { DeviceCode } from "./auth/device_flow.ts";
 import { CaptureController } from "./capture/CaptureController.tsx";
 import type { Client } from "./client.ts";
+import { closeSearchPanelLazy } from "./codemirror/search_loader.ts";
 import { AnchoredMenu } from "./components/anchored_menu.tsx";
 import {
   Confirm,
   DeviceCodeModal,
   Prompt,
 } from "./components/basic_modals.tsx";
+import { ChooseModal } from "./components/choose.tsx";
 import { ChooseVersionModal } from "./components/choose_version.tsx";
 import { FilterList } from "./components/filter.tsx";
 import { iconComponent } from "./components/icon_component.tsx";
@@ -47,7 +50,7 @@ import { installKeyboardViewport } from "./lib/keyboard_viewport.ts";
 import { markupButtons, markupSurfaces } from "./lib/markup_buttons.ts";
 import { toggleMobileDock } from "./navigator/navigator.ts";
 import { resolveMeta } from "./navigator/registry.ts";
-import { RevisionPreviewModal } from "./navigator/ui/components/revision_preview.tsx";
+import { LazyRevisionPreviewModal } from "./navigator/ui/components/lazy_revision_preview.tsx";
 import { NavigatorDock, NavigatorModal } from "./navigator/ui/panels.tsx";
 import {
   useNavigatorDockTarget,
@@ -102,7 +105,7 @@ export class MainUI {
         const target = ev.target as HTMLElement;
         if (target.className === "cm-textfield" && ev.key === "Escape") {
           console.log("Closing search panel");
-          closeSearchPanel(client.editorView);
+          closeSearchPanelLazy(client.editorView);
           return;
         } else if (
           target.className === "cm-textfield" ||
@@ -355,6 +358,25 @@ export class MainUI {
     });
   }
 
+  private lastChooseId = 0;
+
+  /** Resolves with the clicked choice's id, or undefined when dismissed. */
+  choose(options: ChooseOptions): Promise<string | undefined> {
+    return new Promise((resolve) => {
+      const id = ++this.lastChooseId;
+      this.viewDispatch({
+        type: "show-choose",
+        id,
+        options,
+        callback: (choice) => {
+          this.viewDispatch({ type: "hide-choose", id });
+          this.client.focus();
+          resolve(choice);
+        },
+      });
+    });
+  }
+
   private lastPickManyId = 0;
 
   /** Resolves with the ticked items' ids, or undefined when canceled. */
@@ -559,6 +581,14 @@ export class MainUI {
             callback={viewState.chooseVersion.callback}
           />
         )}
+        {viewState.choose && (
+          <ChooseModal
+            key={viewState.choose.id}
+            options={viewState.choose.options}
+            client={this.client}
+            callback={viewState.choose.callback}
+          />
+        )}
         {viewState.pickMany && (
           <PickManyModal
             key={viewState.pickMany.id}
@@ -599,7 +629,7 @@ export class MainUI {
               console.log("Now renaming document to...", newName);
               await client.clientSystem.system.invokeFunction(
                 "index.renameDocumentCommand",
-                [{ document: newName }],
+                [{ document: newName, onUnwritableBacklinks: "ask" }],
               );
             } else {
               if (!newName) {
@@ -612,12 +642,33 @@ export class MainUI {
               console.log("Now renaming page to...", newName);
               await client.clientSystem.system.invokeFunction(
                 "index.renamePageCommand",
-                [{ page: newName }],
+                [{ page: newName, onUnwritableBacklinks: "ask" }],
               );
               client.focus();
             }
           }}
           actionButtons={[
+            ...(viewState.isMobile &&
+            !client.isReadOnlyMode() &&
+            !viewState.uiOptions.forcedROMode &&
+            client.contentManager.hostEditorMode
+              ? [
+                  {
+                    icon: iconComponent(
+                      viewState.uiOptions.browseMode
+                        ? "keyboard-off"
+                        : "keyboard",
+                    ),
+                    description: "Browse without keyboard",
+                    pressed: viewState.uiOptions.browseMode,
+                    class: viewState.uiOptions.browseMode
+                      ? "sb-enabled"
+                      : undefined,
+                    dropdown: false,
+                    callback: () => toggleTouchMode(client),
+                  },
+                ]
+              : []),
             ...(viewState.isMobile &&
             client.config
               .get<string>("mobileMenuStyle", "hamburger")
@@ -746,7 +797,7 @@ export class MainUI {
           <NavigatorDock slot="rhs" state={navSlots.rhs} client={client} />
         </div>
         <NavigatorModal state={navSlots.modal} client={client} />
-        <RevisionPreviewModal />
+        <LazyRevisionPreviewModal />
         <CaptureController
           client={client}
           initialId={globalThis.sbRuntime.captureId}

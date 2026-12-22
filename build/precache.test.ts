@@ -11,3 +11,12 @@ test("source maps and server-level entry points are not precached", () => {
   const list = precacheList(["client.js", "client.js.map", "dashboard.js"]);
   expect(list).toEqual(["/", "/.client/client.js"]);
 });
+
+test("lazy Std chunks are precached with the Std bundle", () => {
+  const list = precacheList([
+    "lua-std-ABCD1234.js",
+    "lua-chunk-0123456789abcdef.js",
+  ]);
+  expect(list).toContain("/.client/lua-std-ABCD1234.js");
+  expect(list).toContain("/.client/lua-chunk-0123456789abcdef.js");
+});

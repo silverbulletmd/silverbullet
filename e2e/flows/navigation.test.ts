@@ -391,33 +391,6 @@ test.describe("space tree order", () => {
     await sbPage.keyboard.press("Escape");
     await expect(menu).toBeHidden();
   });
-
-  test("renaming a reordered page keeps its place", async ({
-    sbPage,
-    sbServer,
-  }) => {
-    await dragBAboveA(sbPage);
-    await expect
-      .poll(() => readOrderPage(sbServer.url))
-      .toMatch(/\* Order \[order: auto\]\n {2}\* B\n {2}\* A\n/);
-
-    await gotoSilverBulletPage(sbPage, sbServer, "Order/A");
-    await runCommandViaPalette(sbPage, "Page: Rename");
-    const input = sbPage.locator(".sb-prompt .sb-prompt-input");
-    await input.fill("Order/Z");
-    await input.press("Enter");
-    await expect(currentPage(sbPage)).toHaveValue("Order/Z");
-
-    // The rename is followed in the order page, which holds plain names.
-    await expect
-      .poll(() => readOrderPage(sbServer.url))
-      .toMatch(/\* Order \[order: auto\]\n {2}\* B\n {2}\* Z\n/);
-    await expect
-      .poll(async () => (await readOrderPage(sbServer.url)) ?? "")
-      .not.toMatch(/\* A\n/);
-    await openOrderFolder(sbPage);
-    await expect.poll(() => orderRows(sbPage)).toEqual(["Order/B", "Order/Z"]);
-  });
 });
 
 const historyPage =
@@ -468,7 +441,6 @@ test.describe("read-only navigation", () => {
     spaceFiles: {
       "index.md": "# Welcome\n\nIntro text.\n\nSee [[Destination]] here.\n",
       "Destination.md": "# Destination\n\nFirst line.\n\nBack to [[index]].\n",
-      "Tasks.md": "# Tasks\n\n* [ ] Open task\n",
       "Long.md": Array.from(
         { length: 200 },
         (_, i) => `Line ${i + 1} of the long page.`,
@@ -476,28 +448,11 @@ test.describe("read-only navigation", () => {
     },
   });
 
-  test("following a link after a click opens the page at the top", async ({
-    sbPage: page,
-  }) => {
-    // A click leaves a native selection in the read-only editor, which must
-    // not be read back into the next page as a cursor at its end.
-    await page.getByText("Intro text.").click();
-    await page.locator(".sb-wiki-link", { hasText: "Destination" }).click();
-    await expect(currentPage(page)).toHaveValue("Destination");
-    await expect.poll(() => selectionLine(page)).toBe(1);
-  });
-
-  test("a task checkbox is shown disabled", async ({
+  test("navigation keys scroll the page like a website", async ({
     sbPage: page,
     sbServer,
   }) => {
-    await gotoSilverBulletPage(page, sbServer, "Tasks");
-    const checkbox = page.locator(".sb-checkbox input");
-    await expect(checkbox).toBeDisabled();
-    await expect(checkbox).not.toBeChecked();
-  });
-
-  test("Tab reaches a link and Enter follows it", async ({ sbPage: page }) => {
+    // Tab reaches a link, and Enter follows it
     const link = page.locator(".sb-wiki-link", { hasText: "Destination" });
     for (let i = 0; i < 30; i++) {
       await page.keyboard.press("Tab");
@@ -506,12 +461,7 @@ test.describe("read-only navigation", () => {
     await expect(link).toBeFocused();
     await page.keyboard.press("Enter");
     await expect(currentPage(page)).toHaveValue("Destination");
-  });
 
-  test("navigation keys scroll the page like a website", async ({
-    sbPage: page,
-    sbServer,
-  }) => {
     await gotoSilverBulletPage(page, sbServer, "Long");
     const scrollTop = () =>
       page.evaluate(

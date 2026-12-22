@@ -3,6 +3,7 @@ import {
   SearchSpacesTable,
   SearchSummary,
   useSearchOverview,
+  Loading,
 } from "@silverbulletmd/silverbullet/ui";
 import {
   apiErrorText,
@@ -28,12 +29,12 @@ export function SearchStatus({
   return (
     <div class="sb-search-settings">
       {error && <Alert variant="error">{error}</Alert>}
-      {!overview && !error && <p>Loading…</p>}
+      {!overview && !error && <Loading />}
       {overview && (
         <>
           {overview.model === null && (
             <p class="sb-help-text">
-              No search model is chosen. Choose one in{" "}
+              Semantic search is off. Turn it on in{" "}
               <a href={dashboardUrl("/settings?section=search")}>
                 Settings → Search
               </a>

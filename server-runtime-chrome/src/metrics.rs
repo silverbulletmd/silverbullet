@@ -1,7 +1,7 @@
 use silverbullet_server::runtime::RuntimeSnapshot;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
 
 pub(crate) fn process_identity(pid: u32) -> Option<(u32, u64)> {
     let mut system = System::new();
@@ -9,6 +9,31 @@ pub(crate) fn process_identity(pid: u32) -> Option<(u32, u64)> {
     system
         .process(Pid::from_u32(pid))
         .map(|process| (pid, process.start_time()))
+}
+
+/// Sends SIGKILL to the process `identity` names, unless it has exited or its
+/// pid now belongs to another process. Returns whether it is still running,
+/// counting a zombie as exited.
+pub(crate) fn kill_process((pid, started): (u32, u64), signal: bool) -> bool {
+    let mut system = System::new();
+    let pid = Pid::from_u32(pid);
+    system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+    let Some(process) = system
+        .process(pid)
+        .filter(|process| process.start_time() == started)
+    else {
+        return false;
+    };
+    if matches!(
+        process.status(),
+        ProcessStatus::Zombie | ProcessStatus::Dead
+    ) {
+        return false;
+    }
+    if signal {
+        process.kill();
+    }
+    true
 }
 
 pub(crate) struct Metrics {

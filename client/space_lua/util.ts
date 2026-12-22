@@ -1,4 +1,4 @@
-import { isPromise } from "./rp.ts";
+import { isPromise, rpRun } from "./rp.ts";
 
 export function evalPromiseValues(vals: any[]): Promise<any[]> | any[] {
   const promises = [];
@@ -18,67 +18,78 @@ export function evalPromiseValues(vals: any[]): Promise<any[]> | any[] {
   return Promise.all(promises).then(() => promiseResults);
 }
 
-/**
- * return the mid value among x, y, and z
- * @param x
- * @param y
- * @param z
- * @param compare
- * @returns {Promise.<*>}
- */
-async function getPivot(
+// The quicksort below is written like an async function, with
+// `P(v) ? yield v : v` for `await v`, and run by rpRun: synchronous until the
+// comparator returns a Promise, and the same comparisons in the same order
+// either way.
+
+type Compare = (a: any, b: any) => number | Promise<number>;
+
+/** The mid value among x, y and z */
+function* pivotOf(
   x: any,
   y: any,
   z: any,
-  compare: (a: any, b: any) => Promise<number>,
-) {
-  if ((await compare(x, y)) < 0) {
-    if ((await compare(y, z)) < 0) {
+  compare: Compare,
+): Generator<unknown, any, any> {
+  let c = compare(x, y);
+  if ((isPromise(c) ? yield c : c) < 0) {
+    c = compare(y, z);
+    if ((isPromise(c) ? yield c : c) < 0) {
       return y;
     }
-    if ((await compare(z, x)) < 0) {
+    c = compare(z, x);
+    if ((isPromise(c) ? yield c : c) < 0) {
       return x;
     }
     return z;
   }
-  if ((await compare(y, z)) > 0) {
+  c = compare(y, z);
+  if ((isPromise(c) ? yield c : c) > 0) {
     return y;
   }
-  if ((await compare(z, x)) > 0) {
+  c = compare(z, x);
+  if ((isPromise(c) ? yield c : c) > 0) {
     return x;
   }
   return z;
 }
 
-/**
- * asynchronous quick sort
- * @param arr array to sort
- * @param compare asynchronous comparing function
- * @param left index where the range of elements to be sorted starts
- * @param right index where the range of elements to be sorted ends
- * @returns {Promise.<*>}
- */
-export async function asyncQuickSort(
+// Iterative, with the ranges still to sort on a heap stack: nested `yield*`
+// frames would overflow the native stack on bad pivots (n - 1 deep on
+// reverse-sorted input). Popping the left range before the right one keeps
+// the recursive version's comparison order.
+function* quickSortBody(
   arr: any[],
-  compare: (a: any, b: any) => Promise<number>,
-  left = 0,
-  right = arr.length - 1,
-) {
-  if (left < right) {
-    let i = left,
-      j = right,
+  compare: Compare,
+  left: number,
+  right: number,
+): Generator<unknown, any[], any> {
+  const ranges: number[] = [left, right];
+  while (ranges.length > 0) {
+    const hi = ranges.pop()!;
+    const lo = ranges.pop()!;
+    if (!(lo < hi)) continue;
+    let i = lo,
+      j = hi,
       tmp;
-    const pivot = await getPivot(
+    const pivot = yield* pivotOf(
       arr[i],
       arr[i + Math.floor((j - i) / 2)],
       arr[j],
       compare,
     );
     while (true) {
-      while ((await compare(arr[i], pivot)) < 0) {
+      // `!(c < 0)`, not `c >= 0`: a NaN or undefined result stops the scan,
+      // as `while (c < 0)` did
+      while (true) {
+        const c = compare(arr[i], pivot);
+        if (!((isPromise(c) ? yield c : c) < 0)) break;
         i++;
       }
-      while ((await compare(pivot, arr[j])) < 0) {
+      while (true) {
+        const c = compare(pivot, arr[j]);
+        if (!((isPromise(c) ? yield c : c) < 0)) break;
         j--;
       }
       if (i >= j) {
@@ -91,10 +102,24 @@ export async function asyncQuickSort(
       i++;
       j--;
     }
-    await asyncQuickSort(arr, compare, left, i - 1);
-    await asyncQuickSort(arr, compare, j + 1, right);
+    ranges.push(j + 1, hi, lo, i - 1);
   }
   return arr;
+}
+
+/**
+ * Quicksort, in place, with a comparator that may return a Promise
+ * @param arr array to sort
+ * @param compare comparing function
+ * @returns the array, or a Promise of it once the comparator returned one
+ */
+export function rpQuickSort(
+  arr: any[],
+  compare: Compare,
+  left = 0,
+  right = arr.length - 1,
+): any[] | Promise<any[]> {
+  return rpRun(quickSortBody(arr, compare, left, right));
 }
 
 /**
@@ -107,7 +132,7 @@ export async function asyncMergeSort(
   compare: (
     a: { val: any; idx: number },
     b: { val: any; idx: number },
-  ) => Promise<number>,
+  ) => number | Promise<number>,
 ): Promise<void> {
   const n = arr.length;
   if (n <= 1) return;
@@ -122,7 +147,9 @@ export async function asyncMergeSort(
         j = mid,
         k = left;
       while (i < mid && j < right) {
-        const cmp = await compare(arr[i], arr[j]);
+        // A sync comparator (no `using` function) costs no microtask per step
+        let cmp = compare(arr[i], arr[j]);
+        if (isPromise(cmp)) cmp = await cmp;
         if (cmp <= 0) work[k++] = arr[i++];
         else work[k++] = arr[j++];
       }
@@ -130,5 +157,25 @@ export async function asyncMergeSort(
       while (j < right) work[k++] = arr[j++];
       for (let m = left; m < right; m++) arr[m] = work[m];
     }
+  }
+}
+
+/**
+ * A cache keyed by source text that empties itself when it reaches `max`
+ * entries: no bookkeeping per hit, and the hot set rebuilds after a clear.
+ */
+export class TextCache<V> {
+  private readonly map = new Map<string, V>();
+
+  constructor(private readonly max: number) {}
+
+  get(key: string, make: () => V): V {
+    let v = this.map.get(key);
+    if (v === undefined) {
+      v = make();
+      if (this.map.size >= this.max) this.map.clear();
+      this.map.set(key, v);
+    }
+    return v;
   }
 }

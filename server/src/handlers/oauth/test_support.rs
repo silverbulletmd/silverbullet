@@ -31,6 +31,23 @@ pub(super) async fn device_post(
         .unwrap()
 }
 
+/// Asserts `resp` signs the browser out and sends it to sign in, coming back
+/// to `from` after; returns nothing, panics with the response otherwise.
+pub(super) fn assert_switched_to_sign_in(resp: &Response, from: &str) {
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    let location = resp.headers()["location"].to_str().unwrap();
+    assert_eq!(location, format!("/.auth?from={}", enc(from)));
+    let cleared = resp
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .find(|c| c.starts_with("auth_localhost="))
+        .expect("the session cookie is cleared");
+    assert!(cleared.starts_with("auth_localhost=;"), "{cleared}");
+    assert!(cleared.contains("Max-Age=0"), "{cleared}");
+}
+
 pub(super) const CB: &str = "http://127.0.0.1:51234/cb";
 
 pub(super) fn authorize_url(redirect: &str) -> String {

@@ -1,10 +1,10 @@
 import type { PageMeta } from "@silverbulletmd/silverbullet/type/index";
-import { expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { parseMarkdown } from "../../client/markdown_parser/parser.ts";
 import { createMockSystem } from "../../plug-api/system_mock.ts";
 import { indexData } from "./data.ts";
 import { extractFrontMatter } from "./frontmatter.ts";
-import { indexMarkdown } from "./indexer.ts";
+import { indexMarkdown, indexPage } from "./indexer.ts";
 import { indexRelations, scanYamlValues } from "./relation.ts";
 
 function pageMeta(name = "Test"): PageMeta {
@@ -79,23 +79,20 @@ test("local markdown link emits mention relation", async () => {
   expect(r!.alias).toEqual("the target");
 });
 
-test.each(["https://example.com", "<https://example.com>"])(
-  "external markdown link %s emits url relation",
-  async (url) => {
-    createMockSystem();
-    const text = `Go to [home](${url}).`;
-    const tree = parseMarkdown(text);
-    const fm = extractFrontMatter(tree);
-    const objects = await indexRelations(pageMeta("Source"), fm, tree, text);
+test("an external markdown link emits a url relation", async () => {
+  createMockSystem();
+  const text = "Go to [home](https://example.com).";
+  const tree = parseMarkdown(text);
+  const fm = extractFrontMatter(tree);
+  const objects = await indexRelations(pageMeta("Source"), fm, tree, text);
 
-    const r = objects.find(
-      (o) => o.tag === "relation" && o.to === "https://example.com",
-    );
-    expect(r).toBeDefined();
-    expect(r!.kind).toEqual("mention");
-    expect(r!.toTag).toEqual("url");
-  },
-);
+  const r = objects.find(
+    (o) => o.tag === "relation" && o.to === "https://example.com",
+  );
+  expect(r).toBeDefined();
+  expect(r!.kind).toEqual("mention");
+  expect(r!.toTag).toEqual("url");
+});
 
 test("frontmatter scalar wikilink emits typed attribute relation", async () => {
   const { space } = createMockSystem();
@@ -991,4 +988,146 @@ test("YAML relation keys use parser-decoded identity and exact value spans", () 
       value.text,
     );
   }
+});
+
+// ---- Page aliases ----
+
+/** Fully indexes a page (all indexers) the way the index queue does. */
+async function indexFull(name: string, text: string) {
+  const { space } = await import("@silverbulletmd/silverbullet/syscalls");
+  await space.writePage(name, text);
+  await indexPage({
+    name,
+    tree: parseMarkdown(text),
+    meta: pageMeta(name),
+    text,
+  });
+}
+
+/** Records the pages sent to the index queue. */
+function captureQueued(): string[] {
+  const queued: string[] = [];
+  const syscall = (globalThis as any).syscall;
+  (globalThis as any).syscall = (name: string, ...args: any[]) => {
+    if (name === "mq.batchSend" && args[0] === "indexQueue") {
+      queued.push(...args[1]);
+    }
+    return syscall(name, ...args);
+  };
+  return queued;
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+test("a wiki link to an alias resolves to the page and records toAlias", async () => {
+  createMockSystem();
+  await indexFull("Projects/Plan", "---\naliases: [Old Plan]\n---\nPlan.\n");
+
+  const text = "See [[Old Plan]].";
+  const tree = parseMarkdown(text);
+  const objects = await indexRelations(
+    pageMeta("Linking"),
+    extractFrontMatter(tree),
+    tree,
+    text,
+  );
+  const r = objects.find((o) => o.tag === "relation");
+  expect(r!.to).toEqual("Projects/Plan");
+  expect(r!.toAlias).toEqual("Old Plan");
+  expect(objects.filter((o) => o.tag === "aspiring-page")).toEqual([]);
+  expect(objects.filter((o) => o.tag === "ambiguous-link")).toEqual([]);
+});
+
+test("co-mentions use the same resolved endpoints as the links, including missing targets", async () => {
+  createMockSystem();
+  await indexFull("Projects/Plan", "---\naliases: [Old Plan]\n---\nPlan.\n");
+  const text = "See [[Old Plan]] and [[Trial]].";
+  const tree = parseMarkdown(text);
+  const objects = await indexRelations(
+    pageMeta("Linking"),
+    extractFrontMatter(tree),
+    tree,
+    text,
+  );
+  expect(
+    objects.filter((o) => o.kind === "co-mention").map((o) => [o.from, o.to]),
+  ).toEqual([
+    ["Projects/Plan", "Trial"],
+    ["Trial", "Projects/Plan"],
+  ]);
+});
+
+test("a markdown link to an alias stays exact", async () => {
+  createMockSystem();
+  await indexFull("Projects/Plan", "---\naliases: [Old Plan]\n---\nPlan.\n");
+
+  const text = "See [plan](Old%20Plan.md).";
+  const tree = parseMarkdown(text);
+  const objects = await indexRelations(
+    pageMeta("Linking"),
+    extractFrontMatter(tree),
+    tree,
+    text,
+  );
+  expect(objects.filter((o) => o.tag === "aspiring-page")).toHaveLength(1);
+  expect(objects.find((o) => o.tag === "relation")!.toAlias).toBeUndefined();
+});
+
+test("two pages declaring one alias give an ambiguous-link", async () => {
+  createMockSystem();
+  await indexFull("Projects/Plan", "---\naliases: [Old Plan]\n---\nPlan.\n");
+  await indexFull("Notes/Foo", "---\naliases: [Old Plan]\n---\nFoo.\n");
+
+  const text = "See [[Old Plan]].";
+  const tree = parseMarkdown(text);
+  const objects = await indexRelations(
+    pageMeta("Linking"),
+    extractFrontMatter(tree),
+    tree,
+    text,
+  );
+  const ambiguous = objects.find((o) => o.tag === "ambiguous-link");
+  expect(ambiguous).toBeDefined();
+  expect(ambiguous!.name).toEqual("Old Plan");
+  expect([...ambiguous!.candidates].sort()).toEqual([
+    "Notes/Foo",
+    "Projects/Plan",
+  ]);
+  expect(objects.find((o) => o.tag === "relation")!.toAlias).toEqual(
+    "Old Plan",
+  );
+});
+
+test("linking page indexed before the alias page is re-queued", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  createMockSystem();
+  const queued = captureQueued();
+
+  // On a fresh index the link is first recorded as aspiring.
+  await indexFull("Linking", "See [[Old Plan]].");
+  const syscall = (globalThis as any).syscall;
+  expect(
+    (await syscall("index.queryLuaObjects", "aspiring-page", {})).map(
+      (o: any) => o.name,
+    ),
+  ).toEqual(["Old Plan"]);
+
+  await indexFull("Projects/Plan", "---\naliases: [Old Plan]\n---\nPlan.\n");
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(queued).toContain("Linking.md");
+});
+
+test("re-indexing a page with unchanged aliases queues nothing", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  createMockSystem();
+  await indexFull("Projects/Plan", "---\naliases: [Old Plan]\n---\nPlan.\n");
+  await indexFull("Linking", "See [[Old Plan]].");
+  await vi.advanceTimersByTimeAsync(1000);
+
+  const queued = captureQueued();
+  await indexFull("Projects/Plan", "---\naliases: [Old Plan]\n---\nEdited.\n");
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(queued).toEqual([]);
 });

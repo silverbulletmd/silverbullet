@@ -20,7 +20,11 @@ export type FileStatus = "added" | "modified" | "deleted" | "renamed";
 
 export type LogFile = { path: string; status: FileStatus };
 
-export type LogCommit = RevisionEntry & { files: LogFile[] };
+export type LogCommit = RevisionEntry & {
+  files: LogFile[];
+  /** On a space that mounts folders of others: the name of the space this commit is from. */
+  space?: string;
+};
 
 export type SpaceActivity = {
   /** Commit timestamps (unix seconds) since the requested start. */
@@ -37,6 +41,8 @@ export type SpaceLog = {
   /** What differs from HEAD right now -- what a snapshot would capture. */
   uncommitted: LogFile[];
   sync?: SyncState | null;
+  /** While `more` is true: pass it as `before` to load older commits. */
+  cursor?: string;
 };
 
 /** Mirrors the server's `SyncState` (`revisions::engine`), which serializes
@@ -100,6 +106,8 @@ export type FeedEntry = {
   headings: string[];
   moreHeadings: number;
   excerpt: string[];
+  /** On a space that mounts folders of others: the name of the space this change is from. */
+  space?: string;
 };
 
 export type RecentChanges = {

@@ -55,3 +55,35 @@ export function flushCachesAndUnregisterServiceWorker(timeoutMs = 3000) {
     });
   });
 }
+
+/**
+ * Resolve once the newest service worker controls this page, so a single
+ * plain reload loads the new client bundle. A reload before that is served by
+ * the old worker from its old cache, while the new worker installs behind it.
+ * Resolves anyway after `timeoutMs`, or right away without a service worker.
+ */
+export async function newServiceWorkerReady(timeoutMs = 30000) {
+  const registration = await navigator.serviceWorker?.getRegistration();
+  if (!registration) return;
+  const controllerChanged = new Promise<void>((resolve) =>
+    navigator.serviceWorker.addEventListener(
+      "controllerchange",
+      () => resolve(),
+      { once: true },
+    ),
+  );
+  try {
+    await registration.update();
+  } catch (e) {
+    console.warn("Could not check for a new service worker", e);
+  }
+  // update() resolves once a new worker has started installing, if any.
+  // Without one, the active worker already serves the newest bundle.
+  if (registration.installing || registration.waiting) {
+    registration.waiting?.postMessage({ type: "skip-waiting" });
+    await Promise.race([
+      controllerChanged,
+      new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+    ]);
+  }
+}

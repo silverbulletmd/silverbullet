@@ -345,11 +345,8 @@ async fn a_lexical_page_outside_the_gap_lends_no_chunks() {
     assert_eq!(r.total, before.total - 1);
 }
 
-/// M2P9: with the similar weight at 0, the fused list (here a page found
-/// by meaning) comes first with its best chunks, and the similar pages it
-/// doesn't hold follow with their full-text highlights.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn similar_pages_follow_a_non_empty_fused_list() {
+async fn a_lone_similar_page_competes_with_the_best_meaning_match() {
     let fx = ready(strict(0.5)).await;
     assert_eq!(fx.backend.thresholds().similar_weight, 0.0);
     // No page has both words. "puncure" is a typo the similar tier
@@ -359,7 +356,7 @@ async fn similar_pages_follow_a_non_empty_fused_list() {
         .query(natural("clinking puncure"), cx())
         .await
         .unwrap();
-    assert_eq!(pages(&r), ["Bike/Chain", "Bike/Puncture"]);
+    assert_eq!(pages(&r), ["Bike/Puncture", "Bike/Chain"]);
     assert_eq!(r.total, 2);
     let chain = r.items.iter().find(|m| m.page == "Bike/Chain").unwrap();
     assert!(
@@ -369,7 +366,88 @@ async fn similar_pages_follow_a_non_empty_fused_list() {
     let puncture = r.items.iter().find(|m| m.page == "Bike/Puncture").unwrap();
     assert!(!puncture.highlights.is_empty(), "a similar page: full text");
     let s = scored(&fx, "clinking puncure", Fusion::Hybrid).await;
-    assert!(s.pages[1].1 < s.pages[0].1, "{:?}", s.pages);
+    assert_eq!(s.pages[0].0, "Bike/Puncture");
+    assert_eq!(s.pages[1].1, s.pages[0].1);
+}
+
+#[test]
+fn title_promotion_prefers_exact_over_typo_and_leaves_ties_alone() {
+    let ranking = |query: &str| {
+        let mut pages = ["Notes.md", "B/Calendar.md", "A/Calender.md"].map(|path| Ranked {
+            path: path.into(),
+            score: 0.1,
+            lexical_first: false,
+        });
+        promote_title(&mut pages, query);
+        pages.map(|r| r.path)
+    };
+    assert_eq!(ranking("calendr")[0], "Notes.md");
+    assert_eq!(
+        ranking(" CALENADR "),
+        ["B/Calendar.md", "Notes.md", "A/Calender.md"]
+    );
+    assert_eq!(ranking("calender")[0], "A/Calender.md");
+}
+
+#[test]
+fn multiple_similar_pages_keep_the_catalog_weight() {
+    let mut hits = NaturalCandidates {
+        lexical: vec!["Other.md".into(), "Fruit/Pears.md".into()],
+        similar: true,
+        vector: vec![Scored {
+            path: "Plants.md".into(),
+            score: 1.0,
+            context_score: 1.0,
+            chunks: vec![(0, 1.0)],
+        }],
+    };
+    let th = crate::semantic::catalog::default_model().thresholds;
+    assert_eq!(rank_natural(&hits, "fruit", &th)[0].path, "Plants.md");
+    assert_eq!(rank_natural(&hits, "pears", &th)[0].path, "Fruit/Pears.md");
+    hits.lexical.push("Food/Pears.md".into());
+    assert_eq!(rank_natural(&hits, "pears", &th)[0].path, "Plants.md");
+}
+
+#[test]
+fn longer_questions_favor_the_best_supported_page_and_keep_text_fallbacks() {
+    let hit = |name: &str, score, context_score| Scored {
+        path: format!("{name}.md"),
+        score,
+        context_score,
+        chunks: vec![(0, score)],
+    };
+    let mut c = NaturalCandidates {
+        lexical: vec!["Summary.md".into(), "Log.md".into()],
+        similar: false,
+        vector: vec![
+            hit("Log", 0.88, 0.80),
+            hit("Calendar", 0.86, 0.86),
+            hit("Other", 0.75, 0.96),
+        ],
+    };
+    let th = crate::semantic::catalog::default_model().thresholds;
+    let names = |query, c: &NaturalCandidates| {
+        rank_natural(c, query, &th)
+            .into_iter()
+            .map(|r| r.path)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names("when is my appointment", &c),
+        ["Calendar.md", "Log.md", "Summary.md"]
+    );
+    assert_eq!(names("appointment", &c)[0], "Log.md");
+    c.lexical.swap(0, 1);
+    assert_eq!(names("when is my appointment", &c)[0], "Log.md");
+    c.vector = vec![hit("Calendar", 0.6, 0.6)];
+    c.similar = true;
+    assert!(names("a completely unrelated question", &c).is_empty());
+    assert_eq!(names("appointment", &c).len(), 2);
+    c.lexical.insert(0, "Calendar.md".into());
+    assert_eq!(names("when is my appointment", &c), ["Calendar.md"]);
+    c.lexical.clear();
+    assert_eq!(names("Calenadr", &c), ["Calendar.md"]);
+    assert!(names("something else", &c).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -577,7 +655,11 @@ async fn natural_before_the_full_text_store_opens_says_it_is_starting() {
     assert_eq!(r.notice.as_deref(), Some(STARTING));
     let r = fx.backend.query(natural("chain oil"), cx()).await.unwrap();
     assert_eq!(pages(&r)[0], "Bike/Chain");
-    assert!(r.items[0].highlights.is_empty(), "no full-text passages");
+    assert!(
+        r.items[0].excerpt.starts_with("# Chain"),
+        "passage from the semantic index"
+    );
+    assert!(!r.items[0].highlights.is_empty());
     assert!(r.partial);
     assert_eq!(r.notice.as_deref(), Some(STARTING));
 }
@@ -830,15 +912,54 @@ async fn a_rebuild_before_the_full_text_store_opens_is_unavailable() {
 }
 
 #[test]
+fn preview_finds_the_cluster_and_jumps_to_its_utf16_position() {
+    let path = "Forest.md";
+    let text = format!("---\ntags: trees\n---\n# North\nOak oak oak.\n# South\n{}\n🌱 Oak and cedar grow together.", "Ferns and moss. ".repeat(30));
+    let view = TestView::with(&[(path, &text)]);
+    let spots = chunk::chunk(&text)
+        .into_iter()
+        .map(|c| Spot {
+            start: c.start,
+            pos: c.pos,
+            len: c.text.len() as u32,
+            line: c.line,
+            heading: c.heading,
+            hash: c.hash,
+        })
+        .collect::<Vec<_>>();
+    let terms = Terms::new("oak cedar");
+    let hits = chunk_passages(view.as_ref(), path, &spots, &terms);
+    let first = &hits[0];
+    assert_eq!(first.heading.as_deref(), Some("South"));
+    let pos = text.find("Oak and").unwrap();
+    assert_eq!(first.pos, text[..pos].encode_utf16().count() as u32);
+    assert_eq!(first.line, 8);
+    assert!(first.excerpt.contains("Oak and cedar"));
+    assert!(first.excerpt.chars().count() <= fulltext::EXCERPT_CHARS);
+    let units = first.excerpt.encode_utf16().collect::<Vec<_>>();
+    let words = first
+        .highlights
+        .iter()
+        .map(|&[a, b]| String::from_utf16(&units[a as usize..b as usize]).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(words, ["Oak", "cedar"]);
+    view.write(path, &text.replace("cedar", "birch"));
+    let updated = chunk_passages(view.as_ref(), path, &spots, &terms);
+    assert!(updated
+        .iter()
+        .all(|m| m.heading.as_deref() != Some("South")));
+}
+
+#[test]
 fn an_excerpt_starts_after_the_frontmatter() {
     let chunk = "---\ntags: person\nrole: Gardener\n---\nGrows tomatoes on the balcony.";
     let left = chunk.find("Grows").unwrap();
-    assert_eq!(excerpt(chunk, left), "Grows tomatoes on the balcony.");
+    assert_eq!(visible_body(chunk, left), "Grows tomatoes on the balcony.");
     // A later chunk has no frontmatter left to skip.
-    assert_eq!(excerpt("Plain text.", 0), "Plain text.");
+    assert_eq!(visible_body("Plain text.", 0), "Plain text.");
     // A page that is only frontmatter keeps it rather than showing nothing.
     assert_eq!(
-        excerpt("---\ntags: person\n---\n", 21),
-        "---\ntags: person\n---"
+        visible_body("---\ntags: person\n---\n", 21),
+        "---\ntags: person\n---\n"
     );
 }

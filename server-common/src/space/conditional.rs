@@ -8,14 +8,18 @@ pub trait ConditionalSpacePrimitives: SpacePrimitives {
     /// -> If-None-Match: *; `None` -> unconditional.
     /// Returns the written meta plus the new remote content hash when the
     /// server reports one.
+    ///
+    /// `agent`, here and on the other writes, names the AI agent that made
+    /// the change, for a remote that credits it ([`crate::AGENT_HEADER`]).
     fn write_file_conditional(
         &self,
         path: &str,
         data: &[u8],
         meta: Option<&FileMeta>,
         precondition: Option<WritePrecondition>,
+        agent: Option<&str>,
     ) -> Result<(FileMeta, Option<String>), SpaceError> {
-        let _ = precondition;
+        let _ = (precondition, agent);
         self.write_file(path, data, meta).map(|m| (m, None))
     }
 
@@ -23,8 +27,9 @@ pub trait ConditionalSpacePrimitives: SpacePrimitives {
         &self,
         path: &str,
         expected_hash: Option<&str>,
+        agent: Option<&str>,
     ) -> Result<(), SpaceError> {
-        let _ = expected_hash;
+        let _ = (expected_hash, agent);
         self.delete_file(path)
     }
 
@@ -41,6 +46,7 @@ pub trait ConditionalSpacePrimitives: SpacePrimitives {
         &self,
         _path: &str,
         _request: &ReconcileRequest,
+        _agent: Option<&str>,
     ) -> Result<Option<ReconcileResponse>, SpaceError> {
         Ok(None)
     }

@@ -9,7 +9,10 @@ use axum::response::{IntoResponse, Response};
 use axum::Form;
 use serde::Deserialize;
 
-use super::{auth_not_enabled, consent_page, enc, session_cookie, session_username};
+use super::{
+    auth_not_enabled, consent_page, enc, session_cookie, session_username, sign_in_location,
+    switch_account,
+};
 use crate::auth::client_id::ClientId;
 use crate::auth::device::{now, INTERVAL, TTL};
 use crate::auth::OAuthError;
@@ -78,16 +81,11 @@ pub async fn verify(
         return Ok(auth_not_enabled());
     };
     let Some(username) = session_username(&state, &headers, "/.auth/device", None) else {
-        let from = format!(
-            "{}/.auth/device?user_code={}",
-            login.host_url_prefix(),
-            enc(&query.user_code)
-        );
         return Ok((
             StatusCode::FOUND,
             [(
                 "location",
-                format!("{}/.auth?from={}", login.host_url_prefix(), enc(&from)),
+                sign_in_location(login, &device_page(login, &query.user_code)),
             )],
         )
             .into_response());
@@ -112,6 +110,15 @@ pub async fn verify(
     Ok(consent_page(state, context).await)
 }
 
+/// The page where a signed-in user confirms `user_code`.
+fn device_page(login: &crate::auth::LoginManager, user_code: &str) -> String {
+    format!(
+        "{}/.auth/device?user_code={}",
+        login.host_url_prefix(),
+        enc(user_code)
+    )
+}
+
 pub async fn decide(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -126,6 +133,14 @@ pub async fn decide(
     let expected = login.csrf_token(&session_cookie(&headers, login));
     if !crate::auth::config::constant_time_eq(expected.as_bytes(), form.csrf_token.as_bytes()) {
         return Err(OAuthError::InvalidRequest("invalid CSRF token"));
+    }
+    if form.decision == "switch" {
+        let page = device_page(login, &form.user_code);
+        return Ok(switch_account(
+            login,
+            &headers,
+            &sign_in_location(login, &page),
+        ));
     }
     if !matches!(form.decision.as_str(), "approve" | "deny") {
         return Err(OAuthError::InvalidRequest(
@@ -214,6 +229,49 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn switching_account_on_device_page_signs_out_and_keeps_the_code() {
+        let (state, cookie) = login_state();
+        let login = state.login.clone().unwrap();
+        let attempt = login
+            .device_codes()
+            .issue(
+                crate::auth::client_id::ClientId::parse("silverbullet-cli").unwrap(),
+                "Workshop".into(),
+                crate::auth::device::now(),
+            )
+            .unwrap();
+        let path = format!("/.auth/device?user_code={}", attempt.user_code);
+        let page = body_text(get(state.clone(), &path, Some(&cookie)).await).await;
+        assert!(
+            page.contains("name=\"decision\" value=\"switch\""),
+            "{page}"
+        );
+
+        let csrf = login.csrf_token(cookie.split_once('=').unwrap().1);
+        let form = format!(
+            "user_code={}&csrf_token={csrf}&decision=switch",
+            attempt.user_code
+        );
+        let resp = device_post(state.clone(), "/.auth/device", form.clone(), Some(&cookie)).await;
+        assert_switched_to_sign_in(
+            &resp,
+            &format!("/.auth/device?user_code={}", enc(&attempt.user_code)),
+        );
+        // Still undecided: the next account can approve it.
+        assert!(login
+            .device_codes()
+            .lookup(&attempt.user_code, crate::auth::device::now())
+            .is_ok());
+        let refused = form.replace(&csrf, "bogus");
+        assert_eq!(
+            device_post(state, "/.auth/device", refused, Some(&cookie))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]

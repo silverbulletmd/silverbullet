@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { LuaExpression, LuaMemoExpression } from "./ast.ts";
-import { evalExpression } from "./eval.ts";
+import { evalExpression } from "./compiler/compile.ts";
 import { parseExpressionString } from "./parse.ts";
 import { prettyPrintExpression } from "./pretty_print.ts";
 import { ArrayQueryCollection } from "./query_collection.ts";

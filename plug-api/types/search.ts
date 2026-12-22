@@ -19,6 +19,8 @@ export type SearchMatch = {
   heading?: string;
   excerpt: string;
   highlights: [number, number][];
+  relaxed?: boolean;
+  nameOnly?: boolean;
 };
 
 export type SearchResult = {

@@ -325,7 +325,7 @@ A block widget has one actions menu. On desktop it opens from the ⋮ that shows
 
 * **Go to definition** and **Open**: jump to the Space Lua that defines the widget, or open what it shows.
 * **Edit source**: moves the cursor into the `${...}`.
-* **Edit in query builder**: for a `${query[[...]]}`, opens it in the Workbench.
+* **Edit in Workbench**: for a `${query[[...]]}`, opens it in the Workbench.
 * **Bake into page**: replaces the expression with its current Markdown (the same text as Copy). Views stay live and can’t be baked.
 * **Copy as Markdown**: list, tree and table widgets copy their rows. A view with `content` has nothing to copy.
 * **Move up**, **Move down** and **Delete**: for a `${...}` on lines of its own, move the whole expression past the block next to it, or remove it. On desktop the ⋮ adds them for other widget blocks too: data blocks, embeds, code widgets, baked sections and rendered tables.

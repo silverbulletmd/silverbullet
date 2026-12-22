@@ -1,3 +1,5 @@
+import { LanguageSupport } from "@codemirror/language";
+import { EditorState } from "@codemirror/state";
 import { expect, test } from "vitest";
 import { languageNameForExtension, loadLanguageFor } from "./languages.ts";
 
@@ -23,3 +25,18 @@ test.each(["tex", "latex", "jsx", "tsx", "yml"])(
     expect(await loadLanguageFor(name)).toBe(language);
   },
 );
+
+test.each([
+  ["gas", "#"],
+  ["gas-arm", "@"],
+])("loads the GNU assembler mode for %s", async (name, lineComment) => {
+  const language = await loadLanguageFor(name);
+  expect(language).not.toBeNull();
+  const state = EditorState.create({
+    doc: "mov %eax, %ebx",
+    extensions: new LanguageSupport(language!),
+  });
+  expect(state.languageDataAt("commentTokens", 0)).toContainEqual(
+    expect.objectContaining({ line: lineComment }),
+  );
+});

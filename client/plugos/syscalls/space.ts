@@ -24,7 +24,7 @@ import type {
   SpaceActivity,
   SpaceLog,
 } from "@silverbulletmd/silverbullet/type/revisions";
-import type { Client } from "../../client.ts";
+import type { ClientCore } from "../../client_core.ts";
 import { lintPages, type SpaceLintDiagnostic } from "../../space_lint.ts";
 import { spaceLintDeps } from "../../space_lint_deps.ts";
 import { fileChangedEvent } from "../../space_lua/dependencies.ts";
@@ -32,7 +32,16 @@ import { fsEndpoint } from "../../spaces/constants.ts";
 import { ServerError, serverJson } from "../../spaces/server_api.ts";
 import type { SysCallMapping } from "../system.ts";
 
-function revisionsUrl(client: Client, suffix: string): string {
+/**
+ * A file path under `/.revisions/`. The server's own endpoints there start
+ * with `_` (`_feed`, `_conflicts/…`), so a file whose path does too has that
+ * `_` escaped to reach its history instead.
+ */
+function historyPath(path: string): string {
+  return encodePageURI(path).replace(/^_/, "%5F");
+}
+
+function revisionsUrl(client: ClientCore, suffix: string): string {
   return `${client.httpSpacePrimitives.url.slice(0, -fsEndpoint.length)}/.revisions/${suffix}`;
 }
 
@@ -93,7 +102,7 @@ export function nextNumberedPageName(
 
 /** A diff from the revisions API, as text. */
 async function fetchRevisionsDiff(
-  client: Client,
+  client: ClientCore,
   suffix: string,
   what: string,
 ): Promise<string> {
@@ -110,7 +119,7 @@ async function fetchRevisionsDiff(
 }
 
 async function fetchRevisionsJson(
-  client: Client,
+  client: ClientCore,
   suffix: string,
   body?: unknown,
 ): Promise<any> {
@@ -154,7 +163,7 @@ async function fetchRevisionsJson(
  * trustworthy once the file list has loaded; before that, ask the space
  * directly rather than reporting everything as missing.
  */
-async function resolutionIndex(client: Client): Promise<BasenameIndex> {
+async function resolutionIndex(client: ClientCore): Promise<BasenameIndex> {
   if (client.clientSystem.knownFilesLoaded) {
     return client.clientSystem.allKnownFiles;
   }
@@ -165,7 +174,7 @@ async function resolutionIndex(client: Client): Promise<BasenameIndex> {
   return listing;
 }
 
-export function spaceReadSyscalls(client: Client): SysCallMapping {
+export function spaceReadSyscalls(client: ClientCore): SysCallMapping {
   return {
     "space.getGitSyncStatus": {
       callback: (): Promise<GitSyncSnapshot> =>
@@ -496,7 +505,7 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
       callback: (_ctx, path: string, before?: string): Promise<FileRevisions> =>
         fetchRevisionsJson(
           client,
-          `${encodePageURI(path)}${before ? `?before=${before}` : ""}`,
+          `${historyPath(path)}${before ? `?before=${before}` : ""}`,
         ),
       description: "Lists the revision history of a file.",
       signatures: ["space.listRevisions(path, before?)"],
@@ -511,7 +520,7 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
         const resp = await client.httpSpacePrimitives.authenticatedFetch(
           revisionsUrl(
             client,
-            `${encodePageURI(path)}?rev=${rev}${parent ? "&parent=1" : ""}`,
+            `${historyPath(path)}?rev=${rev}${parent ? "&parent=1" : ""}`,
           ),
           { method: "GET" },
         );
@@ -531,7 +540,7 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
       callback: (_ctx, path: string, rev?: string): Promise<string> =>
         fetchRevisionsDiff(
           client,
-          `${encodePageURI(path)}?${rev ? `rev=${rev}&` : ""}format=diff`,
+          `${historyPath(path)}?${rev ? `rev=${rev}&` : ""}format=diff`,
           "revision diff",
         ),
       description:
@@ -541,7 +550,7 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
     "space.getSpaceLog": {
       callback: (_ctx, before?: string, q?: string): Promise<SpaceLog> => {
         const params: string[] = [];
-        if (before) params.push(`before=${before}`);
+        if (before) params.push(`before=${encodeURIComponent(before)}`);
         if (q) params.push(`q=${encodeURIComponent(q)}`);
         return fetchRevisionsJson(
           client,
@@ -549,7 +558,7 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
         );
       },
       description:
-        "Lists the space-wide commit log. Each commit's `files` — and the `uncommitted` list — are tables of `{path, status}`, where `status` is `added`, `modified`, `deleted` or `renamed`.",
+        "Lists the space-wide commit log. Each commit's `files` — and the `uncommitted` list — are tables of `{path, status}`, where `status` is `added`, `modified`, `deleted` or `renamed`. When `more` is true, pass the result's `cursor` as `before` to load older commits. On a space that mounts folders of others, the log includes their commits to those folders, each labeled with its `space`.",
       signatures: ["space.getSpaceLog(before?, q?)"],
     },
     "space.getRecentChanges": {
@@ -575,7 +584,7 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
         }`;
         return fetchRevisionsDiff(
           client,
-          `${encodePageURI(path)}?${query}`,
+          `${historyPath(path)}?${query}`,
           "range diff",
         );
       },
@@ -651,7 +660,7 @@ export function spaceReadSyscalls(client: Client): SysCallMapping {
   };
 }
 
-export function spaceWriteSyscalls(editor: Client): SysCallMapping {
+export function spaceWriteSyscalls(editor: ClientCore): SysCallMapping {
   return {
     "space.syncGitNow": {
       callback: () => fetchRevisionsJson(editor, "_sync", {}),

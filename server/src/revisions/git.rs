@@ -40,15 +40,18 @@ fn which_git() -> Option<std::path::PathBuf> {
 }
 
 pub(super) fn git_command() -> Command {
-    let cmd = Command::new("git");
+    let mut cmd = Command::new("git");
+    // A sync merge must never check a remote's symlink out as a link: one
+    // pointing outside the space would expose that target through `/.fs`, and
+    // pushing to the remote needs no access to the space. Git then writes the
+    // link target as a plain file, as it does on Windows. Every command gets
+    // it, so `add` and `status` keep treating that file as the same link.
+    cmd.args(["-c", "core.symlinks=false"]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let mut cmd = cmd;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        cmd
     }
-    #[cfg(not(windows))]
     cmd
 }
 

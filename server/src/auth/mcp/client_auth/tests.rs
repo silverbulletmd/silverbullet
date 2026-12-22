@@ -462,11 +462,12 @@ impl McpAccountHost for Accounts {
     fn signed_in_user(&self, _: &HeaderMap) -> Option<String> {
         None
     }
-    fn writable_spaces(&self, _: &str) -> Vec<GrantableSpace> {
+    fn grantable_spaces(&self, _: &str) -> Vec<GrantableSpace> {
         vec![GrantableSpace {
             id: "team".into(),
             name: "Team".into(),
             shared: false,
+            writable: true,
         }]
     }
     fn credential_version(&self, _: &str) -> Option<String> {
@@ -561,7 +562,11 @@ impl Env {
                 redirect_uri: REDIRECT.into(),
                 code_challenge: challenge_for(VERIFIER),
                 resource: RESOURCE.into(),
-                spaces: vec!["team".into()],
+                spaces: vec![crate::auth::mcp::grants::GrantSpace {
+                    id: "team".into(),
+                    access: crate::auth::mcp::grants::GrantAccess::Write,
+                }],
+                attribution: Default::default(),
                 credential_version: None,
             },
             self.now,

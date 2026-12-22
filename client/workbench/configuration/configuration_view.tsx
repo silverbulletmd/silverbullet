@@ -1,6 +1,9 @@
 import { Button } from "@silverbulletmd/silverbullet/ui";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { CONFIG_PAGE } from "../../config_management/config_page.ts";
+import {
+  CONFIG_PAGE,
+  CONFIG_PATH,
+} from "../../config_management/config_page.ts";
 import { openRef } from "../shared/action.ts";
 import { BlockNote } from "../shared/block_ui.tsx";
 import {
@@ -9,6 +12,7 @@ import {
   useNarrow,
 } from "../shared/section_sidebar.tsx";
 import { useModel } from "../shared/use_model.ts";
+import { readOnlyNote } from "../shared/write_access.ts";
 import type { TabProps } from "../tab.ts";
 import type { Section } from "./configuration_model.ts";
 import { KeyBindingsSection } from "./key_bindings_section.tsx";
@@ -54,7 +58,7 @@ export function ConfigurationView({
 
   const { section, index, source } = model;
   const phrase = phrases[section];
-  const writable = !!source?.writable;
+  const note = source && readOnlyNote(source.access, READ_ONLY_NOTE);
   // Edits that a broken block or a failed save keeps from being saved
   const stuck =
     model.dirty &&
@@ -123,7 +127,7 @@ export function ConfigurationView({
               }}
             />
           </div>
-          {!writable && model.ready && <BlockNote>{READ_ONLY_NOTE}</BlockNote>}
+          {note && model.ready && <BlockNote>{note}</BlockNote>}
           {model.managedBlockError && (
             <div className="sb-wb-cfg-error">{model.managedBlockError}</div>
           )}
@@ -186,7 +190,7 @@ export function ConfigurationView({
                 href="#"
                 onClick={(e) => {
                   e.preventDefault();
-                  void openRef(client, { path: `${CONFIG_PAGE}.md` });
+                  void openRef(client, { path: CONFIG_PATH });
                 }}
               >
                 {CONFIG_PAGE}

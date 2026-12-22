@@ -2,6 +2,7 @@ import { editor } from "@silverbulletmd/silverbullet/syscalls";
 import { isMacLike } from "../../../plug-api/lib/shortcut.ts";
 import type { Client } from "../../client.ts";
 import {
+  CONFIG_PATH,
   readConfigPage,
   saveManagedChanges,
 } from "../../config_management/config_page.ts";
@@ -9,6 +10,7 @@ import { showView } from "../../navigator/navigator.ts";
 import { setNativeBadge } from "../../navigator/ui/native_views.ts";
 import { WORKBENCH_VIEW } from "../../navigator/views/workbench.ts";
 import type { CommandHook } from "../../plugos/hooks/command.ts";
+import { unlessLazyLoad } from "../../space_lua.ts";
 import { ConfigurationModel, type Section } from "./configuration_model.ts";
 import type { Commands } from "./keys.ts";
 import { saveCurrentLayout } from "./layout.ts";
@@ -22,19 +24,23 @@ export function configurationModel(client: Client): ConfigurationModel {
       for (const [name, { key, mac, hide }] of all) {
         commands[name] = { name, key, mac, hide };
       }
+      const [configText] = await Promise.all([
+        readConfigPage(),
+        client.refreshWriteAccess(),
+      ]);
       return {
         schemas: client.config.schemas,
         values: client.config.values,
         categories: client.config.categories,
         commands,
-        configText: await readConfigPage(),
+        configText,
         isMac: isMacLike,
-        writable: !client.bootConfig.readOnly,
+        access: client.writeAccess(CONFIG_PATH),
       };
     },
     save: saveManagedChanges,
     subscribeReload: (changed) =>
-      client.clientSystem.spaceLuaEnv.onLoad(changed),
+      client.clientSystem.spaceLuaEnv.onLoad(unlessLazyLoad(changed)),
     onDirty: (dirty) =>
       setNativeBadge(WORKBENCH_VIEW, "Configuration", dirty ? "•" : undefined),
   });

@@ -215,6 +215,7 @@ pub fn validate_for_primary(
         .map(|root| crate::multi::data_root::folder_conflicts(root, config))
         .unwrap_or_default();
     let mut errors = Vec::new();
+    crate::multi::mounts::validate::validate_mounts(config, &mut errors);
     let mut seen_bindings: Vec<(&String, Option<String>, String)> = Vec::new();
     let mut spaces: Vec<_> = config.spaces.iter().collect();
     spaces.sort_by_key(|(id, _)| *id);

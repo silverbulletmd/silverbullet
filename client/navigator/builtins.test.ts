@@ -735,13 +735,13 @@ test("navigator:action Rename on a page runs the page rename command, no prompt"
   expect(editor.prompt).not.toHaveBeenCalled();
   expect(system.invokeFunction).toHaveBeenCalledWith(
     "index.renamePageCommand",
-    { oldPage: "Projects/Alpha" },
+    { oldPage: "Projects/Alpha", onUnwritableBacklinks: "ask" },
   );
 
   await runAction(treeAction("Rename"), { tag: "document", name: "notes.txt" });
   expect(system.invokeFunction).toHaveBeenCalledWith(
     "index.renameDocumentCommand",
-    { oldDocument: "notes.txt" },
+    { oldDocument: "notes.txt", onUnwritableBacklinks: "ask" },
   );
 });
 
@@ -756,7 +756,12 @@ test("navigator:action Rename on a folder prompts, then moves the folder and (if
 
   expect(system.invokeFunction).toHaveBeenCalledWith(
     "index.renameFolderCommand",
-    { oldName: "Projects", newName: "Archive", withPage: true },
+    {
+      oldName: "Projects",
+      newName: "Archive",
+      withPage: true,
+      onUnwritableBacklinks: "ask",
+    },
   );
   expect(system.invokeFunction).toHaveBeenCalledTimes(1);
 });
@@ -835,7 +840,7 @@ test("navigator:move (drag-drop) renames a page through the same moveByRename pa
 
   expect(system.invokeFunction).toHaveBeenCalledWith(
     "index.renamePageCommand",
-    { oldPage: "Alpha", page: "Beta" },
+    { oldPage: "Alpha", page: "Beta", onUnwritableBacklinks: "ask" },
   );
 });
 
@@ -847,7 +852,12 @@ test("navigator:move moving a folder moves the folder, not a single page", async
 
   expect(system.invokeFunction).toHaveBeenCalledWith(
     "index.renameFolderCommand",
-    { oldName: "Projects", newName: "Archive", withPage: false },
+    {
+      oldName: "Projects",
+      newName: "Archive",
+      withPage: false,
+      onUnwritableBacklinks: "ask",
+    },
   );
   expect(system.invokeFunction).toHaveBeenCalledTimes(1);
 });
@@ -1670,5 +1680,24 @@ describe("std.spaceTree root actions", () => {
         .filter((action) => action.root)
         .map((action) => action.label),
     ).toEqual(["New page here", "New folder here", "Upload document here"]);
+  });
+});
+
+describe("lazy revision views", () => {
+  test("eager metadata matches loaded view definitions", async () => {
+    setRevisionsAvailable(true, true);
+    for (const name of [
+      "std.pageHistory",
+      "std.spaceLog",
+      "std.recentChanges",
+      "std.gitStatus",
+      "std.gitConflicts",
+    ]) {
+      const eager = builtinMeta(name);
+      expect(eager).toBeDefined();
+      await builtinHandle(name, "rowState", { objs: [] });
+      const loaded = builtinMeta(name);
+      expect(loaded).toEqual(eager);
+    }
   });
 });

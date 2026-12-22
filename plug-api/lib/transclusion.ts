@@ -9,6 +9,7 @@ import {
   type Path,
 } from "@silverbulletmd/silverbullet/lib/ref";
 import {
+  type AliasIndex,
   type PathIndex,
   resolvePath,
 } from "@silverbulletmd/silverbullet/lib/resolve_path";
@@ -118,6 +119,7 @@ export function resolveTransclusionUrl(
   t: Transclusion,
   fromPage: Path,
   index: PathIndex,
+  aliases?: AliasIndex,
 ): void {
   if (t.linktype !== "wikilink") {
     return;
@@ -126,7 +128,7 @@ export function resolveTransclusionUrl(
   if (!ref || ref.path === "") {
     return;
   }
-  const resolution = resolvePath(ref.path, fromPage, index);
+  const resolution = resolvePath(ref.path, fromPage, index, aliases);
   if (resolution.exists && resolution.path !== ref.path) {
     t.url = encodeRef({ ...ref, path: resolution.path });
   }

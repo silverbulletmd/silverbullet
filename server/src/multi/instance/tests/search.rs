@@ -186,11 +186,11 @@ async fn multi_user_indexes_live_under_the_data_root_hidden_from_a_root_folder_s
         .create_user("admin", "adminpw1", true, Profile::default())
         .unwrap();
     let authenticator = Arc::new(Authenticator::from_secret_bytes(vec![8; 32], "v1".into()));
-    deps.auth = InstanceAuth::Accounts {
-        users: store.clone(),
-        authenticator: authenticator.clone(),
-        session: SessionPolicy::default(),
-    };
+    deps.auth = InstanceAuth::accounts(
+        store.clone(),
+        authenticator.clone(),
+        SessionPolicy::default(),
+    );
     std::fs::write(dir.path().join("Fern.md"), "fern fronds\n").unwrap();
     let cfg = space_users_model(
         Binding::Prefix { prefix: "/".into() },
@@ -307,10 +307,8 @@ async fn multi_user_indexes_live_under_the_data_root_hidden_from_a_root_folder_s
     }
 }
 
-/// Search covers the space's own files, not the bundled fallback layer
-/// (`Library/Std` and the like), which the space API still serves.
 #[tokio::test]
-async fn bundled_fallback_files_are_not_searched() {
+async fn default_search_leaves_out_bundled_fallback_files() {
     let dir = tempfile::tempdir().unwrap();
     let mut deps = test_deps(dir.path());
     deps.assets.base_fs = Box::new(|| {
@@ -344,4 +342,68 @@ async fn bundled_fallback_files_are_not_searched() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["total"], 1, "{body}");
     assert_eq!(body["items"][0]["page"], "Fern");
+}
+
+#[tokio::test]
+async fn bundled_std_only_joins_explicit_library_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut deps = test_deps(dir.path());
+    deps.assets.base_fs = Box::new(|| {
+        let base = MemorySpacePrimitives::new();
+        for path in [
+            "Library/Std/Plants.md",
+            "Library/Std/Hidden.md",
+            "Library/Repository/Other.md",
+            "Extras.md",
+        ] {
+            base.write_file(path, b"orchid garden", None).unwrap();
+        }
+        Box::new(base)
+    });
+    let folder = dir.path().join("notes");
+    std::fs::create_dir_all(folder.join("Library")).unwrap();
+    std::fs::write(folder.join("Library/Mine.md"), "orchid garden").unwrap();
+    let mut cfg = space(
+        Binding::Prefix { prefix: "".into() },
+        folder.to_str().unwrap(),
+    );
+    cfg.access = Some(SpaceAccess::Write);
+    cfg.space_ignore = "Library/Std/Hidden.md".into();
+    let state = Arc::new(try_build_state("notes", &cfg, "", &deps).unwrap());
+    wait_ready(&state).await;
+    let router = crate::build_router(state.clone());
+    let ask = |body: &'static str| request(router.clone(), "POST", "/.search/query", body, &[]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let result = loop {
+        let (status, body) = ask(r#"{"query":"orchid","scope":"library","limit":1}"#).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if body["partial"] != true {
+            break body;
+        }
+        assert!(std::time::Instant::now() < deadline, "{body}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(result["total"], 2, "{result}");
+    assert_eq!(result["items"][0]["page"], "Library/Mine");
+    assert_eq!(result["items"].as_array().unwrap().len(), 1);
+    assert_eq!(state.search.pages(), Some(1));
+    for (body, count) in [
+        (r#"{"query":"orchid"}"#, 1),
+        (r#"{"query":"orchid","scope":"all"}"#, 1),
+        (r#"{"query":"orchid","scope":"pages"}"#, 0),
+        (r#"{"query":"orchid","scope":"meta"}"#, 2),
+        (
+            r#"{"query":"orchid","scope":"library","exclude":["Library/Std/Plants"]}"#,
+            1,
+        ),
+        (r#"{"query":"orchid","include":["Library/Std/Plants"]}"#, 0),
+    ] {
+        let (_, result) = ask(body).await;
+        assert_eq!(result["total"], count, "{body}: {result}");
+    }
+    let (_, result) = ask(
+        r#"{"query":"orchid garden","mode":"phrase","scope":"library","include":["Library/Std/Plants"]}"#,
+    ).await;
+    assert_eq!(result["items"][0]["page"], "Library/Std/Plants", "{result}");
+    assert_eq!(result["items"][0]["line"], 1);
 }

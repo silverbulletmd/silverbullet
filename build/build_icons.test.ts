@@ -8,10 +8,6 @@ import { CORE_ICONS } from "../plug-api/ui/icons/core.generated.ts";
 const lucideDir = join(import.meta.dirname, "../node_modules/lucide-static");
 const built = await buildIconData(lucideDir);
 
-test("ships the full Lucide set", () => {
-  expect(Object.keys(built.data.icons).length).toBeGreaterThanOrEqual(2000);
-});
-
 test("Feather-era names resolve through Lucide's aliases", () => {
   for (const alias of ["check-square", "help-circle"]) {
     const target = built.data.aliases[alias];

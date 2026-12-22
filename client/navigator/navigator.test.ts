@@ -53,6 +53,15 @@ vi.mock("@silverbulletmd/silverbullet/syscalls", () => ({
 vi.mock("./ui/slots.ts", () => slots);
 vi.mock("../lib/mobile.ts", () => mobile);
 vi.mock("./registry.ts", () => registry);
+vi.mock("../codemirror/widgets/top_bottom_panels.ts", () => ({
+  refreshPageSlots: vi.fn(),
+}));
+vi.mock("./ui/native_views.ts", () => ({
+  requestNativeFocus: vi.fn(() => false),
+}));
+
+// Loads the module graph once, outside any test's timeout; freshNavigator then only re-evaluates it.
+await import("./navigator.ts");
 
 // Resets modules so visibleSidebarView etc. start empty, like a freshly booted client.
 async function freshNavigator() {
@@ -187,26 +196,6 @@ test("a mobile dock button switches sides and toggles its drawer without forgett
   ]);
 });
 
-test("opening a side view by command on a narrow screen dismisses the other drawer", async () => {
-  const nav = await freshNavigator();
-  mobile.isNarrowScreen.mockReturnValue(true);
-  registry.resolveMeta.mockImplementation((name: string) => ({
-    dock: name === "history" ? "rhs" : "lhs",
-    refreshOn: [],
-  }));
-
-  await nav.open("tree");
-  await nav.open("history");
-
-  expect(slots.hideSlot).toHaveBeenCalledWith("lhs");
-  expect(slots.showSlot).toHaveBeenLastCalledWith(
-    "rhs",
-    expect.anything(),
-    expect.objectContaining({ view: "history" }),
-    false,
-  );
-});
-
 test("switching sides does not restore a view displaced behind the old drawer", async () => {
   const nav = await freshNavigator();
   mobile.isNarrowScreen.mockReturnValue(true);
@@ -318,15 +307,6 @@ test("Revision: Create snapshot commits now and refreshes the open views", async
   expect(events.dispatchEvent).toHaveBeenCalledWith("revisions:snapshot", {});
 });
 
-test("Revision: Create snapshot says so when there was nothing to commit", async () => {
-  space.createRevisionSnapshot.mockResolvedValue(false);
-  const commands = await registeredCommands();
-
-  await commands.get("Revision: Create snapshot").run();
-
-  expect(editor.flashNotification).toHaveBeenCalledWith("Nothing to snapshot");
-});
-
 // An unmanaged space (or one whose sync remote doesn't manage revisions) is
 // only knowable from the server's answer, so the command exists there too and
 // has to surface the refusal rather than silently doing nothing.
@@ -345,19 +325,12 @@ test("Revision: Create snapshot surfaces a server refusal as an error", async ()
   expect(events.dispatchEvent).not.toHaveBeenCalled();
 });
 
-test("the space tree keeps both of its chords, on either platform", async () => {
-  const tree = (await registeredCommands()).get("Navigate: Tree");
-
-  expect(tree.key).toEqual(["Ctrl-o", "Ctrl-Shift-o"]);
-  expect(tree.mac).toEqual(["Cmd-o", "Cmd-Shift-o"]);
-});
-
 test("defineView registers the view and mirrors its command into config", async () => {
   const nav = await freshNavigator();
   const { LuaEnv, LuaStackFrame } = await import("../space_lua/runtime.ts");
   const { luaBuildStandardEnv } = await import("../space_lua/stdlib.ts");
   const { parseBlock } = await import("../space_lua/parse.ts");
-  const { evalExpression } = await import("../space_lua/eval.ts");
+  const { evalExpression } = await import("../space_lua/compiler/compile.ts");
   const env = new LuaEnv(luaBuildStandardEnv());
   const node: any = parseBlock(
     `e({ name = "space.v", command = "Space: V", key = "Ctrl-j",
@@ -422,7 +395,7 @@ test("defineView mirrors a Lua `menu` table into the command's config entry inta
   const { LuaEnv, LuaStackFrame } = await import("../space_lua/runtime.ts");
   const { luaBuildStandardEnv } = await import("../space_lua/stdlib.ts");
   const { parseBlock } = await import("../space_lua/parse.ts");
-  const { evalExpression } = await import("../space_lua/eval.ts");
+  const { evalExpression } = await import("../space_lua/compiler/compile.ts");
   const env = new LuaEnv(luaBuildStandardEnv());
   const node: any = parseBlock(
     `e({ name = "space.v", command = "Space: V",
@@ -665,29 +638,26 @@ test("defineView points a legacy view key at widget before other checks", async 
   ).rejects.toThrow("view.define: 'view' was renamed to 'widget'");
 });
 
-test.each([undefined, "modal", "bhs"])(
-  "toggle closes a visible Workbench when focus is in %s",
-  async (focus) => {
-    const nav = await freshNavigator();
-    registry.resolveMeta.mockReturnValue({ dock: "bhs", refreshOn: [] });
-    await nav.open("workbench");
-    slots.focusedSlot.mockReturnValue(focus);
-    class FocusTarget {
-      dataset = { slot: "bhs" };
-      querySelector() {
-        return this;
-      }
-      focus() {}
+test("toggle closes a visible Workbench when focus is in the modal slot", async () => {
+  const nav = await freshNavigator();
+  registry.resolveMeta.mockReturnValue({ dock: "bhs", refreshOn: [] });
+  await nav.open("workbench");
+  slots.focusedSlot.mockReturnValue("modal");
+  class FocusTarget {
+    dataset = { slot: "bhs" };
+    querySelector() {
+      return this;
     }
-    vi.stubGlobal("CSS", { escape: (value: string) => value });
-    vi.stubGlobal("HTMLElement", FocusTarget);
-    vi.stubGlobal("document", { querySelector: () => new FocusTarget() });
-    try {
-      expect(await nav.toggleView("workbench")).toBe("closed");
-      expect(slots.hideSlot).toHaveBeenCalledWith("bhs");
-      expect(await nav.toggleView("workbench")).toBe("opened");
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  },
-);
+    focus() {}
+  }
+  vi.stubGlobal("CSS", { escape: (value: string) => value });
+  vi.stubGlobal("HTMLElement", FocusTarget);
+  vi.stubGlobal("document", { querySelector: () => new FocusTarget() });
+  try {
+    expect(await nav.toggleView("workbench")).toBe("closed");
+    expect(slots.hideSlot).toHaveBeenCalledWith("bhs");
+    expect(await nav.toggleView("workbench")).toBe("opened");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

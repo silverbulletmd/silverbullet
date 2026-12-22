@@ -18,6 +18,12 @@
     gap: 8px;
     padding: 6px 10px;
     border-bottom: 1px solid var(--ui-surface-border-color);
+
+    // Objects | Schema keeps its width; on a phone the count wraps instead
+    .sb-segments-wrap {
+      flex: none;
+      margin-left: auto;
+    }
   }
 
   .sb-wbd-title {
@@ -25,6 +31,7 @@
   }
 
   .sb-wbd-meta {
+    min-width: 0;
     color: var(--subtle-color);
     font-size: 12px;
   }

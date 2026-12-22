@@ -51,11 +51,15 @@ pub fn lua_string(text: &str) -> String {
     out
 }
 
-/// Space Lua that renders page `name` as it displays and lints it.
+/// What a rendered page shows for a widget it leaves out.
+pub const WIDGET_PLACEHOLDER: &str = "[widget]";
+
+/// Space Lua that renders page `name` as it displays, with widgets that have
+/// no Markdown left out, and lints it.
 pub fn render_script(name: &str) -> String {
     format!(
         "local name = {}\nreturn {{text = markdown.expandMarkdown(space.readPage(name), \
-         {{pageName = name}}), lint = space.lint(name)}}",
+         {{pageName = name, widgets = false}}), lint = space.lint(name)}}",
         lua_string(name)
     )
 }
@@ -120,6 +124,8 @@ pub fn runtime_failure(
         (_, "bridge_unavailable") => {
             "The runtime is starting or unavailable; retry shortly.".to_owned()
         }
+        // Off until an administrator acts; the message says why.
+        (_, "unavailable") => format!("{message}; {still_usable}."),
         (StatusCode::SERVICE_UNAVAILABLE, _) if message.contains("not enabled") => {
             format!("The runtime API is disabled for this space; {still_usable}.")
         }
@@ -293,6 +299,14 @@ mod tests {
                 503,
                 json!({"error": "Runtime API is not enabled"}),
                 "disabled for this space; you can still use read",
+            ),
+            (
+                503,
+                json!({
+                    "error": "Runtime API is off: the sandbox is minimal (macOS); see Security",
+                    "code": "unavailable",
+                }),
+                "Runtime API is off: the sandbox is minimal (macOS); see Security; you can still use read",
             ),
             (
                 403,

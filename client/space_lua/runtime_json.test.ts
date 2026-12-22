@@ -1,5 +1,6 @@
 import { expect, test } from "vitest";
-import { evalStatement } from "./eval.ts";
+import { evalStatement } from "./compiler/compile.ts";
+import { makeLuaFloat } from "./numeric.ts";
 import { parseBlock } from "./parse.ts";
 import { ArrayQueryCollection } from "./query_collection.ts";
 import {
@@ -12,7 +13,6 @@ import {
 import { maxCollectionRows, toRuntimeJSON } from "./runtime_json.ts";
 import { SLIQ_NULL } from "./sliq_null.ts";
 import { luaBuildStandardEnv } from "./stdlib.ts";
-import { makeLuaFloat } from "./numeric.ts";
 
 const books = [
   { name: "Books/Alpha", author: "A. Writer", rating: 4, status: "read" },

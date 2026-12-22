@@ -16,26 +16,26 @@ import { parse } from "../markdown_parser/parse_tree.ts";
 import { buildExtendedMarkdownLanguage } from "../markdown_parser/parser.ts";
 import type { ViewValue } from "../navigator/view_value.ts";
 import type { Space } from "../space.ts";
+import { parseAssignmentDirective } from "../space_lua/assignment_directive.ts";
 import {
   LUA_TIMEOUT_MESSAGE,
   type LuaBudget,
   makeLuaBudget,
 } from "../space_lua/budget.ts";
-import { unescapeTableCellPipes } from "../space_lua/directive_scan.ts";
-import { parseAssignmentDirective } from "../space_lua/assignment_directive.ts";
+import { evalExpressionString } from "../space_lua/compiler/compile.ts";
 import { type Tracker, transclusionEvent } from "../space_lua/dependencies.ts";
-import { evalExpression } from "../space_lua/eval.ts";
+import { unescapeTableCellPipes } from "../space_lua/directive_scan.ts";
 import {
   assignmentRenderValue,
   type PageScope,
-  pageScopeChangedEvent,
   type PageScopes,
+  pageScopeChangedEvent,
 } from "../space_lua/page_scope.ts";
-import { parseExpressionString } from "../space_lua/parse.ts";
 import {
   isBlockMarkdown,
   isLuaWidgetError,
   renderResultToCleanMarkdown,
+  WIDGET_PLACEHOLDER,
 } from "../space_lua/render_lua_markdown.ts";
 import { evaluateForRender } from "../space_lua/render_widget.ts";
 import type { SpaceLuaEnvironment } from "../space_lua.ts";
@@ -97,6 +97,9 @@ export type RenderContext = {
   budgetReported: { value: boolean };
   limiter: ConcurrencyLimiter;
   usedNodes: WeakSet<Node>;
+  // Clone every element result, used or not: the render is never mounted
+  // (measured off-screen), so it must not take an element its widget shows
+  cloneElements?: boolean;
   // "page" when the rendered text is `sourcePage`'s own source; nested
   // (Lua-generated) values are "transcluded"
   taskRefs: TaskRefs;
@@ -105,7 +108,14 @@ export type RenderContext = {
 };
 
 // The task-reference rule comes from the context, not the caller
-export type ExpandSwitches = Pick<MarkdownExpandOptions, "expandTransclusions">;
+export type ExpandSwitches = Pick<
+  MarkdownExpandOptions,
+  "expandTransclusions"
+> & {
+  /** `false` writes every value as its Markdown copy, or as a placeholder
+   * when it has none, never as HTML. */
+  widgets?: boolean;
+};
 
 export type ComposeOptions = { slots?: SlotTable; annotationPositions?: true };
 
@@ -191,6 +201,7 @@ export function createRenderContext(
     sourcePage?: string;
     taskRefs?: TaskRefs;
     track?: Tracker;
+    cloneElements?: boolean;
   },
 ): RenderContext {
   return {
@@ -209,6 +220,7 @@ export function createRenderContext(
     usedNodes: new WeakSet(),
     taskRefs: opts.taskRefs ?? "transcluded",
     track: opts.track,
+    cloneElements: opts.cloneElements,
   };
 }
 
@@ -238,7 +250,7 @@ export function evalDirective(
     ctx.budget.lastCheck = ctx.budget.now();
     return evaluateForRender(
       ctx.host.sle,
-      (env, sf) => evalExpression(parseExpressionString(exprText), env, sf),
+      (env, sf) => evalExpressionString(exprText, env, sf),
       {} as any,
       {
         currentPage: ctx.hostPage,
@@ -534,6 +546,13 @@ export async function expandMarkdownStatic(
           expandOptions,
         );
       }
+      if (expandOptions.widgets === false) {
+        const copy = await planMarkdown(plan, child, "copy");
+        return parse(
+          language(ctx),
+          copy.ok ? copy.markdown : WIDGET_PLACEHOLDER,
+        );
+      }
       if (
         plan.kind === "literal" ||
         plan.kind === "html" ||
@@ -751,9 +770,10 @@ export async function renderValue(
       if (typeof plan.html === "string") {
         node = parseHtmlString(plan.html);
       } else {
-        node = ctx.usedNodes.has(plan.html)
-          ? (plan.html.cloneNode(true) as HTMLElement)
-          : plan.html;
+        node =
+          ctx.cloneElements || ctx.usedNodes.has(plan.html)
+            ? (plan.html.cloneNode(true) as HTMLElement)
+            : plan.html;
         ctx.usedNodes.add(node);
       }
       out = {

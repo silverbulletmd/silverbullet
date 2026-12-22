@@ -36,11 +36,12 @@ import type { SyncState } from "@silverbulletmd/silverbullet/type/revisions";
 import { keyboardHint } from "../plug-api/lib/shortcut.ts";
 import type { ResolveAnchorResult } from "../plugs/index/types.ts";
 import { version as publicVersion } from "../version.json";
+import type { ClientCore } from "./client_core.ts";
 import { ClientSystem } from "./client_system.ts";
+import { registerUiParts } from "./client_ui_parts.ts";
 import { withCompletionInfo } from "./codemirror/editing/completion_info.ts";
 import { createEditorState } from "./codemirror/editor_state.ts";
 import { originLabel } from "./codemirror/external_presence.ts";
-import { registerSaveOnHide } from "./save_on_hide.ts";
 import { reloadAllWidgets } from "./codemirror/widgets/code_widget.ts";
 import {
   awaitRenderSettled,
@@ -48,11 +49,11 @@ import {
 } from "./codemirror/widgets/render_settle.ts";
 import type { Config } from "./config.ts";
 import { ContentManager } from "./content_manager.ts";
+import { openClientKv } from "./data/client_kv.ts";
 import { Augmenter } from "./data/data_augmenter.ts";
 import { DataStore } from "./data/datastore.ts";
 import { EncryptedKvPrimitives } from "./data/encrypted_kv_primitives.ts";
-import { openClientKv } from "./data/client_kv.ts";
-import type { KvPrimitives } from "./data/kv_primitives.ts";
+import type { LocalKvPrimitives } from "./data/kv_primitives.ts";
 import { DataStoreMQ } from "./data/mq.datastore.ts";
 import { ObjectIndex } from "./data/object_index.ts";
 import { MainUI } from "./editor_ui.tsx";
@@ -61,6 +62,7 @@ import { setGitSyncStreamConnected } from "./git_sync_status.ts";
 import { hideBootIndicator, setBootStatus } from "./lib/boot_indicator.ts";
 import { isValidEditor } from "./lib/command_filters.ts";
 import { installHoverReveal } from "./lib/hover_reveal.ts";
+import { installTouchMode } from "./codemirror/editing/touch_mode.ts";
 import { isMobileDevice, primeSoftKeyboard } from "./lib/mobile.ts";
 import { recordMark, timedSpan } from "./lib/perf.ts";
 import {
@@ -79,7 +81,7 @@ import {
   SYNC_CONFLICT,
   SYNC_ERROR,
   SYNC_PAUSED,
-} from "./navigator/views/revisions.ts";
+} from "./navigator/views/revisions_constants.ts";
 import { PathPageNavigator, parseRefFromURI } from "./navigator.ts";
 import type { EventResultWithSource } from "./plugos/hooks/event.ts";
 import { EventHook } from "./plugos/hooks/event.ts";
@@ -89,17 +91,15 @@ import {
   RealtimeEvents,
   type RealtimeFsEventOrigin,
 } from "./realtime_events.ts";
+import { evalRuntimeLua, evalRuntimeLuaExpression } from "./runtime_eval.ts";
 import { broadcastReload } from "./sandbox/widget_sandbox_iframe.ts";
+import { registerSaveOnHide } from "./save_on_hide.ts";
+import { newServiceWorkerReady } from "./service_worker/util.ts";
 import { Space } from "./space.ts";
 import { LuaBudgetStopped } from "./space_lua/budget.ts";
-import { evalStatement } from "./space_lua/eval.ts";
-import {
-  parseExpressionString,
-  parseBlock as parseLua,
-} from "./space_lua/parse.ts";
+import { parseExpressionString } from "./space_lua/parse.ts";
 import type { LuaCollectionQuery } from "./space_lua/query_collection.ts";
-import { LuaEnv, LuaRuntimeError, LuaStackFrame } from "./space_lua/runtime.ts";
-import { toRuntimeJSON } from "./space_lua/runtime_json.ts";
+import { LuaRuntimeError } from "./space_lua/runtime.ts";
 import { resolveASTReference } from "./space_lua.ts";
 import { SpaceStyles } from "./space_style.ts";
 import { SpaceTheme } from "./space_theme.ts";
@@ -121,6 +121,7 @@ import type {
 } from "./types/ui.ts";
 import { syncMessageNotification } from "./types/ui.ts";
 import { WidgetCache } from "./widget_cache.ts";
+import type { WriteAccess } from "./workbench/shared/write_access.ts";
 
 // Fetch the file list ever so often, this will implicitly kick off a snapshot comparison resulting in the indexing of changed pages
 const fetchFileListInterval = 10000;
@@ -202,7 +203,7 @@ const SYNC_PROGRESS_MESSAGES = new Set([
 /** Where the client's page list came from, see `Client.pageListSource` */
 export type PageListSource = "none" | "listing" | "index";
 
-export class Client {
+export class Client implements ClientCore {
   eventHook: EventHook;
   // The event names rendered results depend on (see event_interest.ts)
   eventInterest: EventInterest;
@@ -212,6 +213,9 @@ export class Client {
   clientSystem!: ClientSystem;
   eventedSpacePrimitives!: EventedSpacePrimitives;
   httpSpacePrimitives!: HttpSpacePrimitives;
+  private checkedSpacePrimitives!: CheckedSpacePrimitives;
+  /** Settled by boot's refresh of the read-only folders (`writeAccessKnown`). */
+  private bootWriteAccess = Promise.withResolvers<boolean>();
   realtimeEvents?: RealtimeEvents;
   private realtimeHealthyUntil = 0;
   private lastFileListPoll = 0;
@@ -306,6 +310,10 @@ export class Client {
     return this.toolingPayload;
   }
 
+  get baseUrl(): string {
+    return document.baseURI;
+  }
+
   constructor(
     private parent: Element,
     public bootConfig: BootConfig,
@@ -339,7 +347,7 @@ export class Client {
       document.baseURI.replace(/\/$/, ""),
       encryptionKey,
     );
-    let kvPrimitives: KvPrimitives = await timedSpan("idb-open", () =>
+    let kvPrimitives: LocalKvPrimitives = await timedSpan("idb-open", () =>
       openClientKv(this.bootConfig, dbName),
     );
 
@@ -397,11 +405,20 @@ export class Client {
       this.objectIndex,
       this.bootConfig.readOnly,
     );
+    registerUiParts(this.clientSystem, this);
 
     await timedSpan("init-space", () => this.initSpace());
 
     this.ui = new MainUI(this);
     this.ui.render(this.parent);
+    // With an index, the page list needs no plugs or scripts: query it while
+    // they load, since widgets wait for it. Without one it comes from a
+    // listing, which must wait for the auth ping.
+    const initialPageList = this.fullIndexCompleted
+      ? this.loadPageList()
+          .then((loaded) => loaded && this.applyPageList(loaded))
+          .catch(console.error)
+      : undefined;
     // Styles only need the payload, so they don't wait for plugs or scripts
     this.spaceTheme.onChange((theme) => {
       this.spaceStyles.themeChanged();
@@ -426,6 +443,14 @@ export class Client {
       state: createEditorState(this, { kind: "page", pageName: "" }, "", true),
       parent: document.getElementById("sb-editor")!,
     });
+    if (isMobileDevice()) installTouchMode(this);
+    const contentDOM = this.editorView.contentDOM;
+    this.widgetCache.setWidth(contentDOM.clientWidth);
+    if (typeof ResizeObserver !== "undefined") {
+      new ResizeObserver(() =>
+        this.widgetCache.setWidth(contentDOM.clientWidth),
+      ).observe(contentDOM);
+    }
 
     this.focus();
 
@@ -454,7 +479,9 @@ export class Client {
 
     // Ping the remote space to ensure we're authenticated properly, if not will
     // result in a redirect to auth page. Plugs load meanwhile: on a slow link
-    // waiting for the ping first costs a full round trip.
+    // waiting for the ping first costs a full round trip. On a warm synced
+    // client, also open the cached page in parallel and run the ping in the
+    // background so network RTT never stalls initial render.
     const pingStart = performance.now();
     const pinged = timedSpan("ping", () => this.httpSpacePrimitives.ping())
       .then(() => undefined)
@@ -463,18 +490,42 @@ export class Client {
     const plugsLoaded = timedSpan("load-plugs", () => this.loadPlugs())
       .then(() => undefined)
       .catch((e: Error) => e);
-    const pingError = await pinged;
-    if (pingError?.message === "Not authenticated") {
-      console.warn("Not authenticated, redirecting to auth page");
-      return;
-    }
-    if (pingError) {
-      console.warn(
-        "Could not reach remote server, we're offline or the server is down",
-        pingError,
-      );
+
+    // Widgets' ⋯ menus show on a resting mouse, like the line handle
+    installHoverReveal();
+    let earlyNavigator: Promise<void> | undefined;
+    if (this.fullIndexCompleted) {
+      earlyNavigator = timedSpan("init-navigator", () =>
+        this.initNavigator(),
+      ).then(() => {
+        hideBootIndicator();
+      });
+      void pinged.then((pingError) => {
+        if (pingError?.message === "Not authenticated") {
+          console.warn("Not authenticated, redirecting to auth page");
+        } else if (pingError) {
+          console.warn(
+            "Could not reach remote server, we're offline or the server is down",
+            pingError,
+          );
+        } else {
+          this.serverPingMs = pingDuration(pingStart);
+        }
+      });
     } else {
-      this.serverPingMs = pingDuration(pingStart);
+      const pingError = await pinged;
+      if (pingError?.message === "Not authenticated") {
+        console.warn("Not authenticated, redirecting to auth page");
+        return;
+      }
+      if (pingError) {
+        console.warn(
+          "Could not reach remote server, we're offline or the server is down",
+          pingError,
+        );
+      } else {
+        this.serverPingMs = pingDuration(pingStart);
+      }
     }
     const plugsError = await plugsLoaded;
     if (plugsError) throw plugsError;
@@ -486,11 +537,13 @@ export class Client {
     );
     // On a fresh client or a reindex, indexing fires it once it's done
     void this.objectIndex.announceIndexReady();
-    setBootStatus("Opening page…");
-    // Widgets' ⋯ menus show on a resting mouse, like the line handle
-    installHoverReveal();
-    await timedSpan("init-navigator", () => this.initNavigator());
-    hideBootIndicator();
+    if (earlyNavigator) {
+      await earlyNavigator;
+    } else {
+      setBootStatus("Opening page…");
+      await timedSpan("init-navigator", () => this.initNavigator());
+      hideBootIndicator();
+    }
     await this.eventHook.dispatchEvent("system:ready");
     this.systemReady = true;
     recordMark("sb:system-ready");
@@ -531,7 +584,14 @@ export class Client {
       effects: client.undoHistoryCompartment?.reconfigure([history()]),
     });
 
-    this.updatePageListCache().catch(console.error);
+    if (initialPageList) {
+      // Only now: the file list fetch must not run before events are enabled
+      void initialPageList.then(() => this.refreshFileList());
+    } else {
+      this.updatePageListCache().catch(console.error);
+    }
+    // Off the boot path: `writeAccess` answers from these folders
+    void this.refreshWriteAccess().then(this.bootWriteAccess.resolve);
   }
 
   private registerUnsavedChangesWarning() {
@@ -579,11 +639,12 @@ export class Client {
         : undefined,
     );
 
+    this.checkedSpacePrimitives = new CheckedSpacePrimitives(
+      this.httpSpacePrimitives,
+      this.bootConfig.readOnly,
+    );
     this.eventedSpacePrimitives = new EventedSpacePrimitives(
-      new CheckedSpacePrimitives(
-        this.httpSpacePrimitives,
-        this.bootConfig.readOnly,
-      ),
+      this.checkedSpacePrimitives,
       this.eventHook,
       this.ds,
     );
@@ -609,7 +670,7 @@ export class Client {
     this.eventHook.addLocalListener(
       "file:changedBatch",
       async (changed: ChangedFile[]) => {
-        console.log("Queueing index for", changed.length, "file(s)");
+        console.debug("Queueing index for", changed.length, "file(s)");
         await this.mq.batchSend(
           "indexQueue",
           changed.map(
@@ -670,6 +731,14 @@ export class Client {
     this.eventHook.addLocalListener("pageScopes:changed", (pages: string[]) => {
       if (pages.includes(this.currentName())) this.editorView.dispatch({});
     });
+
+    // The user's role changed: the open page switches mode in place
+    this.eventHook.addLocalListener(
+      "file:permissionChanged",
+      (path: string, perm: FileMeta["perm"]) => {
+        this.contentManager.applyPermission(path, perm);
+      },
+    );
 
     // Links show whether their target exists
     this.eventHook.addLocalListener("file:changed", (fileName: string) => {
@@ -759,8 +828,15 @@ export class Client {
           .localSyscall("sync.performSpaceSync", [])
           .catch((e) => console.warn("[realtime] sync nudge failed", e)),
       retryFailedSave: () => this.contentManager.retryFailedSave(),
+      // A resync or reconnect may follow a folder rule change. The file
+      // list doesn't carry the read-only folders, so they take a listing of
+      // their own: two fetches, but only on a resync, while the frequent
+      // idle poll stays on the smaller file list.
       refreshFileList: () =>
-        this.eventedSpacePrimitives.fetchFileListWhenIdle(),
+        Promise.all([
+          this.eventedSpacePrimitives.fetchFileListWhenIdle(),
+          this.refreshWriteAccess(),
+        ]),
       serviceWorkerActive: () =>
         !!globalThis.navigator?.serviceWorker?.controller,
       notifyStatus: (connected) => {
@@ -777,6 +853,10 @@ export class Client {
       },
     });
     this.realtimeEvents.onSyncState((state) => this.handleSyncState(state));
+    // A commit landed: refresh open history views (Recent Changes, Revisions).
+    this.realtimeEvents.onHistoryChanged(
+      () => void this.eventHook.dispatchEvent(REVISIONS_CHANGED_EVENT, {}),
+    );
     this.realtimeEvents.start(
       `${document.baseURI.replace(/\/*$/, "")}/.events`,
     );
@@ -857,6 +937,11 @@ export class Client {
     return this.ui.viewState.current?.meta;
   }
 
+  /** The page list the client shows. */
+  allPages(): PageMeta[] {
+    return this.ui?.viewState.allPages ?? [];
+  }
+
   dispatchAppEvent(name: AppEvent, ...args: any[]): Promise<any[]> {
     return this.eventHook.dispatchEvent(name, ...args);
   }
@@ -896,9 +981,11 @@ export class Client {
       return;
     }
 
-    console.error(`Error during ${context}:`, e);
+    console.error(context ? `Error during ${context}:` : "Unhandled error:", e);
 
+    // Errors can arrive before the UI exists, e.g. while booting
     if (
+      !this.ui ||
       e.message === "Offline" ||
       e.name === "AbortError" ||
       e.name === "TimeoutError"
@@ -978,27 +1065,13 @@ export class Client {
     console.log("[RuntimeAPI] Headless mode, exposing eval functions");
     const spaceLuaEnv = this.clientSystem.spaceLuaEnv;
 
-    const evalLuaCode = async (code: string) => {
-      const ast = parseLua(code);
-      const scriptEnv = new LuaEnv(spaceLuaEnv.env);
-      const tl = new LuaEnv();
-      tl.setLocal("_GLOBAL", spaceLuaEnv.env);
-      const sf = new LuaStackFrame(tl, ast.ctx);
-      const result = await evalStatement(ast, scriptEnv, sf);
-      const returnValue =
-        result &&
-        typeof result === "object" &&
-        "ctrl" in result &&
-        result.ctrl === "return" &&
-        Array.isArray(result.values)
-          ? result.values[0]
-          : result;
-      return toRuntimeJSON(returnValue, { env: scriptEnv, sf });
-    };
-
+    // A browser runtime serves one person, so a call's globals stay in their
+    // space env, as from their editor.
+    const shared = { isolateGlobals: false };
     globalThis.sbRuntime.evalLua = (expr: string) =>
-      evalLuaCode(`return ${expr}`);
-    globalThis.sbRuntime.evalLuaScript = evalLuaCode;
+      evalRuntimeLuaExpression(expr, spaceLuaEnv.env, shared);
+    globalThis.sbRuntime.evalLuaScript = (code: string) =>
+      evalRuntimeLua(code, spaceLuaEnv.env, shared);
 
     // Signal readiness once the editor renders from a complete index, so
     // Runtime API calls see complete data and tests don't type into the
@@ -1012,7 +1085,16 @@ export class Client {
   }
 
   async updatePageListCache() {
-    console.log("Updating page list cache");
+    const loaded = await this.loadPageList();
+    if (!loaded) return;
+    this.applyPageList(loaded);
+    this.refreshFileList();
+  }
+
+  private async loadPageList(): Promise<
+    { allPages: PageMeta[]; indexAvailable: boolean } | undefined
+  > {
+    console.debug("Updating page list cache");
     // Use the looser `isIndexAvailable` check: stale-but-present index
     // entries are still queryable, so we can take the index branch.
     const indexAvailable = await this.objectIndex.isIndexAvailable();
@@ -1020,7 +1102,9 @@ export class Client {
     let allPages: PageMeta[] = [];
 
     if (indexAvailable) {
-      console.log("Initial index complete, loading full page list via index.");
+      console.debug(
+        "Initial index complete, loading full page list via index.",
+      );
       allPages = await timedSpan("page-list-query", () =>
         this.queryLuaObjects<PageMeta>("page", {}),
       );
@@ -1047,7 +1131,7 @@ export class Client {
         ),
       );
     } else {
-      console.log(
+      console.debug(
         "Initial sync not complete or index plug not loaded. Fetching page list directly using space.fetchPageList().",
       );
       try {
@@ -1063,7 +1147,16 @@ export class Client {
       // An index-backed list landed while this listing was in flight
       if (this.pageListSource === "index") return;
     }
+    return { allPages, indexAvailable };
+  }
 
+  private applyPageList({
+    allPages,
+    indexAvailable,
+  }: {
+    allPages: PageMeta[];
+    indexAvailable: boolean;
+  }) {
     // Widgets render from either source; `adoptIndexedPageList` replaces a
     // listing once the index completes. Set before the view dispatch below:
     // widgets shouldn't wait for the page-list reducer + UI re-render.
@@ -1076,7 +1169,9 @@ export class Client {
       allPages: allPages,
     });
     this.refreshDecorations();
+  }
 
+  private refreshFileList() {
     void this.space.spacePrimitives.fetchFileList().catch((error) => {
       this.reportError(error, "refreshing the file list");
     });
@@ -1147,7 +1242,7 @@ export class Client {
             !m.name.startsWith("sb:lua-script:") &&
             !m.name.startsWith("sb:widget:"),
         );
-      console.log(
+      console.debug(
         "[Boot spans]",
         spans
           .map((m) => `${m.name.slice(3)}=${Math.round(m.duration)}ms`)
@@ -1155,7 +1250,7 @@ export class Client {
       );
       const idbStats = (globalThis as any).sbIdbStats;
       if (idbStats) {
-        console.log("[Boot idb]", JSON.stringify(idbStats));
+        console.debug("[Boot idb]", JSON.stringify(idbStats));
       }
     }
   }
@@ -1314,6 +1409,53 @@ export class Client {
     };
   }
 
+  /**
+   * Whether this user may write `path`, from what the client already knows:
+   * the whole space's mode and the read-only folders of the last listing.
+   * Those are refreshed at boot, on a resync or reconnect, and by
+   * `refreshWriteAccess`; until the boot refresh lands, the answer is writable.
+   * `folder` names the read-only folder that is the reason, when one is (not
+   * for a whole read-only space). A file's own `perm` isn't consulted here;
+   * writes check it as they go.
+   */
+  writeAccess(path: string): WriteAccess {
+    if (this.bootConfig.readOnly) {
+      return { writable: false };
+    }
+    const folder = this.checkedSpacePrimitives.readOnlyFolderFor(path);
+    if (folder === undefined) {
+      return { writable: true };
+    }
+    return folder === "" ? { writable: false } : { writable: false, folder };
+  }
+
+  /**
+   * Brings `writeAccess` up to date with the server's read-only folders. A
+   * tool that gates on `writeAccess` calls this when it opens. Never rejects:
+   * resolves to whether `writeAccess` now knows the folders (not after a
+   * failed listing, or from a service worker that hasn't synced yet).
+   */
+  async refreshWriteAccess(): Promise<boolean> {
+    if (this.bootConfig.readOnly) {
+      return true;
+    }
+    try {
+      return await this.checkedSpacePrimitives.refreshReadOnlyFolders();
+    } catch (e: any) {
+      console.warn("Could not refresh read-only folders", e.message);
+      return false;
+    }
+  }
+
+  /**
+   * Resolves once boot has listed the read-only folders, to whether
+   * `writeAccess` knew them then. Until boot gets there, `writeAccess`
+   * answers writable for every path.
+   */
+  writeAccessKnown(): Promise<boolean> {
+    return this.bootWriteAccess.promise;
+  }
+
   isReadOnlyMode(): boolean {
     return this.bootConfig.readOnly || this.currentPageMeta()?.perm === "ro";
   }
@@ -1467,13 +1609,31 @@ export class Client {
   }
 
   /**
+   * Replaces a warm boot's cached tooling with the revalidated payload. Its
+   * scripts run first: the theme and fonts come from the config they set.
+   */
+  async applyFreshTooling(tooling: Tooling): Promise<void> {
+    this.toolingPayload = tooling;
+    await this.clientSystem.loadLuaScripts(tooling);
+    await this.loadCustomStyles();
+  }
+
+  /**
    * Fetches `/.tooling` and makes it the current payload. When fetching fails
    * the current payload stays, which is none if there never was one.
    */
   async fetchTooling(): Promise<Tooling | undefined> {
     try {
+      const cached = this.toolingPayload?.etag
+        ? {
+            v: 2 as const,
+            etag: this.toolingPayload.etag,
+            tooling: this.toolingPayload,
+          }
+        : undefined;
       this.toolingPayload = await fetchTooling(
         globalThis.fetch.bind(globalThis),
+        { cached },
       );
     } catch (e) {
       console.error("Could not fetch Library pages:", e);
@@ -1499,6 +1659,19 @@ export class Client {
       // A broken font entry must not stop styles or the editor from loading.
       console.error("Could not apply fonts", e);
     }
+    for (const fn of this.fontsAppliedListeners) fn();
+  }
+
+  private fontsAppliedListeners = new Set<() => void>();
+
+  /**
+   * Calls `fn` after the configured fonts were applied (again), e.g. after a
+   * reload of the config; returns an unsubscribe function. A font preview
+   * re-applies itself on top.
+   */
+  onFontsApplied(fn: () => void): () => void {
+    this.fontsAppliedListeners.add(fn);
+    return () => this.fontsAppliedListeners.delete(fn);
   }
 
   private applySpaceTheme(): Promise<void> {
@@ -1620,6 +1793,9 @@ export class Client {
         this.fullSyncCompleted = true;
         // fullSyncCompleted supersedes per-path tracking
         this.syncedPaths.clear();
+        // The sync knows the server's read-only folders now (an unsynced
+        // service worker doesn't), and a rule may have changed since
+        void this.refreshWriteAccess();
         // Only trigger a version-bump reindex once we've also confirmed the
         // server is on the same publicVersion as this client — otherwise the
         // reindex could run against stale plug code that's about to be
@@ -1628,6 +1804,11 @@ export class Client {
           void this.objectIndex.ensureFullIndex(this.space);
         }
 
+        if (!isFirstSync && message.operations > 0) {
+          // What the sync changed locally (a permission included) shows in
+          // this tab without waiting for the next poll
+          void this.eventedSpacePrimitives.fetchFileListWhenIdle();
+        }
         if (isFirstSync && message.operations > 0) {
           // First sync pulled new content — reload the current page
           // (it may have been empty because the file didn't exist locally yet)
@@ -1669,13 +1850,17 @@ export class Client {
           }
         } else if (!this.versionMismatchNotified) {
           this.versionMismatchNotified = true;
-          this.ui.flashNotification(
-            "A new version of SilverBullet client is available. A reload or two is required to update.",
-            "warning",
-            {
-              timeout: 0,
-              actions: [{ name: "Reload", run: () => location.reload() }],
-            },
+          // Only offer the reload once the new worker serves the new bundle,
+          // so a single reload is enough
+          void newServiceWorkerReady().then(() =>
+            this.ui.flashNotification(
+              "A new version of SilverBullet client is available. Reload to update.",
+              "warning",
+              {
+                timeout: 0,
+                actions: [{ name: "Reload", run: () => location.reload() }],
+              },
+            ),
           );
         }
         break;
@@ -1692,7 +1877,7 @@ export class Client {
     this.pageNavigator = new PathPageNavigator(this);
 
     this.pageNavigator.subscribe(async (locationState) => {
-      console.log(`Now navigating to ${encodeRef(locationState)}`);
+      console.debug(`Now navigating to ${encodeRef(locationState)}`);
 
       if (isMarkdownPath(locationState.path)) {
         await this.contentManager.loadPage(locationState);
@@ -1720,7 +1905,7 @@ export class Client {
 
     await this.navigate(ref, true);
 
-    console.log("Focusing editor");
+    console.debug("Focusing editor");
     this.focus();
   }
 

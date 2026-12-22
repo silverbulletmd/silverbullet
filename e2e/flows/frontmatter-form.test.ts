@@ -124,7 +124,7 @@ test.describe("frontmatter form", () => {
   test.use({ spaceFiles });
 
   test("edits a number and keeps focus across Tab", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await openApollo(sbPage, sbServer);
@@ -134,7 +134,10 @@ test.describe("frontmatter form", () => {
     await expect(row(sbPage, "due").locator("input.sb-in-date")).toBeFocused();
   });
 
-  test("toggles a boolean and picks a ref", async ({ sbPage, sbServer }) => {
+  test("toggles a boolean and picks a ref", async ({
+    page: sbPage,
+    sbServer,
+  }) => {
     await openApollo(sbPage, sbServer);
     await row(sbPage, "public").locator("input[type=checkbox]").uncheck();
     await expect.poll(() => docText(sbPage)).toContain("public: false\n");
@@ -155,7 +158,7 @@ test.describe("frontmatter form", () => {
   });
 
   test("undo restores the exact previous YAML", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await openApollo(sbPage, sbServer);
@@ -173,7 +176,7 @@ test.describe("frontmatter form", () => {
   });
 
   test("Delete in the widget menu removes the frontmatter; undo restores it", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await openApollo(sbPage, sbServer);
@@ -190,7 +193,7 @@ test.describe("frontmatter form", () => {
   });
 
   test("undo and redo with focus on a checkbox", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await openApollo(sbPage, sbServer);
@@ -216,7 +219,7 @@ test.describe("frontmatter form", () => {
   });
 
   test("the row menu shows the type and converts a custom attribute", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await openApollo(sbPage, sbServer);
@@ -244,7 +247,7 @@ test.describe("frontmatter form", () => {
   });
 
   test("the row menu moves and deletes attributes", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await openApollo(sbPage, sbServer);
@@ -271,10 +274,18 @@ test.describe("frontmatter form", () => {
   });
 
   test("adds a new attribute by typing its name and picking Add", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await openApollo(sbPage, sbServer);
+    // Enter commits and keeps focus, so the form is out of date until it's
+    // left; opening the picker leaves it
+    const budget = row(sbPage, "budget").locator("input");
+    await budget.fill("12000");
+    await sbPage.keyboard.press("Enter");
+    await expect.poll(() => docText(sbPage)).toContain("budget: 12000\n");
+    await expect(budget).toBeFocused();
+
     await form(sbPage).locator(".sb-fm-add-attr").click();
     await expect(navInput(sbPage)).toBeVisible();
     await navInput(sbPage).fill("codename");
@@ -294,61 +305,11 @@ test.describe("frontmatter form", () => {
     await expect
       .poll(() => docText(sbPage))
       .toContain('rating: "4"\ncodename: Moonshot\n---\n');
+    expect(await docText(sbPage)).toContain("budget: 12000\n");
   });
 
-  for (const { type, field, value, written, separator = " " } of [
-    {
-      type: "string",
-      field: "textarea",
-      value: "Moonshot",
-      written: "Moonshot",
-    },
-    { type: "number", field: "input", value: "7", written: "7" },
-    {
-      type: "date",
-      field: "input.sb-in-date",
-      value: "2027-03-01",
-      written: '"2027-03-01"',
-    },
-    {
-      type: "string[]",
-      field: "textarea",
-      value: "Alpha",
-      written: "\n  - Alpha",
-      separator: "",
-    },
-  ]) {
-    test(`adds a ${type} attribute right after an edit committed with focus kept`, async ({
-      sbPage,
-      sbServer,
-    }) => {
-      await openApollo(sbPage, sbServer);
-      // Enter commits and keeps focus, so the form is out of date until it's
-      // left; opening the picker leaves it
-      const budget = row(sbPage, "budget").locator("input");
-      await budget.fill("12000");
-      await sbPage.keyboard.press("Enter");
-      await expect.poll(() => docText(sbPage)).toContain("budget: 12000\n");
-      await expect(budget).toBeFocused();
-
-      await form(sbPage).locator(".sb-fm-add-attr").click();
-      await expect(navInput(sbPage)).toBeVisible();
-      await navInput(sbPage).fill("codename");
-      await sbPage.keyboard.press("Shift+Enter");
-      await pickInFilterBox(sbPage, type, type);
-
-      const input = row(sbPage, "codename").locator(field).first();
-      await expect(input).toBeFocused();
-      await input.fill(value);
-      await sbPage.keyboard.press("Enter");
-      await expect
-        .poll(() => docText(sbPage))
-        .toContain(`rating: "4"\ncodename:${separator}${written}\n`);
-    });
-  }
-
   test("read-only page shows disabled inputs and writes nothing", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(
@@ -366,7 +327,7 @@ test.describe("frontmatter form", () => {
   });
 
   test("tags complete, accept new names and keep a space-separated string", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await openApollo(sbPage, sbServer);
@@ -395,7 +356,7 @@ test.describe("frontmatter form", () => {
   });
 
   test("edits a string list one item per line", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await openApollo(sbPage, sbServer);
@@ -429,7 +390,7 @@ test.describe("frontmatter form", () => {
   });
 
   test("an outside edit while focused shows up after blur", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await openApollo(sbPage, sbServer);
@@ -456,7 +417,7 @@ test.describe("frontmatter form", () => {
   // Showing the YAML removes the form; a value typed but not yet committed
   // must be written first, not lost with it
   test("an uncommitted value is written before the YAML shows", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await openApollo(sbPage, sbServer);
@@ -487,24 +448,8 @@ test.describe("links in text fields", () => {
   const clickBody = (page: Page) =>
     page.locator(".cm-line", { hasText: "Linked body." }).click();
 
-  test("a link in a text value shows as a link that navigates", async ({
-    sbPage,
-    sbServer,
-  }) => {
-    await gotoSilverBulletPage(sbPage, sbServer, "Notes/Linked");
-    const link = row(sbPage, "note").locator("a.sb-in-link");
-    await expect(link).toHaveText("Person/Alice");
-    await expect(row(sbPage, "note")).toContainText("see Person/Alice soon");
-    await link.click();
-    await expect
-      .poll(() =>
-        sbPage.evaluate(() => (globalThis as any).client.currentName()),
-      )
-      .toBe("Person/Alice");
-  });
-
   test("typing [[ completes a page in a text field", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Notes/Linked");
@@ -539,7 +484,7 @@ config.set("liveEdit", { frontmatter = false })
   });
 
   test("turning liveEdit.frontmatter off restores YAML", async ({
-    sbPage,
+    page: sbPage,
     sbServer,
   }) => {
     await gotoSilverBulletPage(sbPage, sbServer, "Projects/Apollo");

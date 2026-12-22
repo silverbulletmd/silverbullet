@@ -6,7 +6,7 @@ import type {
   SearchScope,
   SearchStatus,
 } from "../../plug-api/types/search.ts";
-import type { Client } from "../client.ts";
+import type { ClientCore } from "../client_core.ts";
 import { ServerError, serverJson } from "../spaces/server_api.ts";
 
 export type ServerSearch = {
@@ -70,7 +70,7 @@ function withoutHidden(
 }
 
 export function createServerSearch(
-  client: Client,
+  client: ClientCore,
   { hiddenPages }: ServerSearchOptions,
 ): ServerSearch {
   const post = <T>(endpoint: string, body: unknown) =>

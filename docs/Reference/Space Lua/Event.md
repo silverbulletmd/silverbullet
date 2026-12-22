@@ -15,12 +15,12 @@ Use `event.listen` to subscribe to an event:
 event.listen {
   name = "editor:pageLoaded",
   run = function(e)
-    print("Loaded page: " .. e.data.name)
+    print("Loaded page: " .. e.data[1])
   end
 }
 ```
 
-The `run` callback receives an event object with a `data` field containing event-specific information. To see what data an event provides, add a `print` call and check the [[Log|logs]].
+The `run` callback receives an event table with `name` and `data`. When an event is dispatched with a single payload it is passed as `e.data`; multi-argument core events such as `editor:pageLoaded` pass positional arguments in `e.data` (e.g. `e.data[1]` for the page name). To inspect what data an event provides, add a `print` call and check the [[Log|logs]].
 
 # Dispatching events
 You can dispatch your own custom events:
@@ -58,6 +58,7 @@ Here is a list of built-in events triggered by SilverBullet’s core:
 * `page:index`: A page has changed and needs to be indexed (used by [[Reference/Concepts/Object]] indexing)
 * `file:renamed`: Pages or documents were renamed from inside SilverBullet (`Page: Rename`, a prefix or folder rename, the [[Space Tree]]). Receives a list of `{from, to}` file paths, with `.md` on pages. Renames made outside SilverBullet don't fire it.
 * `index:ready`: The [[Object Index]] is complete and can be queried. Fires once per boot: right after scripts load when the index was already built, otherwise when the initial index or a reindex finishes. Also fires after `Space: Reindex`
+* `index:scriptsLoaded`: Scripts were loaded (at boot or on `System: Reload`) into a complete [[Object Index]] that this client keeps. Use it to bring objects derived from configuration up to date, for example after a tag's definition changed. Doesn't fire while the index is being built, since that indexes every file with the scripts already loaded.
 * `plugs:loaded`: Plugs were loaded
 * `cron:secondPassed`: One second has passed (useful for implementing periodic behavior)
 

@@ -27,7 +27,7 @@ export type KeyboardViewportState = {
 
 /** Below this inset there is no keyboard, only rounding or a thin accessory row. */
 export const KEYBOARD_PRESENT_INSET = 40;
-const SOFT_KEYBOARD_INSET = 150;
+export const SOFT_KEYBOARD_INSET = 150;
 
 type VirtualKeyboard = EventTarget & {
   overlaysContent: boolean;

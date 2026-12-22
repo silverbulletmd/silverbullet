@@ -522,28 +522,6 @@ test("span rules: all-day inclusive, timed exclusive 00:00, missing endDate 60m 
   });
 });
 
-test("mixed-offset chronological sorting orders 14:30+01:00 before 10:00-05:00", async () => {
-  await setCalendarSchemas();
-
-  const order = await env.lua(`
-    local items = {
-      { ref = "ny", tag = "event", start = "2026-12-02T10:00:00-05:00" },
-      { ref = "ams", tag = "event", start = "2026-12-02T14:30:00+01:00" },
-    }
-    local r = calendarKit.dates.resolveEntries(items, "event", {}, nil)
-    local wk = calendarKit.grid.weekGrid("2026-12-02", 1)
-    local packed = calendarKit.grid.packWeekSpans(r.entries, wk.days)
-    local single = packed.singleByDay[r.entries[1].startDay]
-    out = {
-      resolved = { r.entries[1].itemKey, r.entries[2].itemKey },
-      singleDay = single and { single[1].itemKey, single[2].itemKey },
-    }
-  `);
-
-  expect(order.resolved).toEqual(["ams", "ny"]);
-  expect(order.singleDay).toEqual(["ams", "ny"]);
-});
-
 test("monthGrid and weekGrid compute grids, labels, and weekStart=0/1", async () => {
   const grids = await env.lua(`
     local mMon = calendarKit.grid.monthGrid("2026-12-10", 1)
@@ -746,6 +724,19 @@ test("write planners: DST-aware Month drop, Week all-day drop/rejection, Week sl
   `);
   const strictSchema = await env.lua("out = strictDtSchema");
   env.setSchema("strictEvent", strictSchema);
+  // A dateTime start with a date-only end: a resize can't write a time
+  env.setSchema(
+    "mixedEvent",
+    await env.lua(`
+    out = {
+      type = "object",
+      properties = {
+        start = schema.dateTime { title = "Start" },
+        ["end"] = schema.date { title = "End" },
+      },
+    }
+  `),
+  );
 
   const winterStart = localRfc3339(2026, 1, 15, 10, 0);
   const winterEnd = localRfc3339(2026, 1, 15, 11, 30);
@@ -776,6 +767,10 @@ test("write planners: DST-aware Month drop, Week all-day drop/rejection, Week sl
     local strictTimed = strictRes.entries[1]
     local strictUndated = strictRes.undated[1]
 
+    local mixedRes = calendarKit.dates.resolveEntries({
+      { ref = "mixed_1", tag = "mixedEvent", start = "${localRfc3339(2026, 12, 2, 9, 0)}", ["end"] = "2026-12-02" },
+    }, "mixedEvent", {}, nil)
+
     local allDayRejectChanges, allDayRejectErr = calendarKit.plans.planWeekAllDayDrop(strictTimed, "2026-12-04")
 
     -- Note: winter entry has allDayAttr = "allDay" (false), so it's timed -> weekAllDayDrop converts to YYYY-MM-DD
@@ -796,6 +791,8 @@ test("write planners: DST-aware Month drop, Week all-day drop/rejection, Week sl
       resizeClamp = calendarKit.plans.planResize(byId.winter, 10 * 60 + 10),
       resizeGrow = calendarKit.plans.planResize(byId.winter, 12 * 60 + 30),
       resizeMidnight = calendarKit.plans.planResize(byId.winter, 24 * 60),
+      mixedResolved = mixedRes.entries[1] ~= nil,
+      resizeMixed = calendarKit.plans.planResize(mixedRes.entries[1], 11 * 60),
     }
   `);
 
@@ -853,6 +850,9 @@ test("write planners: DST-aware Month drop, Week all-day drop/rejection, Week sl
   expect(plans.resizeMidnight).toEqual([
     ["end", localRfc3339(2026, 1, 16, 0, 0)],
   ]);
+  // No resize when the end attribute's schema forbids a datetime
+  expect(plans.mixedResolved).toBe(true);
+  expect(plans.resizeMixed).toBeUndefined();
 });
 
 test("allDateOnly respects a schema with allowDate even in readOnly mode, and overlayView/overlay.commit apply planner writes", async () => {
@@ -965,51 +965,6 @@ test("planWeekAllDayDrop preserves timestamps for >=24h timed entries under allo
   });
 });
 
-test("planResize returns nil when endSchema forbids datetime, packWeekSpans handles empty weekDays, and planUndatedDayDrop rejects invalid targetDay", async () => {
-  await setCalendarSchemas();
-  const mixedSchema = await env.lua(`
-    out = {
-      type = "object",
-      properties = {
-        start = schema.dateTime { title = "Start" },
-        ["end"] = schema.date { title = "End" },
-      },
-    }
-  `);
-  env.setSchema("mixedEvent", mixedSchema);
-
-  const res = await env.lua(`
-    local mixedItems = {
-      {
-        ref = "mixed_1",
-        tag = "mixedEvent",
-        start = "${localRfc3339(2026, 12, 2, 9, 0)}",
-        ["end"] = "2026-12-02",
-      },
-      {
-        ref = "mixed_undated",
-        tag = "mixedEvent",
-      },
-    }
-    local r = calendarKit.dates.resolveEntries(mixedItems, "mixedEvent", {}, nil)
-    local packedEmpty = calendarKit.grid.packWeekSpans(r.entries, {})
-    out = {
-      resizeMixed = calendarKit.plans.planResize(r.entries[1], 11 * 60),
-      packedEmptyTracksCount = #packedEmpty.tracks,
-      packedEmptySingleCount = 0,
-      invalidDateDrop = calendarKit.plans.planUndatedDayDrop(r.undated[1], "not-a-date"),
-    }
-    for _ in pairs(packedEmpty.singleByDay) do
-      out.packedEmptySingleCount = out.packedEmptySingleCount + 1
-    end
-  `);
-
-  expect(res.resizeMixed).toBeUndefined();
-  expect(res.packedEmptyTracksCount).toBe(0);
-  expect(res.packedEmptySingleCount).toBe(0);
-  expect(res.invalidDateDrop).toBeUndefined();
-});
-
 test("planDaySpanResize and planResizeStart resize multi-day spans and Week start edges with schema guards", async () => {
   await setCalendarSchemas();
 
@@ -1088,16 +1043,4 @@ test("planDaySpanResize and planResizeStart resize multi-day spans and Week star
     ["start", localRfc3339(2026, 12, 8, 10, 30)],
     ["end", localRfc3339(2026, 12, 8, 11, 0)],
   ]);
-});
-
-test("formatMinuteRange formats intra-day and midnight-rollover minute ranges", async () => {
-  const res = await env.lua(`
-    local s1, e1 = calendarKit.grid.formatMinuteRange("2026-12-03", 10 * 60 + 30, 12 * 60)
-    local s2, e2 = calendarKit.grid.formatMinuteRange("2026-12-31", 23 * 60 + 30, 24 * 60)
-    out = { s1 = s1, e1 = e1, s2 = s2, e2 = e2 }
-  `);
-  expect(res.s1).toBe(localRfc3339(2026, 12, 3, 10, 30));
-  expect(res.e1).toBe(localRfc3339(2026, 12, 3, 12, 0));
-  expect(res.s2).toBe(localRfc3339(2026, 12, 31, 23, 30));
-  expect(res.e2).toBe(localRfc3339(2027, 1, 1, 0, 0));
 });

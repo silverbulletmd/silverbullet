@@ -1,20 +1,18 @@
-import { expect, test, vi } from "vitest";
-import { Config } from "../../config.ts";
-import type { System } from "../system.ts";
-import type { SyscallDefinition } from "../system.ts";
 import type { EventHookT } from "@silverbulletmd/silverbullet/type/manifest";
-import { EventHook } from "./event.ts";
-import { listenerDefinition } from "../syscalls/event.ts";
-import { eventSyscalls } from "../syscalls/event.ts";
+import { expect, test, vi } from "vitest";
 import type { Client } from "../../client.ts";
-import { parseBlock } from "../../space_lua/parse.ts";
+import { Config } from "../../config.ts";
 import type { LuaFunctionCallStatement } from "../../space_lua/ast.ts";
-import { evalExpression } from "../../space_lua/eval.ts";
+import { evalExpression } from "../../space_lua/compiler/compile.ts";
+import { parseBlock } from "../../space_lua/parse.ts";
 import {
   LuaEnv,
   LuaStackFrame,
   luaValueToJS,
 } from "../../space_lua/runtime.ts";
+import { eventSyscalls, listenerDefinition } from "../syscalls/event.ts";
+import type { SyscallDefinition, System } from "../system.ts";
+import { EventHook } from "./event.ts";
 
 test("event dispatch keeps Lua listener definitions and preserves ordinary results", async () => {
   const ref = {

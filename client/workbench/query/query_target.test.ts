@@ -1,7 +1,7 @@
 import { EditorState } from "@codemirror/state";
 import { describe, expect, test } from "vitest";
 import { QueryBuilder } from "./query_builder.ts";
-import { followEdits, insertRange } from "./query_target.ts";
+import { cursorAfter, followEdits, insertRange } from "./query_target.ts";
 
 describe("followEdits", () => {
   test("moves the target with text inserted before it", () => {
@@ -67,5 +67,19 @@ describe("insertRange", () => {
       to: 5,
       elsewhere: false,
     });
+  });
+});
+
+describe("cursorAfter", () => {
+  test("moves to the start of the next line, outside the query", () => {
+    expect(cursorAfter("\n", 4)).toEqual({ anchor: 5, insert: "" });
+  });
+
+  test("adds a line when the query ends the page", () => {
+    expect(cursorAfter("", 8)).toEqual({ anchor: 9, insert: "\n" });
+  });
+
+  test("stays at the end of a query inside a line", () => {
+    expect(cursorAfter(" ", 6)).toEqual({ anchor: 6, insert: "" });
   });
 });

@@ -1,4 +1,4 @@
-import type { Client } from "../client.ts";
+import type { ClientCore } from "../client_core.ts";
 import { fsEndpoint } from "./constants.ts";
 
 export class ServerError extends Error {
@@ -12,7 +12,7 @@ export class ServerError extends Error {
 }
 
 /** `<server base>/<endpoint>`, derived from the fs endpoint like every other server call. */
-export function serverUrl(client: Client, endpoint: string): string {
+export function serverUrl(client: ClientCore, endpoint: string): string {
   if (!client.httpSpacePrimitives) {
     throw new Error("This requires a connection to the server");
   }
@@ -22,7 +22,7 @@ export function serverUrl(client: Client, endpoint: string): string {
 
 /** GET without body, POST JSON with one; throws ServerError with the body's `message`/`error` on non-2xx. */
 export async function serverJson<T>(
-  client: Client,
+  client: ClientCore,
   endpoint: string,
   opts: {
     body?: unknown;

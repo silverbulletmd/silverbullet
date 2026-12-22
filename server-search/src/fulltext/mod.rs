@@ -20,5 +20,10 @@ mod tokenizer;
 mod words;
 
 pub use backend::{FullTextBackend, Ranking};
+pub use passage::PASSAGES_PER_PAGE;
+#[cfg(feature = "semantic")]
+pub(crate) use passage::{excerpt, within_one, EXCERPT_CHARS};
 pub(crate) use script::is_cjk_letter;
 pub use store::{SCHEMA_DIR, WRITER_MEMORY};
+#[cfg(feature = "semantic")]
+pub(crate) use tokenizer::SbTokenizer;

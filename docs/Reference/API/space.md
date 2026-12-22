@@ -89,7 +89,7 @@ Reads a unified diff of a revision’s own change (vs its parent), or of the unc
 ## space.getSpaceLog
 `space.getSpaceLog(before?, q?)`
 
-Lists the space-wide commit log. Each commit’s `files` — and the `uncommitted` list — are tables of `{path, status}`, where `status` is `added`, `modified`, `deleted` or `renamed`.
+Lists the space-wide commit log. Each commit’s `files` — and the `uncommitted` list — are tables of `{path, status}`, where `status` is `added`, `modified`, `deleted` or `renamed`. When `more` is true, pass the result’s `cursor` as `before` to load older commits.
 
 ## space.getRecentChanges
 `space.getRecentChanges(cursor?)`

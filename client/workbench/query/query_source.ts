@@ -11,7 +11,7 @@ import {
   BUSY_LIMIT_DEFAULT_MS,
   makeLuaBudget,
 } from "../../space_lua/budget.ts";
-import { evalExpression } from "../../space_lua/eval.ts";
+import { evalExpression } from "../../space_lua/compiler/compile.ts";
 import { parseExpressionString } from "../../space_lua/parse.ts";
 import { LuaEnv, LuaStackFrame } from "../../space_lua/runtime.ts";
 import {

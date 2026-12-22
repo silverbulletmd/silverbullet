@@ -58,17 +58,18 @@ impl Fixture {
             runtime_availability: silverbullet_server::runtime::RuntimeAvailability::Available,
             runtime_idle_timeout: Default::default(),
             metrics: None,
-            auth: InstanceAuth::Accounts {
-                users: users.clone(),
-                authenticator: authenticator.clone(),
-                session: Default::default(),
-            },
+            auth: InstanceAuth::accounts(users.clone(), authenticator.clone(), Default::default()),
             version: "fixture".into(),
             main_port: 3000,
             disable_service_worker: true,
             shell_disabled: true,
             shutdown: None,
             search: silverbullet_server::search::SpaceSearch::in_memory(),
+            access_extension: std::sync::Arc::new(
+                silverbullet_server::multi::policy::NoAccessExtension,
+            ),
+            mount_directory: Default::default(),
+            runtime_provider: None,
         };
         let manager = MultiManager::boot(
             dir.path().into(),
@@ -177,12 +178,15 @@ async fn space_fs_rejects_audience_bound_bearer() {
 #[tokio::test]
 async fn admin_api_rejects_audience_bound_bearer() {
     let f = Fixture::new();
-    let admin = build_admin_api_router(Arc::new(AdminState::new(
-        f.manager.clone(),
-        f.users.clone(),
-        f.authenticator.clone(),
-        silverbullet_server::runtime::RuntimeAvailability::Available,
-    )));
+    let admin = build_admin_api_router(
+        Arc::new(AdminState::new(
+            f.manager.clone(),
+            f.users.clone(),
+            f.authenticator.clone(),
+            silverbullet_server::runtime::RuntimeAvailability::Available,
+        )),
+        axum::Router::new(),
+    );
     // Mounted the way the dashboard nests it: the router serves /server-config.
     let token = f.users.create_token("keeper", "fixture-token").unwrap();
     let control = send(&admin, "/server-config", Some(&format!("Bearer {token}"))).await;

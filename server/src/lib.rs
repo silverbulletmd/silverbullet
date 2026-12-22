@@ -10,9 +10,11 @@ pub mod fs_guard;
 pub mod handlers;
 pub mod link_resolve;
 pub mod listing_cache;
+pub mod lua_cache;
 pub mod metrics;
 pub mod multi;
 pub mod page_watch;
+pub mod path_rules;
 pub mod revisions;
 pub mod router;
 pub mod runtime;
@@ -87,6 +89,7 @@ mod test_support {
             anonymous_writable: false,
             access_policy: std::sync::Arc::new(crate::auth::AuthorizedPolicy),
             login: None,
+            egress: Default::default(),
             shell: crate::shell::ShellConfig {
                 enabled: true,
                 whitelist: vec![],
@@ -99,6 +102,8 @@ mod test_support {
             revisions: None,
             identity: crate::auth::username_only(),
             page_watch: std::sync::Arc::new(crate::page_watch::PageWatch::none()),
+            mounts: None,
+            lua_cache: None,
         }
     }
 }

@@ -26,6 +26,9 @@ pub struct Config {
     /// `SB_SEARCH_MODEL`: a legacy install's semantic search model, which a
     /// migration carries into server.json.
     pub search_model: Option<String>,
+    /// Which server product this is, as the update check reports it:
+    /// `server` unless the binary's `Product` says otherwise.
+    pub product: &'static str,
 }
 
 /// An env var read as a non-empty string.
@@ -85,6 +88,7 @@ impl Config {
             })?;
 
         Ok(Config {
+            product: "server",
             bind_host,
             port,
             unix_socket: env_nonempty("SB_UNIX_SOCKET"),

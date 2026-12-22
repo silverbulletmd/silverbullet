@@ -1,4 +1,3 @@
-import { yamlAllEntries } from "../../plug-api/lib/yaml_source.ts";
 import type { Path } from "@silverbulletmd/silverbullet/lib/ref";
 import {
   getNameFromPath,
@@ -33,6 +32,9 @@ import {
   mdLinkRegex,
   wikiLinkRegex,
 } from "../../client/markdown_parser/constants.ts";
+import { type AliasEntry, aliasEntriesOf } from "../../plug-api/lib/aliases.ts";
+import { yamlAllEntries } from "../../plug-api/lib/yaml_source.ts";
+import { loadAliasIndex } from "./alias_index.ts";
 import { collectAnchor } from "./anchor.ts";
 import { asDataBlock, dataDocuments } from "./data.ts";
 import type { FrontMatter } from "./frontmatter.ts";
@@ -64,6 +66,10 @@ export type RelationObject = ObjectValue<{
    * frontmatter nickname. */
   range?: [number, number];
   alias?: string;
+  /** The link target as written (a page name, without `.md`), present only
+   * when the link reached `to` through one of that page's aliases. Lets the
+   * index find these links again when the alias is removed. */
+  toAlias?: string;
   /** Recipient ids of the signature claiming this mention's text. Present
    * only on `at-mention` records that a signature's scope covers. */
   by?: string[];
@@ -73,6 +79,9 @@ export type RelationObject = ObjectValue<{
 
 type EmitCtx = {
   pageMeta: PageMeta;
+  /** The aliases of the page being indexed, read from its frontmatter: its
+   * stored `page-alias` objects are already cleared at this point. */
+  ownAliases: AliasEntry[];
   lineIndex: ReturnType<typeof buildLineIndex>;
   out: RelationObject[];
 };
@@ -335,6 +344,11 @@ export async function indexRelations(
 
   const ctx: EmitCtx = {
     pageMeta,
+    ownAliases: aliasEntriesOf({
+      name: pageMeta.name,
+      aliases: frontmatter.aliases,
+      tags: frontmatter.tags,
+    }),
     lineIndex: buildLineIndex(pageText),
     out: [],
   };
@@ -527,8 +541,9 @@ export async function indexRelations(
     true,
   );
 
-  emitCoMentions(ctx, tree);
+  // Both ends of a co-mention must use the same resolved refs as the original links.
   await resolvePageTargets(ctx, pageText);
+  emitCoMentions(ctx, tree);
 
   // A mention records the nickname only, as the namespaced identifier
   // `@<lowercased nickname>` (so @Bob and @bob converge). Which
@@ -702,6 +717,10 @@ async function resolvePageTargets(ctx: EmitCtx, text: string): Promise<void> {
     uniqueTargets.map((target) => `${target}.md`),
   );
   const index = lookupIndex(lookups);
+  const aliases = await loadAliasIndex({
+    exclude: [ctx.pageMeta.name],
+    extra: ctx.ownAliases,
+  });
   const fromPage = `${ctx.pageMeta.name}.md` as Path;
 
   const resolutions = new Map<string, ResolveResult>();
@@ -710,8 +729,9 @@ async function resolvePageTargets(ctx: EmitCtx, text: string): Promise<void> {
     let resolution = resolutions.get(key);
     if (!resolution) {
       const path = `${target}.md` as Path;
+      // Markdown links stay exact: no basename fallback and no aliases.
       resolution = wikiLink
-        ? resolvePath(path, fromPage, index)
+        ? resolvePath(path, fromPage, index, aliases)
         : { path, exists: index.has(path), ambiguous: false };
       resolutions.set(key, resolution);
     }
@@ -730,7 +750,7 @@ async function resolvePageTargets(ctx: EmitCtx, text: string): Promise<void> {
         range: rec.range,
         name: rec.to,
       } as any);
-      console.info(
+      console.debug(
         "Link from",
         ctx.pageMeta.name,
         "to",
@@ -750,9 +770,15 @@ async function resolvePageTargets(ctx: EmitCtx, text: string): Promise<void> {
         name: rec.to,
         resolvesTo: getNameFromPath(resolution.path),
         candidates: (resolution.candidates ?? []).map(getNameFromPath),
+        // Lets alias invalidation tell alias ambiguity (which an alias change
+        // can settle) from page-name ambiguity (which aliases never affect).
+        ...(resolution.viaAlias ? { viaAlias: true } : {}),
       } as any);
     }
 
+    if (resolution.viaAlias) {
+      rec.toAlias = rec.to;
+    }
     rec.to = getNameFromPath(resolution.path);
   }
 }
@@ -802,7 +828,7 @@ function emitCoMentions(ctx: EmitCtx, tree: ParseTree): void {
   };
   const mentions: Mention[] = [];
   for (const rec of ctx.out) {
-    if (!isTextualEdge(rec)) continue;
+    if (rec.tag !== "relation" || !isTextualEdge(rec)) continue;
     if (rec.range === undefined) continue;
     const { items: itemAncestors, paragraphs: paragraphAncestors } =
       ancestorsFor(rec.range[0]);
@@ -880,43 +906,67 @@ export function collectPageLinks(n: ParseTree): string[] {
   return [...links];
 }
 
-export async function getTextualBackRelations(
-  to: string,
-): Promise<RelationObject[]> {
-  return await index.queryLuaObjects<RelationObject>(
+/**
+ * Relations written as link text matching `match` (Lua, on `_`), or with
+ * `select` its distinct values. at-mentions are excluded: their range covers
+ * literal `@nickname` text, which the rename refactor never rewrites.
+ */
+async function queryTextualRelations<T>(
+  match: string,
+  scope: Record<string, unknown>,
+  select?: string,
+): Promise<T[]> {
+  return await index.queryLuaObjects<T>(
     "relation",
     {
       objectVariable: "_",
-      // at-mentions are excluded: their range covers literal `@nickname`
-      // text, which the rename refactor never rewrites.
       where: await lua.parseExpression(
-        `_.to == name and _.kind ~= "co-mention" and _.kind ~= "at-mention" and _.toTag ~= "url"`,
+        `(${match}) and _.kind ~= "co-mention" and _.kind ~= "at-mention" and _.toTag ~= "url"`,
       ),
+      ...(select
+        ? { select: await lua.parseExpression(select), distinct: true }
+        : {}),
     },
-    { name: to },
+    scope,
   );
+}
+
+export function getTextualBackRelations(to: string): Promise<RelationObject[]> {
+  return queryTextualRelations(`_.to == name`, { name: to });
 }
 
 /**
  * `getTextualBackRelations` for many targets in a single relation scan: one
  * scan per target made a burst of new files cost minutes of main-thread time.
  */
-export async function getTextualBackRelationsToAny(
+export function getTextualBackRelationsToAny(
   targets: Iterable<string>,
 ): Promise<RelationObject[]> {
-  const wanted: Record<string, true> = {};
-  for (const target of targets) wanted[target] = true;
-  if (Object.keys(wanted).length === 0) return [];
-  return await index.queryLuaObjects<RelationObject>(
-    "relation",
-    {
-      objectVariable: "_",
-      where: await lua.parseExpression(
-        `targets[_.to] and _.kind ~= "co-mention" and _.kind ~= "at-mention" and _.toTag ~= "url"`,
-      ),
-    },
-    { targets: wanted },
+  const wanted = luaSet(targets);
+  if (Object.keys(wanted).length === 0) return Promise.resolve([]);
+  return queryTextualRelations(`targets[_.to]`, { targets: wanted });
+}
+
+/**
+ * Each page with a textual link to any of these targets, or one made through
+ * an alias, from one scan that keeps only these fields: full relation records
+ * of a whole space outgrow a runtime heap.
+ */
+export function getTextualLinkSources(
+  targets: Iterable<string>,
+): Promise<{ page: string; toTarget: boolean; toAlias: string | null }[]> {
+  return queryTextualRelations(
+    `targets[_.to] or _.toAlias ~= nil`,
+    { targets: luaSet(targets) },
+    `{page = _.page, toTarget = targets[_.to] == true, toAlias = _.toAlias}`,
   );
+}
+
+// A Lua lookup table: `set[name]` is true for each of `names`
+function luaSet(names: Iterable<string>): Record<string, true> {
+  const set: Record<string, true> = {};
+  for (const name of names) set[name] = true;
+  return set;
 }
 
 /**

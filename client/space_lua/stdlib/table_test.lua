@@ -61,6 +61,24 @@ do
     -- remove out of range should error
     assertError(function() table.remove(t, 0) end)
     assertError(function() table.remove(t, #t + 2) end)
+
+    -- as in Lua 5.4, #t + 1 is in range, and so is 0 on an empty table
+    assertEqual(table.remove(t, #t + 1), nil)
+    assertEqual(t, { 1, 2, 3 })
+
+    local empty = {}
+    assertEqual(table.remove(empty), nil)
+    assertEqual(table.remove(empty, 0), nil)
+    assertEqual(table.remove(empty, 1), nil)
+    assertEqual(#empty, 0)
+    assertError(function() table.remove(empty, 2) end)
+    assertError(function() table.remove(empty, -1) end)
+
+    -- the element at #t + 1 is returned and cleared when __len hides it
+    local short = setmetatable({ "a", "b" }, { __len = function() return 1 end })
+    assertEqual(table.remove(short, 2), "b")
+    assertEqual(short[1], "a")
+    assertEqual(short[2], nil)
 end
 
 -- nil and NaN keys are forbidden on write

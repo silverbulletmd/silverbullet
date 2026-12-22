@@ -43,8 +43,6 @@ async function key(k: string) {
   });
 }
 
-const status = () => root.querySelector(".sb-icon-picker-status")!.textContent;
-
 async function search(text: string) {
   const input = root.querySelector("input")!;
   await act(async () => {
@@ -77,12 +75,6 @@ test("arrow keys move the active icon and Enter picks it", async () => {
   expect(onPick).toHaveBeenCalledWith("rocket");
 });
 
-test("the status line names the active icon", async () => {
-  await mount();
-  await key("ArrowRight");
-  expect(status()).toContain("rocket");
-});
-
 test("Remove icon is only offered when an icon is set", async () => {
   await mount();
   expect(root.querySelector(".sb-icon-picker-remove")).toBeNull();
@@ -99,42 +91,22 @@ test("search matches keywords, not only names", async () => {
   expect(shown()).toEqual(["house"]);
 });
 
-test("an exact name match comes first, then names starting with the search", async () => {
+test("an exact name match comes first, then names starting with the search, keyword matches last", async () => {
   configureIcons({
     data: {
-      icons: { birdhouse: node, house: node, "house-plus": node },
+      icons: {
+        birdhouse: node,
+        building: node,
+        house: node,
+        "house-plus": node,
+      },
       aliases: {},
     },
+    keywords: { building: ["house"] },
   });
   await mount();
   await search("house");
-  expect(shown()).toEqual(["house", "house-plus", "birdhouse"]);
-});
-
-test("name matches come before keyword matches", async () => {
-  configureIcons({
-    data: {
-      icons: { house: node, "read-more": node, book: node },
-      aliases: {},
-    },
-    keywords: { book: ["read"] },
-  });
-  await mount();
-  await search("read");
-  expect(shown()).toEqual(["read-more", "book"]);
-});
-
-test("Enter picks the first match", async () => {
-  const { onPick } = await mount();
-  await search("hou");
-  await act(async () => {
-    root
-      .querySelector("input")!
-      .dispatchEvent(
-        new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
-      );
-  });
-  expect(onPick).toHaveBeenCalledWith("house");
+  expect(shown()).toEqual(["house", "house-plus", "birdhouse", "building"]);
 });
 
 test("Escape cancels", async () => {

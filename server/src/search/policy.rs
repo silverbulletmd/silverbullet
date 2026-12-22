@@ -89,13 +89,14 @@ pub(crate) fn decide(
     choice: SemanticChoice,
     admitted: impl FnOnce() -> bool,
     pages: impl FnOnce() -> Option<u64>,
+    max_pages: u64,
 ) -> (SemanticSpaceState, Option<SemanticTooLarge>) {
     match choice {
         _ if !model => (SemanticSpaceState::NoModel, None),
         SemanticChoice::Off => (SemanticSpaceState::OffByChoice, None),
         SemanticChoice::On => (SemanticSpaceState::On, None),
         SemanticChoice::Default if admitted() => (SemanticSpaceState::On, None),
-        SemanticChoice::Default => match too_large(pages()) {
+        SemanticChoice::Default => match too_large(pages(), max_pages) {
             None => (SemanticSpaceState::On, None),
             Some(off) => (SemanticSpaceState::OffTooLarge, Some(off)),
         },
@@ -178,6 +179,7 @@ impl SpaceSearch {
             choice,
             || self.semantic_admitted_before(id),
             pages,
+            self.semantic_max_pages,
         )
     }
 
@@ -255,7 +257,9 @@ impl SpaceSearch {
             tracing::info!("Search (space \"{name}\"): {off}");
         }
         let semantic = match self.semantic() {
-            Some(service) if state == SemanticSpaceState::On => Some((service, id)),
+            Some(service) if state == SemanticSpaceState::On => {
+                Some((service, id, self.semantic_max_pages))
+            }
             Some(service) => {
                 service.forget_in_background(id);
                 None
@@ -271,11 +275,12 @@ impl SpaceSearch {
     /// it on explicitly builds it anyway), else `warning` when it is above
     /// the limit. Any setting may be saved.
     pub fn offer(&self, id: &str, pages: Option<u64>) -> SemanticSearchOffer {
-        let off_by_default = too_large(pages).filter(|_| !self.semantic_admitted_before(id));
+        let max = self.semantic_max_pages;
+        let off_by_default = too_large(pages, max).filter(|_| !self.semantic_admitted_before(id));
         SemanticSearchOffer {
             warning: off_by_default
                 .is_none()
-                .then(|| oversize_warning(pages))
+                .then(|| oversize_warning(pages, max))
                 .flatten(),
             off_by_default: off_by_default.map(|off| off.to_string()),
         }

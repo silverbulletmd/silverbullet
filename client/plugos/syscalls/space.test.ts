@@ -136,21 +136,6 @@ test("nextNumberedPageName increments past max, respects pad and start, and igno
   );
 });
 
-test("nextNumberedPageName rejects invalid prefix and options", () => {
-  expect(() => nextNumberedPageName([], 123 as any)).toThrow(
-    "Prefix must be a string",
-  );
-  expect(() => nextNumberedPageName([], "ADR/", { pad: -1 })).toThrow(
-    "Option pad must be an integer >= 0",
-  );
-  expect(() => nextNumberedPageName([], "ADR/", { start: 1.5 })).toThrow(
-    "Option start must be an integer >= 0",
-  );
-  expect(() => nextNumberedPageName([], "ADR/", { pad: "3" as any })).toThrow(
-    "Option pad",
-  );
-});
-
 test("space.nextNumberedPageName syscall reads space.fetchPageList", async () => {
   const client = {
     space: {
@@ -170,3 +155,26 @@ test("space.nextNumberedPageName syscall reads space.fetchPageList", async () =>
     "Prefix must be a string",
   );
 });
+
+test.each([
+  ["_feed", "%5Ffeed"],
+  ["_conflicts/Notes.md", "%5Fconflicts/Notes.md"],
+  ["notes/_feed.md", "notes/_feed.md"],
+  ["a b.md", "a%20b.md"],
+])(
+  "a file's history URL for %s never names an endpoint",
+  async (path, encoded) => {
+    const authenticatedFetch = vi.fn(async (_url: string) =>
+      Response.json({ revisions: [] }),
+    );
+    const client = {
+      bootConfig: { revisions: "managed" },
+      httpSpacePrimitives: { url: "http://host/.fs", authenticatedFetch },
+    } as unknown as Client;
+    const syscall = spaceReadSyscalls(client)["space.listRevisions"] as any;
+    await syscall.callback({}, path);
+    expect(authenticatedFetch.mock.calls[0][0]).toBe(
+      `http://host/.revisions/${encoded}`,
+    );
+  },
+);

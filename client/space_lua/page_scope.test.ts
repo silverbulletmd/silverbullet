@@ -1,9 +1,13 @@
-import { expect, test, vi } from "vitest";
-import { pageVarsSyscalls } from "../plugos/syscalls/page_vars.ts";
 import type { EventHookT } from "@silverbulletmd/silverbullet/type/manifest";
+import { expect, test, vi } from "vitest";
 import { EventInterest } from "../event_interest.ts";
 import { EventHook } from "../plugos/hooks/event.ts";
+import { pageVarsSyscalls } from "../plugos/syscalls/page_vars.ts";
 import { System } from "../plugos/system.ts";
+import { evalStatement } from "./compiler/compile.ts";
+import { untagNumber } from "./numeric.ts";
+import { PageScopes, pageScopeChangedEvent } from "./page_scope.ts";
+import { parseBlock } from "./parse.ts";
 import {
   LuaBuiltinFunction,
   LuaEnv,
@@ -11,10 +15,7 @@ import {
   LuaStackFrame,
   LuaTable,
 } from "./runtime.ts";
-import { evalStatement } from "./eval.ts";
-import { parseBlock } from "./parse.ts";
 import { luaBuildStandardEnv } from "./stdlib.ts";
-import { PageScopes, pageScopeChangedEvent } from "./page_scope.ts";
 
 function setup(pages: Record<string, string>) {
   const spaceEnv = new LuaEnv(luaBuildStandardEnv());
@@ -61,7 +62,8 @@ test("builds definitions into a boundary env", async () => {
   const scope = (await scopes.get("Budget"))!;
   expect(scope.assignments.get("salary")).toEqual({ value: 500 });
   expect(scope.assignments.get("rate")).toEqual({ value: 0.1 });
-  expect(scope.env.get("raised")).toBeCloseTo(550);
+  // 500 * 1.1 is 550.0, a float, as in Lua
+  expect(untagNumber(scope.env.get("raised"))).toBeCloseTo(550);
   expect(spaceEnv.variables.has("salary")).toBe(false);
   expect(scope.firstError).toBeNull();
 });

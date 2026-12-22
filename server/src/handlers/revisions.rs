@@ -1,3 +1,4 @@
+use crate::multi::mounts::history::{page_engine, NoPageHistory, SpaceHistory};
 use crate::revisions::feed::{self, FeedError};
 use crate::revisions::read;
 use crate::state::ServerState;
@@ -14,6 +15,7 @@ const MAX_LIMIT: usize = 200;
 #[derive(Deserialize)]
 pub struct HistoryQuery {
     rev: Option<String>,
+    /// The previous page's `cursor` (for a file's history, its last rev).
     before: Option<String>,
     limit: Option<usize>,
     format: Option<String>,
@@ -159,8 +161,12 @@ pub async fn handle_resolve_conflict(
     let Some(engine) = state.revisions.clone() else {
         return disabled();
     };
-    let result =
-        tokio::task::spawn_blocking(move || engine.resolve_conflict(&id, &request, &actor)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        let read_only = state.read_only_folders_for(&actor);
+        let may_write = |path: &str| !read_only.covers(path);
+        engine.resolve_conflict(&id, &request, &actor, &may_write)
+    })
+    .await;
     let (status, error) = match result {
         Ok(Ok(conflicts)) => return axum::Json(conflicts).into_response(),
         Ok(Err(ResolveError::Stale)) => (StatusCode::CONFLICT, "StaleConflict"),
@@ -170,6 +176,7 @@ pub async fn handle_resolve_conflict(
         Ok(Err(ResolveError::Unsupported)) => {
             (StatusCode::UNPROCESSABLE_ENTITY, "UnsupportedResolution")
         }
+        Ok(Err(ResolveError::ReadOnly)) => return StatusCode::FORBIDDEN.into_response(),
         _ => (StatusCode::SERVICE_UNAVAILABLE, "ResolutionFailed"),
     };
     (status, axum::Json(serde_json::json!({"error":error}))).into_response()
@@ -198,10 +205,9 @@ pub async fn handle_space_log(
     }
     let limit = limit_of(&q);
     let history_for_sync = history.clone();
-    let result = run_blocking(move || {
-        read::space_log(history.store(), q.before.as_deref(), limit, q.q.as_deref())
-    })
-    .await;
+    let history = SpaceHistory::new(history, state.mounts.clone());
+    let result =
+        run_blocking(move || history.space_log(q.before.as_deref(), limit, q.q.as_deref())).await;
     match result {
         Ok(log) => {
             let mut body = serde_json::to_value(log).unwrap_or_default();
@@ -214,7 +220,7 @@ pub async fn handle_space_log(
             }
             axum::Json(body).into_response()
         }
-        Err(e) => revisions_error(e),
+        Err(e) => history_error(e),
     }
 }
 
@@ -257,17 +263,23 @@ pub async fn handle_feed(
         return disabled();
     };
     let limit = feed::batch_limit(q.limit);
-    let cursor = q.cursor;
-    match run_blocking(move || feed::recent_changes(history.store(), cursor.as_deref(), limit))
-        .await
-    {
+    let history = SpaceHistory::new(history, state.mounts.clone());
+    match run_blocking(move || history.feed(q.cursor.as_deref(), limit)).await {
         Ok(feed) => axum::Json(feed).into_response(),
-        Err(e @ FeedError::BadCursor(_)) => (
+        Err(e) => history_error(e),
+    }
+}
+
+/// A bad cursor is the caller's to fix (a client restarts its list); the
+/// rest is a history read failing.
+fn history_error(e: FeedError) -> Response {
+    match e {
+        FeedError::BadCursor(_) => (
             StatusCode::BAD_REQUEST,
             axum::Json(serde_json::json!({"error": e.to_string()})),
         )
             .into_response(),
-        Err(FeedError::Git(e)) => revisions_error(e),
+        FeedError::Git(e) => revisions_error(e),
     }
 }
 
@@ -286,8 +298,15 @@ pub async fn handle_file_revisions(
     Path(path): Path<String>,
     Query(q): Query<HistoryQuery>,
 ) -> Response {
-    let Some(history) = state.revisions.clone() else {
-        return disabled();
+    let history = match page_engine(
+        state.revisions.as_ref(),
+        state.mounts.as_deref(),
+        &path,
+        q.renamed_from.as_deref(),
+    ) {
+        Ok(history) => history,
+        Err(NoPageHistory::NotShown) => return StatusCode::NOT_FOUND.into_response(),
+        Err(NoPageHistory::Disabled) => return disabled(),
     };
     let limit = limit_of(&q);
     let parent = flag(q.parent.as_ref());
