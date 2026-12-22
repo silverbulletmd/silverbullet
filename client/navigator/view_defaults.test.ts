@@ -26,6 +26,24 @@ test("drops wrong-typed fields but keeps the rest of the entry", () => {
   warn.mockRestore();
 });
 
+test("keeps a boolean foldersFirst and warns on any other value", () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  expect(
+    normalizeViewDefaults({
+      "std.spaceTree": { foldersFirst: true },
+      a: { foldersFirst: false },
+      b: { foldersFirst: "yes" },
+    }),
+  ).toEqual({
+    "std.spaceTree": { foldersFirst: true },
+    a: { foldersFirst: false },
+  });
+  expect(warn).toHaveBeenCalledWith(
+    'view.defaults: ignoring foldersFirst for "b"',
+  );
+  warn.mockRestore();
+});
+
 test("drops unknown dock names", () => {
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
   expect(normalizeViewDefaults({ v: { dock: "sidebar" } })).toEqual({});
