@@ -14,3 +14,21 @@ end
 
 -- local day = moment("1995-12-25");
 -- assertEquals(day.format("DD-MM-YYYY"), "25-12-1995")
+
+-- table.remove takes the same positions on a JS array as on a Lua table
+do
+    local arr = js.tojs({ "a", "b" })
+    assertEquals(table.remove(arr, 3), nil)
+    assertEquals(#arr, 2)
+    assertEquals(pcall(table.remove, arr, 0), false)
+    assertEquals(pcall(table.remove, arr, 4), false)
+    assertEquals(table.remove(arr), "b")
+    assertEquals(table.remove(arr), "a")
+
+    assertEquals(table.remove(arr), nil)
+    assertEquals(table.remove(arr, 0), nil)
+    assertEquals(table.remove(arr, 1), nil)
+    assertEquals(#arr, 0)
+    assertEquals(pcall(table.remove, arr, 2), false)
+    assertEquals(pcall(table.remove, arr, -1), false)
+end

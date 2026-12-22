@@ -149,6 +149,14 @@ function* insertBody(
   return LUA_NONE;
 }
 
+// As in Lua 5.4: `n + 1` is a valid position, and so is `n` itself when it is 0
+// (an empty table), so popping an empty table gives nil.
+function checkRemovePosition(sf: any, pos: number, n: number) {
+  if (pos !== n && (pos < 1 || pos > n + 1)) {
+    throw new LuaRuntimeError("position out of bounds", sf);
+  }
+}
+
 function* removeBody(
   sf: any,
   tbl: LuaTable,
@@ -158,21 +166,19 @@ function* removeBody(
   if (isPromise(n)) n = yield n;
   const p = pos ?? (n as number);
 
-  if (p < 1 || p > (n as number)) {
-    throw new LuaRuntimeError("position out of bounds", sf);
-  }
+  checkRemovePosition(sf, p, n as number);
 
   let v = luaGet(tbl, p, sf.astCtx ?? null, sf);
   if (isPromise(v)) v = yield v;
 
-  // Shift down: for k = p, n-1 do t[k] = t[k+1] end; t[n] = nil
+  // Shift down: for k = p, n-1 do t[k] = t[k+1] end; t[max(p, n)] = nil
   for (let k = p; k < (n as number); k++) {
     let next = luaGet(tbl, k + 1, sf.astCtx ?? null, sf);
     if (isPromise(next)) next = yield next;
     const set = luaSet(tbl, k, next, sf);
     if (isPromise(set)) yield set;
   }
-  const set = luaSet(tbl, n, null, sf);
+  const set = luaSet(tbl, Math.max(p, n as number), null, sf);
   if (isPromise(set)) yield set;
 
   return v;
@@ -454,9 +460,8 @@ export const tableApi = new LuaTable({
         if (Array.isArray(tbl)) {
           const n = tbl.length;
           const p = pos ?? n;
-          if (p < 1 || p > n) {
-            throw new LuaRuntimeError("position out of bounds", sf);
-          }
+          checkRemovePosition(sf, p, n);
+          if (p < 1 || p > n) return null;
           const idx = p - 1;
           const v = tbl[idx];
           tbl.splice(idx, 1);
@@ -483,7 +488,7 @@ export const tableApi = new LuaTable({
         optional: true,
       },
     ],
-    returns: [{ description: "Removed value." }],
+    returns: [{ description: "Removed value, or `nil` if there was none." }],
   }),
 
   /**

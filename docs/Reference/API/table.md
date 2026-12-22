@@ -129,7 +129,7 @@ Removes and returns an element, shifting later elements down.
 
 **Returns:**
 
-- Value — Removed value.
+- Value — Removed value, or `nil` if there was none.
 
 ## table.select
 `table.select(table, ...keys): table`
