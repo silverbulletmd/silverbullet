@@ -295,13 +295,13 @@ type FilePerm = "ro" | "rw";
  * the listing reports it: `"ro"` for a file in a read-only folder, say.
  */
 async function listFilePerms(): Promise<Map<string, FilePerm>> {
+  const [documents, pages] = await Promise.all([
+    space.listDocuments(),
+    space.listPages(),
+  ]);
   return new Map([
-    ...(await space.listDocuments()).map(
-      (doc) => [doc.name, doc.perm] as const,
-    ),
-    ...(await space.listPages()).map(
-      (page) => [`${page.name}.md`, page.perm] as const,
-    ),
+    ...documents.map((doc) => [doc.name, doc.perm] as const),
+    ...pages.map((page) => [`${page.name}.md`, page.perm] as const),
   ]);
 }
 
@@ -435,6 +435,29 @@ type RenameResult = {
   pagesUpdated: number;
 };
 
+/** Linking pages a rename updates at once: enough to hide read/write latency
+ * without flooding the space with concurrent writes. */
+const renameLinkConcurrency = 8;
+
+/** Runs `fn` over `items`, at most `limit` at a time. */
+async function runConcurrently<T>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<void>,
+): Promise<void> {
+  let next = 0;
+  const worker = async () => {
+    while (true) {
+      const index = next++;
+      if (index >= items.length) return;
+      await fn(items[index]);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, worker),
+  );
+}
+
 /** Moves each file and rewrites each linking page once, collecting failures. */
 async function executeRenamePlan(
   plan: RenamePlan,
@@ -515,7 +538,7 @@ async function executeRenamePlan(
               [...renames].filter(([oldPath]) => !failed.has(oldPath)),
             ),
           };
-    for (const page of linkingPages) {
+    await runConcurrently(linkingPages, renameLinkConcurrency, async (page) => {
       try {
         const original = await space.readPage(page);
         const text = await rewrittenText(
@@ -537,7 +560,7 @@ async function executeRenamePlan(
         });
       }
       await step();
-    }
+    });
   } finally {
     pagesLeaving.clear();
     pagesArriving.clear();
