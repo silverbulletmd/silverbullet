@@ -7,8 +7,11 @@ export async function quoteSelection() {
   const selection = await editor.getSelection();
   const from = lineStart(text, selection.from);
   if (text[from] === ">" && text[from + 1] === " ") {
+    const atLineEnd =
+      selection.to === text.length || text[selection.to] === "\n";
     text = text.slice(from + 2, selection.to);
-    text = text.replaceAll("\n> ", "\n");
+    if (atLineEnd) text = text.replace(/\n>$/, "\n");
+    text = text.replace(/\n>( |(?=\n))/g, "\n");
   } else {
     text = text.slice(from, selection.to);
     text = `> ${text.replaceAll("\n", "\n> ")}`;
