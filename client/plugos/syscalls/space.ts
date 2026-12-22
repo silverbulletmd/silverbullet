@@ -361,10 +361,14 @@ export function spaceReadSyscalls(client: ClientCore): SysCallMapping {
     },
     "space.getDocumentMeta": {
       dependsOn: (name: string) => [fileChangedEvent(name)],
-      callback: async (_ctx, name: string): Promise<DocumentMeta> =>
-        await client.space.getDocumentMeta(name),
+      callback: async (
+        _ctx,
+        name: string,
+        mode?: "cheap",
+      ): Promise<DocumentMeta> =>
+        await client.space.getDocumentMeta(name, mode),
       description: "Returns metadata for a document.",
-      signatures: ["space.getDocumentMeta(name)"],
+      signatures: ["space.getDocumentMeta(name, mode?)"],
     },
     // DEPRECATED, please use document versions instead, left here for backwards compatibility
     "space.listAttachments": {
