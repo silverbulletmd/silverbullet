@@ -3,6 +3,7 @@ import { parseMarkdown } from "../../client/markdown_parser/parser.ts";
 import {
   indent,
   moveDown,
+  moveListItemToGap,
   moveUp,
   type OutlineOp,
   type OutlineResult,
@@ -704,6 +705,35 @@ describe("Ordered list operations", () => {
     expect(applyOp(indent, flat)).toEqual(nested);
     expect(applyOp(outdent, nested)).toEqual(flat);
   });
+
+  test("move down leaves nested ordered lists and code block lines alone", () => {
+    const input = [
+      "1. |^|a",
+      "2. b",
+      "   1. b1",
+      "   2. b2",
+      "   ```",
+      "   1. not a list",
+      "   2. still code",
+      "   ```",
+      "3. c",
+      "",
+    ].join("\n");
+    expect(applyOp(moveDown, input)).toBe(
+      [
+        "1. b",
+        "   1. b1",
+        "   2. b2",
+        "   ```",
+        "   1. not a list",
+        "   2. still code",
+        "   ```",
+        "2. |^|a",
+        "3. c",
+        "",
+      ].join("\n"),
+    );
+  });
 });
 
 describe("Edge cases", () => {
@@ -964,5 +994,142 @@ describe("Several list items selected", () => {
     expect(applyRangeOp(moveUp, "- p\n  - a\n|<|  - b|>|\n")).toEqual(
       "- p\n|<|  - b|>|\n  - a\n",
     );
+  });
+});
+
+describe("List item move to gap", () => {
+  const gapText = (
+    text: string,
+    itemPos: number,
+    gap: number,
+    selection = itemPos,
+  ) => {
+    const result = moveListItemToGap(
+      text,
+      parseMarkdown(text),
+      itemPos,
+      gap,
+      selection,
+      selection,
+    );
+    return result && result !== "blocked" ? result : null;
+  };
+  const ordered = (count: number, prefix = "") =>
+    Array.from(
+      { length: count },
+      (_, i) => `${prefix}${i + 1}. item ${i + 1}`,
+    ).join("\n");
+
+  test("moves a checkbox item with its children and across mixed bullet markers", () => {
+    expect(
+      gapText("- [ ] one\n- [ ] two\n  - [ ] child\n- [x] three\n", 0, 3)?.text,
+    ).toBe("- [ ] two\n  - [ ] child\n- [x] three\n- [ ] one\n");
+    const text = "- first\n* second\n+ third\n";
+    const cursor = text.indexOf("first") + 2;
+    const result = gapText(text, 0, 3, cursor);
+    expect(result?.text).toBe("* second\n+ third\n- first\n");
+    expect(result?.from).toBe(result!.text.indexOf("first") + 2);
+
+    expect(gapText("- one\n- two\n", 0, 0)).toEqual({
+      text: "- one\n- two\n",
+      from: 0,
+      to: 0,
+    });
+    expect(gapText("- one\n- two\n", 0, 1)).toEqual({
+      text: "- one\n- two\n",
+      from: 0,
+      to: 0,
+    });
+    expect(
+      moveListItemToGap("- one\n", parseMarkdown("- one\n"), 0, -1),
+    ).toBeNull();
+    expect(
+      moveListItemToGap("- one\n", parseMarkdown("- one\n"), 0, 3),
+    ).toBeNull();
+  });
+
+  test("renumbers ordered items across 9 to 10 and preserves the delimiter", () => {
+    const text = ordered(10);
+    const cursor = text.indexOf("item 1");
+    const result = gapText(text, 0, 10, cursor);
+    const lines = result!.text.split("\n");
+    expect(lines[0]).toBe("1. item 2");
+    expect(lines[9]).toBe("10. item 1");
+    expect(result?.from).toBe(result!.text.lastIndexOf("item 1"));
+
+    const delim = "1) first\n2) second\n";
+    expect(
+      gapText(delim, delim.indexOf("first"), 2, delim.indexOf("first")),
+    ).toEqual({
+      text: "1) second\n2) first\n",
+      from: "1) second\n2) first\n".indexOf("first"),
+      to: "1) second\n2) first\n".indexOf("first"),
+    });
+  });
+
+  test("keeps child lines nested when marker width changes", () => {
+    const text = `${ordered(8)}\n9. item 9\n   - child of 9\n10. item 10\n    - child of 10\n`;
+    const childPos = text.indexOf("child of 9") + 2;
+    const result = gapText(text, text.indexOf("9. item 9"), 10, childPos);
+    expect(result?.text).toBe(
+      `${ordered(8)}\n9. item 10\n   - child of 10\n10. item 9\n    - child of 9\n`,
+    );
+    expect(result?.from).toBe(result!.text.indexOf("child of 9") + 2);
+    const items =
+      parseMarkdown(result!.text)
+        .children?.find((c) => c.type === "OrderedList")
+        ?.children?.filter((c) => c.type === "ListItem") ?? [];
+    expect(items).toHaveLength(10);
+    expect(items[9].children?.some((c) => c.type === "BulletList")).toBe(true);
+
+    const movedBack = gapText(text, text.indexOf("10. item 10"), 0);
+    expect(
+      movedBack?.text.startsWith("1. item 10\n   - child of 10\n2. item 1\n"),
+    ).toBe(true);
+    expect(
+      movedBack?.text.endsWith("9. item 8\n10. item 9\n    - child of 9\n"),
+    ).toBe(true);
+
+    const quote = `${ordered(8, "> ")}\n> 9. item 9\n>    - child of 9\n> 10. item 10\n`;
+    const quoted = gapText(quote, quote.indexOf("9. item 9"), 10);
+    expect(quoted?.text).toBe(
+      `${ordered(8, "> ")}\n> 9. item 10\n> 10. item 9\n>     - child of 9\n`,
+    );
+    const q = parseMarkdown(quoted!.text)
+      .children?.find((c) => c.type === "Blockquote")
+      ?.children?.find((c) => c.type === "OrderedList");
+    expect(
+      q?.children
+        ?.filter((c) => c.type === "ListItem")[9]
+        .children?.some((c) => c.type === "BulletList"),
+    ).toBe(true);
+  });
+
+  test("renumbers only sibling markers, leaving nested lists and code blocks alone", () => {
+    const text = [
+      "1. a",
+      "2. b",
+      "   1. b1",
+      "   2. b2",
+      "   ```",
+      "   1. not a list",
+      "   2. still code",
+      "   ```",
+      "3. c",
+      "",
+    ].join("\n");
+    const expected = [
+      "1. b",
+      "   1. b1",
+      "   2. b2",
+      "   ```",
+      "   1. not a list",
+      "   2. still code",
+      "   ```",
+      "2. c",
+      "3. a",
+      "",
+    ].join("\n");
+    expect(gapText(text, 0, 3)?.text).toBe(expected);
   });
 });
