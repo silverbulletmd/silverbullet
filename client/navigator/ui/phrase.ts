@@ -13,39 +13,69 @@ import type { Row } from "../types.ts";
 const TAG_SOURCE =
   /#(?:(?:\d*[^\d\s!@#$%^&*(),.?":{}|<>\\][^\s!@#$%^&*(),.?":{}|<>\\]*)|(?:<[^>\n]+>))/
     .source;
-const tagRegex = new RegExp(TAG_SOURCE, "g");
+const TAG_TOKEN_SOURCE = `!?(?:${TAG_SOURCE})`;
+const tagTokenRegex = new RegExp(TAG_TOKEN_SOURCE, "g");
 
 export type PhraseParts = {
   /** Bare tag names the phrase named, without their `#`. */
   tags: string[];
+  /** Bare tag names prefixed with `!#` to exclude. */
+  excludedTags: string[];
   /** What is left to rank against, with the tags taken out. */
   rest: string;
 };
 
 /**
- * Splits `meeting #work` into tag filters and the phrase to fuzzy-match.
+ * Splits `meeting #work !#archive` into include/exclude tag filters and the
+ * phrase to fuzzy-match.
  */
 export function splitHashtags(phrase: string): PhraseParts {
-  const matches = phrase.match(tagRegex);
-  if (!matches) return { tags: [], rest: phrase };
+  const matches = phrase.match(tagTokenRegex);
+  if (!matches) return { tags: [], excludedTags: [], rest: phrase };
+  const tags: string[] = [];
+  const excludedTags: string[] = [];
+  for (const match of matches) {
+    if (match.startsWith("!")) {
+      excludedTags.push(extractHashtag(match.slice(1)));
+    } else {
+      tags.push(extractHashtag(match));
+    }
+  }
   return {
-    tags: matches.map(extractHashtag),
-    rest: phrase.replaceAll(tagRegex, "").trim(),
+    tags,
+    excludedTags,
+    rest: phrase.replaceAll(tagTokenRegex, "").trim(),
   };
 }
 
 /**
- * Whether a row carries every named tag. Prefix matching: `#meet` finds
- * `#meeting`. A row with no tags at all matches nothing, so a tagged phrase
- * never falls back to the whole space.
+ * Whether a row carries every named tag and none of the excluded tags.
+ * Prefix matching: `#meet` finds `#meeting`. A row with no tags at all fails
+ * closed when include tags are given, so a tagged phrase never falls back to
+ * the whole space.
  */
-export function matchesTags(row: Row, tags: string[]): boolean {
-  if (tags.length === 0) return true;
+export function matchesTags(
+  row: Row,
+  tags: string[],
+  excludedTags: string[] = [],
+): boolean {
+  if (tags.length === 0 && excludedTags.length === 0) return true;
   const own = row.obj?.tags;
-  if (!Array.isArray(own)) return false;
-  return tags.every((tag) =>
-    own.some((it: unknown) => typeof it === "string" && it.startsWith(tag)),
-  );
+  const rowTags = Array.isArray(own)
+    ? own.filter((it: unknown): it is string => typeof it === "string")
+    : undefined;
+  if (tags.length > 0) {
+    if (!rowTags) return false;
+    if (!tags.every((tag) => rowTags.some((it) => it.startsWith(tag)))) {
+      return false;
+    }
+  }
+  if (excludedTags.length > 0 && rowTags) {
+    if (excludedTags.some((tag) => rowTags.some((it) => it.startsWith(tag)))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
