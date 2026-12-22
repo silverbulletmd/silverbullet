@@ -1,7 +1,11 @@
 import { editor, space } from "@silverbulletmd/silverbullet/syscalls";
 
-function countWords(str: string): number {
-  const matches = str.match(/[\w\d'-]+/gi);
+export function countWords(str: string): number {
+  // A word is letters, digits and combining marks in any script, optionally
+  // joined by an apostrophe, hyphen or underscore. Lone "-" and "---" don't count.
+  const matches = str.match(
+    /[\p{L}\p{N}\p{M}]+(?:['’_-][\p{L}\p{N}\p{M}]+)*/gu,
+  );
   return matches ? matches.length : 0;
 }
 
