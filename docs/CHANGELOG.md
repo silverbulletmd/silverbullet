@@ -1,6 +1,7 @@
 An attempt at documenting the changes/new features introduced in each release.
 
 ## Edge
+* New built-in HTML viewer: `.html` and `.htm` documents now open rendered, with their scripts, in a sandbox that isolates them from SilverBullet, your session and your space. They are offline by default, with **Allow network** and **Source** toggles in its toolbar ([[Reference/Internals/Plugs/Document Editor#Viewing HTML documents]]). HTML documents are no longer opened in the text editor.
 * **Space Lua now compiles to JavaScript** instead of being interpreted. Lua-heavy code (loops, function calls, table work) runs several times faster, up to 40× for numeric loops, with far less garbage collection. Compiled scripts are shared through the server: the built-in Library's scripts come precompiled, and once one client has compiled your space's own scripts, every client and device loads them compiled, also offline, so your space's Lua loads faster after the first load. 
   * A `-- lazy: true` line lets a `space-lua` block defer function and table definitions until first use. Blocks that export plain values or need computed initializers still run at boot ([[Reference/Space Lua#Definition loading]]).
   * Fix: in a `repeat … until` loop, the `until` condition now sees locals declared in the loop body, as in standard Lua.
