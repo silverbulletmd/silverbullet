@@ -35,4 +35,21 @@ test.describe("task workflows", () => {
     await gotoSilverBulletPage(page, sbServer, "Tasks");
     await expect(checkboxes.first()).toBeChecked();
   });
+
+  test("clicking beside a checkbox, inside its pointer area, toggles it", async ({
+    page,
+    sbServer,
+  }) => {
+    await gotoSilverBulletPage(page, sbServer, "Tasks");
+    const wrapper = page.locator("#sb-editor .sb-checkbox").first();
+    await expect(wrapper.locator("input[type='checkbox']")).not.toBeChecked();
+
+    // Left edge of the wrapper, outside the input itself.
+    await wrapper.click({ position: { x: 1, y: 4 } });
+    await waitForPersistedContent(
+      sbServer,
+      "Tasks.md",
+      /\* \[x\] Order supplies/,
+    );
+  });
 });

@@ -13,7 +13,7 @@ import { decoratorStateField, isCursorInRange } from "../util.ts";
 /**
  * Widget to render checkbox for a task list item.
  */
-class CheckboxWidget extends WidgetType {
+export class CheckboxWidget extends WidgetType {
   private dom?: HTMLElement;
 
   constructor(
@@ -43,7 +43,20 @@ class CheckboxWidget extends WidgetType {
       e.stopPropagation();
       e.preventDefault();
     });
-    checkbox.addEventListener("mouseup", (e) => {
+    // The whole wrapper is the click target (it shows a pointer cursor), but
+    // only a left-button press that started on it counts, so releasing a
+    // text selection or a right-click over it does not toggle the task.
+    let pressed = false;
+    wrap.addEventListener("mousedown", (e) => {
+      pressed = e.button === 0;
+    });
+    wrap.addEventListener("mouseleave", () => {
+      pressed = false;
+    });
+    wrap.addEventListener("mouseup", (e) => {
+      const isClick = pressed && e.button === 0;
+      pressed = false;
+      if (!isClick) return;
       e.stopPropagation();
       // Resolve at click time: edits may have moved the decoration.
       let pos = this.fallbackPos;
@@ -59,10 +72,10 @@ class CheckboxWidget extends WidgetType {
       this.clickCallback(pos);
     });
     let touchCount = 0;
-    checkbox.addEventListener("touchmove", () => {
+    wrap.addEventListener("touchmove", () => {
       touchCount++;
     });
-    checkbox.addEventListener("touchend", (e) => {
+    wrap.addEventListener("touchend", (e) => {
       if (touchCount === 0) {
         e.stopPropagation();
         e.preventDefault();
