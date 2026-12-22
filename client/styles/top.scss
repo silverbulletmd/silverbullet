@@ -143,6 +143,12 @@
         &:focus {
           box-shadow: none;
         }
+
+        &:focus-visible {
+          outline: var(--ui-focus-ring);
+          outline-offset: 2px;
+          border-radius: 4px;
+        }
       }
     }
   }
@@ -151,6 +157,12 @@
     display: flex;
     flex: 0 0 auto;
     text-align: right;
+
+    button:focus-visible {
+      outline: var(--ui-focus-ring);
+      outline-offset: 1px;
+      border-radius: 4px;
+    }
 
     &.hamburger button.expander {
       display: none;

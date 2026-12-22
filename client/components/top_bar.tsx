@@ -109,7 +109,12 @@ function NotificationList({
 }) {
   useEditorPaneMetrics();
   return (
-    <div className="sb-notifications">
+    <div
+      className="sb-notifications"
+      role="status"
+      aria-live="polite"
+      aria-label="Notifications"
+    >
       {notifications.map((notification) => (
         <div
           key={notification.id}
@@ -136,7 +141,9 @@ function NotificationList({
           )}
           {notification.persistent && (
             <button
+              type="button"
               className="sb-notification-dismiss"
+              aria-label="Dismiss notification"
               onClick={(e) => {
                 e.stopPropagation();
                 onDismiss(notification.id);
@@ -169,14 +176,24 @@ function SyncProgressIndicator({
   const label = type
     ? `${type[0].toUpperCase()}${type.slice(1).replace(/e$/, "")}ing`
     : "";
+  const value = Math.max(0, Math.min(100, Math.round(percentage)));
   return (
     <div className="sb-sync-progress">
       <div
         className="progress-wrapper"
+        role="progressbar"
+        aria-label={label ? `${label} progress` : "Progress"}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={value}
         title={`${type} progress: ${percentage}%`}
       >
-        {withLabel && <span className="progress-label">{label}</span>}
-        <div className="progress-bar">
+        {withLabel && (
+          <span className="progress-label" aria-hidden="true">
+            {label}
+          </span>
+        )}
+        <div className="progress-bar" aria-hidden="true">
           <div
             className="progress-ring"
             style={`background: conic-gradient(${color} ${percentage}%, var(--progress-background-color) 0);`}
@@ -214,6 +231,7 @@ function ActionButtons({
               }
             }}
             title={actionButton.description}
+            aria-label={actionButton.description}
             aria-pressed={actionButton.pressed}
             className={actionButton.class}
             aria-haspopup={actionButton.hasPopup ? "menu" : undefined}
@@ -288,6 +306,7 @@ function PageNameEditor({
     >
       <Input
         class="sb-page-name-editor"
+        aria-label="Page name"
         value={name}
         readOnly={readOnly}
         onInput={(e) => {
