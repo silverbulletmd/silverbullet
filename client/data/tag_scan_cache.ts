@@ -13,6 +13,7 @@ type ScanLimits = {
  */
 export class TagScanCache {
   private memo = new Map<string, { rows: KV[]; at: number }>();
+  private sweepTimer: ReturnType<typeof setTimeout> | undefined;
   private inFlight = new Map<string, Promise<KV[] | undefined>>();
   // Bumped on every invalidation, so a scan that was already running when a
   // write landed doesn't memoize what it read before the write.
@@ -50,7 +51,11 @@ export class TagScanCache {
    */
   isMemoized(tag: string): boolean {
     const memo = this.memo.get(tag);
-    return !!memo && performance.now() - memo.at < this.limits.scanMemoTTLMs;
+    if (!memo) return false;
+    if (performance.now() - memo.at < this.limits.scanMemoTTLMs) return true;
+    this.memo.delete(tag);
+    if (this.memo.size === 0) this.cancelSweep();
+    return false;
   }
 
   /** Without `tags`, drops every tag's memo. */
@@ -59,6 +64,7 @@ export class TagScanCache {
       this.allGeneration++;
       this.memo.clear();
       this.inFlight.clear();
+      this.cancelSweep();
       return;
     }
     for (const tag of tags) {
@@ -66,6 +72,7 @@ export class TagScanCache {
       this.memo.delete(tag);
       this.inFlight.delete(tag);
     }
+    if (this.memo.size === 0) this.cancelSweep();
   }
 
   /** Forgets everything, including which tags are too big. */
@@ -76,6 +83,37 @@ export class TagScanCache {
 
   private generation(tag: string): string {
     return `${this.allGeneration}:${this.generations.get(tag) ?? 0}`;
+  }
+
+  private cancelSweep(): void {
+    if (this.sweepTimer !== undefined) {
+      clearTimeout(this.sweepTimer);
+      this.sweepTimer = undefined;
+    }
+  }
+
+  /** Drops memos past their TTL, then wakes again when the next one is due. */
+  private pruneExpired(): void {
+    const now = performance.now();
+    for (const [tag, memo] of this.memo) {
+      if (now - memo.at >= this.limits.scanMemoTTLMs) this.memo.delete(tag);
+    }
+    this.scheduleSweep();
+  }
+
+  private scheduleSweep(): void {
+    if (this.sweepTimer !== undefined || this.memo.size === 0) return;
+    const ttl = Math.max(0, this.limits.scanMemoTTLMs);
+    let oldestAt = Number.POSITIVE_INFINITY;
+    for (const memo of this.memo.values()) {
+      if (memo.at < oldestAt) oldestAt = memo.at;
+    }
+    const delay = Math.max(0, oldestAt + ttl - performance.now());
+    this.sweepTimer = setTimeout(() => {
+      this.sweepTimer = undefined;
+      this.pruneExpired();
+    }, delay);
+    (this.sweepTimer as any)?.unref?.();
   }
 
   /** The memoized rows, or undefined once the tag proves too big. */
@@ -93,8 +131,12 @@ export class TagScanCache {
         }
         rows.push(row);
       }
-      if (this.generation(tag) === generation) {
+      if (
+        this.generation(tag) === generation &&
+        this.limits.scanMemoTTLMs > 0
+      ) {
         this.memo.set(tag, { rows, at: performance.now() });
+        this.scheduleSweep();
       }
       return rows;
     })();

@@ -1,3 +1,4 @@
+import type { KV } from "@silverbulletmd/silverbullet/type/datastore";
 import type { ObjectValue } from "@silverbulletmd/silverbullet/type/index";
 import { describe, expect, test } from "vitest";
 import { Config } from "../config.ts";
@@ -10,6 +11,7 @@ import { DataStore } from "./datastore.ts";
 import { MemoryKvPrimitives } from "./memory_kv_primitives.ts";
 import { DataStoreMQ } from "./mq.datastore.ts";
 import { ObjectIndex } from "./object_index.ts";
+import { TagScanCache } from "./tag_scan_cache.ts";
 
 function makeCountingObjectIndex() {
   const kv = new MemoryKvPrimitives();
@@ -142,5 +144,22 @@ describe("ObjectIndex scans bigger than scanMemoMaxRows", () => {
       expect(await queryPages(objectIndex)).toHaveLength(11 + i);
       expect(scansOf("page") - before).toBe(1);
     }
+  });
+});
+
+describe("TagScanCache expiry", () => {
+  test("drops memoized scans once their TTL passes", async () => {
+    const cache = new TagScanCache(
+      async function* (): AsyncIterable<KV> {
+        yield { key: ["idx", "page"], value: {} };
+      },
+      { scanMemoTTLMs: 25, scanMemoMaxRows: 100 },
+    );
+    for await (const _row of cache.rows("page")) {
+      // drain
+    }
+    expect((cache as any).memo.size).toBe(1);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect((cache as any).memo.size).toBe(0);
   });
 });
