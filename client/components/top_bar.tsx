@@ -181,7 +181,7 @@ function SyncProgressIndicator({
             className="progress-ring"
             style={`background: conic-gradient(${color} ${percentage}%, var(--progress-background-color) 0);`}
           />
-          <div className="progress-hole">{percentage}</div>
+          <div className="progress-hole">{percentage}%</div>
         </div>
       </div>
     </div>
