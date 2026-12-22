@@ -1,5 +1,6 @@
+// `\|` is the table-cell escape for `|`, so it also separates page and alias.
 export const wikiLinkRegex =
-  /(?<leadingTrivia>!?\[\[)(?<stringRef>.*?)(?:\|(?<alias>.*?))?(?<trailingTrivia>\]\])/g;
+  /(?<leadingTrivia>!?\[\[)(?<stringRef>.*?)(?:(?<pipe>\\?\|)(?<alias>.*?))?(?<trailingTrivia>\]\])/g;
 export const mdLinkRegex =
   /!?\[(?<title>[^\]\\]*(?:\\.[^\]\\]*)*)\]\((?<url>.+)\)/g;
 // `[` and `]` end a bare tag, so `[org/repo#697](url)` still parses as a link.
