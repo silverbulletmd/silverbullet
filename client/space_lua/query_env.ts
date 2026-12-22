@@ -1,3 +1,4 @@
+import { isTaggedFloat } from "./numeric.ts";
 import {
   LuaEnv,
   luaGet,
@@ -47,6 +48,7 @@ export class RowEnv extends LuaEnv {
       typeof r !== "object" ||
       r === null ||
       Array.isArray(r) ||
+      isTaggedFloat(r) ||
       !Object.hasOwn(r, key) ||
       r[key] === undefined
     ) {
@@ -68,6 +70,7 @@ export class RowEnv extends LuaEnv {
       typeof r === "object" &&
       r !== null &&
       !Array.isArray(r) &&
+      !isTaggedFloat(r) &&
       Object.hasOwn(r, key) &&
       r[key] !== undefined
     );
