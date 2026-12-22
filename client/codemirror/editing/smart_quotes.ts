@@ -15,7 +15,87 @@ const straightQuoteContexts = [
   "Attribute",
   "LuaDirective",
   "HTMLTag",
+  "WikiLink",
+  "LinkTitle",
+  "URL",
 ];
+
+/**
+ * Text-based fallback for constructs that have not been closed yet while
+ * typing left-to-right (so the syntax tree does not contain their node yet):
+ * unclosed inline code backticks, HTML tags, wiki links (`[[`), and markdown
+ * link destinations/titles (`](`).
+ */
+export function isInUnclosedStraightQuoteContext(textBefore: string): boolean {
+  let codeTicks = 0;
+  let inHtmlTag = false;
+  let inWikiLink = false;
+  let linkParenDepth = 0;
+
+  for (let i = 0; i < textBefore.length; i++) {
+    const ch = textBefore[i];
+
+    if (codeTicks > 0) {
+      if (ch === "`") {
+        let count = 1;
+        while (i + count < textBefore.length && textBefore[i + count] === "`") {
+          count++;
+        }
+        if (count === codeTicks) {
+          codeTicks = 0;
+        }
+        i += count - 1;
+      }
+      continue;
+    }
+
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+
+    if (ch === "`") {
+      let count = 1;
+      while (i + count < textBefore.length && textBefore[i + count] === "`") {
+        count++;
+      }
+      codeTicks = count;
+      i += count - 1;
+      continue;
+    }
+
+    if (inWikiLink) {
+      if (ch === "]" && textBefore[i + 1] === "]") {
+        inWikiLink = false;
+        i++;
+      }
+      continue;
+    }
+
+    if (linkParenDepth > 0) {
+      if (ch === "(") {
+        linkParenDepth++;
+      } else if (ch === ")") {
+        linkParenDepth--;
+      }
+      continue;
+    }
+
+    if (ch === "<") {
+      inHtmlTag = true;
+    } else if (ch === ">") {
+      inHtmlTag = false;
+    } else if (ch === "[" && textBefore[i + 1] === "[") {
+      inWikiLink = true;
+      i++;
+    } else if (ch === "]" && textBefore[i + 1] === "(") {
+      linkParenDepth = 1;
+      i++;
+    }
+  }
+
+  return codeTicks > 0 || inHtmlTag || inWikiLink || linkParenDepth > 0;
+}
 
 // TODO: Add support for selection (put quotes around or create blockquote block?)
 function keyBindingForQuote(
@@ -47,14 +127,11 @@ function keyBindingForQuote(
         }
       }
 
-      // Text-based fallback: detect if we're inside an unclosed HTML tag
-      // (handles incomplete tags like `<marquee class=` that the parser
-      // doesn't recognize as HTMLTag yet)
+      // Text-based fallback: detect unclosed constructs while typing
+      // left-to-right (inline code, HTML tags, wiki links, link titles)
       const line = target.state.doc.lineAt(cursorPos);
       const textBefore = target.state.sliceDoc(line.from, cursorPos);
-      const lastOpen = textBefore.lastIndexOf("<");
-      const lastClose = textBefore.lastIndexOf(">");
-      if (lastOpen > lastClose) {
+      if (isInUnclosedStraightQuoteContext(textBefore)) {
         return false;
       }
       // Same for `${…}`: an unterminated Lua string stops the parser from
