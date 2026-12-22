@@ -424,6 +424,10 @@ export class HttpSpacePrimitives implements SpacePrimitives {
     if (res.status === 404) {
       throw notFoundError;
     }
+    if (!res.ok) {
+      // E.g. a proxy's 429: its body must never be taken for file content
+      throw new Error(`Failed to read file: ${res.status}`);
+    }
     return {
       data: new Uint8Array(await res.arrayBuffer()),
       meta: headersToFileMeta(path, res.headers)!,
@@ -479,6 +483,9 @@ export class HttpSpacePrimitives implements SpacePrimitives {
     );
     if (res.status === 412) {
       throw new PreconditionFailedError(`Precondition failed for ${path}`);
+    }
+    if (!res.ok) {
+      throw new Error(`Failed to write file: ${res.status}`);
     }
     return {
       meta: headersToFileMeta(path, res.headers)!,
