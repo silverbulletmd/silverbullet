@@ -1250,3 +1250,27 @@ test("rename_out_of_locked_folder_writes_nothing", async () => {
   expect((await space.readPage("Library/Guide")).text).toBe("A guide");
   expect((await space.readPage("Index")).text).toBe("See [[Library/Guide]]");
 });
+
+test("renaming updates every linking page across concurrent writes", async () => {
+  const { space, system } = createMockSystem();
+  system.registerSyscalls([], {
+    "editor.save": () => {},
+    "editor.getCurrentPage": () => "Unrelated/Page",
+    "editor.getCurrentPath": () => "Unrelated/Page",
+    "editor.flashNotification": () => {},
+    "editor.navigate": () => {},
+  });
+  await space.writePage("Target", "Target page");
+  await indexPageForTest("Target", "Target page");
+  const links = Array.from({ length: 12 }, (_, i) => `Link${i}`);
+  for (const name of links) {
+    const text = `See [[Target]] (${name})`;
+    await space.writePage(name, text);
+    await indexPageForTest(name, text);
+  }
+
+  expect(await batchRenameFiles([["Target.md", "Moved.md"]])).toBe(true);
+  for (const name of links) {
+    expect((await space.readPage(name)).text).toBe(`See [[Moved]] (${name})`);
+  }
+});
