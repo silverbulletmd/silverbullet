@@ -222,6 +222,14 @@ s, e = string.find("abcabc", "abc", 2)
 assertEqual(s, 4)
 assertEqual(e, 6)
 
+-- Find with negative init (counts from the end)
+s, e = string.find("xaxa", "a", -2)
+assertEqual(s, 4)
+assertEqual(e, 4)
+s, e = string.find("xaxa", "a", -10)
+assertEqual(s, 2)
+assertEqual(e, 2)
+
 -- Find returns nil (not false)
 assert(string.find("a", "b") == nil)
 assert(not (string.find("a", "b") ~= nil))
@@ -245,6 +253,9 @@ assert(not (string.match("a", "b") ~= nil))
 -- Match with init
 local initMatch = string.match("hello world", "(world)", 7)
 assertEqual(initMatch, "world")
+
+-- Match with negative init
+assertEqual(string.match("aaaa", "()a", -2), 3)
 
 -- 13. string.gmatch
 
@@ -282,6 +293,14 @@ for mm in string.gmatch("from=world, to=Lua", "%w+=%w+") do
 end
 assertEqual(t2[1], "from=world")
 assertEqual(t2[2], "to=Lua")
+
+-- gmatch with negative init
+local t3 = {}
+for pos in string.gmatch("xaxa", "()a", -2) do
+    table.insert(t3, pos)
+end
+assertEqual(#t3, 1)
+assertEqual(t3[1], 4)
 
 -- 14. string.gsub
 
