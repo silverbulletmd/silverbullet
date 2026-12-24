@@ -1,6 +1,5 @@
 import {
-  encodePageURI,
-  encodeRef,
+  encodeRefTarget,
   parseToRef,
 } from "@silverbulletmd/silverbullet/lib/ref";
 import {
@@ -31,7 +30,8 @@ export function wikiLinkTag(
 
   const ref = parseToRef(link);
   if (ref) {
-    href = `/${encodePageURI(encodeRef(ref))}`;
+    const target = encodeRefTarget(ref);
+    href = target.startsWith("#") ? target : `/${target}`;
   }
 
   return {
