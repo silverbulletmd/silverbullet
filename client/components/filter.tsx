@@ -177,9 +177,10 @@ export function FilterList({
                   setSelectionOption(
                     Math.min(matchingOptions.length - 1, selectedOption + 5),
                   );
-                } else if (e.key === "Home") {
+                } else if (e.key === "Home" && !e.shiftKey) {
+                  // With Shift, Home and End select text in the box instead
                   setSelectionOption(0);
-                } else if (e.key === "End") {
+                } else if (e.key === "End" && !e.shiftKey) {
                   setSelectionOption(matchingOptions.length - 1);
                 } else if (
                   e.key === " " &&
