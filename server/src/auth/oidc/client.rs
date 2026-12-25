@@ -29,6 +29,7 @@ pub struct Authorization {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct OrganizationClaims {
     hd: Option<String>,
+    xms_edov: Option<bool>,
 }
 impl AdditionalClaims for OrganizationClaims {}
 
@@ -213,11 +214,16 @@ pub async fn finish(
             return Err("Access token hash did not validate".into());
         }
     }
+    let entra = config.is_microsoft_entra();
     let mut identity = VerifiedIdentity {
         issuer: claims.issuer().as_str().to_string(),
         subject: claims.subject().as_str().to_string(),
         email: claims.email().map(|value| value.as_str().to_string()),
-        email_verified: claims.email_verified() == Some(true),
+        email_verified: if entra {
+            claims.additional_claims().xms_edov == Some(true)
+        } else {
+            claims.email_verified() == Some(true)
+        },
         full_name: claims
             .name()
             .and_then(|name| name.get(None))
@@ -238,7 +244,8 @@ pub async fn finish(
                 "Provider UserInfo did not validate"
             })?;
         identity.email = info.email().map(|value| value.as_str().to_string());
-        identity.email_verified = info.email_verified() == Some(true);
+        // xms_edov only vouches for the ID token's email.
+        identity.email_verified = !entra && info.email_verified() == Some(true);
         if identity.full_name.is_none() {
             identity.full_name = info
                 .name()
