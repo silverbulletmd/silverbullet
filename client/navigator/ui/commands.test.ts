@@ -154,6 +154,26 @@ describe("selecting a tree node when folders are selectable", () => {
     expect([...expanded()]).toEqual(["Projects"]);
   });
 
+  it("a manual-expand folder opens its page on click without expanding", async () => {
+    const { cmd, selected, expanded } = setup(true);
+    const manualFolder: TreeNode = {
+      ...treeNode("Literature", true),
+      row: {
+        obj: {
+          name: "Literature",
+          pageDecoration: { tree: { expand: "manual" } },
+        },
+      } as any,
+    };
+    await cmd.selectTreeNode(manualFolder);
+    expect(selected).toEqual([
+      { name: "Literature", pageDecoration: { tree: { expand: "manual" } } },
+    ]);
+    expect([...expanded()]).toEqual([]);
+    cmd.toggleExpanded("Literature");
+    expect([...expanded()]).toEqual(["Literature"]);
+  });
+
   it("a leaf is unaffected", async () => {
     const { cmd, selected, navigated } = setup(true);
     const leaf = { ...treeNode("Projects/Notes", true), isFolder: false };

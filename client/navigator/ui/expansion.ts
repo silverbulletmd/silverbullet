@@ -1,4 +1,35 @@
+import { rowPath } from "../../../plug-api/ui/tree_model.ts";
+import type { Row } from "../../../plug-api/ui/tree_types.ts";
 import type { ViewMeta } from "../types.ts";
+
+/** Returns whether a row configures manual-only tree expansion via `pageDecoration.tree.expand`. */
+export function isManualExpandFolder(obj?: Record<string, any>): boolean {
+  return obj?.pageDecoration?.tree?.expand === "manual";
+}
+
+/**
+ * Filters `ancestors` for automatic reveal (`followEditor`), stopping at the
+ * first ancestor marked `expand: "manual"` that is currently collapsed so
+ * neither it nor deeper subfolders expand behind it.
+ */
+export function revealableAncestors(
+  ancestors: string[],
+  rows: readonly Row[],
+  expanded: Set<string>,
+  expandAll: boolean,
+): string[] {
+  const manual = new Set<string>();
+  for (const row of rows) {
+    if (isManualExpandFolder(row.obj)) manual.add(rowPath(row));
+  }
+  const out: string[] = [];
+  for (const anc of ancestors) {
+    const open = expandAll ? !expanded.has(anc) : expanded.has(anc);
+    if (manual.has(anc) && !open) break;
+    out.push(anc);
+  }
+  return out;
+}
 
 /**
  * Where a view's tree state is persisted, or `undefined` for a view whose
