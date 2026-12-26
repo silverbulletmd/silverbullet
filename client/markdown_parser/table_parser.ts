@@ -9,6 +9,20 @@ import type {
 } from "@lezer/markdown";
 import { tags as t } from "@lezer/highlight";
 
+function findCodeSpanEnd(line: string, start: number): number {
+  const backtickRuns = /`+/g;
+  backtickRuns.lastIndex = start;
+  const opening = backtickRuns.exec(line)!;
+  for (
+    let closing = backtickRuns.exec(line);
+    closing;
+    closing = backtickRuns.exec(line)
+  ) {
+    if (closing[0].length === opening[0].length) return backtickRuns.lastIndex;
+  }
+  return 0;
+}
+
 function parseRow(
   cx: BlockContext,
   line: string,
@@ -38,6 +52,7 @@ function parseRow(
   // Track bracket nesting depth to protect `|` inside `[[wikilink]]`s,
   // `[attribute: value]`s (and any future bracket-delimited syntax).
   let bracketDepth = 0;
+  let codeSpanEnd = 0;
   for (let i = startI; i < line.length; i++) {
     const next = line.charCodeAt(i);
 
@@ -51,10 +66,14 @@ function parseRow(
         continue;
       }
     }
-    if (next === 91 /* '[' */) {
-      bracketDepth++;
-    } else if (next === 93 /* ']' */) {
-      if (bracketDepth > 0) bracketDepth--;
+    if (i >= codeSpanEnd) {
+      if (next === 96 /* '`' */ && !esc && line.charCodeAt(i - 1) !== 96) {
+        codeSpanEnd = findCodeSpanEnd(line, i);
+      } else if (next === 91 /* '[' */) {
+        bracketDepth++;
+      } else if (next === 93 /* ']' */ && bracketDepth > 0) {
+        bracketDepth--;
+      }
     }
 
     if (next === 124 /* '|' */ && !esc && bracketDepth === 0) {
@@ -65,6 +84,8 @@ function parseRow(
         elts.push(cx.elt("TableDelimiter", i + offset, i + offset + 1));
       }
       cellStart = cellEnd = -1;
+      // Unescaped pipes also split GFM cells inside backticks.
+      codeSpanEnd = 0;
     } else if (esc || (next !== 32 && next !== 9)) {
       if (cellStart < 0) cellStart = i;
       cellEnd = i + 1;
