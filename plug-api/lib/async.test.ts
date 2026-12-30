@@ -131,6 +131,26 @@ test("processWithConcurrency test - error handling", async () => {
   }
 });
 
+test("processWithConcurrency stops and settles its workers before rejecting", async () => {
+  const started: number[] = [];
+  let running = 0;
+  await expect(
+    processWithConcurrency(
+      [0, 1, 2, 3, 4, 5],
+      async (item) => {
+        started.push(item);
+        running++;
+        await sleep(item === 0 ? 1 : 10);
+        running--;
+        if (item === 0) throw new Error("first");
+      },
+      2,
+    ),
+  ).rejects.toThrow("first");
+  expect(running).toBe(0);
+  expect(started).toEqual([0, 1]);
+});
+
 test("Batch test", async () => {
   const elements = Array.from(Array(100).keys());
   const multiplied = await batchRequests(

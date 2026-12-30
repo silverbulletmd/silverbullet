@@ -12,7 +12,9 @@ import type { BaseStore } from "./base_store.ts";
 import { isStdLibFile } from "./constants.ts";
 import { inReadOnlyFolder } from "./read_only_folders.ts";
 import { RefusedWrites } from "./refused_writes.ts";
+import { type ExpectedLocal, localStillExpected } from "./expected_local.ts";
 import { syncFolders } from "./folder_sync.ts";
+import { applyLocalDeletions, type LocalDeletion } from "./local_deletions.ts";
 import {
   PermissionDeniedError,
   PreconditionFailedError,
@@ -66,6 +68,17 @@ export type InitialPullMarker = {
   phase: "downloading" | "reconciling";
 };
 
+function takeEntry<V>(map: Map<string, V>, path: string): () => void {
+  const value = map.get(path);
+  if (value === undefined) {
+    return () => {};
+  }
+  map.delete(path);
+  return () => {
+    if (!map.has(path)) map.set(path, value);
+  };
+}
+
 export class SyncSnapshot {
   /** Set while an initial pull is unfinished; validated by its restore. */
   public initialPull?: InitialPullMarker;
@@ -96,6 +109,22 @@ export class SyncSnapshot {
     this.remoteHashes = remoteHashes;
     this.baseHashes = baseHashes;
     this.folders = folders;
+  }
+
+  /**
+   * Drops everything recorded about `path`. The returned function puts it
+   * back, except where something newer has been recorded since.
+   */
+  forget(path: string): () => void {
+    const restores = [
+      takeEntry(this.files, path),
+      takeEntry(this.nonSyncedFiles, path),
+      takeEntry(this.remoteHashes, path),
+      takeEntry(this.baseHashes, path),
+    ];
+    return () => {
+      for (const restore of restores) restore();
+    };
   }
 
   toJSON(): any {
@@ -187,14 +216,6 @@ async function readFromSecondary(
   }
   return { data, meta, remoteHash };
 }
-
-/**
- * The local state a pull decision was based on, re-checked immediately before
- * the pulled bytes are written over the local copy.
- */
-type ExpectedLocal =
-  | { type: "absent" }
-  | { type: "unchanged"; lastModified: number };
 
 /**
  * What an explicit dirty-path signal says about a path. A signal means
@@ -334,6 +355,11 @@ export type SyncOptions = {
   isSyncCandidate: (path: string) => boolean;
   baseStore?: BaseStore;
   onScheduleResync?: (path: string) => void;
+  /**
+   * Saves the snapshot, resolving only once it is durable and rejecting when
+   * it could not be saved.
+   */
+  commitSnapshot: (snapshot: SyncSnapshot) => Promise<void>;
 };
 
 export type SyncEvents = {
@@ -414,6 +440,7 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
       // Plugs activate indexing logic for the remaining files.
       sortedPaths.sort(plugPriority);
       let filesProcessed = 0;
+      const localDeletions: LocalDeletion[] = [];
       await processWithConcurrency(
         sortedPaths,
         async (path) => {
@@ -424,6 +451,7 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
             !nonSyncCandidates.has(path),
             snapshot,
             { type: "unknown" },
+            localDeletions,
           );
           operations = operations + fileOperations;
           filesProcessed++;
@@ -439,6 +467,12 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
           }
         },
         syncConcurrency,
+      );
+      await applyLocalDeletions(
+        localDeletions,
+        snapshot,
+        this.primary,
+        this.options,
       );
       // After the files, so folders that files were just synced into exist
       // on both sides and aren't mistaken for deletions
@@ -519,6 +553,7 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
           throw e;
         }
       }
+      const localDeletions: LocalDeletion[] = [];
       operations = await this.syncFileGuarded(
         path,
         primaryMeta,
@@ -526,6 +561,13 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
         true,
         snapshot,
         signal,
+        localDeletions,
+      );
+      await applyLocalDeletions(
+        localDeletions,
+        snapshot,
+        this.primary,
+        this.options,
       );
     } finally {
       this.isSyncing = false;
@@ -548,6 +590,7 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
     syncBack: boolean,
     snapshot: SyncSnapshot,
     signal: SyncSignal,
+    localDeletions: LocalDeletion[],
   ): Promise<number> {
     if (this.refused.stillRefused(path, primaryMeta)) {
       return 0;
@@ -560,6 +603,7 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
         syncBack,
         snapshot,
         signal,
+        localDeletions,
       );
       return operations > 0
         ? operations
@@ -676,10 +720,7 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
     if (primaryMeta) {
       await this.primary.deleteFile(path);
     }
-    snapshot.files.delete(path);
-    snapshot.remoteHashes.delete(path);
-    snapshot.baseHashes.delete(path);
-    snapshot.nonSyncedFiles.delete(path);
+    snapshot.forget(path);
     return primaryMeta ? 1 : 0;
   }
 
@@ -691,6 +732,7 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
    * @param syncBack Whether this a file that is marked to be synced
    * @param snapshot The snapshot of the file status (updated in place!)
    * @param signal What an explicit dirty-path signal said about this path
+   * @param localDeletions Collects the local copies to delete once all files are compared
    * @returns The number of operations performed
    */
   private async syncFile(
@@ -700,6 +742,7 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
     syncBack: boolean,
     snapshot: SyncSnapshot,
     signal: SyncSignal,
+    localDeletions: LocalDeletion[],
   ): Promise<number> {
     let operations = 0;
 
@@ -788,23 +831,23 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
         ) {
           return await this.recreateOverRemoteDeletion(path, snapshot);
         }
-        snapshot.files.delete(path);
-        snapshot.remoteHashes.delete(path);
-        snapshot.baseHashes.delete(path);
         if (snapshot.nonSyncedFiles.has(path)) {
           console.log(
             "[sync]",
             "File deleted on secondary, but wasn't synced on primary, so skipping",
             path,
           );
-          snapshot.nonSyncedFiles.delete(path);
+          snapshot.forget(path);
         } else {
           console.log(
             "[sync]",
             "File deleted on secondary, deleting from primary",
             path,
           );
-          await this.primary.deleteFile(path);
+          localDeletions.push({
+            path,
+            lastModified: primaryMeta.lastModified,
+          });
         }
         operations++;
       } else {
@@ -821,10 +864,7 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
         } catch {
           // Fail silently, likely the file doesn't exist
         }
-        snapshot.files.delete(path);
-        snapshot.remoteHashes.delete(path);
-        snapshot.baseHashes.delete(path);
-        snapshot.nonSyncedFiles.delete(path);
+        snapshot.forget(path);
       }
     } else if (
       secondaryMeta !== undefined &&
@@ -832,6 +872,12 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
       primaryMeta === undefined &&
       syncBack
     ) {
+      // The listing can be much older than this decision. A file that is there
+      // after all is compared afresh.
+      if (!(await localStillExpected(this.primary, path, { type: "absent" }))) {
+        this.options.onScheduleResync?.(path);
+        return operations;
+      }
       console.log(
         "[sync]",
         "File deleted on primary, deleting from secondary",
@@ -839,10 +885,7 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
       );
       try {
         await deleteFromSecondary(this.secondary, snapshot, path);
-        snapshot.files.delete(path);
-        snapshot.remoteHashes.delete(path);
-        snapshot.baseHashes.delete(path);
-        snapshot.nonSyncedFiles.delete(path);
+        snapshot.forget(path);
         operations++;
       } catch (e) {
         if (e instanceof PreconditionFailedError) {
@@ -876,10 +919,7 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
         "File deleted on both ends, deleting from snapshot",
         path,
       );
-      snapshot.files.delete(path);
-      snapshot.remoteHashes.delete(path);
-      snapshot.baseHashes.delete(path);
-      snapshot.nonSyncedFiles.delete(path);
+      snapshot.forget(path);
       operations++;
     } else if (
       primaryMeta !== undefined &&
@@ -1293,7 +1333,10 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
       before === undefined
         ? current === undefined
         : current !== undefined && bytesEqual(current, before);
-    if (!contentHeld || !(await this.localStillExpected(path, expected))) {
+    if (
+      !contentHeld ||
+      !(await localStillExpected(this.primary, path, expected))
+    ) {
       console.warn(
         "[sync]",
         "Local copy changed mid-pull, not overwriting it",
@@ -1325,23 +1368,6 @@ export class SpaceSync extends EventEmitter<SyncEvents> {
       }
       return undefined;
     }
-  }
-
-  private async localStillExpected(
-    path: string,
-    expected: ExpectedLocal,
-  ): Promise<boolean> {
-    let current: FileMeta | undefined;
-    try {
-      current = await this.primary.getFileMeta(path);
-    } catch (e: any) {
-      if (e.message !== notFoundError.message) {
-        throw e;
-      }
-    }
-    return expected.type === "absent"
-      ? current === undefined
-      : current?.lastModified === expected.lastModified;
   }
 
   /**

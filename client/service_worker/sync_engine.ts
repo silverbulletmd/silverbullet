@@ -188,6 +188,11 @@ export class SyncEngine extends EventEmitter<SyncEngineEvents> {
       isSyncCandidate: this.isSyncCandidate.bind(this),
       baseStore: this.baseStore,
       onScheduleResync: (path) => this.queue.mark(path, { type: "any" }),
+      commitSnapshot: (snapshot) =>
+        this.writes.runInQueue(() => {
+          this.controller.signal.throwIfAborted();
+          return this.persist(snapshot);
+        }),
     });
 
     let lastProgressSave = 0;

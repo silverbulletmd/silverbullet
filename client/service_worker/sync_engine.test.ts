@@ -211,6 +211,7 @@ describe("SyncEngine bundled library conflicts", () => {
       const sync = new SpaceSync(local, remote, {
         conflictResolver: engine.stdLibAwareConflictResolver.bind(engine),
         isSyncCandidate: () => true,
+        commitSnapshot: async () => {},
       });
       await local.writeFile(path, encode("old bundled page"));
       const meta = await remote.writeFile(path, encode("new bundled page"));
@@ -266,6 +267,7 @@ describe("SyncEngine bundled library conflicts", () => {
       const sync = new SpaceSync(local, remote, {
         conflictResolver: engine.stdLibAwareConflictResolver.bind(engine),
         isSyncCandidate: () => true,
+        commitSnapshot: async () => {},
       });
       await local.writeFile(path, encode("local configuration"));
       await remote.writeFile(path, encode("remote configuration"));
@@ -287,4 +289,29 @@ describe("SyncEngine bundled library conflicts", () => {
       ]);
     },
   );
+});
+
+test("local copies of remotely deleted files outlive the saved snapshot entry", async () => {
+  const { engine, kv, local, remote } = setup();
+  await remote.writeFile("note.md", encode("hello"));
+  const synced = waitForEvent(engine, (p) => p === "note.md");
+  await engine.start();
+  engine.requestFileSync("note.md", { type: "any" });
+  await synced;
+  await local.getFileMeta("note.md");
+
+  const recordedAtDelete: boolean[] = [];
+  const deleteFile = local.deleteFile.bind(local);
+  local.deleteFile = async (path) => {
+    const [stored] = await kv.batchGet([["$sync", "snapshot"]]);
+    recordedAtDelete.push(SyncSnapshot.fromJSON(stored).files.has(path));
+    await deleteFile(path);
+  };
+  await remote.deleteFile("note.md");
+  const deleted = waitForEvent(engine, (p, ops) => p === "note.md" && ops > 0);
+  engine.requestFileSync("note.md", { type: "any" });
+  await deleted;
+
+  expect(recordedAtDelete).toEqual([false]);
+  engine.stop();
 });

@@ -172,7 +172,9 @@ export async function batchRequests<I, O>(
 }
 
 /**
- * Processes items in parallel with a specified concurrency limit.
+ * Processes items in parallel with a specified concurrency limit. After a
+ * handler fails no further items are started, and the returned promise only
+ * rejects (with the first error) once the handlers already running are done.
  * @param items - The items to process.
  * @param handler - The function to run on each item.
  * @param concurrency - The maximum number of concurrent operations.
@@ -184,13 +186,17 @@ export async function processWithConcurrency<I, O>(
 ): Promise<O[]> {
   const results: O[] = [];
   let idx = 0;
+  let failure: { error: unknown } | undefined;
 
   async function worker() {
-    while (idx < items.length) {
+    while (idx < items.length && !failure) {
       const currentIdx = idx++;
       const item = items[currentIdx];
-      const result = await handler(item);
-      results[currentIdx] = result;
+      try {
+        results[currentIdx] = await handler(item);
+      } catch (error) {
+        failure ??= { error };
+      }
     }
   }
 
@@ -200,6 +206,9 @@ export async function processWithConcurrency<I, O>(
   }
 
   await Promise.all(workers);
+  if (failure) {
+    throw failure.error;
+  }
   return results;
 }
 

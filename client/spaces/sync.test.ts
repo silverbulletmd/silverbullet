@@ -194,6 +194,7 @@ function createConditionalSyncSetup(opts?: {
   // deno-lint-ignore no-explicit-any
   const sync = new SpaceSync(primary, secondary as any, {
     conflictResolver: SpaceSync.primaryConflictResolver,
+    commitSnapshot: async () => {},
     isSyncCandidate: opts?.isSyncCandidate ?? (() => true),
   });
   return { primary, secondary, snapshot, sync };
@@ -211,6 +212,7 @@ function createReconcileSyncSetup(opts?: {
   // deno-lint-ignore no-explicit-any
   const sync = new SpaceSync(primary, secondary as any, {
     conflictResolver: SpaceSync.primaryConflictResolver,
+    commitSnapshot: async () => {},
     isSyncCandidate: opts?.isSyncCandidate ?? (() => true),
     baseStore,
     onScheduleResync: (path) => resyncedPaths.push(path),
@@ -226,6 +228,7 @@ function createSyncSetup(opts?: {
   const snapshot = new SyncSnapshot();
   const sync = new SpaceSync(primary, secondary, {
     conflictResolver: SpaceSync.primaryConflictResolver,
+    commitSnapshot: async () => {},
     isSyncCandidate: opts?.isSyncCandidate ?? (() => true),
   });
   return { primary, secondary, snapshot, sync };
@@ -351,6 +354,7 @@ describe("Sync with filtering", () => {
     const snapshot = new SyncSnapshot();
     let sync = new SpaceSync(primary, secondary, {
       conflictResolver: SpaceSync.primaryConflictResolver,
+      commitSnapshot: async () => {},
       isSyncCandidate: (path) => path.endsWith(".md"), // Only sync .md files
     });
 
@@ -418,6 +422,7 @@ describe("Sync with filtering", () => {
     console.log("Going to switch to syncing everything now");
     sync = new SpaceSync(primary, secondary, {
       conflictResolver: SpaceSync.primaryConflictResolver,
+      commitSnapshot: async () => {},
       isSyncCandidate: () => true,
     });
 
@@ -429,6 +434,7 @@ describe("Sync with filtering", () => {
     console.log("And now to syncing nothing");
     sync = new SpaceSync(primary, secondary, {
       conflictResolver: SpaceSync.primaryConflictResolver,
+      commitSnapshot: async () => {},
       isSyncCandidate: () => false,
     });
 
@@ -439,6 +445,7 @@ describe("Sync with filtering", () => {
 
     sync = new SpaceSync(primary, secondary, {
       conflictResolver: SpaceSync.primaryConflictResolver,
+      commitSnapshot: async () => {},
       isSyncCandidate: () => true,
     });
     ops = await doSync(sync, snapshot);
@@ -739,6 +746,7 @@ describe("Deletion scenarios", () => {
 
     let sync = new SpaceSync(primary, secondary, {
       conflictResolver: SpaceSync.primaryConflictResolver,
+      commitSnapshot: async () => {},
       isSyncCandidate: (path) => path.endsWith(".md"),
     });
 
@@ -755,6 +763,7 @@ describe("Deletion scenarios", () => {
 
     sync = new SpaceSync(primary, secondary, {
       conflictResolver: SpaceSync.primaryConflictResolver,
+      commitSnapshot: async () => {},
       isSyncCandidate: () => true,
     });
 
@@ -774,6 +783,7 @@ describe("Deletion scenarios", () => {
 
     const sync = new SpaceSync(primary, secondary, {
       conflictResolver: SpaceSync.primaryConflictResolver,
+      commitSnapshot: async () => {},
       isSyncCandidate: (path) => path.endsWith(".md"),
     });
 
@@ -2292,6 +2302,47 @@ describe("base tracking keeps pace with pulled content", () => {
   });
 });
 
+describe("Deletions need more than a stale listing", () => {
+  test("a file that appeared locally after the listing is not deleted remotely", async () => {
+    const { primary, secondary, snapshot, sync } = createConditionalSyncSetup();
+    await secondary.inner.writeFile("note.md", encode("Note"));
+    await sync.syncFiles(snapshot);
+    const { data, meta } = await primary.readFile("note.md");
+    await primary.deleteFile("note.md");
+    const fetchListing = secondary.fetchListing.bind(secondary);
+    secondary.fetchListing = async () => {
+      // The primary has been listed by now
+      await primary.writeFile("note.md", data, meta);
+      return fetchListing();
+    };
+
+    await sync.syncFiles(snapshot);
+
+    expect(secondary.deleteCalls).toEqual([]);
+    expect(decode((await primary.readFile("note.md")).data)).toBe("Note");
+  });
+
+  test("a single-file sync that finds the file back checks it again", async () => {
+    const { primary, secondary, snapshot, sync, resyncedPaths } =
+      createReconcileSyncSetup();
+    await secondary.inner.writeFile("note.md", encode("Note"));
+    await sync.syncFiles(snapshot);
+    const { data, meta } = await primary.readFile("note.md");
+    await primary.deleteFile("note.md");
+    const getFileMeta = secondary.getFileMeta.bind(secondary);
+    secondary.getFileMeta = async (path) => {
+      // The primary has been checked by now
+      await primary.writeFile("note.md", data, meta);
+      return getFileMeta(path);
+    };
+
+    await sync.syncSingleFile("note.md", snapshot);
+
+    expect(secondary.deleteCalls).toEqual([]);
+    expect(resyncedPaths).toEqual(["note.md"]);
+  });
+});
+
 describe("Folder sync", () => {
   const folders = async (space: DataStoreSpacePrimitives) =>
     (await space.fetchListing()).folders!.sort();
@@ -2387,6 +2438,7 @@ describe("Folder sync", () => {
     };
     const sync = new SpaceSync(primary, secondary, {
       conflictResolver: SpaceSync.primaryConflictResolver,
+      commitSnapshot: async () => {},
       isSyncCandidate: () => true,
     });
     await primary.createFolder("Projects");
