@@ -225,6 +225,54 @@ describe("computeExternalChanges", () => {
       );
     });
 
+    // An unresolved conflict stays in the page for as long as the user leaves
+    // it there, so the markers say nothing about the revision that just came in.
+    describe("with a conflict the page already had", () => {
+      const conflict = markerDoc("x", "o", "y");
+      const base = `a\nb\n${conflict}\nc\nd\n`;
+
+      it("keeps unsaved typing when the external edit is elsewhere", () => {
+        const disk = `a\nb\n${conflict}\nc\nd\nexternal\n`;
+        const current = `a typed\nb\n${conflict}\nc\nd\n`;
+        const cs = computeExternalChanges(base, disk, current);
+        expect(cs.deferred).toBe(false);
+        expect(apply(current, cs)).toBe(
+          `a typed\nb\n${conflict}\nc\nd\nexternal\n`,
+        );
+      });
+
+      it("defers when both sides changed the same line", () => {
+        const disk = `a external\nb\n${conflict}\nc\nd\n`;
+        const current = `a typed\nb\n${conflict}\nc\nd\n`;
+        const cs = computeExternalChanges(base, disk, current);
+        expect(cs.deferred).toBe(true);
+        expect(apply(current, cs)).toBe(current);
+      });
+
+      it("keeps unsaved typing when the external edit is inside the conflict", () => {
+        const disk = base.replace("\ny\n", "\ny external\n");
+        const current = base.replace("a\n", "a typed\n");
+        const cs = computeExternalChanges(base, disk, current);
+        expect(apply(current, cs)).toBe(disk.replace("a\n", "a typed\n"));
+      });
+
+      it("keeps unsaved typing when one of two conflicts was resolved", () => {
+        const other = conflict.replaceAll("aaaaaaaa", "dddddddd");
+        const two = `${base}${other}\ne\n`;
+        const disk = `${base}y\ne\n`;
+        const current = two.replace("a\n", "a typed\n");
+        const cs = computeExternalChanges(two, disk, current);
+        expect(apply(current, cs)).toBe(disk.replace("a\n", "a typed\n"));
+      });
+
+      it("keeps an unsaved resolution of the conflict", () => {
+        const disk = `${base}external\n`;
+        const current = base.replace(conflict, "x");
+        const cs = computeExternalChanges(base, disk, current);
+        expect(apply(current, cs)).toBe(`${current}external\n`);
+      });
+    });
+
     // A git-style hunk is ordinary content to this merge — only SB's own
     // grammar is the merge kernel's authoritative output. Without the
     // kind === "sb" restriction, this would wrongly take the wholesale-

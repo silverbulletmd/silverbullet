@@ -37,7 +37,15 @@ export function computeExternalChanges(
   if (current === base) {
     return { changes: external, deferred: false };
   }
-  if (!external.empty && hasConflictMarkers(disk)) {
+  // A conflict the server just wrote already holds the buffer's own edit, so
+  // it replaces the buffer. One that was in `base` is ordinary text by now
+  // (the server never merges a file with markers): replacing the buffer would
+  // drop whatever was typed since the last save.
+  if (
+    !external.empty &&
+    hasConflictMarkers(disk) &&
+    !hasConflictMarkers(base)
+  ) {
     return {
       changes: ChangeSet.of(
         diffAndPrepareChanges(current, disk),
