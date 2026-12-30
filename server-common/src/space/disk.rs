@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ignore::gitignore::GitignoreBuilder;
 use walkdir::WalkDir;
 
+use crate::durable;
 use crate::space::case;
 use crate::types::{range_read_error, FileMeta, Listing, SpaceError, SpacePrimitives};
 
@@ -456,7 +457,9 @@ impl SpacePrimitives for DiskSpacePrimitives {
         // entry but keeps its old name, so the rename never lands.
         self.recase_to_requested(path);
 
+        let mut changed_folders = Vec::new();
         if let Some(parent) = local_path.parent() {
+            changed_folders = durable::folders_gaining_entries(parent);
             fs::create_dir_all(parent)
                 .map_err(|e| SpaceError::WriteError(format!("{path}: {e}")))?;
         }
@@ -464,6 +467,8 @@ impl SpacePrimitives for DiskSpacePrimitives {
         // Atomic replace: write a dot-prefixed sibling (invisible to /.fs and
         // the watcher), stamp its mtime, then rename over the target so no
         // reader or watcher ever observes a partial file or an mtime flap.
+        // Synced before the rename, and the folders after it: a caller told
+        // the write succeeded must still have it after a power loss.
         let file_name = local_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -474,21 +479,31 @@ impl SpacePrimitives for DiskSpacePrimitives {
             std::process::id()
         ));
         let write_result = (|| -> std::io::Result<()> {
-            fs::write(&tmp_path, data)?;
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(data)?;
             if let Some(m) = meta {
                 if m.last_modified > 0 {
                     let mtime = filetime::FileTime::from_unix_time(
                         m.last_modified / 1000,
                         ((m.last_modified % 1000) * 1_000_000) as u32,
                     );
-                    let _ = filetime::set_file_mtime(&tmp_path, mtime);
+                    let _ = filetime::set_file_handle_times(&file, None, Some(mtime));
                 }
             }
+            durable::sync_file(&file)?;
+            drop(file);
             fs::rename(&tmp_path, &local_path)
         })();
         if let Err(e) = write_result {
             let _ = fs::remove_file(&tmp_path);
             return Err(SpaceError::WriteError(format!("{path}: {e}")));
+        }
+        // Reported as failed although readers already see the new content: the
+        // caller keeps its copy and retries, where a success would let it drop
+        // the only copy sure to survive a power loss.
+        for folder in &changed_folders {
+            durable::sync_folder(folder)
+                .map_err(|e| SpaceError::WriteError(format!("{path}: {e}")))?;
         }
 
         self.get_file_meta(path)

@@ -22,6 +22,8 @@ use aes_gcm::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 
+use crate::durable;
+
 pub const KEY_LEN: usize = 32;
 const IV_LEN: usize = 12;
 const TAG_LEN: usize = 16;
@@ -153,16 +155,15 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let written = options.open(&tmp).and_then(|mut file| {
         file.write_all(bytes)?;
-        file.sync_all()
+        durable::sync_file(&file)
     });
     if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
     // The rename itself must survive a crash, not just the file's bytes.
-    #[cfg(unix)]
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::File::open(parent)?.sync_all()?;
+        durable::sync_folder(parent)?;
     }
     Ok(())
 }

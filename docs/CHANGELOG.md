@@ -10,6 +10,7 @@ An attempt at documenting the changes/new features introduced in each release.
 * Fix: several ways to lose pages through sync or a crash:
   * An error response from a reverse proxy, such as HTTP 429 from a rate limiter, is no longer stored as a page's content and then synced over the original ([#2439](https://github.com/silverbulletmd/silverbullet/issues/2439)).
   * Sync no longer deletes files on the server after a request failed during the first sync, or after the browser was closed while it was clearing its local copy ([#2456](https://github.com/silverbulletmd/silverbullet/issues/2456)).
+  * The server writes a saved page to disk before confirming the save, so a power loss right after no longer leaves it empty or missing ([#2453](https://github.com/silverbulletmd/silverbullet/issues/2453)).
 * **Breaking (for some use cases):** For security reasons, the HTTP proxy (`/.proxy`, `net.proxyFetch`) now refuses internal addresses (localhost, your LAN, cloud metadata) by default. Proxying to a local or LAN service needs its host listed under **Allowed internal hosts** in the admin dashboard's **Settings → Advanced** .
 * New command **Revision: Recent Changes** (`Ctrl-Alt-u`, `Ctrl-Alt-h` on Mac) lists recently changed pages with the headings touched and what was added, folding edits made within an hour into one entry ([[Features/Revisions#Recent changes]]).
 * Schema support:
