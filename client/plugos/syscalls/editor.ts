@@ -98,7 +98,10 @@ import {
   awaitRenderSettled,
   renderBusySelector,
 } from "../../codemirror/widgets/render_settle.ts";
-import { resolveDocumentCapability } from "../../document_editor_resolver.ts";
+import {
+  getLuaDocumentEditors,
+  resolveDocumentCapability,
+} from "../../document_editor_resolver.ts";
 import { isMobileDevice, isNarrowScreen } from "../../lib/mobile.ts";
 import { browserMediaCapabilities } from "../../media.ts";
 import { hide as hideNavigatorSlot } from "../../navigator/navigator.ts";
@@ -214,12 +217,16 @@ export function editorSyscalls(client: Client): SysCallMapping {
     },
     "editor.getViewableExtensions": {
       callback: (): string[] => {
+        const luaEditors = getLuaDocumentEditors(client.config);
         return [
-          ...new Set(
-            Array.from(
+          ...new Set([
+            ...Array.from(luaEditors.values()).flatMap(
+              ({ extensions }) => extensions,
+            ),
+            ...Array.from(
               client.clientSystem.documentEditorHook.documentEditors.values(),
             ).flatMap(({ extensions }) => extensions),
-          ),
+          ]),
         ];
       },
       description: `Returns the file extensions claimed by explicitly registered document editors. Extensions carry no leading dot. Built-in text and media fallbacks are not included. Use \`editor.getDocumentCapabilities\` to determine whether the client can open particular documents.`,
@@ -234,14 +241,17 @@ export function editorSyscalls(client: Client): SysCallMapping {
       callback: (
         _ctx,
         documents: DocumentCapabilityDescriptor[],
-      ): DocumentCapability[] =>
-        documents.map((document) =>
+      ): DocumentCapability[] => {
+        const luaEditors = getLuaDocumentEditors(client.config);
+        return documents.map((document) =>
           resolveDocumentCapability(
             document,
             client.clientSystem.documentEditorHook.documentEditors,
             browserMediaCapabilities,
+            luaEditors,
           ),
-        ),
+        );
+      },
       description:
         "Resolves the editor capability available for each document from metadata only. Results retain the input order. A `text` result with reason `probe-required` means navigation will read the document and validate it as UTF-8 before opening the text editor.",
       parameters: [
@@ -256,7 +266,7 @@ export function editorSyscalls(client: Client): SysCallMapping {
         {
           type: "DocumentCapability[]",
           description:
-            "One `plug`, `text`, `media`, or `external` capability per input document. Plug results may include `editor`. Text and external results may include `reason`.",
+            "One `plug`, `lua`, `text`, `media`, or `external` capability per input document. Plug and Lua results may include `editor`. Text and external results may include `reason`.",
         },
       ],
     },

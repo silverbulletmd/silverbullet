@@ -91,6 +91,8 @@ vi.mock("./codemirror/editor_state.ts", async () => {
 
 const { ContentManager } = await import("./content_manager.ts");
 const { IFrameDocumentEditor } = await import("./document_editor.ts");
+const { LuaDocumentEditor } = await import("./lua_document_editor.ts");
+const { TextDocumentEditor } = await import("./text_document_editor.ts");
 
 const editorParent = {
   children: [] as Element[],
@@ -169,6 +171,7 @@ function makeClientStub(opts: {
   getObjectByRef?: () => Promise<PageMeta | undefined>;
   flashNotification?: (message: string, type?: string) => void;
   documentExtensions?: string[];
+  luaDocumentEditors?: Record<string, unknown>;
 }) {
   const editorView = makeEditorViewStub(opts.initialDoc);
   const viewState: {
@@ -189,11 +192,21 @@ function makeClientStub(opts: {
   // something else (e.g. navigate away).
   let blockDeclare: Promise<void> | undefined;
 
+  const luaDocumentEditors: Record<string, unknown> = {
+    ...(opts.luaDocumentEditors ?? {}),
+  };
+
   const client = {
     contentManager: undefined as unknown as InstanceType<typeof ContentManager>,
+    systemReady: true,
     rebuildEditorState: () => client.contentManager.rebuildEditorState(),
     save: (immediate = false) => client.contentManager.save(immediate),
     bootConfig: { readOnly: false },
+    config: {
+      get: (key: string, defaultValue?: unknown) =>
+        key === "documentEditors" ? luaDocumentEditors : defaultValue,
+    },
+    luaDocumentEditors,
     editorView,
     markdownLanguageCompartment: new Compartment(),
     viewState,
@@ -227,6 +240,8 @@ function makeClientStub(opts: {
           viewState.current = { path: action.path, meta: action.meta };
           currentPathValue = action.path;
         }
+        if (action.type === "document-editor-changed")
+          viewState.unsavedChanges = true;
         if (action.type === "document-editor-saved")
           viewState.unsavedChanges = false;
         if (action.type === "update-current-page-meta" && viewState.current) {
@@ -288,7 +303,7 @@ function makeClientStub(opts: {
     recentOriginLabel: () => "Bob",
     isReadOnlyMode: () => false,
     currentPageMeta: () => viewState.current?.meta,
-    dispatchAppEvent: async () => [],
+    dispatchAppEvent: async (_name: string, ..._args: unknown[]) => [],
     openUrl: vi.fn(),
     currentPath: () => currentPathValue,
     currentName: () => currentPathValue.replace(/\.md$/, ""),
@@ -807,6 +822,139 @@ describe("ContentManager document resolution and host lifecycle", () => {
       }
     },
   );
+
+  test("opens LuaDocumentEditor when config claims extension and wires markDirty and save", async () => {
+    const dom = mediaTestDocument();
+    vi.stubGlobal("document", { ...document, ...dom });
+    const writeDocument = vi.fn(async (path: string) => documentMeta(path));
+    const appEvents: { name: string; args: unknown[] }[] = [];
+    let editorCtx: any;
+    const open = vi.fn((ctx) => {
+      editorCtx = ctx;
+      return {
+        requestSave: async () => {
+          await ctx.save(new TextEncoder().encode("saved-payload"));
+        },
+      };
+    });
+    const { client, cm } = setupDocuments({
+      writeDocument,
+      luaDocumentEditors: {
+        DiagramEditor: { extensions: ["diagram"], open },
+      },
+      readDocument: async (path) => ({
+        data: new TextEncoder().encode("initial"),
+        meta: documentMeta(path, "application/json"),
+      }),
+      getDocumentMeta: async (path) => documentMeta(path, "application/json"),
+    });
+    client.dispatchAppEvent = async (name: string, ...args: unknown[]) => {
+      appEvents.push({ name, args });
+      return [];
+    };
+    try {
+      await cm.loadDocumentEditor({ path: "arch.diagram" });
+      expect(cm.documentEditor).toBeInstanceOf(LuaDocumentEditor);
+      expect(editorStateSpies.inactiveEditors).toContain("DiagramEditor");
+      expect(dom.parent.classList.contains("hide-cm")).toBe(true);
+      expect(open).toHaveBeenCalledOnce();
+
+      editorCtx.markDirty();
+      expect(client.viewState.unsavedChanges).toBe(true);
+      await cm.save(true);
+      expect(writeDocument).toHaveBeenCalledWith(
+        "arch.diagram",
+        new TextEncoder().encode("saved-payload"),
+      );
+      expect(client.viewState.unsavedChanges).toBe(false);
+      expect(appEvents).toContainEqual(
+        expect.objectContaining({
+          name: "editor:documentSaved",
+          args: expect.arrayContaining(["arch.diagram"]),
+        }),
+      );
+    } finally {
+      clearTimeout(cm.saveTimeout);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test("skips pre-reload save when reloading the same path on LuaDocumentEditor while dirty, but saves when navigating away", async () => {
+    const dom = mediaTestDocument();
+    vi.stubGlobal("document", { ...document, ...dom });
+    const requestSave = vi.fn(async () => {});
+    const handleOpenFile = vi.fn(async () => {});
+    const open = vi.fn(() => ({
+      openFile: handleOpenFile,
+      requestSave,
+    }));
+    const { client, cm } = setupDocuments({
+      luaDocumentEditors: {
+        DiagramEditor: { extensions: ["diagram"], open },
+      },
+      readDocument: async (path) => ({
+        data: new TextEncoder().encode("from-disk"),
+        meta: documentMeta(path, "application/json"),
+      }),
+      getDocumentMeta: async (path) => documentMeta(path, "application/json"),
+    });
+    try {
+      await cm.loadDocumentEditor({ path: "arch.diagram" });
+      expect(cm.documentEditor).toBeInstanceOf(LuaDocumentEditor);
+
+      // Mark dirty and reload the SAME path (external file:changed)
+      client.viewState.unsavedChanges = true;
+      await cm.loadDocumentEditor({ path: "arch.diagram" });
+      expect(requestSave).not.toHaveBeenCalled();
+      expect(handleOpenFile).toHaveBeenCalledOnce();
+
+      // Navigating to a DIFFERENT path MUST flush save
+      await cm.loadPage({ path: "Next.md" }, false);
+      expect(requestSave).toHaveBeenCalledOnce();
+    } finally {
+      clearTimeout(cm.saveTimeout);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test("upgradeDocumentEditorIfAvailable upgrades clean TextDocumentEditor to LuaDocumentEditor and skips when dirty", async () => {
+    const dom = mediaTestDocument();
+    vi.stubGlobal("document", { ...document, ...dom });
+    const open = vi.fn(() => ({}));
+    const { client, cm } = setupDocuments({
+      readDocument: async (path) => ({
+        data: new TextEncoder().encode('{"type":"excalidraw"}'),
+        meta: documentMeta(path, "application/json"),
+      }),
+      getDocumentMeta: async (path) => documentMeta(path, "application/json"),
+    });
+    try {
+      // Open before Space Lua registers the editor -> falls back to TextDocumentEditor
+      await cm.loadDocumentEditor({ path: "sketch.excalidraw" });
+      expect(cm.documentEditor).toBeInstanceOf(TextDocumentEditor);
+
+      // Late-register the Lua document editor
+      client.luaDocumentEditors.Excalidraw = {
+        extensions: ["excalidraw"],
+        open,
+      };
+
+      // Dirty TextDocumentEditor must NOT be upgraded
+      client.viewState.unsavedChanges = true;
+      await cm.upgradeDocumentEditorIfAvailable();
+      expect(cm.documentEditor).toBeInstanceOf(TextDocumentEditor);
+      expect(open).not.toHaveBeenCalled();
+
+      // Clean TextDocumentEditor MUST upgrade to LuaDocumentEditor
+      client.viewState.unsavedChanges = false;
+      await cm.upgradeDocumentEditorIfAvailable();
+      expect(cm.documentEditor).toBeInstanceOf(LuaDocumentEditor);
+      expect(open).toHaveBeenCalledOnce();
+    } finally {
+      clearTimeout(cm.saveTimeout);
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe("ContentManager host editor rebuilds", () => {

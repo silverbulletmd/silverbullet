@@ -11,6 +11,7 @@ export type ActiveDocumentEditor = {
   name: string;
   extension: string;
   needsBytes: boolean;
+  handlesExternalReload?: boolean;
   openFile(
     data: Uint8Array | undefined,
     meta: DocumentMeta,

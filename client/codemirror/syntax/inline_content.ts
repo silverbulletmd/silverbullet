@@ -13,6 +13,7 @@ import {
 } from "@silverbulletmd/silverbullet/lib/transclusion";
 import type { Client } from "../../client.ts";
 import { aliasIndex } from "../../lib/page_meta.ts";
+import { tryRenderLuaDocumentEmbed } from "../../lua_document_editor.ts";
 import { parse } from "../../markdown_parser/parse_tree.ts";
 import { buildExtendedMarkdownLanguage } from "../../markdown_parser/parser.ts";
 import { renderMarkdown } from "../../markdown_renderer/compose.ts";
@@ -142,20 +143,33 @@ export function inlineContentPlugin(client: Client) {
                       );
                       content = { html: node, markdown: copyMarkdown };
                     } catch {
-                      const element = createMediaElement(transclusion);
-                      if (!element) {
-                        throw new Error(
-                          `Unsupported content: ${transclusion.url}`,
-                        );
+                      const embedded = await tryRenderLuaDocumentEmbed(
+                        client,
+                        transclusion,
+                      );
+                      if (embedded) {
+                        content = embedded;
+                      } else {
+                        const element = createMediaElement(transclusion);
+                        if (!element) {
+                          throw new Error(
+                            `Unsupported content: ${transclusion.url}`,
+                          );
+                        }
+                        content = { html: element };
                       }
-                      content = { html: element };
                     }
 
+                    const extraClasses = Array.isArray(
+                      (content as any)?.cssClasses,
+                    )
+                      ? (content as any).cssClasses
+                      : [];
                     return {
                       _isWidget: true,
                       display: "block",
-                      cssClasses: ["sb-inline-content"],
                       ...content,
+                      cssClasses: ["sb-inline-content", ...extraClasses],
                     };
                   } catch (e: any) {
                     return {

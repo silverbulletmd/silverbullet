@@ -62,13 +62,36 @@ export type DocumentEditorContent = {
   html: string;
 };
 
+export type LuaDocumentEditorContext = {
+  container?: HTMLElement;
+  data: Uint8Array | undefined;
+  meta: DocumentMeta;
+  details: unknown;
+  readOnly: boolean;
+  markDirty: () => void;
+  save: (bytes: Uint8Array) => Promise<void>;
+};
+
+export type LuaDocumentEditorOpenFn = (
+  ctx: LuaDocumentEditorContext,
+) => Promise<unknown> | unknown;
+
+export type LuaDocumentEditorEmbedFn = (
+  path: string,
+  opts: {
+    alias: string;
+    dimension?: { width?: number | string; height?: number | string };
+    url: string;
+  },
+) => Promise<unknown> | unknown;
+
 export type DocumentCapabilityDescriptor = Pick<
   DocumentMeta,
   "name" | "extension" | "contentType" | "size"
 >;
 
 export type DocumentCapability = {
-  kind: "plug" | "text" | "media" | "external";
+  kind: "plug" | "lua" | "text" | "media" | "external";
   editor?: string;
   reason?: string;
 };

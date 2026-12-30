@@ -367,3 +367,77 @@ test("editor.pickIcon gives nil on cancel and an empty string for no icon", asyn
   expect(await callback({})).toBeUndefined();
   expect(await callback({})).toBe("");
 });
+
+test("editor.getViewableExtensions merges Lua and plug extensions without duplicates", async () => {
+  const client = {
+    config: {
+      get: (key: string, fallback: unknown) =>
+        key === "documentEditors"
+          ? {
+              JSONCanvas: {
+                extensions: ["canvas", "shared"],
+                open: { call: () => ({}) },
+              },
+              Incomplete: { extensions: ["ignored"] },
+            }
+          : fallback,
+    },
+    clientSystem: {
+      documentEditorHook: {
+        documentEditors: new Map([
+          [
+            "PlugEditor",
+            {
+              extensions: ["shared", "custom"],
+              callback: async () => ({ html: "" }),
+            },
+          ],
+        ]),
+      },
+    },
+  } as unknown as Client;
+  const system = new System();
+  system.registerSyscalls([], editorSyscalls(client));
+
+  const extensions = (await system.localSyscall(
+    "editor.getViewableExtensions",
+    [],
+  )) as string[];
+  expect(extensions).toEqual(["canvas", "shared", "custom"]);
+});
+
+test("editor.getDocumentCapabilities resolves Lua editors registered in config", async () => {
+  const client = {
+    config: {
+      get: (key: string, fallback: unknown) =>
+        key === "documentEditors"
+          ? {
+              JSONCanvas: {
+                extensions: ["canvas"],
+                open: () => ({}),
+              },
+            }
+          : fallback,
+    },
+    clientSystem: {
+      documentEditorHook: {
+        documentEditors: new Map(),
+      },
+    },
+  } as unknown as Client;
+  const system = new System();
+  system.registerSyscalls([], editorSyscalls(client));
+
+  await expect(
+    system.localSyscall("editor.getDocumentCapabilities", [
+      [
+        {
+          name: "board.canvas",
+          extension: "canvas",
+          contentType: "application/octet-stream",
+          size: 128,
+        },
+      ],
+    ]),
+  ).resolves.toEqual([{ kind: "lua", editor: "JSONCanvas" }]);
+});

@@ -54,8 +54,10 @@ import {
 } from "./document_editor.ts";
 import {
   type DocumentEditorResolution,
+  getLuaDocumentEditors,
   resolveDocumentEditor,
 } from "./document_editor_resolver.ts";
+import { LuaDocumentEditor } from "./lua_document_editor.ts";
 import { computeExternalChanges } from "./external_merge.ts";
 import {
   aliasIndex,
@@ -741,6 +743,35 @@ export class ContentManager {
     }
   }
 
+  async upgradeDocumentEditorIfAvailable(): Promise<void> {
+    if (
+      !(this.documentEditor instanceof TextDocumentEditor) ||
+      this.client.ui.viewState.unsavedChanges ||
+      this.documentEditor.hasUnsavedChanges
+    ) {
+      return;
+    }
+    const meta = this.client.ui.viewState.current?.meta as
+      | DocumentMeta
+      | undefined;
+    if (!meta || typeof meta.extension !== "string") {
+      return;
+    }
+    const luaEditors = getLuaDocumentEditors(this.client.config);
+    if (luaEditors.size === 0) {
+      return;
+    }
+    const resolution = resolveDocumentEditor(
+      meta,
+      this.client.clientSystem.documentEditorHook.documentEditors,
+      this.mediaCapabilities,
+      luaEditors,
+    );
+    if (resolution.kind === "lua") {
+      await this.reloadEditor();
+    }
+  }
+
   /**
    * Cleanly leave the current page/document before navigating to a new one:
    * unwatches the file, saves pending changes, and waits for index processing.
@@ -749,8 +780,12 @@ export class ContentManager {
   private async leaveCurrentPage(newPath: string) {
     const previousPath = this.client.ui.viewState.current?.path;
     const loadingDifferentPath = previousPath ? previousPath !== newPath : true;
+    // Skip pre-reload save when reloading the same path on an editor that merges external reloads
+    const skipReloadSave =
+      !loadingDifferentPath &&
+      Boolean(this.documentEditor?.handlesExternalReload);
 
-    if (previousPath) {
+    if (previousPath && !skipReloadSave) {
       await this.save(true);
       // Wait briefly for saved-page indexing so widgets see fresh data. Skip
       // initial indexing and cap the wait to keep navigation responsive.
@@ -784,6 +819,7 @@ export class ContentManager {
       meta,
       this.client.clientSystem.documentEditorHook.documentEditors,
       this.mediaCapabilities,
+      getLuaDocumentEditors(this.client.config),
     );
     if (resolution.kind === "external") {
       this.openDocumentExternally(path, resolution.reason);
@@ -803,7 +839,11 @@ export class ContentManager {
       (resolution.kind !== "plug" ||
         (active.kind === "plug" &&
           active.name === resolution.name &&
-          active.callback === resolution.callback));
+          active.callback === resolution.callback)) &&
+      (resolution.kind !== "lua" ||
+        (active.kind === "lua" &&
+          active.name === resolution.name &&
+          active.open === resolution.open));
     try {
       if (this.documentEditor && sameImplementation) {
         await this.documentEditor.openFile(data, meta, locationState.details);
@@ -1156,44 +1196,59 @@ export class ContentManager {
   async switchToDocumentEditor(
     resolution: Extract<
       DocumentEditorResolution,
-      { kind: "text" | "plug" | "media" }
+      { kind: "text" | "plug" | "lua" | "media" }
     >,
     data: Uint8Array | undefined,
     meta: DocumentMeta,
     details: Ref["details"],
   ) {
     const parent = document.getElementById("sb-editor")!;
+    const saveDocument = async (path: string, content: Uint8Array) => {
+      try {
+        const savedMeta = await this.client.space.writeDocument(path, content);
+        this.client.ui.viewDispatch({
+          type: "document-editor-saved",
+        });
+
+        await this.client.dispatchAppEvent(
+          "editor:documentSaved",
+          path,
+          savedMeta,
+        );
+      } catch {
+        this.client.ui.flashNotification(
+          "Could not save document, retrying again in 10 seconds",
+          "error",
+        );
+        this.saveTimeout = setTimeout(this.save.bind(this), 10000);
+      }
+    };
     const nextEditor =
       resolution.kind === "text"
         ? new TextDocumentEditor(parent, this.client)
         : resolution.kind === "media"
           ? new MediaDocumentViewer(parent, this.client, this.mediaCapabilities)
-          : new IFrameDocumentEditor(parent, this.client, (path, content) => {
-              this.client.space
-                .writeDocument(path, content)
-                .then(async (meta) => {
-                  this.client.ui.viewDispatch({
-                    type: "document-editor-saved",
-                  });
-
-                  await this.client.dispatchAppEvent(
-                    "editor:documentSaved",
-                    path,
-                    meta,
-                  );
-                })
-                .catch(() => {
-                  this.client.ui.flashNotification(
-                    "Could not save document, retrying again in 10 seconds",
-                    "error",
-                  );
-                  this.saveTimeout = setTimeout(this.save.bind(this), 10000);
+          : resolution.kind === "lua"
+            ? new LuaDocumentEditor(parent, this.client, saveDocument, () => {
+                this.client.ui.viewDispatch({
+                  type: "document-editor-changed",
                 });
-            });
+                this.client
+                  .save()
+                  .catch((e) => console.error("Couldn't save: ", e));
+              })
+            : new IFrameDocumentEditor(parent, this.client, (path, content) => {
+                void saveDocument(path, content);
+              });
 
     if (
       nextEditor instanceof IFrameDocumentEditor &&
       resolution.kind === "plug"
+    ) {
+      await nextEditor.init(resolution);
+    } else if (
+      nextEditor instanceof LuaDocumentEditor &&
+      resolution.kind === "lua"
     ) {
       await nextEditor.init(resolution);
     }
@@ -1205,7 +1260,12 @@ export class ContentManager {
       await this.documentEditor?.destroy();
       await nextEditor.openFile(data, meta, details);
     } else {
-      await nextEditor.openFile(data, meta, details);
+      try {
+        await nextEditor.openFile(data, meta, details);
+      } catch (error) {
+        await nextEditor.destroy();
+        throw error;
+      }
       if (this.documentEditor) {
         void Promise.resolve(this.documentEditor.destroy()).catch(
           console.error,

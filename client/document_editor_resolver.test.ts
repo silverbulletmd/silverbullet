@@ -1,6 +1,8 @@
 import type { DocumentMeta } from "@silverbulletmd/silverbullet/type/index";
 import { expect, test } from "vitest";
 import {
+  collectLuaDocumentEditors,
+  findLuaDocumentEmbed,
   type MediaCapabilities,
   resolveDocumentCapability,
   resolveDocumentEditor,
@@ -203,4 +205,153 @@ test("metadata capability results defer the UTF-8 decision for small unknown fil
       capabilities,
     ),
   ).toEqual({ kind: "text", reason: "probe-required" });
+});
+
+test("resolveDocumentEditor returns a Lua editor with case-insensitive extension matching", () => {
+  const open = () => ({});
+  const luaEditors = new Map([
+    ["JSONCanvas", { extensions: ["CANVAS"], open }],
+  ]);
+  expect(
+    resolveDocumentEditor(
+      meta("board.canvas", "application/octet-stream"),
+      noPlugins,
+      capabilities,
+      luaEditors,
+    ),
+  ).toEqual({
+    kind: "lua",
+    name: "JSONCanvas",
+    extension: "canvas",
+    open,
+    needsBytes: true,
+  });
+  expect(
+    resolveDocumentEditor(
+      meta("board.CANVAS", "application/octet-stream"),
+      noPlugins,
+      capabilities,
+      luaEditors,
+    ),
+  ).toEqual({
+    kind: "lua",
+    name: "JSONCanvas",
+    extension: "canvas",
+    open,
+    needsBytes: true,
+  });
+});
+
+test("resolveDocumentEditor prefers a Lua editor over plug, text, and media handlers", () => {
+  const open = () => ({});
+  const luaEditors = new Map([
+    ["CustomLua", { extensions: ["canvas", "rs", "png"], open }],
+  ]);
+  const plugEditors = new Map([
+    [
+      "PlugCanvas",
+      {
+        extensions: ["canvas"],
+        callback: async () => ({ html: "<p>Plug</p>" }),
+      },
+    ],
+  ]);
+
+  expect(
+    resolveDocumentEditor(
+      meta("board.canvas", "application/octet-stream"),
+      plugEditors,
+      capabilities,
+      luaEditors,
+    ),
+  ).toEqual({
+    kind: "lua",
+    name: "CustomLua",
+    extension: "canvas",
+    open,
+    needsBytes: true,
+  });
+  expect(
+    resolveDocumentEditor(
+      meta("main.rs", "text/rust"),
+      noPlugins,
+      capabilities,
+      luaEditors,
+    ).kind,
+  ).toBe("lua");
+  expect(
+    resolveDocumentEditor(
+      meta("diagram.png", "image/png", 20_000_000),
+      noPlugins,
+      capabilities,
+      luaEditors,
+    ).kind,
+  ).toBe("lua");
+});
+
+test("collectLuaDocumentEditors extracts JS and ILuaFunction entries and ignores invalid ones", () => {
+  const jsOpen = () => ({});
+  const luaOpen = { call: () => ({}) };
+
+  expect(collectLuaDocumentEditors(undefined).size).toBe(0);
+
+  const collected = collectLuaDocumentEditors({
+    JSONCanvas: { extensions: ["canvas"], open: jsOpen },
+    LuaDiagram: { extensions: ["diag", "dg"], open: luaOpen },
+    MissingOpen: { extensions: ["foo"] },
+    MissingExtensions: { open: jsOpen },
+    EmptyExtensions: { extensions: [], open: jsOpen },
+    UnsetEntry: undefined,
+    NullEntry: null,
+    BadOpen: { extensions: ["bar"], open: "not-a-function" },
+  });
+
+  expect(Array.from(collected.keys())).toEqual(["JSONCanvas", "LuaDiagram"]);
+  expect(collected.get("JSONCanvas")).toEqual({
+    extensions: ["canvas"],
+    open: jsOpen,
+  });
+  expect(collected.get("LuaDiagram")).toEqual({
+    extensions: ["diag", "dg"],
+    open: luaOpen,
+  });
+});
+
+test("resolveDocumentCapability returns lua capability with editor name", () => {
+  const open = () => ({});
+  const luaEditors = new Map([
+    ["JSONCanvas", { extensions: ["canvas"], open }],
+  ]);
+  expect(
+    resolveDocumentCapability(
+      meta("board.canvas", "application/octet-stream"),
+      noPlugins,
+      capabilities,
+      luaEditors,
+    ),
+  ).toEqual({ kind: "lua", editor: "JSONCanvas" });
+});
+
+test("findLuaDocumentEmbed resolves matching extension with embed callback", () => {
+  const open = () => ({});
+  const embed = () => ({ markdown: "embedded" });
+  const editors = collectLuaDocumentEditors({
+    JSONCanvas: { extensions: ["canvas"], open, embed },
+    NoEmbed: { extensions: ["foo"], open },
+  });
+
+  expect(findLuaDocumentEmbed("Boards/Roadmap.canvas#n1", editors)).toEqual({
+    name: "JSONCanvas",
+    extension: "canvas",
+    path: "Boards/Roadmap.canvas",
+    embed,
+  });
+  expect(findLuaDocumentEmbed("/Roadmap.CANVAS", editors)).toEqual({
+    name: "JSONCanvas",
+    extension: "canvas",
+    path: "Roadmap.CANVAS",
+    embed,
+  });
+  expect(findLuaDocumentEmbed("notes.foo", editors)).toBeUndefined();
+  expect(findLuaDocumentEmbed("PlainPage", editors)).toBeUndefined();
 });

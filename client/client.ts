@@ -548,6 +548,9 @@ export class Client implements ClientCore {
     this.systemReady = true;
     recordMark("sb:system-ready");
     this.maybeDispatchWidgetsReady();
+    void this.contentManager
+      .upgradeDocumentEditorIfAvailable()
+      .catch(console.error);
 
     // When the service worker is disabled (desktop app / headless) there's no
     // SW proxy performing the `server-version` handshake that normally sets
@@ -710,7 +713,9 @@ export class Client implements ClientCore {
               .catch(console.error),
           );
         } else {
-          this.ui.flashNotification("Document changed elsewhere, reloading");
+          if (!this.contentManager.documentEditor?.handlesExternalReload) {
+            this.ui.flashNotification("Document changed elsewhere, reloading");
+          }
           void this.reloadEditor();
         }
       },

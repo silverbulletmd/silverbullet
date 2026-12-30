@@ -133,6 +133,13 @@ a[data-ref] {
   }
 }
 
+.sb-lua-document-editor {
+  width: 100%;
+  height: 100%;
+  position: relative;
+  overflow: hidden;
+}
+
 .sb-media-viewer {
   box-sizing: border-box;
   display: flex;

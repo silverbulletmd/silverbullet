@@ -146,6 +146,9 @@ export function registerUiParts(system: ClientSystem, client: Client): void {
       notifyQuarantined();
       setViewDefaults(resolveViewDefaults(client.config));
       client.maybeDispatchWidgetsReady();
+      void client.contentManager
+        .upgradeDocumentEditorIfAvailable()
+        .catch(console.error);
     },
     refreshAfterIndex: () => refreshEditorAfterIndex(client),
   };
