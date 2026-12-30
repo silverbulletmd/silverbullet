@@ -194,10 +194,14 @@ view.define {
 widgets = widgets or {}
 
 local mentionTemplate = template.new [==[
-**[[${_.page}@${_.start}]]**:
+**[[${_.target}]]**:
 ${_.snippet}
 
 ]==]
+
+local function mentionTarget(r)
+  return r.range and (r.page .. "@" .. r.range[1]) or r.page
+end
 
 local function mentions(pageName)
   pageName = pageName or editor.getCurrentPage()
@@ -206,14 +210,14 @@ local function mentions(pageName)
     where r.page != pageName
       and r.to == pageName
       and r.kind != "co-mention"
-    order by r.pageLastModified desc, r.range[1]
+    order by r.pageLastModified desc, (r.range and r.range[1] or 0)
   ]]
 end
 
 function widgets.linkedMentionsMarkdown(pageName)
   local rows = {}
   for _, r in ipairs(mentions(pageName)) do
-    table.insert(rows, mentionTemplate({ page = r.page, snippet = r.snippet, start = r.range[1] }))
+    table.insert(rows, mentionTemplate({ target = mentionTarget(r), snippet = r.snippet }))
   end
   return table.concat(rows, "")
 end
@@ -222,7 +226,7 @@ end
 local function mentionSource(r)
   local folder, leaf = r.page:match("^(.*/)([^/]+)$")
   return widget.new {
-    markdown = (folder or "") .. markdown.link(r.page .. "@" .. r.range[1], leaf or r.page),
+    markdown = (folder or "") .. markdown.link(mentionTarget(r), leaf or r.page),
     cssClasses = { "sb-mention-source" },
     evaluate = false,
   }
