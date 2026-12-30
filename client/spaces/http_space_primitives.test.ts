@@ -367,6 +367,34 @@ describe("permission errors", () => {
   });
 });
 
+describe("other error statuses", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  // What a rate-limiting reverse proxy answers
+  const tooManyRequests = async () =>
+    new Response("Too Many Requests", { status: 429 });
+
+  test("a 429 on a read throws instead of returning its body as content", async () => {
+    const primitives = makePrimitives({
+      fetch: tooManyRequests,
+      authErrorCallback: () => {},
+    });
+    await expect(primitives.readFile("index.md")).rejects.toThrow("429");
+  });
+
+  test("a 429 on a write throws instead of reporting success", async () => {
+    const primitives = makePrimitives({
+      fetch: tooManyRequests,
+      authErrorCallback: () => {},
+    });
+    await expect(
+      primitives.writeFile("index.md", encode("hi")),
+    ).rejects.toThrow("429");
+  });
+});
+
 describe("HttpSpacePrimitives folders", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
