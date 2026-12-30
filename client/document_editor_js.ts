@@ -26,6 +26,11 @@ globalThis.silverbullet.syscall = (name, ...args) => {
 };
 
 globalThis.addEventListener("message", (message) => {
+  // Only the window that hosts this frame may drive it, so another page can't
+  // postMessage fake responses or events into a mounted document editor.
+  if (message.source !== globalThis.parent) {
+    return;
+  }
   const response = message.data, data = message.data.data;
 
   if (!response.internal) {

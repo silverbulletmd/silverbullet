@@ -27,6 +27,12 @@ let oldHeight = undefined;
 let heightChecks = 0;
 
 globalThis.addEventListener("message", (message) => {
+  // Only the window that hosts this frame may drive it. Without this, any
+  // page (e.g. an opener) can postMessage to a mounted widget frame and have
+  // its html/script run same-origin with the app. See theme/syscall too.
+  if (message.source !== globalThis.parent) {
+    return;
+  }
   const data = message.data;
   switch (data.type) {
     case "html":
