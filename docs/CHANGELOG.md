@@ -6,6 +6,7 @@ An attempt at documenting the changes/new features introduced in each release.
   * Fix: in a `repeat … until` loop, the `until` condition now sees locals declared in the loop body, as in standard Lua.
 * Fix: in a query, a `from` source, `limit` or `offset` that calls a function returning several values now uses the first value; before, such a `from` gave no results.
 * Fix: in [[Workbench/Configuration]], a font or font size you are still editing no longer snaps back when saving another option reloads the configuration.
+* Fix: when a plug could not load, for instance during a short outage, saving a page could hang until the page was reloaded.
 * **Breaking (for some use cases):** For security reasons, the HTTP proxy (`/.proxy`, `net.proxyFetch`) now refuses internal addresses (localhost, your LAN, cloud metadata) by default. Proxying to a local or LAN service needs its host listed under **Allowed internal hosts** in the admin dashboard's **Settings → Advanced** .
 * New command **Revision: Recent Changes** (`Ctrl-Alt-u`, `Ctrl-Alt-h` on Mac) lists recently changed pages with the headings touched and what was added, folding edits made within an hour into one entry ([[Features/Revisions#Recent changes]]).
 * Schema support:

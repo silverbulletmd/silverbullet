@@ -14,6 +14,8 @@ import { postSyscallResult } from "../util.ts";
 export class WorkerSandbox<HookT> implements Sandbox<HookT> {
   public manifest?: Manifest<HookT>;
   private worker?: Worker;
+  // Settles once `worker` is up, or has failed to come up
+  private booted?: Promise<void>;
   private reqId = 0;
   private outstandingInvocations = new Map<
     number,
@@ -38,15 +40,17 @@ export class WorkerSandbox<HookT> implements Sandbox<HookT> {
    * Should only invoked lazily (either by invoke, or by a ManifestCache to load the manifest)
    */
   init(): Promise<void> {
+    this.booted ??= this.boot();
+    return this.booted;
+  }
+
+  private boot(): Promise<void> {
     console.debug("Booting up worker from", this.workerUrl.pathname);
-    if (this.worker) {
-      console.warn("Double init of sandbox, ignoring");
-      return Promise.resolve();
-    }
-    this.worker = new Worker(this.workerUrl, {
+    const worker = new Worker(this.workerUrl, {
       ...this.workerOptions,
       type: "module",
     });
+    this.worker = worker;
 
     return race([
       // We're adding a timeout of 5s here to handle the case where a plug blows up during initialization
@@ -54,7 +58,7 @@ export class WorkerSandbox<HookT> implements Sandbox<HookT> {
         Promise.reject(new Error("Plug timed out during creation")),
       ),
       new Promise<void>((resolve) => {
-        this.worker!.onmessage = (ev) => {
+        worker.onmessage = (ev) => {
           if (ev.data.type === "manifest") {
             this.manifest = ev.data.manifest;
             this.plug.manifest = this.manifest!;
@@ -74,8 +78,12 @@ export class WorkerSandbox<HookT> implements Sandbox<HookT> {
       // still be in flight (e.g. on a slow link), and a late boot would
       // resolve into a sandbox the system already gave up on. Terminating it
       // also lets a retry start from a clean slate.
-      this.worker?.terminate();
-      this.worker = undefined;
+      worker.terminate();
+      // Unless it was stopped, and started again, in the meantime
+      if (this.worker === worker) {
+        this.worker = undefined;
+        this.booted = undefined;
+      }
       throw e;
     });
   }
@@ -126,11 +134,14 @@ export class WorkerSandbox<HookT> implements Sandbox<HookT> {
   }
 
   async invoke(name: string, args: any[]): Promise<any> {
+    // Also when a worker exists already: one that is still starting may never
+    // come up, and a message posted to it would then never be answered.
+    await this.init();
     if (!this.worker) {
-      await this.init();
+      throw new Error("Plug sandbox stopped");
     }
     this.reqId++;
-    this.worker!.postMessage({
+    this.worker.postMessage({
       type: "inv",
       id: this.reqId,
       name,
@@ -145,6 +156,7 @@ export class WorkerSandbox<HookT> implements Sandbox<HookT> {
     if (this.worker) {
       this.worker.terminate();
       this.worker = undefined;
+      this.booted = undefined;
     }
     // A terminated worker will never post the `invr` that would otherwise
     // settle these.
