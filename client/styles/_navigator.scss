@@ -891,3 +891,59 @@
 .sb-view-table .sb-checkbox:disabled {
   cursor: default;
 }
+
+// The navigator's body scrolls rows; a native view (Workbench, plug panel views
+// such as Object Graph) fills the modal/dock and manages its own scrolling.
+.sb-nav-root-native .sb-nav-body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+// In the modal a native view is a workspace, not a picker: a large box of
+// its own height rather than one that follows a capped list
+// (phones keep the modal's own edge-to-edge layout)
+@media (min-width: 601px) {
+  .sb-modal.sb-modal-centered:has(.sb-nav-root-native) {
+    width: min(1100px, 94vw);
+    max-width: none;
+  }
+}
+
+.sb-nav-root-modal.sb-nav-root-native {
+  height: min(80vh, 760px);
+
+  .sb-nav-body {
+    flex: 1 1 auto;
+    max-height: none;
+  }
+}
+
+// A phone's tab bar would wrap its tabs into a pill-shaped blob: one row that
+// scrolls sideways instead, faded at the edge. Keep 600px in step with
+// `MOBILE_MEDIA_QUERY` in `client/lib/mobile.ts`.
+@media only screen and (max-width: 600px) {
+  .sb-nav-root-native .sb-nav-header-row .sb-segments-wrap {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-mask-image: linear-gradient(90deg, #000 85%, transparent);
+    mask-image: linear-gradient(90deg, #000 85%, transparent);
+
+    &::-webkit-scrollbar {
+      display: none;
+    }
+
+    .sb-segments {
+      flex-wrap: nowrap;
+    }
+  }
+}
+
+.sb-nav-native {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
