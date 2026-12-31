@@ -7,6 +7,20 @@ references:
 ---
 SilverBullet supports [admonitions](https://github.com/community/community/discussions/16925) in GitHub syntax. It has all five GitHub alert types (`note`, `tip`, `important`, `warning` and `caution`) and two types of its own (`danger` and `success`).
 
+# Syntax
+Start a blockquote with the type in bold, or between `[!` and `]` as on GitHub. The rest of that line is the title, which is optional. The text goes on the next lines:
+
+```markdown
+> **note** Optional title
+> Text of the admonition
+
+> [!warning] Optional title
+> Text of the admonition
+```
+
+Upper and lower case make no difference in the type: `[!NOTE]` is the same as `[!note]`.
+
+# Built-in types
 > **note** This is a
 > note admonition
 
@@ -28,6 +42,7 @@ SilverBullet supports [admonitions](https://github.com/community/community/discu
 > **success** This is a
 > success admonition
 
+# Custom types
 Custom admonitions can be added in a [[Reference/Theming/Space Style]] using the following format:
 
 ```css
