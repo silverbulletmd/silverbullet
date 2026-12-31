@@ -94,8 +94,19 @@ function widgets.tocHeaders(text)
         for child in topLevelChild.children do
           label = label .. string.trim(markdown.renderParseTree(child))
         end
-        -- Strip link syntax to avoid nested brackets in TOC
-        label = string.gsub(label, "%[%[(.-)%]%]", "%1")
+        -- Strip link syntax to avoid nested brackets in TOC, showing a
+        -- link the way the editor does: its alias if it has one, else
+        -- the short form when shortWikiLinks is on.
+        label = string.gsub(label, "%[%[(.-)%]%]", function(link)
+          local alias = string.match(link, "^[^|]*|(.+)$")
+          if alias then
+            return string.trim(alias)
+          end
+          if config.get("shortWikiLinks", true) then
+            return string.match(link, "([^/]+)$") or link
+          end
+          return link
+        end)
 
         if label != "" then
           table.insert(headers, {
