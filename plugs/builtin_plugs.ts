@@ -5,6 +5,7 @@ export const builtinPlugNames = [
   "sync",
   "emoji",
   "image-viewer",
+  "html-viewer",
   "object-graph",
 ];
 
