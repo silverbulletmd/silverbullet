@@ -49,6 +49,12 @@ $comment-border: 1px;
       padding-left: 28px;
     }
 
+    // Touch devices show the handle beside the active list line; wider so the
+    // grip's 44px hit target fits wholly in the gutter without covering text
+    @media (hover: none), (pointer: coarse) {
+      padding-left: 44px;
+    }
+
     // One source column of block markup (indent, list and quote markers).
     // A space style can widen it through --editor-column-width; the list,
     // quote and comment indents all follow.
@@ -1016,6 +1022,10 @@ $comment-border: 1px;
     opacity: 0;
     pointer-events: none;
     transition: opacity 0.12s;
+    touch-action: none;
+    -webkit-touch-callout: none;
+    user-select: none;
+    -webkit-user-select: none;
 
     &:hover {
       color: var(--root-color);
@@ -1035,10 +1045,32 @@ $comment-border: 1px;
     }
   }
 
-  // Touch screens have no hover to reveal it
-  @media (hover: none) {
-    .cm-scroller>.sb-line-handle {
+  // Rows of the list item being dragged by its line handle
+  .cm-line.sb-list-dragging {
+    opacity: 0.45;
+  }
+
+  // The gap the dragged list item will drop into, placed by `list_drag.ts`
+  .cm-scroller>.sb-list-drop-line {
+    position: absolute;
+    z-index: 2;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--ui-accent-color);
+    pointer-events: none;
+
+    &[hidden] {
       display: none;
+    }
+  }
+
+  // Touch screens have no hover; the active-line grip needs a finger-sized
+  // target around the small icon button, staying in the left gutter
+  @media (hover: none), (pointer: coarse) {
+    .cm-scroller>.sb-line-handle::after {
+      content: "";
+      position: absolute;
+      inset: -12px -4px -12px -22px;
     }
   }
 

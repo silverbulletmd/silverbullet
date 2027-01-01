@@ -257,21 +257,95 @@ function swapRegions(
   return { text: newText, from: from + shift, to: to + shift };
 }
 
+/** The direct `ListMark` child of a list item, if it has one */
+function listMark(item: ParseTree): ParseTree | undefined {
+  return item.children?.find((child) => child.type === "ListMark");
+}
+
 /**
- * Renumbers all ordered list markers (1., 2., ...) sequentially within the
- * given range.
+ * Shifts the indentation of every non-blank line after an item's first line
+ * by `delta` columns, so its continuation and child lines stay nested under
+ * the item when its marker changes width (`9.` -> `10.`).
+ */
+function reindentItemLines(
+  text: string,
+  itemFrom: number,
+  itemTo: number,
+  delta: number,
+  edits: LineEdit[],
+): void {
+  if (delta === 0) return;
+  let newline = text.indexOf("\n", itemFrom);
+  while (newline >= 0 && newline < itemTo) {
+    const lineFrom = newline + 1;
+    if (lineFrom >= itemTo) return;
+    const nextNewline = text.indexOf("\n", lineFrom);
+    const lineTo = Math.min(
+      nextNewline < 0 ? text.length : nextNewline,
+      itemTo,
+    );
+    const line = text.slice(lineFrom, lineTo);
+    // Container markers (blockquotes, callouts) stay put; shift only the
+    // item's own indentation that follows them.
+    const containerPrefix = line.match(/^\s*(?:>\s?)+/)?.[0].length ?? 0;
+    const contentFrom = lineFrom + containerPrefix;
+    const content = text.slice(contentFrom, lineTo);
+    if (content.trim()) {
+      if (delta > 0) {
+        edits.push({ at: contentFrom, insert: " ".repeat(delta), remove: 0 });
+      } else {
+        const remove = Math.min(-delta, content.match(/^ */)![0].length);
+        if (remove) edits.push({ at: contentFrom, insert: "", remove });
+      }
+    }
+    if (nextNewline < 0) return;
+    newline = nextNewline;
+  }
+}
+
+/**
+ * Renumbers the direct ordered-list items (1., 2., ...) after their contents
+ * were rotated into new slots. Only sibling markers are rewritten; nested
+ * lists and code blocks are left alone. `starts` maps each item to its new
+ * start offset in `text`.
  */
 function renumberOrderedList(
   text: string,
-  listFrom: number,
-  listTo: number,
-): string {
-  const listText = text.slice(listFrom, listTo);
-  let num = 1;
-  const renumbered = listText.replace(/^(\s*)(\d+)\./gm, (_match, indent) => {
-    return `${indent}${num++}.`;
+  sourceText: string,
+  items: ParseTree[],
+  starts: Map<ParseTree, number>,
+  from: number,
+  to: number,
+): { text: string; from: number; to: number } {
+  const edits: LineEdit[] = [];
+  const ordered = items
+    .filter((item) => starts.has(item) && listMark(item))
+    .sort((a, b) => starts.get(a)! - starts.get(b)!);
+
+  ordered.forEach((item, index) => {
+    const mark = listMark(item)!;
+    const oldMarker = sourceText.slice(mark.from!, mark.to!);
+    const delimiter = oldMarker.endsWith(")") ? ")" : ".";
+    const newMarker = `${index + 1}${delimiter}`;
+    const newFrom = starts.get(item)!;
+    const itemTo = newFrom + (item.to! - item.from!);
+    if (oldMarker !== newMarker) {
+      edits.push({
+        at: newFrom + (mark.from! - item.from!),
+        insert: newMarker,
+        remove: oldMarker.length,
+      });
+      reindentItemLines(
+        text,
+        newFrom,
+        itemTo,
+        newMarker.length - oldMarker.length,
+        edits,
+      );
+    }
   });
-  return text.slice(0, listFrom) + renumbered + text.slice(listTo);
+
+  return applyEdits(text, edits, from, to);
 }
 
 /**
@@ -392,12 +466,133 @@ function moveListRun(
     clamp(from),
     clamp(to),
   );
-  return list.type === "OrderedList"
-    ? {
-        ...result,
-        text: renumberOrderedList(result.text, list.from!, list.to!),
+  if (list.type !== "OrderedList") return result;
+
+  const starts = new Map(items.map((item) => [item, item.from!]));
+  if (direction === "up") {
+    for (const item of run) {
+      starts.set(item, other.from! + (item.from! - runFrom));
+    }
+    starts.set(other, other.from! + (runTo - other.to!));
+  } else {
+    starts.set(other, runFrom);
+    for (const item of run) {
+      starts.set(item, other.to! - runTo + item.from!);
+    }
+  }
+  return renumberOrderedList(
+    result.text,
+    text,
+    items,
+    starts,
+    result.from,
+    result.to,
+  );
+}
+
+export type ListItemPosition = {
+  item: ParseTree;
+  siblings: ParseTree[];
+  index: number;
+};
+
+/**
+ * The list item at `pos` and all its siblings in the same logical list
+ * (including adjacent BulletLists with different markers), in document order.
+ */
+export function listItemPosition(
+  tree: ParseTree,
+  pos: number,
+): ListItemPosition | null {
+  const ctx = detectContext(tree, pos);
+  if (ctx?.type !== "listItem") return null;
+  const siblings = combinedListItems(ctx.list);
+  const index = siblings.indexOf(ctx.item);
+  return index < 0 ? null : { item: ctx.item, siblings, index };
+}
+
+/**
+ * Moves the list item at `itemPos` to `gap` in its original sibling order:
+ * 0 before the first sibling, siblings.length after the last, k between items
+ * k-1 and k. Item children move with the item; separators stay in place and
+ * ordered lists are renumbered. Returns the mapped selection, or null when
+ * the position isn't a list item or the gap is invalid.
+ */
+export function moveListItemToGap(
+  text: string,
+  tree: ParseTree,
+  itemPos: number,
+  gap: number,
+  selectionFrom = itemPos,
+  selectionTo = itemPos,
+): OutlineResult {
+  const position = listItemPosition(tree, itemPos);
+  if (!position) return null;
+  const { siblings, index } = position;
+  if (!Number.isInteger(gap) || gap < 0 || gap > siblings.length) {
+    return null;
+  }
+  const toIndex = gap > index ? gap - 1 : gap;
+  if (toIndex === index) {
+    return { text, from: selectionFrom, to: selectionTo };
+  }
+
+  const firstFrom = siblings[0].from!;
+  const lastTo = siblings[siblings.length - 1].to!;
+  const contents = siblings.map((s) => text.slice(s.from!, s.to!));
+  const separators = siblings
+    .slice(1)
+    .map((s, i) => text.slice(siblings[i].to!, s.from!));
+  const order = siblings.map((_, i) => i);
+  const [moved] = order.splice(index, 1);
+  order.splice(toIndex, 0, moved);
+
+  const newSlotStarts: number[] = [];
+  const newSepStarts: number[] = [];
+  let out = text.slice(0, firstFrom);
+  let cursor = firstFrom;
+  for (let slot = 0; slot < order.length; slot++) {
+    if (slot > 0) {
+      newSepStarts[slot - 1] = cursor;
+      out += separators[slot - 1];
+      cursor += separators[slot - 1].length;
+    }
+    newSlotStarts[slot] = cursor;
+    out += contents[order[slot]];
+    cursor += contents[order[slot]].length;
+  }
+  out += text.slice(lastTo);
+
+  const oldToNew = new Map<number, number>();
+  order.forEach((oldIndex, newIndex) => oldToNew.set(oldIndex, newIndex));
+  const mapPos = (pos: number) => {
+    if (pos < firstFrom || pos > lastTo) return pos;
+    for (let oldIndex = 0; oldIndex < siblings.length; oldIndex++) {
+      const sibling = siblings[oldIndex];
+      if (pos >= sibling.from! && pos <= sibling.to!) {
+        const newIndex = oldToNew.get(oldIndex)!;
+        return newSlotStarts[newIndex] + (pos - sibling.from!);
       }
-    : result;
+    }
+    for (let i = 0; i < separators.length; i++) {
+      const sepFrom = siblings[i].to!;
+      const sepTo = siblings[i + 1].from!;
+      if (pos >= sepFrom && pos <= sepTo) {
+        return newSepStarts[i] + (pos - sepFrom);
+      }
+    }
+    return pos;
+  };
+  const from = mapPos(selectionFrom);
+  const to = mapPos(selectionTo);
+  const list = siblings[0].parent!;
+  if (list.type !== "OrderedList") return { text: out, from, to };
+
+  const starts = new Map<ParseTree, number>();
+  siblings.forEach((sibling, oldIndex) => {
+    starts.set(sibling, newSlotStarts[oldToNew.get(oldIndex)!]);
+  });
+  return renumberOrderedList(out, text, siblings, starts, from, to);
 }
 
 /**

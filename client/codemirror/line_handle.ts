@@ -2,11 +2,14 @@
 // widget card under the mouse, that opens a menu of what fits that line
 // (`line_menu.ts`) or that widget (`widgets/block_menu.ts`), placed by
 // `line_geometry.ts`
-import type { Extension } from "@codemirror/state";
-import { BlockType, type EditorView, ViewPlugin } from "@codemirror/view";
+import type { EditorState, Extension } from "@codemirror/state";
+import { BlockType, EditorView, ViewPlugin } from "@codemirror/view";
 import type { Client } from "../client.ts";
 import { openPopupMenu, type PopupEntry } from "../components/popup_menu.ts";
-import { markupSurfaces } from "../lib/markup_buttons.ts";
+import {
+  markupSurfaces,
+  touchLineHandleEnabled,
+} from "../lib/markup_buttons.ts";
 import {
   cardPlacement,
   handlePlacement,
@@ -21,6 +24,7 @@ import {
   selectionForPick,
   taskStateOn,
 } from "./line_menu.ts";
+import { listDragTargetOnLine, startListDrag } from "./list_drag.ts";
 import {
   blockWidgetAround,
   inlineWidgets,
@@ -75,13 +79,14 @@ const HANDLE_ICON =
 /**
  * The line handle: a ⋮ button in the left padding, level with the first
  * visual row of the line under the mouse, or with the top of the widget card
- * under it, at once; never because of the text cursor. It hides as soon as
- * the mouse leaves the lines or the user types, unless it is hovered, focused
- * or its menu is open. An overlay, so it reserves no space. Clicking it opens
- * the line's menu (`lineMenuEntries`, plus a section per inline widget on the
- * line) or the card's (`widgetMenuEntriesFor`). Only where `markupSurfaces`
- * turns on a menu source: text-line menus on desktop, never in a read-only
- * editor; widget menus on desktop, read-only too.
+ * under it, at once. On touch-first devices it is a drag-only grip beside the
+ * caret's list line. It hides as soon as the mouse leaves the lines or the
+ * user types, unless it is hovered, focused or its menu is open. An overlay,
+ * so it reserves no space. Clicking it opens the line's menu
+ * (`lineMenuEntries`, plus a section per inline widget on the line) or the
+ * card's (`widgetMenuEntriesFor`). Only where `markupSurfaces` turns on a menu
+ * source: text-line menus on desktop, never in a read-only editor; widget
+ * menus on desktop, read-only too.
  */
 export function lineHandlePlugin(client: Client): Extension {
   return ViewPlugin.define((view) => {
@@ -104,11 +109,32 @@ export function lineHandlePlugin(client: Client): Extension {
     let shown: Target | undefined;
     let handleHovered = false;
     let menuOpen = false;
+    let dragging = false;
+    let suppressClick = false;
+    let touchState: EditorState | undefined;
+    let touchHead = -1;
+    let touchDrag: ReturnType<typeof listDragTargetOnLine>;
     const available = () => {
       const surfaces = markupSurfaces(client, view.state);
       return surfaces.line || surfaces.addTag || surfaces.widget;
     };
     const widgetsOn = () => markupSurfaces(client, view.state).widget;
+    const touchTarget = (): Target | undefined => {
+      if (
+        !view.state.facet(EditorView.editable) ||
+        !touchLineHandleEnabled(client, view.state)
+      ) {
+        return;
+      }
+      const state = view.state;
+      const head = state.selection.main.head;
+      if (state !== touchState || head !== touchHead) {
+        touchState = state;
+        touchHead = head;
+        touchDrag = listDragTargetOnLine(state, state.doc.lineAt(head).number);
+      }
+      return touchDrag ? { line: state.doc.lineAt(head).number } : undefined;
+    };
     // A line's menu, rendered as `el`: its own, then a section per inline
     // widget on it (a `${…}` in a sentence), acting on the widget, not the
     // line; block cards have their own ⋮. A line has a handle when it is
@@ -127,12 +153,14 @@ export function lineHandlePlugin(client: Client): Extension {
       view.requestMeasure({
         key: handle,
         read: () => {
-          if (!available()) return;
+          const touch = client.ui.viewState.isMobile;
+          if (!touch && !available()) return;
           // Where the mouse is; an open menu or focus pins it
-          const target = pinned ?? hovered;
+          const target = touch ? touchTarget() : (pinned ?? hovered);
           if (!target) return;
           const width = handle.offsetWidth || 18;
           if (target.card) {
+            if (touch) return;
             const { card } = target;
             if (!widgetsOn() || !card.isConnected) return;
             if (!widgetMenuEntriesFor(client, card).length) return;
@@ -143,15 +171,25 @@ export function lineHandlePlugin(client: Client): Extension {
           const line = view.state.doc.line(n);
           const el = lineElement(view, line);
           if (lineIsReplaced(view, line, el)) return;
-          if (!lineMenu(n, el).length) return;
+          if (!touch && !lineMenu(n, el).length) return;
           return { target, at: handlePlacement(view, line, el, width) };
         },
         write: (result) => {
+          const touch = client.ui.viewState.isMobile && !!result?.at;
           shown = result?.at ? result.target : undefined;
           // Faded out, it is out of the tab order and the accessibility tree
-          handle.tabIndex = shown === undefined ? -1 : 0;
-          handle.title = shown?.card ? "Widget actions" : "Line actions";
+          handle.tabIndex = shown === undefined || touch ? -1 : 0;
+          handle.title = touch
+            ? "Drag to reorder"
+            : shown?.card
+              ? "Widget actions"
+              : "Line actions";
           handle.setAttribute("aria-label", handle.title);
+          if (touch) {
+            handle.removeAttribute("aria-haspopup");
+          } else {
+            handle.setAttribute("aria-haspopup", "menu");
+          }
           if (shown === undefined) {
             handle.setAttribute("aria-hidden", "true");
           } else {
@@ -162,7 +200,9 @@ export function lineHandlePlugin(client: Client): Extension {
             handle.classList.remove("sb-line-handle-shown");
             delete handle.dataset.line;
             delete handle.dataset.widget;
-            if (!available()) handle.hidden = true;
+            if (!available() || client.ui.viewState.isMobile) {
+              handle.hidden = true;
+            }
             return;
           }
           const { at } = result;
@@ -193,7 +233,7 @@ export function lineHandlePlugin(client: Client): Extension {
     // Over a widget's card, or a line of text (line 1 includes the padding
     // above it), with a mouse
     const onMove = (e: PointerEvent) => {
-      if (e.pointerType !== "mouse") return;
+      if (dragging || e.pointerType !== "mouse") return;
       if (e.target instanceof Node && handle.contains(e.target)) return;
       const card = widgetsOn() ? cardUnder(view, e, hovered?.card) : undefined;
       if (card) {
@@ -317,8 +357,52 @@ export function lineHandlePlugin(client: Client): Extension {
       e.preventDefault();
       e.stopPropagation();
     });
+    handle.addEventListener("pointerdown", (e) => {
+      suppressClick = false;
+      e.stopPropagation();
+      const touch = e.pointerType === "touch";
+      if (
+        (e.pointerType !== "mouse" && !touch) ||
+        e.button !== 0 ||
+        view.state.readOnly
+      ) {
+        return;
+      }
+      if (touch) e.preventDefault();
+      const target = shown;
+      if (!target || target.card || target.line > view.state.doc.lines) {
+        return;
+      }
+      const drag = listDragTargetOnLine(view.state, target.line);
+      if (!drag) return;
+      startListDrag({
+        view,
+        target: drag.target,
+        itemPos: drag.itemPos,
+        event: e,
+        onStart: () => {
+          dragging = true;
+          pinned = target;
+          show();
+        },
+        onEnd: (didDrag) => {
+          dragging = false;
+          pinned = undefined;
+          suppressClick = didDrag;
+          show();
+        },
+      });
+    });
     handle.addEventListener("click", (e) => {
       e.stopPropagation();
+      if (suppressClick) {
+        suppressClick = false;
+        return;
+      }
+      if (client.ui.viewState.isMobile) {
+        e.preventDefault();
+        return;
+      }
       void openMenu(false);
     });
     // The editor would otherwise take Enter and Space as typing: the button
@@ -358,12 +442,16 @@ export function lineHandlePlugin(client: Client): Extension {
           }
         }
         // A revealed marker moves the line's text with the selection
+        const editableChanged =
+          update.startState.facet(EditorView.editable) !==
+          update.state.facet(EditorView.editable);
         if (
           update.docChanged ||
           update.selectionSet ||
           update.focusChanged ||
           update.geometryChanged ||
-          update.viewportChanged
+          update.viewportChanged ||
+          editableChanged
         ) {
           show();
         }

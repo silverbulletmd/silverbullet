@@ -98,6 +98,29 @@ export function markupSurfaces(
 }
 
 /**
+ * Whether the touch active-line drag grip should show. Unlike the desktop
+ * line handle menu, touch shows it only on touch-first devices, when editing
+ * is allowed and the editor itself is editable (not browse mode).
+ */
+export function touchLineHandleEnabled(
+  client: Pick<Client, "config" | "isReadOnlyMode"> & {
+    ui: {
+      viewState: { isMobile: boolean; uiOptions: { markupBar: boolean } };
+    };
+  },
+  state?: Pick<EditorState, "readOnly">,
+): boolean {
+  const { isMobile, uiOptions } = client.ui.viewState;
+  return (
+    isMobile &&
+    uiOptions.markupBar &&
+    markupBarEnabled(client, "lineHandle") &&
+    !state?.readOnly &&
+    !client.isReadOnlyMode()
+  );
+}
+
+/**
  * The configured buttons of a surface, in display order, read on every use so
  * a config reload applies: `markupBar.<surface>`, except that a space still
  * setting the deprecated `keyboardBar` list gets that one on the mobile bar.
