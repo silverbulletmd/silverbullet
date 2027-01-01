@@ -71,6 +71,13 @@ function stubLua(result: Record<string, unknown>) {
   return expressions;
 }
 
+/** Files in the space by path, as text. */
+function stubFiles(files: Record<string, string>) {
+  handlers["space.fileExists"] = (path: string) => path in files;
+  handlers["space.readFile"] = (path: string) =>
+    new TextEncoder().encode(files[path]);
+}
+
 describe("available library links", () => {
   test("uses a configured website or expands the source URI to a browser URL", async () => {
     handlers["index.queryLuaObjects"] = (tag: string) =>
@@ -134,21 +141,63 @@ describe("installing and updating", () => {
     expect(called("editor.reloadConfigAndCommands")).toHaveLength(1);
   });
 
-  test("an unchanged update fetches nothing and reloads nothing", async () => {
+  test("an update with nothing new writes and reloads nothing", async () => {
     const expressions = stubLua({
       page: "Library/Acme/Tools",
       files: ["tools.plug.js"],
       changed: false,
     });
-    stubPages({ "Library/Acme/Tools": {} });
-    expect(
-      await updateLibrary({ name: "Library/Acme/Tools", uri: "u" }),
-    ).toEqual({ changed: false });
+    stubPages({ "Library/Acme/Tools": { files: ["tools.plug.js"] } });
+    stubFiles({
+      "Library/Acme/tools.plug.js": "https://e/lib/tools.plug.js",
+    });
+    const uri = "https://e/lib/Tools.md";
+    expect(await updateLibrary({ name: "Library/Acme/Tools", uri })).toEqual({
+      changed: false,
+    });
     expect(expressions[0]).toBe(
-      'share.install("u", {installed = "Library/Acme/Tools"})',
+      'share.install("https://e/lib/Tools.md", {installed = "Library/Acme/Tools"})',
     );
     expect(called("space.writeFile")).toEqual([]);
     expect(called("editor.reloadConfigAndCommands")).toEqual([]);
+  });
+
+  test("an unchanged page still updates the files that differ or are missing", async () => {
+    stubLua({ page: "Library/Acme/Tools", changed: false });
+    stubPages({
+      "Library/Acme/Tools": {
+        files: ["tools.plug.js", "same.css", "missing.png"],
+      },
+    });
+    stubFiles({
+      "Library/Acme/tools.plug.js": "old",
+      "Library/Acme/same.css": "https://e/lib/same.css",
+    });
+    expect(
+      await updateLibrary({
+        name: "Library/Acme/Tools",
+        uri: "https://e/lib/Tools.md",
+      }),
+    ).toEqual({ changed: true });
+    expect(called("space.writeFile").map(([, [path]]) => path)).toEqual([
+      "Library/Acme/tools.plug.js",
+      "Library/Acme/missing.png",
+    ]);
+    expect(called("system.loadPlug")).toHaveLength(1);
+    expect(called("editor.reloadConfigAndCommands")).toHaveLength(1);
+  });
+
+  test("a declined update leaves the files alone", async () => {
+    stubLua({ page: "Library/Acme/Tools", changed: false, declined: true });
+    stubPages({ "Library/Acme/Tools": { files: ["tools.plug.js"] } });
+    stubFiles({ "Library/Acme/tools.plug.js": "old" });
+    expect(
+      await updateLibrary({
+        name: "Library/Acme/Tools",
+        uri: "https://e/lib/Tools.md",
+      }),
+    ).toEqual({ changed: false });
+    expect(called("space.writeFile")).toEqual([]);
   });
 
   test("a forced update says so", async () => {
@@ -220,6 +269,47 @@ describe("checkUpdates", () => {
     ]);
     expect(expressions).toHaveLength(3);
     expect(expressions).toContain('share.check({"Library/A"})');
+  });
+
+  test.each([
+    ["upToDate", "new", "upToDate"],
+    ["upToDate", "old", "remoteChanged"],
+    ["localChanged", "new", "localChanged"],
+    ["localChanged", "old", "bothChanged"],
+    ["upToDate", undefined, "remoteChanged"],
+  ])(
+    "a page that is %s with a file holding %s is %s",
+    async (page, local, expected) => {
+      stubIndex((expr) =>
+        expr.startsWith("share.check(")
+          ? { "Library/A": { state: page } }
+          : btoa("new"),
+      );
+      const query = handlers["index.queryLuaObjects"];
+      handlers["index.queryLuaObjects"] = (tag: string) =>
+        query(tag).map((o: any) => ({ ...o, files: ["a.plug.js"] }));
+      stubFiles(local === undefined ? {} : { "Library/a.plug.js": local });
+      expect(await checkUpdates()).toEqual({
+        "Library/A": { state: expected },
+      });
+    },
+  );
+
+  test("a file missing at its source fails the check", async () => {
+    stubIndex((expr) =>
+      expr.startsWith("share.check(")
+        ? { "Library/A": { state: "upToDate" } }
+        : null,
+    );
+    const query = handlers["index.queryLuaObjects"];
+    handlers["index.queryLuaObjects"] = (tag: string) =>
+      query(tag).map((o: any) => ({ ...o, files: ["a.plug.js"] }));
+    expect(await checkUpdates()).toEqual({
+      "Library/A": {
+        state: "error",
+        error: "Could not fetch https://e/a.plug.js",
+      },
+    });
   });
 
   test("nothing to report is an empty record", async () => {

@@ -515,8 +515,8 @@ end
 
 -- Whether to replace the installed page with remoteText: only when the
 -- remote changed since it was installed (as share.hash tells), and when the
--- page was edited since, only if the user agrees. Without a share.hash the
--- remote wins.
+-- page was edited since, only if the user agrees (the second result is true
+-- when they don't). Without a share.hash the remote wins.
 local function shouldUpdate(installed, uri, remoteText)
   local text = space.readPage(installed)
   local localText = share.cleanFrontmatter(text)
@@ -529,8 +529,11 @@ local function shouldUpdate(installed, uri, remoteText)
     return false
   end
   local edited = hash != nil and not hashMatches(hash, localText)
-  return not edited or editor.confirm("You changed " .. installed
-    .. " locally. Overwrite it with the version from " .. uri .. "?")
+  if edited and not editor.confirm("You changed " .. installed
+    .. " locally. Overwrite it with the version from " .. uri .. "?") then
+    return false, true
+  end
+  return true
 end
 
 -- What share.install(uri, opts) would write, without writing: see
@@ -575,8 +578,12 @@ function share.install(uri, opts)
   local info = share.libraryInfo(uri, opts)
   local result = {page = info.page, files = info.files, changed = false}
   if opts.installed then
-    if not opts.force and not shouldUpdate(opts.installed, uri, info.text) then
-      return result
+    if not opts.force then
+      local update, declined = shouldUpdate(opts.installed, uri, info.text)
+      if not update then
+        result.declined = declined
+        return result
+      end
     end
   elseif info.exists then
     error("Page already exists: " .. info.page)

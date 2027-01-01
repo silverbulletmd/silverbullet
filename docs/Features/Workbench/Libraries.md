@@ -24,7 +24,7 @@ Below it are three sections, each with its own error and info banner:
 A library that [[Reference/Concepts/Library#Libraries that require other libraries|requires other libraries]] lists them by name, each marked *installed* or *not installed*, both on its Available card (installing it installs those too) and on its Installed row. An installed library that others require says *Required by* and which. A `requires` entry that can’t be used, such as a path starting with `/`, shows why, and installing that library fails until it is fixed.
 
 An installed library or repository row shows its share URI. Its context menu offers:
-* *Update*: pulls the latest version from its source. When you edited a library here and its source changed too, it asks before replacing your edits.
+* *Update*: pulls the latest version from its source, including the files the library lists. When you edited a library’s page here and its source changed too, it asks before replacing your edits. Edits to its other files are replaced without asking.
 * *Revert*: in place of *Update* when a check found a library **changed locally** (edited here, unchanged at its source): discards your edits and restores the installed version, after asking.
 * *Open page*: opens its page, the same as clicking the row.
 * *Copy URI*: copies its share URI.
@@ -33,4 +33,4 @@ An installed library or repository row shows its share URI. Its context menu off
 Plugs only offer *Remove*.
 
 # Checking for updates
-**Check for updates** reads the source of every library you installed (not built-in or dev-mode ones) and every repository you added.
+**Check for updates** reads the source of every library you installed (not built-in or dev-mode ones) and every repository you added. For a library that includes the files it lists under `files`, such as its plugs: when one of them differs from its source, an update is available even if the library’s page is unchanged.

@@ -8,6 +8,7 @@ import { base64Decode } from "../../../plug-api/lib/crypto.ts";
 import { isLoadablePlugPath } from "../../../plug-api/lib/library_pages.ts";
 import { reloadConfig } from "../../config_management/reload.ts";
 import { stdLibPrefix } from "../../spaces/constants.ts";
+import { bytesEqual } from "../../spaces/sync.ts";
 import { luaString } from "../shared/lua_string.ts";
 import { errorMessage } from "../shared/value_preview.ts";
 import { repositoryPage } from "./library_names.ts";
@@ -182,7 +183,12 @@ type InstallOptions = { page?: string; installed?: string; force?: boolean };
 async function shareInstall(
   uri: string,
   opts: InstallOptions,
-): Promise<{ page: string; files?: unknown; changed: boolean }> {
+): Promise<{
+  page: string;
+  files?: unknown;
+  changed: boolean;
+  declined?: boolean;
+}> {
   const fields = [
     opts.page !== undefined && `page = ${luaString(opts.page)}`,
     opts.installed !== undefined && `installed = ${luaString(opts.installed)}`,
@@ -194,9 +200,9 @@ async function shareInstall(
 }
 
 async function readUriAsBytes(uri: string): Promise<Uint8Array> {
-  // Base64 so binary travels cleanly
+  // Base64 so binary travels cleanly; a missing file reads as nil
   const b64 = await lua.evalExpression(
-    `encoding.base64Encode(net.readURI(${luaString(uri)}, {encoding="application/octet-stream"}))`,
+    `(function(data) return data and encoding.base64Encode(data) end)(net.readURI(${luaString(uri)}, {encoding="application/octet-stream"}))`,
   );
   if (typeof b64 !== "string") {
     throw new Error(`Could not fetch ${uri}`);
@@ -233,23 +239,55 @@ async function unloadPlug(path: string): Promise<void> {
   }
 }
 
+type LibraryFile = { path: string; data: Uint8Array };
+
+/** Reads the files the library at `uri` lists, with the paths they have beside `page`. */
+async function readFiles(
+  uri: string,
+  page: string,
+  files: string[],
+): Promise<LibraryFile[]> {
+  const sourceBase = urlDir(uri);
+  const targetBase = urlDir(page);
+  return await Promise.all(
+    files.map(async (file) => ({
+      path: targetBase + file,
+      data: await readUriAsBytes(sourceBase + file),
+    })),
+  );
+}
+
+async function writeFiles(files: LibraryFile[]): Promise<void> {
+  await Promise.all(files.map((f) => space.writeFile(f.path, f.data)));
+  await hotLoadPlugs(
+    files.map((f) => f.path).filter((path) => path.endsWith(".plug.js")),
+  );
+}
+
 /** Writes the files a just-written library page lists next to it and loads its plugs. */
 async function pullFiles(
   uri: string,
   page: string,
   files: string[],
 ): Promise<void> {
-  const sourceBase = urlDir(uri);
-  const targetBase = urlDir(page);
-  await Promise.all(
-    files.map(async (file) => {
-      const data = await readUriAsBytes(sourceBase + file);
-      await space.writeFile(targetBase + file, data);
-    }),
+  await writeFiles(await readFiles(uri, page, files));
+}
+
+/** The files an installed library lists whose source differs from, or is missing, here. */
+async function changedFiles(
+  uri: string,
+  page: string,
+  files: string[],
+): Promise<LibraryFile[]> {
+  const remote = await readFiles(uri, page, files);
+  const changed = await Promise.all(
+    remote.map(
+      async ({ path, data }) =>
+        !(await space.fileExists(path)) ||
+        !bytesEqual(await space.readFile(path), data),
+    ),
   );
-  await hotLoadPlugs(
-    files.filter((f) => f.endsWith(".plug.js")).map((f) => targetBase + f),
-  );
+  return remote.filter((_, i) => changed[i]);
 }
 
 /** What share.libraryInfo read: see docs/Reference/API/share.md */
@@ -391,8 +429,9 @@ async function installMissingRequirements(lib: {
 }
 
 /**
- * Updates an installed library when its remote changed since it was
- * installed here; force reinstalls it regardless, dropping local edits.
+ * Updates an installed library when its remote page changed since it was
+ * installed here, or else just the files it lists that differ; force
+ * reinstalls it regardless, dropping local edits.
  */
 export async function updateLibrary(
   lib: { name: string; uri: string },
@@ -402,18 +441,27 @@ export async function updateLibrary(
   if (pulled.changed) {
     await pullFiles(lib.uri, pulled.page, stringsOf(pulled.files));
   }
+  // A new version the user turned down keeps its files out, too
+  let filesChanged = false;
+  if (!pulled.changed && !pulled.declined) {
+    const { files } = await frontmatterOf(lib.name);
+    const changed = await changedFiles(lib.uri, lib.name, stringsOf(files));
+    await writeFiles(changed);
+    filesChanged = changed.length > 0;
+  }
+  const updated = pulled.changed || filesChanged;
   // What the page requires as it is now: a declined update keeps the old list
   let added: string[];
   try {
     added = await installMissingRequirements(lib);
   } catch (e) {
-    if (!pulled.changed) throw e;
+    if (!updated) throw e;
     await reloadConfig();
     throw new Error(
       `Updated ${libraryLabel(lib.name)}, but: ${errorMessage(e)}`,
     );
   }
-  const changed = pulled.changed || added.length > 0;
+  const changed = updated || added.length > 0;
   if (changed) await reloadConfig();
   return { changed };
 }
@@ -532,20 +580,52 @@ export async function removeRepository(name: string): Promise<void> {
 // Remote reads for Check for updates that run side by side
 const CHECK_CONCURRENCY = 6;
 
-/** Reads every installed library's and repository's remote once; never writes. */
+/**
+ * The check of a library whose page has nothing new, given the files it
+ * lists: they have no hash, so any that differs counts as changed remotely.
+ */
+async function checkFiles(
+  lib: InstalledLibrary,
+  check: LibraryCheck,
+): Promise<LibraryCheck> {
+  if (check.state !== "upToDate" && check.state !== "localChanged") {
+    return check;
+  }
+  try {
+    const changed = await changedFiles(
+      lib.uri!,
+      lib.name,
+      stringsOf(lib.files),
+    );
+    if (changed.length === 0) return check;
+  } catch (e) {
+    return { ...check, state: "error", error: errorMessage(e) };
+  }
+  return {
+    ...check,
+    state: check.state === "upToDate" ? "remoteChanged" : "bothChanged",
+  };
+}
+
+/** Reads every installed library's (with its files) and repository's remote once; never writes. */
 export async function checkUpdates(): Promise<Record<string, LibraryCheck>> {
   const { installed, repositories } = await listLibraries();
+  const libraries = new Map(
+    installed.filter(isUpdatable).map((l) => [l.name, l]),
+  );
   const queue = [
-    ...installed.filter(isUpdatable).map((l) => l.name),
+    ...libraries.keys(),
     ...repositories.filter(isUpdatableRepository).map((r) => r.name),
   ];
   const checks: Record<string, LibraryCheck> = {};
   const worker = async () => {
     for (let name = queue.shift(); name !== undefined; name = queue.shift()) {
-      Object.assign(
-        checks,
-        await lua.evalExpression(`share.check({${luaString(name)}})`),
-      );
+      const result: Record<string, LibraryCheck> | null =
+        await lua.evalExpression(`share.check({${luaString(name)}})`);
+      const check = result?.[name];
+      if (!check) continue;
+      const lib = libraries.get(name);
+      checks[name] = lib ? await checkFiles(lib, check) : check;
     }
   };
   await Promise.all(Array.from({ length: CHECK_CONCURRENCY }, worker));

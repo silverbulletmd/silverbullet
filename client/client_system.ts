@@ -334,6 +334,13 @@ export class ClientSystem {
     return this.loadLuaScriptsInFlight;
   }
 
+  /** Resolves once no script load is running. */
+  async scriptsSettled(): Promise<void> {
+    while (this.loadLuaScriptsInFlight) {
+      await this.loadLuaScriptsInFlight.catch(() => {});
+    }
+  }
+
   /** Lifts quarantine from these scripts and loads them again. */
   async reEnableScripts(refs: string[]): Promise<void> {
     for (const ref of refs) unquarantine(ref);

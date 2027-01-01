@@ -800,7 +800,13 @@ test("title, colorBy variants, weekStart=0, and Today button", async () => {
         due = "2026-12-08",
         status = "open",
       },
-    }, { tag = "issue", initialDate = "2026-12-08", colorBy = false })
+    }, {
+      tag = "issue",
+      initialDate = "2026-12-08",
+      colorBy = false,
+      -- Without its own key this shares the first calendar's anchor, now today
+      stateKey = "no-color",
+    })
   `);
   const noColorPill = widgetHtml(wNoColor).querySelector(
     ".sb-cal-pill",

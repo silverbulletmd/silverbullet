@@ -101,3 +101,26 @@ test("a failed service invocation rejects while other discovery results survive"
     "action failed",
   );
 });
+
+test("invoking a match from before a script reload rejects", async () => {
+  const system = new System<EventHookT>();
+  const config = new Config();
+  const eventHook = new EventHook(config);
+  system.addHook(eventHook);
+  const registry = new ServiceRegistry(eventHook, config);
+  const spec = {
+    selector: "capture",
+    match: { name: "Save" },
+    run: async () => undefined,
+  };
+  registry.define(spec);
+  const [stale] = await registry.discover("capture", {});
+  // A service without a result is still a success
+  expect(await registry.invoke(stale, {})).toBeUndefined();
+
+  config.clear();
+  registry.define(spec);
+  await expect(registry.invoke(stale, {})).rejects.toThrow(
+    "Service is no longer available",
+  );
+});

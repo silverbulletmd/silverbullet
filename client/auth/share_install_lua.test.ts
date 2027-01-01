@@ -169,7 +169,7 @@ describe("share.install", () => {
       await installed(REMOTE_V1, { hash: true, edit: true });
       w.other.set(URI, REMOTE_V2);
       w.confirmAnswer = false;
-      expect(await update()).toMatchObject({ changed: false });
+      expect(await update()).toMatchObject({ changed: false, declined: true });
       expect(w.pages.get(PAGE)).toContain("edited locally");
       w.confirmAnswer = true;
       expect(await update()).toMatchObject({ changed: true });

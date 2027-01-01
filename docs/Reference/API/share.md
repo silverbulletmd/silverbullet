@@ -71,7 +71,7 @@ Pulls `uri` into a page the way the [[Workbench/Libraries|Library Manager]] does
 * `installed`: the page installed from `uri` before, for an update. Nothing is written when the page already equals the remote, or the remote hasn’t changed since it was installed (it matches the page’s `share.hash`), so local edits stay until there is something new. When there is, local edits (the page no longer matches its `share.hash`) are only replaced once the user confirms. Without a `share.hash` the remote replaces the page without asking. Without `installed`, an existing page is an error.
 * `force`: with `installed`, writes the remote even when it hasn’t changed, dropping local edits.
 
-Returns `{page, files, changed}`: the page, the `files` list of the remote’s frontmatter, and whether the page was written.
+Returns `{page, files, changed}`: the page, the `files` list of the remote’s frontmatter, and whether the page was written. `declined` is `true` when there was a new version and the user chose to keep their local edits.
 
 ## share.libraryInfo(uri, opts?)
 Reads the library at `uri` without writing anything. `opts` takes `page` and `installed` as [[#share.install(uri, opts?)]] does. Returns `{uri, page, files, requires, exists, text}`: the page `share.install(uri, opts)` would write, the `files` and `requires` lists of its frontmatter, whether that page exists already, and the remote's text without its `share.*` keys. The [[Workbench/Libraries|Library Manager]] uses it to install what a library requires before the library itself, reading each remote once.

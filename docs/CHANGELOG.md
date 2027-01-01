@@ -6,6 +6,7 @@ An attempt at documenting the changes/new features introduced in each release.
   * Fix: in a `repeat … until` loop, the `until` condition now sees locals declared in the loop body, as in standard Lua.
 * Fix: in a query, a `from` source, `limit` or `offset` that calls a function returning several values now uses the first value; before, such a `from` gave no results.
 * Fix: in [[Workbench/Configuration]], a font or font size you are still editing no longer snaps back when saving another option reloads the configuration.
+* Fix: **Check for updates** and **Update** in [[Features/Workbench/Libraries]] now notice when only a library's `files`, such as its plugs, changed. Before, such an update was missed unless the library's page changed too.
 * Fix: when a plug could not load, for instance during a short outage, saving a page could hang until the page was reloaded.
 * Fix: several ways to lose pages through sync or a crash:
   * An error response from a reverse proxy, such as HTTP 429 from a rate limiter, is no longer stored as a page's content and then synced over the original ([#2439](https://github.com/silverbulletmd/silverbullet/issues/2439)).

@@ -53,6 +53,10 @@ export class ServiceRegistry {
   }
 
   public async invoke(match: ServiceMatch, data: any): Promise<any> {
+    // A script reload defines every service again under a new id. Without this,
+    // calling a match from before it does nothing and looks like a success.
+    if (!this.config.get(["eventListeners", `service:${match.id}`], undefined))
+      throw new Error("Service is no longer available");
     const results = await this.eventHook.dispatchEventStrict(
       `service:${match.id}`,
       data,

@@ -1,6 +1,7 @@
 import { Button } from "@silverbulletmd/silverbullet/ui";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { Client } from "../client.ts";
+import { SCRIPTS_RELOADED } from "../navigator/refresh_triggers.ts";
 import type { ServiceMatch } from "../service_registry.ts";
 import { CaptureView, type CaptureActionOption } from "./CaptureView.tsx";
 import { CaptureInvocationContext } from "./invocation.ts";
@@ -90,10 +91,13 @@ export function CaptureController({ client, initialId }: Props) {
       setRevision((value) => value + 1);
       setReady(true);
     };
+    const rediscover = () => setRevision((value) => value + 1);
     client.eventHook.addLocalListener("editor:reloadState", reload);
+    client.eventHook.addLocalListener(SCRIPTS_RELOADED, rediscover);
     return () => {
       clearInterval(timer);
       client.eventHook.removeLocalListener("editor:reloadState", reload);
+      client.eventHook.removeLocalListener(SCRIPTS_RELOADED, rediscover);
     };
   }, [client, store, ownerId]);
 
@@ -165,7 +169,16 @@ export function CaptureController({ client, initialId }: Props) {
     setBusy(true);
     setError(undefined);
     try {
-      const match = matches.find((item) => item.id === id);
+      const chosen = matches.find((item) => item.id === id);
+      await client.clientSystem.scriptsSettled();
+      // Scripts that reloaded since the actions were listed gave them new ids
+      const current = await client.clientSystem.serviceRegistry.discover(
+        "capture",
+        draft,
+      );
+      const match =
+        current.find((item) => item.id === id) ??
+        current.find((item) => item.name === chosen?.name);
       if (!match) throw new Error("Capture action is no longer available");
       const context = new CaptureInvocationContext(store, ownerId);
       client.clientSystem.captureContext = context;
