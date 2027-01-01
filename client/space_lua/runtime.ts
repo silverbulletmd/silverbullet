@@ -1806,6 +1806,9 @@ export function luaKeys(val: any): any[] {
   if (Array.isArray(val)) {
     return val.map((_, i) => i + 1);
   }
+  if (isTaggedFloat(val)) {
+    return [];
+  }
   return Object.keys(val);
 }
 
@@ -2087,7 +2090,7 @@ export function jsToLuaValue(value: any): any {
   if (isPromise(value)) {
     return (value as Promise<any>).then(jsToLuaValue);
   }
-  if (value instanceof LuaTable) {
+  if (value instanceof LuaTable || isTaggedFloat(value)) {
     return value;
   }
   if (value instanceof Uint8Array || value instanceof ArrayBuffer) {
