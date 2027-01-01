@@ -86,7 +86,7 @@ export function profileMenuItems(
     return [{ name: "Sign in", run: actions.logIn }];
   }
   return [
-    { name: "Edit profile", run: actions.editProfile },
+    { name: "Account", run: actions.editProfile },
     { name: "Dashboard", run: actions.dashboard },
     { name: "Sign out", run: actions.logOut },
   ];

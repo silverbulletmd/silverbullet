@@ -898,13 +898,19 @@ a.sb-tab.sb-active { color: var(--ui-accent-text-color); }
   }
 
   > pre {
+    margin: 0;
+    padding: 0.45rem 0.65rem;
+    background: var(--panel-background-color);
+    border: 1px solid var(--ui-surface-border-color);
+    border-radius: var(--ui-radius-md);
+    font-size: 13px;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     user-select: text;
   }
 
   > .sb-copy-button {
-    opacity: 0;
+    opacity: 0.7;
   }
 
   &:hover > .sb-copy-button, &:focus-within > .sb-copy-button {

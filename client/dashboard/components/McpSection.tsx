@@ -28,16 +28,18 @@ export function McpSetup() {
   const url = mcpEndpointUrl(location.origin);
   const snippets = mcpSetupSnippets(url);
   return (
-    <section>
-      <h3>Connect a client</h3>
+    <div class="sb-mcp-setup">
       <p class="sb-help-text">
         Connect MCP clients through OAuth, using the client's "add server" flow.
         API tokens do not work at this endpoint.
       </p>
       <CopyBlock label="Endpoint URL" text={url} />
-      <CopyBlock label="Codex" text={snippets.codex} />
-      <CopyBlock label="Claude Code" text={snippets.claudeCode} />
-      <CopyBlock label="Claude.ai or ChatGPT" text={snippets.connector} />
-    </section>
+      <details>
+        <summary>Client setup snippets</summary>
+        <CopyBlock label="Codex" text={snippets.codex} />
+        <CopyBlock label="Claude Code" text={snippets.claudeCode} />
+        <CopyBlock label="Claude.ai or ChatGPT" text={snippets.connector} />
+      </details>
+    </div>
   );
 }

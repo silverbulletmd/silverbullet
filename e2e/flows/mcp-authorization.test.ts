@@ -152,6 +152,7 @@ test("an MCP client is connected to the ticked spaces only, then revoked", async
   expect(help.text).not.toContain("Recipes");
 
   await page.goto(`${origin}/.dashboard/profile`);
+  await page.getByRole("tab", { name: "Connected apps", exact: true }).click();
   const row = page.getByRole("row", { name: /Self-registered app/ });
   await expect(row).toContainText("Garden");
   page.once("dialog", (dialog) => void dialog.accept());
@@ -262,10 +263,13 @@ test("agent edits show under the person and label", async ({
   );
   expect(await latestAuthor()).toBe(`${ADMIN_USER} (Notes Helper)`);
 
-  // Later changes go through the grant editor under Profile → Connected apps.
+  // Later changes go through the grant editor under Account → Connected apps.
   const dashboard = await page.context().newPage();
   const editGrant = async (change: (form: Locator) => Promise<void>) => {
     await dashboard.goto(`${origin}/.dashboard/profile`);
+    await dashboard
+      .getByRole("tab", { name: "Connected apps", exact: true })
+      .click();
     await dashboard
       .getByRole("row", { name: /Self-registered app/ })
       .getByRole("button", { name: "Edit" })

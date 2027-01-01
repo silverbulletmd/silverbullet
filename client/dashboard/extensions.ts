@@ -127,6 +127,8 @@ export type DashboardExtensions = {
   navItems?: DashboardNavExtension[];
   settingsSections?: SettingsSectionExtension[];
   advancedSettings?: AdvancedSettingsExtension[];
+  apisSections?: AdvancedSettingsExtension[];
+  accountSections?: SettingsSectionExtension[];
   spaceAccessSlot?: SpaceFormSlot<unknown>;
   spaceSections?: SpaceSectionExtension[];
   userAccessSlot?: UserFormSlot<unknown>;

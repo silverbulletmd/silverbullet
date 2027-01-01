@@ -132,8 +132,8 @@ const SCREENS: {
     nav: "status",
   },
   profile: {
-    view: ({ onUnauthorized }) => (
-      <ProfileView onUnauthorized={onUnauthorized} />
+    view: ({ route, onUnauthorized }) => (
+      <ProfileView section={route.section} onUnauthorized={onUnauthorized} />
     ),
     admin: false,
     nav: "profile",

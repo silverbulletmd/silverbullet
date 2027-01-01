@@ -856,7 +856,32 @@ body.sb-standalone .sb-space-settings {
   }
   .sb-input, .sb-select { min-height: 36px; }
   .sb-settings-mobile { display: none; }
-  .sb-settings-content { min-width: 0; h2:first-child { margin-top: 0; } }
+  .sb-settings-content {
+    min-width: 0;
+    h2:first-child { margin-top: 0; }
+    h3 { margin: 1.25rem 0 0.4rem; }
+    h4 {
+      margin: 0.75rem 0 0.25rem;
+      font-size: 13px;
+      font-weight: 550;
+      color: var(--ui-label-color);
+    }
+    .sb-api-section {
+      padding-top: 1.5rem;
+      margin-top: 1.5rem;
+      border-top: 1px solid var(--ui-surface-border-color);
+      h2:first-child { margin-top: 0; }
+    }
+    details {
+      margin-top: 0.75rem;
+      summary {
+        cursor: pointer;
+        font-size: 13px;
+        font-weight: 550;
+        color: var(--ui-label-color);
+      }
+    }
+  }
   .sb-git-page { border-top: 1px solid var(--modal-border-color); padding-top: 0.5rem; }
 }
 body.sb-standalone .sb-settings-fields { border: 0; margin: 0; padding: 0; min-width: 0; }

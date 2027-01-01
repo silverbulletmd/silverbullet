@@ -23,7 +23,7 @@ export type DashboardRoute =
   | { screen: "users" }
   | { screen: "user-new" }
   | { screen: "user"; username: string }
-  | { screen: "profile" }
+  | { screen: "profile"; section: string }
   | { screen: "settings"; section: string }
   | { screen: "status"; section: StatusSection }
   | {
@@ -111,7 +111,7 @@ const CORE_NAV: NavEntry[] = [
   { id: "users", label: "Users", path: "/users", order: 20, admin: true },
   {
     id: "profile",
-    label: "Profile",
+    label: "Account",
     path: "/profile",
     order: 30,
     admin: false,
@@ -176,7 +176,15 @@ export function parseDashboardRoute(
     };
   }
   if (segments[0] === "profile" && segments.length === 1) {
-    return { screen: "profile" };
+    const requested = new URLSearchParams(location.search).get("section");
+    const keys = [
+      "profile",
+      "apps",
+      ...(extensions.accountSections ?? []).map((s) => s.key),
+    ];
+    const section =
+      requested && keys.includes(requested) ? requested : "profile";
+    return { screen: "profile", section };
   }
   if (segments[0] === "users") {
     if (segments.length === 1) return { screen: "users" };

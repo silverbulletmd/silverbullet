@@ -1,6 +1,6 @@
 import { expect, origin, test } from "../fixtures.ts";
 
-test("APIs saves runtime and MCP settings together in one form", async ({
+test("APIs saves MCP on toggle and runtime settings via Save", async ({
   page,
 }) => {
   let config = {
@@ -35,6 +35,9 @@ test("APIs saves runtime and MCP settings together in one form", async ({
   await expect(page.getByText("Endpoint URL")).toHaveCount(0);
 
   await page.getByLabel("Enable MCP").check();
+  await expect(page.getByText("MCP enabled.")).toBeVisible();
+  await expect(page.getByText("Endpoint URL")).toBeVisible();
+
   await page.getByLabel("Enable runtime API").uncheck();
   await expect(
     page.getByText(/so the lua and screenshot tools are unavailable/),
@@ -45,11 +48,11 @@ test("APIs saves runtime and MCP settings together in one form", async ({
   ).toHaveCount(0);
 
   await page.getByRole("button", { name: "Save" }).click();
-  await expect(page.getByText("API settings saved.")).toBeVisible();
+  await expect(page.getByText("Runtime API settings saved.")).toBeVisible();
   expect(saves).toEqual([
     { runtimeApi: true, runtimeIdleTimeout: 30, mcp: true },
+    { runtimeApi: true, runtimeIdleTimeout: 30, mcp: true },
   ]);
-  await expect(page.getByText("Endpoint URL")).toBeVisible();
   await expect(
     page.getByRole("link", { name: "Status → Runtimes" }),
   ).toHaveAttribute("href", "/.dashboard/status?section=runtimes");
