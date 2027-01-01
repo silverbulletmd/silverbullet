@@ -169,6 +169,27 @@ end`);
   });
 });
 
+test("LuaLS @example doc comments parse single and multiline examples", () => {
+  const block = parseBlock(`--- Adds two values.
+---@example add(1, 2)
+---@example
+---local total = add(3, 4)
+---print(total)
+---@see API/math
+function add(a, b)
+  return a + b
+end`);
+  const fn = block.statements[0] as LuaFunctionStatement;
+  expect(fn.body.documentation).toEqual({
+    description: "Adds two values.",
+    examples: [
+      { code: "add(1, 2)" },
+      { code: "local total = add(3, 4)\nprint(total)" },
+    ],
+    see: "API/math",
+  });
+});
+
 test("doc comments annotate an assigned value that isn't a function", () => {
   const block = parseBlock(`--- Renders a page as a link.
 --- @param p page|aspiring-page The page.

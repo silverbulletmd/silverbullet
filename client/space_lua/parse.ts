@@ -165,13 +165,24 @@ function parseFunctionDocumentation(
   const description: string[] = [];
   const parameters: NonNullable<LuaFunctionDocumentation["parameters"]> = [];
   const returns: NonNullable<LuaFunctionDocumentation["returns"]> = [];
+  const examples: NonNullable<LuaFunctionDocumentation["examples"]> = [];
   let deprecated: string | boolean | undefined;
   let see: string | undefined;
+  let inExample = false;
+  let currentExample: string[] = [];
+
+  const flushExample = () => {
+    const code = currentExample.join("\n").trim();
+    if (code) examples.push({ code });
+    currentExample = [];
+    inExample = false;
+  };
 
   for (const comment of comments) {
     const line = comment.text.slice(3).replace(/^\s?/, "");
     const param = /^@param\s+(\S+)\s+(\S+)(?:\s+(.*))?$/.exec(line);
     if (param) {
+      flushExample();
       const optional = param[1].endsWith("?");
       parameters.push({
         name: optional ? param[1].slice(0, -1) : param[1],
@@ -183,30 +194,47 @@ function parseFunctionDocumentation(
     }
     const returnDoc = /^@return\s+(\S+)(?:\s+(.*))?$/.exec(line);
     if (returnDoc) {
+      flushExample();
       returns.push({
         type: returnDoc[1],
         description: returnDoc[2] || undefined,
       });
       continue;
     }
+    const exampleDoc = /^@example(?:\s+(.*))?$/.exec(line);
+    if (exampleDoc) {
+      flushExample();
+      inExample = true;
+      if (exampleDoc[1]?.trim()) currentExample.push(exampleDoc[1]);
+      continue;
+    }
     const deprecatedDoc = /^@deprecated(?:\s+(.*))?$/.exec(line);
     if (deprecatedDoc) {
+      flushExample();
       deprecated = deprecatedDoc[1] || true;
       continue;
     }
     const seeDoc = /^@see\s+(.+)$/.exec(line);
     if (seeDoc) {
+      flushExample();
       see = seeDoc[1];
       continue;
     }
-    if (!line.startsWith("@")) description.push(line);
+    if (line.startsWith("@")) {
+      flushExample();
+      continue;
+    }
+    if (inExample) currentExample.push(line);
+    else description.push(line);
   }
+  flushExample();
 
   const docs: LuaFunctionDocumentation = {};
   const descriptionText = description.join("\n").trim();
   if (descriptionText) docs.description = descriptionText;
   if (parameters.length) docs.parameters = parameters;
   if (returns.length) docs.returns = returns;
+  if (examples.length) docs.examples = examples;
   if (deprecated !== undefined) docs.deprecated = deprecated;
   if (see) docs.see = see;
   return Object.keys(docs).length ? docs : undefined;
