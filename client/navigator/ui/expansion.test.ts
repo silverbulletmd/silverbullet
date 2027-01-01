@@ -3,6 +3,7 @@ import {
   createInlineExpansion,
   expansionKey,
   inlineExpansionKey,
+  revealableAncestors,
 } from "./expansion.ts";
 
 test("expansionKey keeps the two readings apart", () => {
@@ -163,4 +164,54 @@ test("inline expansion writes snapshots in interaction order", async () => {
   releaseFirst();
   await state.flush();
   expect(writes).toEqual([["Folder/One"], ["Folder/One", "Folder/Two"]]);
+});
+
+test("revealableAncestors keeps collapsed manual-expand folders and their subfolders closed", () => {
+  const rows = [
+    {
+      obj: {
+        name: "Literature",
+        pageDecoration: { tree: { expand: "manual" } },
+      },
+      primary: "Literature",
+    },
+    { obj: { name: "Literature/Sub" }, primary: "Literature/Sub" },
+    { obj: { name: "Notes" }, primary: "Notes" },
+  ] as any;
+  expect(
+    revealableAncestors(
+      ["Literature", "Literature/Sub"],
+      rows,
+      new Set(),
+      false,
+    ),
+  ).toEqual([]);
+  expect(
+    revealableAncestors(
+      ["Literature", "Literature/Sub"],
+      rows,
+      new Set(["Literature"]),
+      false,
+    ),
+  ).toEqual(["Literature", "Literature/Sub"]);
+  expect(
+    revealableAncestors(["Notes", "Notes/Nested"], rows, new Set(), false),
+  ).toEqual(["Notes", "Notes/Nested"]);
+  // Under expandAll=true, a folder in `expanded` is collapsed, so stop there.
+  expect(
+    revealableAncestors(
+      ["Literature", "Literature/Sub"],
+      rows,
+      new Set(["Literature"]),
+      true,
+    ),
+  ).toEqual([]);
+  expect(
+    revealableAncestors(
+      ["Literature", "Literature/Sub"],
+      rows,
+      new Set(),
+      true,
+    ),
+  ).toEqual(["Literature", "Literature/Sub"]);
 });

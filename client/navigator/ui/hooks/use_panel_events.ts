@@ -17,6 +17,7 @@ import {
   expandRefreshTriggers,
   SCRIPTS_RELOADED,
 } from "../../refresh_triggers.ts";
+import { revealableAncestors } from "../expansion.ts";
 import { createActivate } from "../activation.ts";
 import type { NavigatorEngine } from "../engine.ts";
 import { requestNativeFocus } from "../native_views.ts";
@@ -130,10 +131,16 @@ export function usePanelEvents({
       revealedPage.current = name;
       // Merge with remembered expansion: it loads concurrently, and either order
       // must preserve the revealed ancestors.
+      const ancestors = ancestorPaths(path, current.meta.hierarchy.separator);
       setExpanded((prev) =>
         withExpanded(
           prev,
-          ancestorPaths(path, current.meta.hierarchy.separator),
+          revealableAncestors(
+            ancestors,
+            current.rows,
+            prev,
+            current.meta.expandAll === true,
+          ),
           current.meta.expandAll === true,
         ),
       );

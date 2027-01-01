@@ -24,6 +24,8 @@ export type PageTreeDecoration = {
   /** Floats the page above its lower-priority siblings (default 0). */
   priority?: number;
   hide?: boolean;
+  /** When `"manual"`, the folder stays closed on row clicks and editor reveals until toggled manually. */
+  expand?: "manual";
 };
 export type PageMeta = ObjectValue<
   {
