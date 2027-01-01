@@ -97,6 +97,16 @@ export function handleKeyDown(e: KeyboardEvent, ctx: KeyContext) {
       return;
     }
   }
+  // Shift-Home/Shift-End select the phrase's text, as in any text box: they
+  // neither move the selection nor switch to navigating. A filterless view
+  // has no text to select, so there they still navigate.
+  if (
+    e.shiftKey &&
+    (e.key === "Home" || e.key === "End") &&
+    !view?.meta.noFilter
+  ) {
+    return;
+  }
   updateInteraction(e, ctx);
   if (e.key === "Backspace" && phrase === "" && cmd.undoPrefix()) {
     e.preventDefault();

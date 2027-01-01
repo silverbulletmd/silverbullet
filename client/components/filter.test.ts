@@ -1,6 +1,8 @@
-import { h } from "preact";
+// @vitest-environment happy-dom
+import { h, render as renderInto } from "preact";
 import { renderToString } from "preact-render-to-string";
-import { expect, test } from "vitest";
+import { act } from "preact/test-utils";
+import { afterEach, expect, test } from "vitest";
 import { FilterList, newEntry, offerNewEntry } from "./filter.tsx";
 
 /** Rendered with `class` first in every tag: where the renderer puts it
@@ -90,4 +92,59 @@ test("an exact match or an empty phrase offers no new entry", () => {
 
 test("Shift-Enter's entry is marked new and claims no type", () => {
   expect(newEntry("rating")).toEqual({ name: "rating", isNew: true });
+});
+
+afterEach(() => {
+  renderInto(null, document.body);
+  document.body.replaceChildren();
+});
+
+async function openFilter() {
+  await act(() => {
+    renderInto(
+      h(FilterList, {
+        label: "Run",
+        placeholder: "",
+        helpText: "",
+        onSelect: () => {},
+        options: [{ name: "Alpha" }, { name: "Beta" }, { name: "Gamma" }],
+      }),
+      document.body,
+    );
+  });
+  return document.querySelector<HTMLInputElement>(".sb-nav-input")!;
+}
+
+async function press(input: HTMLInputElement, key: string, shiftKey = false) {
+  const e = new KeyboardEvent("keydown", {
+    key,
+    shiftKey,
+    bubbles: true,
+    cancelable: true,
+  });
+  await act(() => {
+    input.dispatchEvent(e);
+  });
+  return e;
+}
+
+const selected = () =>
+  document.querySelector(".sb-nav-selected .sb-nav-primary")?.textContent;
+
+test("Shift+Home and Shift+End are left to the text box, to select text", async () => {
+  const input = await openFilter();
+  await press(input, "ArrowDown");
+  expect(selected()).toBe("Beta");
+  for (const key of ["Home", "End"]) {
+    expect((await press(input, key, true)).defaultPrevented).toBe(false);
+    expect(selected()).toBe("Beta");
+  }
+});
+
+test("Home and End without Shift still jump to the first and last option", async () => {
+  const input = await openFilter();
+  expect((await press(input, "End")).defaultPrevented).toBe(true);
+  expect(selected()).toBe("Gamma");
+  expect((await press(input, "Home")).defaultPrevented).toBe(true);
+  expect(selected()).toBe("Alpha");
 });

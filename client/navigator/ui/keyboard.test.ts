@@ -405,3 +405,48 @@ describe("the selected row's menu", () => {
     expect(trace).toEqual([]);
   });
 });
+
+describe("Shift-Home and Shift-End", () => {
+  const nodes = [
+    treeNode("Journal", { folder: true }),
+    treeNode("Projects", { folder: true, page: true }),
+  ];
+
+  it("are left to the input to select text, in list and tree mode", () => {
+    for (const key of ["Home", "End"]) {
+      for (const make of [
+        (t: Trace) => makeCtx(t),
+        (t: Trace) => makeTreeCtx(t, { nodes, selected: "Projects" }),
+      ]) {
+        const trace: Trace = [];
+        const ctx = make(trace);
+        const { e, prevented } = press({ key, shiftKey: true });
+        handleKeyDown(e, ctx);
+        expect(trace).toEqual([]);
+        expect(prevented()).toBe(false);
+        // Still typing: the next printable key edits the phrase
+        expect(ctx.interaction.current).toBe("typing");
+      }
+    }
+  });
+
+  it("still navigate in a filterless view, which has no text to select", () => {
+    const trace: Trace = [];
+    const { e, prevented } = press({ key: "End", shiftKey: true });
+    handleKeyDown(e, makeCtx(trace, { noFilter: true }));
+    expect(trace).toEqual(["setSelectedIndex(3)"]);
+    expect(prevented()).toBe(true);
+  });
+
+  it("leave plain Home and End moving the selection", () => {
+    const trace: Trace = [];
+    const ctx = makeCtx(trace);
+    const home = press({ key: "Home" });
+    handleKeyDown(home.e, ctx);
+    const end = press({ key: "End" });
+    handleKeyDown(end.e, ctx);
+    expect(trace).toEqual(["setSelectedIndex(0)", "setSelectedIndex(3)"]);
+    expect(home.prevented() && end.prevented()).toBe(true);
+    expect(ctx.interaction.current).toBe("navigating");
+  });
+});
