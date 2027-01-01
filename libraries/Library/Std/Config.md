@@ -737,7 +737,6 @@ config.set("actionButtons", {
     description = "Toggle the Workbench",
     command = "Workbench: Toggle",
     priority = 0.5,
-    readOnly = false,
   },
   {
     icon = "chevron-left",
