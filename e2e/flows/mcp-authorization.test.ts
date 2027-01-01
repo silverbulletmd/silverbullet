@@ -152,7 +152,7 @@ test("an MCP client is connected to the ticked spaces only, then revoked", async
   expect(help.text).not.toContain("Recipes");
 
   await page.goto(`${origin}/.dashboard/profile`);
-  await page.getByRole("tab", { name: "Connected apps", exact: true }).click();
+  await page.getByRole("link", { name: "Connected apps", exact: true }).click();
   const row = page.getByRole("row", { name: /Self-registered app/ });
   await expect(row).toContainText("Garden");
   page.once("dialog", (dialog) => void dialog.accept());
@@ -268,7 +268,7 @@ test("agent edits show under the person and label", async ({
   const editGrant = async (change: (form: Locator) => Promise<void>) => {
     await dashboard.goto(`${origin}/.dashboard/profile`);
     await dashboard
-      .getByRole("tab", { name: "Connected apps", exact: true })
+      .getByRole("link", { name: "Connected apps", exact: true })
       .click();
     await dashboard
       .getByRole("row", { name: /Self-registered app/ })

@@ -9,7 +9,7 @@ test("admins see Status in the sidebar with its sub-tabs", async ({ page }) => {
   await expect(nav.getByRole("link")).toHaveText([
     "Spaces",
     "Users",
-    "Profile",
+    "Account",
     "Settings",
     "Status",
   ]);
