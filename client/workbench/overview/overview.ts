@@ -44,11 +44,17 @@ export type TagRow = {
   inComment?: boolean;
 };
 
+export type TaskRow = {
+  tag: string;
+  page?: string;
+  done?: boolean;
+};
+
 export type OverviewDeps = {
   indexReady: () => Promise<boolean>;
   countTag: (tag: string) => Promise<number>;
   pages: () => Promise<{ name: string; created: string }[]>;
-  tasks: () => Promise<{ page: string; done?: boolean }[]>;
+  tasks: () => Promise<TaskRow[]>;
   tagRows: () => Promise<TagRow[]>;
   documents: () => Promise<{ size: number }[]>;
   activity: (since: number, filesSince: number) => Promise<SpaceActivity>;
@@ -103,7 +109,11 @@ export async function loadOverview(
       created.getMonth() === now.getMonth()
     );
   }).length;
-  const userTasks = tasks.filter((t) => isUserPage(t.page));
+  // The "task" collection also holds any object tagged #task, such as a page
+  // tagged task, which has no `page` attribute. Only real tasks count.
+  const userTasks = tasks.filter(
+    (t) => t.tag === "task" && typeof t.page === "string" && isUserPage(t.page),
+  );
   const tasksDone = userTasks.filter((t) => t.done).length;
   // The "tag" collection also holds any object tagged #tag, and tags inside
   // comments. A tag counts once per page, however it is used there.
@@ -214,7 +224,7 @@ export function overviewDeps(client: Client): OverviewDeps {
     indexReady: () => client.objectIndex.isIndexAvailable(),
     countTag: (tag) => client.objectIndex.countTag(tag),
     pages: () => client.space.fetchPageList(),
-    tasks: () => rows<{ page: string; done?: boolean }>("task"),
+    tasks: () => rows<TaskRow>("task"),
     tagRows: () => rows<TagRow>("tag"),
     documents: () => client.space.fetchDocumentList(),
     activity: (since, filesSince) => space.getActivity(since, filesSince),

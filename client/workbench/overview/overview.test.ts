@@ -10,6 +10,7 @@ import {
   type OverviewActivity,
   type OverviewDeps,
   showAuthors,
+  type TaskRow,
   topTags,
 } from "./overview.ts";
 import { LINKS } from "./overview_links.ts";
@@ -61,9 +62,9 @@ describe("loadOverview", () => {
       fakeDeps({
         indexReady: async () => true,
         tasks: async () => [
-          { page: "A", done: true },
-          { page: "A", done: false },
-          { page: "B" },
+          { tag: "task", page: "A", done: true },
+          { tag: "task", page: "A", done: false },
+          { tag: "task", page: "B" },
         ],
       }),
       now,
@@ -71,6 +72,22 @@ describe("loadOverview", () => {
     expect(stats.indexReady).toBe(true);
     expect(stats.tasksDone).toBe(1);
     expect(stats.tasksOpen).toBe(2);
+  });
+
+  test("objects tagged #task that aren't tasks are not counted", async () => {
+    const stats = await loadOverview(
+      fakeDeps({
+        tasks: async () => [
+          { tag: "task", page: "A", done: false },
+          // A page with `tags: task` has a name, but no page attribute
+          { tag: "page", name: "Fix the bike" } as TaskRow,
+          { tag: "item", page: "A" },
+        ],
+      }),
+      now,
+    );
+    expect(stats.tasksOpen).toBe(1);
+    expect(stats.tasksDone).toBe(0);
   });
 
   test("pagesThisMonth counts pages created in the current local month", async () => {
@@ -129,9 +146,9 @@ describe("loadOverview", () => {
           { name: "Mine", created: now.toISOString() },
         ],
         tasks: async () => [
-          { page: "Library/Std/X", done: false },
-          { page: "Library/Config", done: false },
-          { page: "Mine", done: true },
+          { tag: "task", page: "Library/Std/X", done: false },
+          { tag: "task", page: "Library/Config", done: false },
+          { tag: "task", page: "Mine", done: true },
         ],
         tagRows: async () => [
           { name: "libtag", page: "Library/Std/X", tag: "tag" },
