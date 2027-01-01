@@ -173,7 +173,7 @@ impl Counter {
 }
 
 #[derive(Debug)]
-pub(crate) struct Throttled {
+pub struct Throttled {
     seconds: u64,
     scope: &'static str,
 }
@@ -238,7 +238,7 @@ impl LockoutTimer {
         }
     }
 
-    pub(crate) fn begin(
+    pub fn begin(
         &self,
         peer: Option<IpAddr>,
         headers: &HeaderMap,
@@ -339,7 +339,7 @@ impl LockoutTimer {
 }
 
 // Owned by the blocking job so disconnecting a client cannot free a running slot.
-pub(crate) struct Check {
+pub struct Check {
     timer: LockoutTimer,
     policy: Arc<Policy>,
     keys: [Key; 3],
@@ -348,13 +348,13 @@ pub(crate) struct Check {
 }
 
 impl Check {
-    pub(crate) async fn verify(self, verify: impl FnOnce() -> bool + Send + 'static) -> bool {
+    pub async fn verify(self, verify: impl FnOnce() -> bool + Send + 'static) -> bool {
         tokio::task::spawn_blocking(move || self.finish(verify()))
             .await
             .unwrap_or(false)
     }
 
-    pub(crate) fn finish(mut self, valid: bool) -> bool {
+    pub fn finish(mut self, valid: bool) -> bool {
         self.outcome = Some(valid);
         valid
     }

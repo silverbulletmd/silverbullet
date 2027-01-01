@@ -263,6 +263,7 @@ fn server_wide_path(path: &str) -> bool {
         "/.instance",
         "/.setup",
         "/.mcp",
+        "/.dav",
         "/.well-known",
         "/.auth",
     ]
@@ -1266,5 +1267,12 @@ mod tests {
         ] {
             assert!(dashboard_ui_path(path), "{path}");
         }
+    }
+
+    #[test]
+    fn webdav_is_a_server_wide_path() {
+        assert!(server_wide_path("/.dav"));
+        assert!(server_wide_path("/.dav/SilverBullet"));
+        assert!(!server_wide_path("/.dav2"));
     }
 }

@@ -6,8 +6,9 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -525,36 +526,67 @@ pub fn build_accountless_dashboard_router(state: Arc<DashboardState>) -> Router 
         .with_state(state)
 }
 
+/// The authenticated dashboard user attached to extension user API requests
+/// by `require_user`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DashboardUser {
+    pub username: String,
+    pub admin: bool,
+}
+
+async fn require_user(
+    State(state): State<Arc<DashboardState>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let Some(username) = current_username(&state, req.headers()) else {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    };
+    let admin = state.users.is_admin(&username);
+    req.extensions_mut()
+        .insert(DashboardUser { username, admin });
+    next.run(req).await
+}
+
 /// The single logged-in surface. Shell routes are open (the shell is a static
 /// bundle); every screen it renders is driven by data behind `/api/*`, which
 /// authorizes per request. `admin_api` arrives already gated — see
-/// `build_admin_api_router`.
-pub fn build_dashboard_router(state: Arc<DashboardState>, admin_api: Router) -> Router {
+/// `build_admin_api_router`. `user_api` is mounted under `/api/` behind
+/// `require_user` with a [`DashboardUser`] extension.
+pub fn build_dashboard_router(
+    state: Arc<DashboardState>,
+    admin_api: Router,
+    user_api: Option<Router>,
+) -> Router {
+    let mut api = Router::new()
+        .route("/session", get(handle_session))
+        .route("/profile", get(handle_get_profile).put(handle_put_profile))
+        .route("/spaces", get(handle_list))
+        .route("/login", post(handle_login))
+        .route("/logout", get(handle_logout))
+        .route("/mcp/grants", get(handle_list_grants))
+        .route(
+            "/mcp/grants/{id}",
+            axum::routing::delete(handle_revoke_grant).patch(handle_update_grant),
+        )
+        .route("/mcp/grantable-spaces", get(handle_grantable_spaces))
+        .with_state(state.clone())
+        .nest("/admin", admin_api);
+    if let Some(extra) = user_api {
+        api = api
+            .merge(extra.route_layer(middleware::from_fn_with_state(state.clone(), require_user)));
+    }
     Router::new()
         .route("/", get(handle_shell))
         .route("/index.html", get(handle_shell))
         .route("/assets/{file}", get(handle_asset))
-        .route("/api/session", get(handle_session))
-        .route(
-            "/api/profile",
-            get(handle_get_profile).put(handle_put_profile),
-        )
-        .route("/api/spaces", get(handle_list))
-        .route("/api/login", post(handle_login))
-        .route("/api/logout", get(handle_logout))
-        .route("/api/mcp/grants", get(handle_list_grants))
-        .route(
-            "/api/mcp/grants/{id}",
-            axum::routing::delete(handle_revoke_grant).patch(handle_update_grant),
-        )
-        .route("/api/mcp/grantable-spaces", get(handle_grantable_spaces))
         // Every other GET is a client-side route (core screens, space ids and
         // whatever a dashboard extension adds); the client renders its own
         // not-found. `/api` paths stay real 404s.
         .fallback(handle_shell_fallback)
-        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .with_state(state)
-        .nest("/api/admin", admin_api)
+        .nest("/api", api)
+        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
 }
 
 async fn handle_shell_fallback(
@@ -713,6 +745,7 @@ mod tests {
             build_dashboard_router(
                 state,
                 crate::multi::admin_api::build_admin_api_router(admin_state, axum::Router::new()),
+                None,
             ),
             grants,
             manager,
@@ -1848,6 +1881,7 @@ mod tests {
         let router = build_dashboard_router(
             state,
             crate::multi::admin_api::build_admin_api_router(admin_state, axum::Router::new()),
+            None,
         );
 
         let resp = send(
@@ -1873,5 +1907,100 @@ mod tests {
                 .unwrap();
             assert_eq!(&bytes[..], b"DASHBOARD-SHELL", "{uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn user_api_requires_authenticated_session_and_attaches_dashboard_user() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("users.json"), "{}").unwrap();
+        let users = UserStore::open(dir.path()).unwrap().unwrap();
+        users
+            .create_user("alice", "pw123456", false, Profile::default())
+            .unwrap();
+        let authenticator = Arc::new(Authenticator::from_secret_bytes(vec![7; 32], "v1".into()));
+        let session = SessionPolicy::default();
+        let deps = crate::multi::instance::InstanceDeps {
+            root: Some(dir.path().to_path_buf()),
+            assets: crate::multi::instance::AssetFactories {
+                client_bundle: Box::new(|| Box::new(MemorySpacePrimitives::new())),
+                base_fs: Box::new(|| Box::new(MemorySpacePrimitives::new())),
+            },
+            runtime_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            runtime_availability: crate::runtime::RuntimeAvailability::NoChrome,
+            runtime_idle_timeout: Default::default(),
+            runtime: Arc::new(|_| None),
+            metrics: None,
+            auth: crate::multi::instance::InstanceAuth::accounts(
+                users.clone(),
+                authenticator.clone(),
+                session,
+            ),
+            version: "test".into(),
+            main_port: 3000,
+            disable_service_worker: false,
+            shell_disabled: false,
+            shutdown: None,
+            search: crate::search::SpaceSearch::in_memory(),
+            access_extension: Arc::new(crate::multi::policy::NoAccessExtension),
+            mount_directory: Default::default(),
+            runtime_provider: None,
+        };
+        let manager =
+            MultiManager::boot(dir.path().to_path_buf(), deps, users.usernames()).unwrap();
+        let admin_state = Arc::new(crate::multi::admin_api::AdminState::new(
+            manager.clone(),
+            users.clone(),
+            authenticator.clone(),
+            crate::runtime::RuntimeAvailability::NoChrome,
+        ));
+        let state = Arc::new(DashboardState::new(
+            manager,
+            users,
+            authenticator,
+            session,
+            Box::new(MemorySpacePrimitives::new()),
+        ));
+        let user_api = Router::new().route(
+            "/pro/whoami",
+            get(
+                |axum::Extension(user): axum::Extension<DashboardUser>| async move {
+                    Json(json!({ "username": user.username, "admin": user.admin }))
+                },
+            ),
+        );
+        let router = build_dashboard_router(
+            state,
+            crate::multi::admin_api::build_admin_api_router(admin_state, axum::Router::new()),
+            Some(user_api),
+        );
+
+        let unauth = send(
+            &router,
+            Request::builder()
+                .uri("/api/pro/whoami")
+                .header("host", "localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let cookie = login(&router, "alice", "pw123456").await;
+        let auth = send(
+            &router,
+            Request::builder()
+                .uri("/api/pro/whoami")
+                .header("host", "localhost")
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(auth.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(auth.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value, json!({ "username": "alice", "admin": false }));
     }
 }

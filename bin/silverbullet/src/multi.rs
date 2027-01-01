@@ -80,10 +80,11 @@ pub struct InMemoryStack {
     pub server: ServerConfig,
 }
 
-/// What an extension's admin routes may reach once the stack has booted.
+/// What an extension's routes may reach once the stack has booted.
 pub struct MultiStackContext {
     pub users: Arc<UserStore>,
     pub manager: Arc<MultiManager>,
+    pub authenticator: Arc<Authenticator>,
 }
 
 /// The extension points a host binary (such as a commercial build) uses to
@@ -97,6 +98,16 @@ pub trait MultiStackExtension: Send + Sync {
     /// Admin API routes, mounted under `/.dashboard/api/admin/` behind the
     /// same admin check as the built-in ones.
     fn admin_routes(&self, _ctx: &MultiStackContext) -> Router {
+        Router::new()
+    }
+    /// Authenticated user API routes, mounted under `/.dashboard/api/` behind
+    /// the dashboard session check with a `DashboardUser` extension.
+    fn user_routes(&self, _ctx: &MultiStackContext) -> Option<Router> {
+        None
+    }
+    /// Top-level routes merged onto the main router ahead of space dispatch
+    /// (alongside `/.dashboard` and `/.mcp`).
+    fn extra_routes(&self, _ctx: &MultiStackContext) -> Router {
         Router::new()
     }
     /// Files served in front of the bundled dashboard assets, e.g. a
@@ -372,10 +383,14 @@ pub async fn build_multi_stack(
         .with_primary_url(Arc::new(move || primary_manager.primary_url()))
         .with_server_name(Arc::new(move || name_manager.server_name())),
     );
-    let extra_admin = extension.admin_routes(&MultiStackContext {
+    let ext_ctx = MultiStackContext {
         users: store.clone(),
         manager: manager.clone(),
-    });
+        authenticator: authenticator.clone(),
+    };
+    let extra_admin = extension.admin_routes(&ext_ctx);
+    let extra_user = extension.user_routes(&ext_ctx);
+    let extra_top = extension.extra_routes(&ext_ctx);
     let dashboard_bundle: Box<dyn SpacePrimitives> = match extension.dashboard_overlay() {
         Some(overlay) => Box::new(FallthroughSpacePrimitives::new(
             overlay,
@@ -400,6 +415,7 @@ pub async fn build_multi_stack(
         build_dashboard_router(
             dashboard_state,
             build_admin_api_router(admin_state, extra_admin),
+            extra_user,
         )
     };
     let mcp_stores_loaded = mcp_stores.is_some();
@@ -417,7 +433,8 @@ pub async fn build_multi_stack(
     });
     let mut router = build_main_router(manager, Some(dashboard), crate::VERSION.to_string())
         .merge(silverbullet_server::handlers::central_auth::router(central))
-        .merge(mcp);
+        .merge(mcp)
+        .merge(extra_top);
     if let Some((clients, grants)) = mcp_stores {
         spawn_client_gc(clients.clone(), grants.clone());
         let state = Arc::new(McpOAuthState {
