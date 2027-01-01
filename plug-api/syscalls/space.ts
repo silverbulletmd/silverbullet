@@ -122,10 +122,14 @@ export function listDocuments(): Promise<DocumentMeta[]> {
 /**
  * Get metadata for an document in the space.
  * @param name the path of the document to get metadata for
+ * @param mode "cheap" skips the content hash, which DocumentMeta does not carry
  * @returns the metadata for the document
  */
-export function getDocumentMeta(name: string): Promise<DocumentMeta> {
-  return syscall("space.getDocumentMeta", name);
+export function getDocumentMeta(
+  name: string,
+  mode?: "cheap",
+): Promise<DocumentMeta> {
+  return syscall("space.getDocumentMeta", name, mode);
 }
 
 /**
