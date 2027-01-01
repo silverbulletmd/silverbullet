@@ -36,14 +36,19 @@ function decorateBlockQuote(state: EditorState) {
   // The markers the tree found on each line, wherever they sit: after a list
   // marker (`* > quote`) as much as at the line start.
   const markersOnLine = new Map<number, number>();
+  // The column each line's outermost quote opens at on its first line.
+  const opensAt = new Map<number, number>();
 
   syntaxTree(state).iterate({
     enter: ({ type, from, to }) => {
       if (type.name === "Blockquote") {
+        const first = state.doc.lineAt(from);
         const last = state.doc.lineAt(to).number;
-        for (let n = state.doc.lineAt(from).number; n <= last; n++) {
+        for (let n = first.number; n <= last; n++) {
           const lineStart = state.doc.line(n).from;
           depth.set(lineStart, (depth.get(lineStart) ?? 0) + 1);
+          if (!opensAt.has(lineStart))
+            opensAt.set(lineStart, from - first.from);
         }
         return;
       }
@@ -73,6 +78,16 @@ function decorateBlockQuote(state: EditorState) {
   });
 
   for (const [lineStart, levels] of depth) {
+    // A line without markers (a lazy continuation) would write them where its
+    // quote opened, after the list indent it repeats: at the line start, a
+    // quote inside a list item would get its bar at the outer level.
+    const markupFrom =
+      markupStart.get(lineStart) ??
+      lineStart +
+        Math.min(
+          /^[ \t]*/.exec(state.doc.lineAt(lineStart).text)![0].length,
+          opensAt.get(lineStart)!,
+        );
     // A lazy continuation writes no marker of its own; without a stand-in it
     // would start a marker-width left of the line it continues.
     const missing = levels - (markersOnLine.get(lineStart) ?? 0);
@@ -81,7 +96,7 @@ function decorateBlockQuote(state: EditorState) {
         Decoration.widget({
           widget: new QuoteMarkSpacer(missing * markerColumns),
           side: -1,
-        }).range(lineStart),
+        }).range(markupFrom),
       );
     }
     // The spacers hold the first row's columns; this reserves them on the rows
@@ -97,9 +112,7 @@ function decorateBlockQuote(state: EditorState) {
       // indents: a list inside a quote puts the `>` first, a quote inside a
       // list puts the item's indent first. The bars key off this so they land
       // on the spacers they stand in for either way.
-      const offset = markupStart.has(lineStart)
-        ? markupStart.get(lineStart)! - lineStart
-        : 0;
+      const offset = markupFrom - lineStart;
       widgets.push(
         Decoration.line({
           attributes: {
