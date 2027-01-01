@@ -160,6 +160,32 @@
       }
     },
     {
+      "name": "a user's page beats a built-in Library page and is not ambiguous",
+      "files": ["Custom/Identity.md", "Library/Std/APIs/Identity.md"],
+      "from": "index.md",
+      "link": "Identity.md",
+      "expect": {
+        "path": "Custom/Identity.md",
+        "exists": true,
+        "ambiguous": false
+      }
+    },
+    {
+      "name": "two Library pages of the same name stay ambiguous",
+      "files": ["Library/Std/APIs/Identity.md", "Library/Custom/Identity.md"],
+      "from": "index.md",
+      "link": "Identity.md",
+      "expect": {
+        "path": "Library/Custom/Identity.md",
+        "exists": true,
+        "ambiguous": true,
+        "candidates": [
+          "Library/Custom/Identity.md",
+          "Library/Std/APIs/Identity.md"
+        ]
+      }
+    },
+    {
       "name": "lexicographic order is the final tie-break",
       "files": ["b/Config.md", "a/Config.md"],
       "from": "z/Page.md",

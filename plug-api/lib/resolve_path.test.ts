@@ -397,6 +397,38 @@ test("collisionIndex answers writeLinkPath exactly like the full index", () => {
   }
 });
 
+test("a user's page beats a built-in Library page of the same name", () => {
+  const idx = index("Custom/Identity.md", "Library/Std/APIs/Identity.md");
+  for (const from of ["index.md", "Notes/Deep/Page.md"] as Path[]) {
+    expect(resolvePath("Identity.md", from, idx)).toEqual({
+      path: "Custom/Identity.md",
+      exists: true,
+      ambiguous: false,
+    });
+  }
+});
+
+test("two Library pages of the same name stay ambiguous", () => {
+  const idx = index(
+    "Library/Std/APIs/Identity.md",
+    "Library/Custom/Identity.md",
+  );
+  const result = resolvePath("Identity.md", "index.md", idx);
+  expect(result.ambiguous).toBe(true);
+  expect(result.candidates).toEqual([
+    "Library/Custom/Identity.md",
+    "Library/Std/APIs/Identity.md",
+  ]);
+});
+
+test("a user's page still loses to a closer non-library page", () => {
+  const idx = index("docs/api/Identity.md", "Custom/Identity.md");
+  expect(resolvePath("Identity.md", "docs/api/Auth.md", idx)).toMatchObject({
+    path: "docs/api/Identity.md",
+    ambiguous: true,
+  });
+});
+
 test("a [[CONFIG]] link follows the config page to Library/Config", () => {
   // Std's own Library/Std/Config makes the bare name ambiguous; the
   // shallower Library/Config wins

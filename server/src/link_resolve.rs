@@ -210,6 +210,27 @@ fn resolve_alias(path: &str, from_page: &str, aliases: &AliasIndex) -> ResolveRe
 /// target)` pair. A candidate matches when, `/`-prefixed, its name ends with
 /// `/` plus the ref, ignoring case; of several matches, those matching in case
 /// win. `None` when nothing matches.
+fn is_library_page(path: &str) -> bool {
+    path.starts_with("Library/")
+}
+
+/// Built-in pages live under `Library/` and ship with SilverBullet, so they are
+/// not part of the user's space. When a name also matches a page the user
+/// wrote, the built-in pages drop out of the clash. Two Library pages of the
+/// same name still clash, and so do two pages the user wrote.
+fn prefer_user_pages(paths: &[String]) -> Vec<String> {
+    let user_pages: Vec<String> = paths
+        .iter()
+        .filter(|path| !is_library_page(path))
+        .cloned()
+        .collect();
+    if user_pages.is_empty() {
+        paths.to_vec()
+    } else {
+        user_pages
+    }
+}
+
 fn match_suffix(
     path: &str,
     from_page: &str,
@@ -224,14 +245,14 @@ fn match_suffix(
         return None;
     }
     let case_suffix = format!("/{path}");
-    let exact_case = distinct_targets(
+    let exact_case = prefer_user_pages(&distinct_targets(
         matches
             .iter()
             .copied()
             .filter(|(name, _)| format!("/{name}").ends_with(&case_suffix)),
-    );
+    ));
     Some(pick(
-        &distinct_targets(matches.into_iter()),
+        &prefer_user_pages(&distinct_targets(matches.into_iter())),
         &exact_case,
         from_page,
     ))
@@ -512,6 +533,34 @@ mod tests {
         assert_eq!(
             resolve_path("Config.md", "docs/api/Auth.md", &idx).path,
             "docs/api/Config.md"
+        );
+    }
+
+    #[test]
+    fn a_user_page_beats_a_builtin_library_page_of_the_same_name() {
+        let idx = index(&["Custom/Identity.md", "Library/Std/APIs/Identity.md"]);
+        for from in ["index.md", "Notes/Deep/Page.md"] {
+            assert_eq!(
+                resolve_path("Identity.md", from, &idx),
+                resolved("Custom/Identity.md")
+            );
+        }
+    }
+
+    #[test]
+    fn two_library_pages_of_the_same_name_stay_ambiguous() {
+        let idx = index(&[
+            "Library/Std/APIs/Identity.md",
+            "Library/Custom/Identity.md",
+        ]);
+        let result = resolve_path("Identity.md", "index.md", &idx);
+        assert!(result.ambiguous);
+        assert_eq!(
+            result.candidates,
+            Some(vec![
+                "Library/Custom/Identity.md".to_string(),
+                "Library/Std/APIs/Identity.md".to_string()
+            ])
         );
     }
 

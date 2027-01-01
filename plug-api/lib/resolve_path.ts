@@ -389,6 +389,22 @@ type SuffixCandidate = { name: string; target: Path };
  * when, `/`-prefixed, its name ends with `/` plus the ref, ignoring case. Of
  * several matches, the ones matching in case win. Undefined when none match.
  */
+function isLibraryPage(path: Path): boolean {
+  return path.startsWith("Library/");
+}
+
+/**
+ * Built-in pages live under `Library/` and ship with SilverBullet, so they are
+ * not part of the user's space. When a name also matches a page the user
+ * wrote, the built-in pages drop out of the clash: `[[Identity]]` means
+ * `Custom/Identity`, not `Library/Std/APIs/Identity`. Two Library pages of the
+ * same name still clash, and so do two pages the user wrote.
+ */
+function preferUserPages(paths: Path[]): Path[] {
+  const userPages = paths.filter((path) => !isLibraryPage(path));
+  return userPages.length > 0 ? userPages : paths;
+}
+
 function matchSuffix(
   path: Path,
   fromPage: Path,
@@ -403,9 +419,11 @@ function matchSuffix(
   }
   const caseSuffix = `/${path}`;
   return pick(
-    distinctTargets(matches),
-    distinctTargets(
-      matches.filter(({ name }) => `/${name}`.endsWith(caseSuffix)),
+    preferUserPages(distinctTargets(matches)),
+    preferUserPages(
+      distinctTargets(
+        matches.filter(({ name }) => `/${name}`.endsWith(caseSuffix)),
+      ),
     ),
     fromPage,
   );
