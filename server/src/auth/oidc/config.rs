@@ -38,6 +38,19 @@ impl ProviderConfig {
         Ok(())
     }
 
+    pub fn is_microsoft_entra(&self) -> bool {
+        let Ok(url) = reqwest::Url::parse(&self.issuer) else {
+            return false;
+        };
+        let segments: Vec<&str> = url
+            .path_segments()
+            .map(Iterator::collect)
+            .unwrap_or_default();
+        url.scheme() == "https"
+            && url.host_str() == Some("login.microsoftonline.com")
+            && matches!(segments.as_slice(), [tenant, "v2.0"] if !tenant.is_empty())
+    }
+
     pub fn callback_url(&self) -> String {
         format!("{}/.auth/central/oidc/callback", self.central_origin)
     }
@@ -107,6 +120,24 @@ mod tests {
         c.validate().unwrap();
         assert_eq!(c.issuer, "https://accounts.google.com");
         assert_eq!(c.workspace_domain, "example.com");
+    }
+    #[test]
+    fn entra_is_detected_from_the_tenant_issuer() {
+        let mut c = config();
+        c.issuer =
+            "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0".into();
+        assert!(c.is_microsoft_entra());
+        for issuer in [
+            "https://identity.test",
+            "https://accounts.google.com",
+            "http://login.microsoftonline.com/tenant/v2.0",
+            "https://login.microsoftonline.com//v2.0",
+            "https://login.microsoftonline.com/tenant/v2.0/extra",
+            "https://login.microsoftonline.com.evil.test/tenant/v2.0",
+        ] {
+            c.issuer = issuer.into();
+            assert!(!c.is_microsoft_entra(), "{issuer}");
+        }
     }
     #[test]
     fn missing_credentials_are_rejected() {

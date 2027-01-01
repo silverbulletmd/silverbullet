@@ -20,7 +20,23 @@ export type ProviderConfig = {
   hasClientSecret?: boolean;
 };
 
-type ProviderMode = "google" | "oidc";
+type ProviderMode = "google" | "entra" | "oidc";
+
+const entraIssuerPattern =
+  /^https:\/\/login\.microsoftonline\.com\/([^/]+)\/v2\.0$/;
+
+function entraIssuer(tenantId: string) {
+  return `https://login.microsoftonline.com/${tenantId.trim()}/v2.0`;
+}
+
+function entraTenantId(issuer = "") {
+  return entraIssuerPattern.exec(issuer)?.[1];
+}
+
+function savedProviderMode(config: ProviderConfig | null): ProviderMode {
+  if (!config || config.workspaceDomain) return "google";
+  return entraTenantId(config.issuer) ? "entra" : "oidc";
+}
 
 export type ProviderStatus = {
   primaryUrl?: string | null;
@@ -57,7 +73,7 @@ export function OidcWizard({
 }) {
   const savedConfig = status.draft ?? status.active;
   const [providerMode, setProviderMode] = useState<ProviderMode>(() =>
-    savedConfig ? (savedConfig.workspaceDomain ? "google" : "oidc") : "google",
+    savedProviderMode(savedConfig),
   );
   const [config, setConfig] = useState<ProviderConfig>(() => ({
     ...(savedConfig ?? {
@@ -70,6 +86,9 @@ export function OidcWizard({
     ...(status.primaryUrl ? { centralOrigin: status.primaryUrl } : {}),
     clientSecret: "",
   }));
+  const [tenantId, setTenantId] = useState(
+    () => entraTenantId(savedConfig?.issuer) ?? "",
+  );
   const [revision, setRevision] = useState<number | undefined>(
     status.tested ? status.revision : undefined,
   );
@@ -267,17 +286,26 @@ export function OidcWizard({
             onChange={(event) => {
               const mode = event.currentTarget.value as ProviderMode;
               setProviderMode(mode);
+              setTenantId("");
               edit({
-                issuer: mode === "google" ? "https://accounts.google.com" : "",
+                issuer:
+                  mode === "google"
+                    ? "https://accounts.google.com"
+                    : mode === "entra"
+                      ? entraIssuer("")
+                      : "",
                 workspaceDomain: "",
                 buttonLabel:
                   mode === "google"
                     ? "Sign in with Google"
-                    : "Sign in with SSO",
+                    : mode === "entra"
+                      ? "Sign in with Microsoft"
+                      : "Sign in with SSO",
               });
             }}
           >
             <option value="google">Google Workspace</option>
+            <option value="entra">Microsoft Entra ID</option>
             <option value="oidc">OpenID Connect</option>
           </Select>
           <label for="oidc-central">Server address</label>
@@ -296,12 +324,34 @@ export function OidcWizard({
               ? "Uses the server address set under Settings → Server."
               : "The public HTTPS address people use to sign in to this server."}
           </p>
+          {providerMode === "entra" && (
+            <>
+              <label for="oidc-tenant">Tenant ID</label>
+              <Input
+                id="oidc-tenant"
+                required
+                placeholder="00000000-0000-0000-0000-000000000000"
+                pattern="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+                title="Enter the Directory (tenant) ID, a GUID such as 00000000-0000-0000-0000-000000000000"
+                value={tenantId}
+                onInput={(event) => {
+                  const value = event.currentTarget.value;
+                  setTenantId(value);
+                  edit({ issuer: entraIssuer(value) });
+                }}
+              />
+              <p class="sb-help-text">
+                The Directory (tenant) ID from your app registration's overview
+                page in the Microsoft Entra admin center.
+              </p>
+            </>
+          )}
           <label for="oidc-issuer">Issuer URL</label>
           <Input
             id="oidc-issuer"
             type="url"
             required
-            readOnly={providerMode === "google"}
+            readOnly={providerMode === "google" || providerMode === "entra"}
             value={config.issuer}
             onInput={(event) => edit({ issuer: event.currentTarget.value })}
           />
@@ -310,6 +360,12 @@ export function OidcWizard({
               Create a Web application OAuth client in Google Cloud and add the
               callback below as an authorized redirect URI. Configure the
               consent screen for your Workspace organization.
+            </p>
+          ) : providerMode === "entra" ? (
+            <p class="sb-help-text">
+              Register a single-tenant application in Microsoft Entra ID, add
+              the callback below as a Web redirect URI, and create a client
+              secret. Add the xms_edov optional claim to the ID token.
             </p>
           ) : (
             <p class="sb-help-text">
