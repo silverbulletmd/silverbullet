@@ -264,6 +264,12 @@ $comment-border: 1px;
     white-space: nowrap; // Prevent bullet from being a line-wrap opportunity (fixes #1829)
   }
 
+  // A task's checkbox stands in for its bullet (#1223). Hidden, not removed:
+  // its slot keeps the text in place, and both show as source on reveal.
+  .sb-line-task:has(> .sb-task-slot > .sb-checkbox) > .sb-list-mark-slot > .cm-list-bullet {
+    visibility: hidden;
+  }
+
   .cm-task-checked,
   .sb-line-task:has(.cm-task-checked) .sb-wiki-link {
     text-decoration: line-through !important;
