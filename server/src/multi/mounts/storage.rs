@@ -239,6 +239,13 @@ impl SpacePrimitives for MountedSpacePrimitives {
         self.serving(path)?.read_file_range(path, start, length)
     }
 
+    fn open_file_reader(
+        &self,
+        path: &str,
+    ) -> Result<(Box<dyn std::io::Read + Send>, FileMeta), SpaceError> {
+        self.serving(path)?.open_file_reader(path)
+    }
+
     fn write_file(
         &self,
         path: &str,
@@ -247,6 +254,16 @@ impl SpacePrimitives for MountedSpacePrimitives {
     ) -> Result<FileMeta, SpaceError> {
         self.host_owned(path)?;
         self.host().write_file(path, data, meta)
+    }
+
+    fn write_file_from_reader(
+        &self,
+        path: &str,
+        reader: &mut dyn std::io::Read,
+        meta: Option<&FileMeta>,
+    ) -> Result<(FileMeta, String), SpaceError> {
+        self.host_owned(path)?;
+        self.host().write_file_from_reader(path, reader, meta)
     }
 
     fn delete_file(&self, path: &str) -> Result<(), SpaceError> {

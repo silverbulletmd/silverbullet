@@ -417,6 +417,26 @@ impl SpacePrimitives for DiskSpacePrimitives {
         Ok((data, self.file_info_to_meta(path, &metadata)))
     }
 
+    fn open_file_reader(
+        &self,
+        path: &str,
+    ) -> Result<(Box<dyn std::io::Read + Send>, FileMeta), SpaceError> {
+        let local_path = self.safe_path(path)?;
+        let file = fs::File::open(&local_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound || is_syntax_error(&e) {
+                SpaceError::NotFound
+            } else {
+                SpaceError::Io(e)
+            }
+        })?;
+        let metadata = file.metadata()?;
+        if metadata.is_dir() {
+            return Err(SpaceError::NotFound);
+        }
+        let meta = self.file_info_to_meta(path, &metadata);
+        Ok((Box::new(file), meta))
+    }
+
     fn read_file_range(
         &self,
         path: &str,
@@ -451,6 +471,19 @@ impl SpacePrimitives for DiskSpacePrimitives {
         data: &[u8],
         meta: Option<&FileMeta>,
     ) -> Result<FileMeta, SpaceError> {
+        let mut cursor = std::io::Cursor::new(data);
+        self.write_file_from_reader(path, &mut cursor, meta)
+            .map(|(written, _)| written)
+    }
+
+    fn write_file_from_reader(
+        &self,
+        path: &str,
+        reader: &mut dyn std::io::Read,
+        meta: Option<&FileMeta>,
+    ) -> Result<(FileMeta, String), SpaceError> {
+        use sha2::{Digest, Sha256};
+
         let local_path = self.safe_path(path)?;
 
         // Without this, a case-insensitive filesystem truncates the aliased
@@ -464,11 +497,10 @@ impl SpacePrimitives for DiskSpacePrimitives {
                 .map_err(|e| SpaceError::WriteError(format!("{path}: {e}")))?;
         }
 
-        // Atomic replace: write a dot-prefixed sibling (invisible to /.fs and
-        // the watcher), stamp its mtime, then rename over the target so no
+        // Atomic replace: stream into a dot-prefixed sibling (invisible to /.fs
+        // and the watcher) while hashing incrementally, stamp its mtime, then
+        // rename over the target so multi-GB uploads use O(1) memory and no
         // reader or watcher ever observes a partial file or an mtime flap.
-        // Synced before the rename, and the folders after it: a caller told
-        // the write succeeded must still have it after a power loss.
         let file_name = local_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -478,9 +510,18 @@ impl SpacePrimitives for DiskSpacePrimitives {
             ".{file_name}.sb-write-{}-{counter}",
             std::process::id()
         ));
-        let write_result = (|| -> std::io::Result<()> {
+        let write_result = (|| -> std::io::Result<String> {
             let mut file = fs::File::create(&tmp_path)?;
-            file.write_all(data)?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                file.write_all(&buf[..n])?;
+            }
             if let Some(m) = meta {
                 if m.last_modified > 0 {
                     let mtime = filetime::FileTime::from_unix_time(
@@ -492,12 +533,22 @@ impl SpacePrimitives for DiskSpacePrimitives {
             }
             durable::sync_file(&file)?;
             drop(file);
-            fs::rename(&tmp_path, &local_path)
+            fs::rename(&tmp_path, &local_path)?;
+            let digest = hasher.finalize();
+            let mut hex = String::with_capacity(64);
+            for b in digest {
+                use std::fmt::Write as _;
+                let _ = write!(hex, "{b:02x}");
+            }
+            Ok(hex)
         })();
-        if let Err(e) = write_result {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(SpaceError::WriteError(format!("{path}: {e}")));
-        }
+        let hash = match write_result {
+            Ok(hash) => hash,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(SpaceError::WriteError(format!("{path}: {e}")));
+            }
+        };
         // Reported as failed although readers already see the new content: the
         // caller keeps its copy and retries, where a success would let it drop
         // the only copy sure to survive a power loss.
@@ -506,7 +557,7 @@ impl SpacePrimitives for DiskSpacePrimitives {
                 .map_err(|e| SpaceError::WriteError(format!("{path}: {e}")))?;
         }
 
-        self.get_file_meta(path)
+        Ok((self.get_file_meta(path)?, hash))
     }
 
     fn delete_file(&self, path: &str) -> Result<(), SpaceError> {

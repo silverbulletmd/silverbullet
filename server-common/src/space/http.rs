@@ -640,6 +640,56 @@ impl ConditionalSpacePrimitives for HttpSpacePrimitives {
         Ok((Self::parse_file_meta(path, resp.headers()), hash))
     }
 
+    fn write_file_conditional_stream(
+        &self,
+        path: &str,
+        open_reader: &mut dyn FnMut() -> Result<Box<dyn std::io::Read + Send>, SpaceError>,
+        len: u64,
+        meta: Option<&FileMeta>,
+        precondition: Option<WritePrecondition>,
+        agent: Option<&str>,
+    ) -> Result<(FileMeta, Option<String>), SpaceError> {
+        let build_req = |this: &Self| {
+            let mut req = this
+                .request(reqwest::Method::PUT, path)
+                .header("Content-Type", "application/octet-stream");
+            if let Some(m) = meta {
+                req = req
+                    .header("X-Created", m.created.to_string())
+                    .header("X-Last-Modified", m.last_modified.to_string())
+                    .header("X-Perm", &m.perm);
+            }
+            req = this.apply_client_headers(req, agent);
+            match &precondition {
+                Some(WritePrecondition::MatchesHash(hash)) => {
+                    req.header("If-Match", etag_for_hash(hash))
+                }
+                Some(WritePrecondition::NotExists) => req.header("If-None-Match", "*"),
+                None => req,
+            }
+        };
+        let reader = open_reader()?;
+        let mut resp = build_req(self)
+            .body(reqwest::blocking::Body::sized(reader, len))
+            .send()
+            .map_err(Self::map_error)?;
+        if let Err(e) = Self::check_response(&mut resp, "write_file_conditional_stream", path) {
+            if matches!(e, SpaceError::Unauthorized) && self.try_reauth() {
+                let reader = open_reader()?;
+                let mut resp = build_req(self)
+                    .body(reqwest::blocking::Body::sized(reader, len))
+                    .send()
+                    .map_err(Self::map_error)?;
+                Self::check_response(&mut resp, "write_file_conditional_stream", path)?;
+                let hash = Self::hash_from_response(resp.headers());
+                return Ok((Self::parse_file_meta(path, resp.headers()), hash));
+            }
+            return Err(e);
+        }
+        let hash = Self::hash_from_response(resp.headers());
+        Ok((Self::parse_file_meta(path, resp.headers()), hash))
+    }
+
     fn delete_file_conditional(
         &self,
         path: &str,
@@ -699,6 +749,34 @@ impl ConditionalSpacePrimitives for HttpSpacePrimitives {
             .map_err(|e| SpaceError::WriteError(e.to_string()))?
             .to_vec();
         Ok((data, meta, hash))
+    }
+
+    fn read_file_stream_with_hash(
+        &self,
+        path: &str,
+    ) -> Result<(Box<dyn std::io::Read + Send>, FileMeta, Option<String>), SpaceError> {
+        let mut resp = self
+            .request(reqwest::Method::GET, path)
+            .header("Accept", "application/octet-stream")
+            .send()
+            .map_err(Self::map_error)?;
+        if let Err(e) = Self::check_response(&mut resp, "read_file_stream_with_hash", path) {
+            if matches!(e, SpaceError::Unauthorized) && self.try_reauth() {
+                let mut resp = self
+                    .request(reqwest::Method::GET, path)
+                    .header("Accept", "application/octet-stream")
+                    .send()
+                    .map_err(Self::map_error)?;
+                Self::check_response(&mut resp, "read_file_stream_with_hash", path)?;
+                let meta = Self::parse_file_meta(path, resp.headers());
+                let hash = Self::hash_from_response(resp.headers());
+                return Ok((Box::new(resp), meta, hash));
+            }
+            return Err(e);
+        }
+        let meta = Self::parse_file_meta(path, resp.headers());
+        let hash = Self::hash_from_response(resp.headers());
+        Ok((Box::new(resp), meta, hash))
     }
 
     fn reconcile(

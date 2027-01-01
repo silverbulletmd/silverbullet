@@ -117,6 +117,13 @@ impl SpacePrimitives for WriteEvents {
         self.inner.read_file_range(path, start, length)
     }
 
+    fn open_file_reader(
+        &self,
+        path: &str,
+    ) -> Result<(Box<dyn std::io::Read + Send>, FileMeta), SpaceError> {
+        self.inner.open_file_reader(path)
+    }
+
     fn write_file(
         &self,
         path: &str,
@@ -126,6 +133,17 @@ impl SpacePrimitives for WriteEvents {
         let written = self.inner.write_file(path, data, meta)?;
         self.report(path, FsAction::Change, written.last_modified);
         Ok(written)
+    }
+
+    fn write_file_from_reader(
+        &self,
+        path: &str,
+        reader: &mut dyn std::io::Read,
+        meta: Option<&FileMeta>,
+    ) -> Result<(FileMeta, String), SpaceError> {
+        let (written, hash) = self.inner.write_file_from_reader(path, reader, meta)?;
+        self.report(path, FsAction::Change, written.last_modified);
+        Ok((written, hash))
     }
 
     fn delete_file(&self, path: &str) -> Result<(), SpaceError> {

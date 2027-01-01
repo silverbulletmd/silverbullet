@@ -108,6 +108,13 @@ impl SpacePrimitives for ListingCachedSpace {
         self.disk.read_file_range(path, start, length)
     }
 
+    fn open_file_reader(
+        &self,
+        path: &str,
+    ) -> Result<(Box<dyn std::io::Read + Send>, FileMeta), SpaceError> {
+        self.disk.open_file_reader(path)
+    }
+
     fn write_file(
         &self,
         path: &str,
@@ -116,6 +123,17 @@ impl SpacePrimitives for ListingCachedSpace {
     ) -> Result<FileMeta, SpaceError> {
         let written = self.disk.write_file(path, data, meta);
         // Even a failed write may have re-cased or created the file.
+        self.cache.refresh(path, &*self.disk);
+        written
+    }
+
+    fn write_file_from_reader(
+        &self,
+        path: &str,
+        reader: &mut dyn std::io::Read,
+        meta: Option<&FileMeta>,
+    ) -> Result<(FileMeta, String), SpaceError> {
+        let written = self.disk.write_file_from_reader(path, reader, meta);
         self.cache.refresh(path, &*self.disk);
         written
     }

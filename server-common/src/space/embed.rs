@@ -282,6 +282,15 @@ impl SpacePrimitives for FallthroughSpacePrimitives {
             .or_else(|_| self.fallback.read_file(path))
     }
 
+    fn open_file_reader(
+        &self,
+        path: &str,
+    ) -> Result<(Box<dyn std::io::Read + Send>, FileMeta), SpaceError> {
+        self.primary
+            .open_file_reader(path)
+            .or_else(|_| self.fallback.open_file_reader(path))
+    }
+
     fn read_file_range(
         &self,
         path: &str,
@@ -313,6 +322,25 @@ impl SpacePrimitives for FallthroughSpacePrimitives {
             )));
         }
         self.primary.write_file(path, data, meta)
+    }
+
+    fn write_file_from_reader(
+        &self,
+        path: &str,
+        reader: &mut dyn std::io::Read,
+        meta: Option<&FileMeta>,
+    ) -> Result<(FileMeta, String), SpaceError> {
+        if self.primary.get_file_meta(path).is_err()
+            && self
+                .fallback
+                .get_file_meta(path)
+                .is_ok_and(|meta| meta.perm != "rw")
+        {
+            return Err(SpaceError::ReadOnly(format!(
+                "Cannot write file {path}: read-only"
+            )));
+        }
+        self.primary.write_file_from_reader(path, reader, meta)
     }
 
     fn delete_file(&self, path: &str) -> Result<(), SpaceError> {

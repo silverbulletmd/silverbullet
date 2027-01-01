@@ -6,6 +6,24 @@ pub const CONTENT_REVISION_HEADER: &str = "x-silverbullet-revision";
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
+    finalize_hex(hasher)
+}
+
+/// Computes the SHA-256 hex digest of `reader` in 64 KiB chunks (O(1) memory).
+pub fn sha256_reader(reader: &mut dyn std::io::Read) -> std::io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(finalize_hex(hasher))
+}
+
+fn finalize_hex(hasher: Sha256) -> String {
     let digest = hasher.finalize();
     let mut out = String::with_capacity(64);
     for b in digest {

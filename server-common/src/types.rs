@@ -166,6 +166,16 @@ pub trait SpacePrimitives: Send + Sync {
     fn fetch_file_list(&self) -> Result<Vec<FileMeta>, SpaceError>;
     fn get_file_meta(&self, path: &str) -> Result<FileMeta, SpaceError>;
     fn read_file(&self, path: &str) -> Result<(Vec<u8>, FileMeta), SpaceError>;
+    /// Opens a streaming reader for `path` alongside its metadata.
+    /// Disk-backed implementations return an open `std::fs::File` so multi-GB
+    /// downloads use O(1) memory.
+    fn open_file_reader(
+        &self,
+        path: &str,
+    ) -> Result<(Box<dyn std::io::Read + Send>, FileMeta), SpaceError> {
+        let (data, meta) = self.read_file(path)?;
+        Ok((Box::new(std::io::Cursor::new(data)), meta))
+    }
     fn read_file_range(
         &self,
         path: &str,
@@ -186,6 +196,23 @@ pub trait SpacePrimitives: Send + Sync {
         data: &[u8],
         meta: Option<&FileMeta>,
     ) -> Result<FileMeta, SpaceError>;
+    /// Streams a file from `reader`, returning `(FileMeta, sha256_hex)`.
+    /// Disk-backed implementations stream directly to a sibling temp file and
+    /// rename atomically so multi-GB uploads use O(1) memory.
+    fn write_file_from_reader(
+        &self,
+        path: &str,
+        reader: &mut dyn std::io::Read,
+        meta: Option<&FileMeta>,
+    ) -> Result<(FileMeta, String), SpaceError> {
+        let mut data = Vec::new();
+        reader
+            .read_to_end(&mut data)
+            .map_err(|e| SpaceError::WriteError(format!("{path}: {e}")))?;
+        let hash = crate::revision::sha256_hex(&data);
+        let written = self.write_file(path, &data, meta)?;
+        Ok((written, hash))
+    }
     fn delete_file(&self, path: &str) -> Result<(), SpaceError>;
 
     /// Every file and folder, in one go where the backend can.
@@ -218,6 +245,12 @@ impl<T: SpacePrimitives + ?Sized> SpacePrimitives for std::sync::Arc<T> {
     fn read_file(&self, path: &str) -> Result<(Vec<u8>, FileMeta), SpaceError> {
         (**self).read_file(path)
     }
+    fn open_file_reader(
+        &self,
+        path: &str,
+    ) -> Result<(Box<dyn std::io::Read + Send>, FileMeta), SpaceError> {
+        (**self).open_file_reader(path)
+    }
     fn read_file_range(
         &self,
         path: &str,
@@ -233,6 +266,14 @@ impl<T: SpacePrimitives + ?Sized> SpacePrimitives for std::sync::Arc<T> {
         meta: Option<&FileMeta>,
     ) -> Result<FileMeta, SpaceError> {
         (**self).write_file(path, data, meta)
+    }
+    fn write_file_from_reader(
+        &self,
+        path: &str,
+        reader: &mut dyn std::io::Read,
+        meta: Option<&FileMeta>,
+    ) -> Result<(FileMeta, String), SpaceError> {
+        (**self).write_file_from_reader(path, reader, meta)
     }
     fn delete_file(&self, path: &str) -> Result<(), SpaceError> {
         (**self).delete_file(path)

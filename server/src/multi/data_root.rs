@@ -102,6 +102,8 @@ pub(crate) fn is_reserved_top_level(name: &str) -> bool {
                 | "server.json.tmp"
                 | "update-check.json"
                 | "update-check.json.tmp"
+                | "webdav.json"
+                | "webdav.json.tmp"
                 | "authentication.json"
                 | ".silverbullet.browser-sessions.json"
                 | crate::auth::MULTI_AUTH_FILE_NAME
@@ -155,6 +157,16 @@ impl SpacePrimitives for ServerControlFileFilter {
         self.inner.read_file_range(path, start, length)
     }
 
+    fn open_file_reader(
+        &self,
+        path: &str,
+    ) -> Result<(Box<dyn std::io::Read + Send>, FileMeta), SpaceError> {
+        if reserved(path) {
+            return Err(SpaceError::NotFound);
+        }
+        self.inner.open_file_reader(path)
+    }
+
     fn write_file(
         &self,
         path: &str,
@@ -165,6 +177,18 @@ impl SpacePrimitives for ServerControlFileFilter {
             return Err(SpaceError::NotFound);
         }
         self.inner.write_file(path, data, meta)
+    }
+
+    fn write_file_from_reader(
+        &self,
+        path: &str,
+        reader: &mut dyn std::io::Read,
+        meta: Option<&FileMeta>,
+    ) -> Result<(FileMeta, String), SpaceError> {
+        if reserved(path) {
+            return Err(SpaceError::NotFound);
+        }
+        self.inner.write_file_from_reader(path, reader, meta)
     }
 
     fn delete_file(&self, path: &str) -> Result<(), SpaceError> {
@@ -709,5 +733,12 @@ mod tests {
                 "{folder}"
             );
         }
+    }
+
+    #[test]
+    fn webdav_config_files_are_reserved_top_level() {
+        assert!(is_reserved_top_level("webdav.json"));
+        assert!(is_reserved_top_level("webdav.json.tmp"));
+        assert!(is_reserved_top_level("WEBDAV.JSON"));
     }
 }

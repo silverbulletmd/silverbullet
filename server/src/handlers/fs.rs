@@ -8,7 +8,7 @@ use silverbullet_server_common::reconcile::{
     ReconcileRequest, ReconcileResponse, ReconcileRevision,
 };
 use silverbullet_server_common::revision::{
-    etag_for_hash, hash_from_etag, sha256_hex, CONTENT_REVISION_HEADER,
+    etag_for_hash, hash_from_etag, sha256_hex, sha256_reader, CONTENT_REVISION_HEADER,
 };
 use silverbullet_server_common::space::disk::{is_merge_eligible, MERGE_SIZE_LIMIT};
 use silverbullet_server_common::types::is_in_folder;
@@ -261,21 +261,55 @@ pub async fn handle_fs_get(
         }
     }
 
+    // Files above this size stream in 64 KiB chunks so multi-GB downloads use
+    // O(1) memory instead of loading the full file into RAM.
+    const STREAMING_GET_THRESHOLD: i64 = 1024 * 1024;
+
+    enum GetBody {
+        Buffered(Vec<u8>),
+        Stream(Box<dyn std::io::Read + Send>),
+    }
+
     let state_inner = state.clone();
     let path_inner = path.clone();
+    let if_none_match_inner = if_none_match.clone();
     match run_blocking(move || {
-        let (data, meta) = state_inner.space.read_file(&path_inner)?;
-        let hash = match state_inner.fs_guard.cached_hash(&path_inner, &meta) {
-            Some(hash) => hash,
+        use std::io::Read as _;
+        let (mut reader, meta) = state_inner.space.open_file_reader(&path_inner)?;
+        if meta.size <= STREAMING_GET_THRESHOLD {
+            let mut data = Vec::with_capacity(usize::try_from(meta.size).unwrap_or(0));
+            reader.read_to_end(&mut data).map_err(SpaceError::Io)?;
+            let hash = match state_inner.fs_guard.cached_hash(&path_inner, &meta) {
+                Some(hash) => hash,
+                None => {
+                    let hash = sha256_hex(&data);
+                    state_inner
+                        .fs_guard
+                        .record(&path_inner, &meta, hash.clone());
+                    hash
+                }
+            };
+            return Ok((GetBody::Buffered(data), meta, hash));
+        }
+        let (reader, meta, hash) = match state_inner.fs_guard.cached_hash(&path_inner, &meta) {
+            Some(hash) => (reader, meta, hash),
             None => {
-                let hash = sha256_hex(&data);
+                let hash = sha256_reader(&mut *reader).map_err(SpaceError::Io)?;
                 state_inner
                     .fs_guard
                     .record(&path_inner, &meta, hash.clone());
-                hash
+                drop(reader);
+                if if_none_match_inner
+                    .as_deref()
+                    .is_some_and(|inm| etag_list_matches(inm, &hash, force_octet_stream))
+                {
+                    return Ok((GetBody::Buffered(Vec::new()), meta, hash));
+                }
+                let (fresh_reader, fresh_meta) = state_inner.space.open_file_reader(&path_inner)?;
+                (fresh_reader, fresh_meta, hash)
             }
         };
-        Ok((data, meta, hash))
+        Ok((GetBody::Stream(reader), meta, hash))
     })
     .await
     {
@@ -286,7 +320,7 @@ pub async fn handle_fs_get(
         {
             not_modified_by_etag(&hash, &meta, force_octet_stream)
         }
-        Ok((data, mut meta, hash)) => {
+        Ok((GetBody::Buffered(data), mut meta, hash)) => {
             let real_content_type = meta.content_type.clone();
             if force_octet_stream {
                 meta.content_type = "application/octet-stream".to_string();
@@ -302,8 +336,56 @@ pub async fn handle_fs_get(
             .body(Body::from(data))
             .unwrap()
         }
+        Ok((GetBody::Stream(reader), mut meta, hash)) => {
+            let real_content_type = meta.content_type.clone();
+            if force_octet_stream {
+                meta.content_type = "application/octet-stream".to_string();
+            }
+            let content_length = u64::try_from(meta.size).unwrap_or(0);
+            let body = stream_reader_body(reader, content_length);
+            file_response_builder(
+                StatusCode::OK,
+                &meta,
+                &real_content_type,
+                force_octet_stream,
+                Some(&hash),
+            )
+            .header(
+                axum::http::header::CONTENT_LENGTH,
+                content_length.to_string(),
+            )
+            .body(body)
+            .unwrap()
+        }
         Err(e) => space_error_response(e),
     }
+}
+
+fn stream_reader_body(reader: Box<dyn std::io::Read + Send>, limit: u64) -> Body {
+    use std::io::Read as _;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(8);
+    tokio::task::spawn_blocking(move || {
+        let mut limited = reader.take(limit);
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match limited.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let chunk = axum::body::Bytes::copy_from_slice(&buf[..n]);
+                    if tx.blocking_send(Ok(chunk)).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.blocking_send(Err(err));
+                    break;
+                }
+            }
+        }
+    });
+    Body::from_stream(ReceiverStream::new(rx))
 }
 
 /// The `ETag` of one representation of a file's content. Sync reads
@@ -775,12 +857,33 @@ fn delete_folder_recursively(
     Ok(())
 }
 
+struct ChannelReader {
+    rx: tokio::sync::mpsc::Receiver<Result<axum::body::Bytes, String>>,
+    buf: axum::body::Bytes,
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.buf.is_empty() {
+            match self.rx.blocking_recv() {
+                Some(Ok(chunk)) => self.buf = chunk,
+                Some(Err(e)) => return Err(std::io::Error::other(e)),
+                None => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.buf.len());
+        let head = self.buf.split_to(n);
+        out[..n].copy_from_slice(&head);
+        Ok(n)
+    }
+}
+
 pub async fn handle_fs_put(
     State(state): State<Arc<ServerState>>,
     Path(path): Path<String>,
     Extension(actor): Extension<Actor>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Body,
 ) -> Response {
     if let Some(folder) = folder_path(&path) {
         return handle_folder_mutation(state, folder, FolderOp::Create, actor, &headers).await;
@@ -795,10 +898,11 @@ pub async fn handle_fs_put(
     let client_id = client_id_header(&headers);
     let source = source_header(&headers);
 
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, String>>(8);
     let state_inner = state.clone();
     let path_inner = path.clone();
-    let result: Result<Result<(FileMeta, String), CurrentRevision>, SpaceError> =
-        run_blocking(move || {
+    let writer_handle = tokio::task::spawn_blocking(
+        move || -> Result<Result<(FileMeta, String), CurrentRevision>, SpaceError> {
             let _mutation = state_inner
                 .fs_guard
                 .mutation
@@ -817,12 +921,14 @@ pub async fn handle_fs_put(
                 return Ok(Err(current));
             }
 
-            // Hashing runs here, on the blocking pool, so a large-attachment
-            // PUT never busies the reactor thread.
-            let body_hash = sha256_hex(&body);
-            let result_meta = state_inner
-                .space
-                .write_file(&path_inner, &body, Some(&meta))?;
+            let mut reader = ChannelReader {
+                rx,
+                buf: axum::body::Bytes::new(),
+            };
+            let (result_meta, body_hash) =
+                state_inner
+                    .space
+                    .write_file_from_reader(&path_inner, &mut reader, Some(&meta))?;
             state_inner
                 .fs_guard
                 .record(&path_inner, &result_meta, body_hash.clone());
@@ -840,8 +946,32 @@ pub async fn handle_fs_put(
                 engine.notify_file_saved();
             }
             Ok(Ok((result_meta, body_hash)))
-        })
-        .await;
+        },
+    );
+
+    {
+        use tokio_stream::StreamExt;
+        let mut stream = body.into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(data) => {
+                    if !data.is_empty() && tx.send(Ok(data)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e.to_string())).await;
+                    break;
+                }
+            }
+        }
+    }
+    drop(tx);
+
+    let result = match writer_handle.await {
+        Ok(res) => res,
+        Err(e) => Err(SpaceError::WriteError(format!("{path}: {e}"))),
+    };
 
     match result {
         Ok(Ok((result_meta, body_hash))) => {
@@ -3774,5 +3904,60 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         let (data, _) = state.space.read_file("a.md").unwrap();
         assert_eq!(&data, invalid_utf8);
+    }
+
+    #[tokio::test]
+    async fn streaming_full_get_serves_large_file_with_etag_and_304() {
+        let state = Arc::new(test_state());
+        let payload: Vec<u8> = (0..(1536 * 1024)).map(|i| (i % 251) as u8).collect();
+        state.space.write_file("large.bin", &payload, None).unwrap();
+        let router = crate::build_router(state);
+
+        // Cold cache full GET (> 1 MiB threshold): streams body and computes ETag
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/.fs/large.bin")
+                    .header("accept", "application/octet-stream")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some(payload.len().to_string().as_str())
+        );
+        let etag = resp
+            .headers()
+            .get(axum::http::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("ETag header")
+            .to_string();
+        assert!(resp.headers().contains_key(super::CONTENT_REVISION_HEADER));
+        let body = axum::body::to_bytes(resp.into_body(), payload.len() + 64)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), payload.as_slice());
+
+        // Matching If-None-Match returns 304 without body
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/.fs/large.bin")
+                    .header("accept", "application/octet-stream")
+                    .header(axum::http::header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
     }
 }

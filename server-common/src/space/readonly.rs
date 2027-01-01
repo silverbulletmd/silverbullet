@@ -23,6 +23,12 @@ impl SpacePrimitives for ReadOnlySpacePrimitives {
     fn read_file(&self, path: &str) -> Result<(Vec<u8>, FileMeta), SpaceError> {
         self.inner.read_file(path)
     }
+    fn open_file_reader(
+        &self,
+        path: &str,
+    ) -> Result<(Box<dyn std::io::Read + Send>, FileMeta), SpaceError> {
+        self.inner.open_file_reader(path)
+    }
     fn read_file_range(
         &self,
         path: &str,
@@ -37,6 +43,16 @@ impl SpacePrimitives for ReadOnlySpacePrimitives {
         _data: &[u8],
         _meta: Option<&FileMeta>,
     ) -> Result<FileMeta, SpaceError> {
+        Err(SpaceError::ReadOnly(format!(
+            "Cannot write file {path}: read-only mode"
+        )))
+    }
+    fn write_file_from_reader(
+        &self,
+        path: &str,
+        _reader: &mut dyn std::io::Read,
+        _meta: Option<&FileMeta>,
+    ) -> Result<(FileMeta, String), SpaceError> {
         Err(SpaceError::ReadOnly(format!(
             "Cannot write file {path}: read-only mode"
         )))
