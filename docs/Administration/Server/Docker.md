@@ -5,7 +5,7 @@ references:
 - Dockerfile.publish
 - docker-entrypoint.sh
 ---
-Docker is a convenient and secure way to install server applications either locally or on a server you control.
+Running SilverBullet in a container is a convenient and secure way to install it either locally or on a server you control. The image published below is an OCI-compatible container image, so it can be run with Docker or with another OCI-compatible container runtime such as Podman. The examples on this page use Docker, but the same image, port, and volume settings apply to other runtimes.
 
 Conveniently, SilverBullet is published as a [docker image on GHCR](https://github.com/silverbulletmd/silverbullet/pkgs/container/silverbullet). The image supports a few architectures:
 
