@@ -289,7 +289,8 @@ fn desktop_folder_space(config_home: &std::path::Path, base: &str, folder: &std:
         serde_json::json!({
             "version": 1,
             "runtime": runtime,
-            "launch": ["/usr/bin/true"],
+            // A bare name avoids assuming that coreutils lives in /usr/bin.
+            "launch": ["true"],
             "open": "silverbullet://open?path={path}",
         })
         .to_string(),
