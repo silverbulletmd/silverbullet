@@ -101,18 +101,25 @@ export function useDerived({
   // to fuzzy-match a name against. Source mode is exempt -- its source is
   // handed the raw phrase and decides for itself what a `#` means.
   const hashtagFilter = !!view?.meta.hashtagFilter && !sourceMode;
-  const { tags, rest: rankPhrase } = useMemo(() => {
+  const {
+    tags,
+    excludedTags,
+    rest: rankPhrase,
+  } = useMemo(() => {
     // A view whose rows are named without the sigil people reach for -- the
     // tag picker's rows are `work`, not `#work` -- drops it before ranking, so
     // typing it and not typing it both find the row.
     const strip = view?.meta.stripPrefix;
     const typed =
       strip && phrase.startsWith(strip) ? phrase.slice(strip.length) : phrase;
-    return hashtagFilter ? splitHashtags(typed) : { tags: [], rest: typed };
+    return hashtagFilter
+      ? splitHashtags(typed)
+      : { tags: [], excludedTags: [], rest: typed };
   }, [hashtagFilter, phrase, view?.meta.stripPrefix]);
   // Use a stable tag key so filtering stays memoized across untagged keystrokes.
   // NUL separates tags because a tag can contain spaces.
   const tagKey = tags.join("\u0000");
+  const excludedTagKey = excludedTags.join("\u0000");
 
   // Use batched masks to switch filters without syscalls. Source-mode views apply
   // segments and the dropdown themselves; client views filter here with batched masks.
@@ -132,10 +139,11 @@ export function useDerived({
           dropdownIndex,
           view.dropdownMasks,
         );
-    if (sourceMode || !tagKey) return rows;
-    const wanted = tagKey.split("\u0000");
-    return rows.filter((row) => matchesTags(row, wanted));
-  }, [view, sourceMode, segmentIndex, dropdownIndex, tagKey]);
+    if (sourceMode || (!tagKey && !excludedTagKey)) return rows;
+    const wanted = tagKey ? tagKey.split("\u0000") : [];
+    const excluded = excludedTagKey ? excludedTagKey.split("\u0000") : [];
+    return rows.filter((row) => matchesTags(row, wanted, excluded));
+  }, [view, sourceMode, segmentIndex, dropdownIndex, tagKey, excludedTagKey]);
 
   const rankCacheRef = useRef<RankCacheEntry>();
   const ranked = useMemo(() => {
@@ -158,6 +166,7 @@ export function useDerived({
   const elsewhere = useMemo(() => {
     if (!view || sourceMode || view.meta.mode === "tree") return undefined;
     const wanted = tagKey ? tagKey.split("\u0000") : [];
+    const excluded = excludedTagKey ? excludedTagKey.split("\u0000") : [];
     return exactMatchElsewhere(
       view.rows,
       trimmedRankPhrase,
@@ -166,7 +175,8 @@ export function useDerived({
       view.segmentMasks,
       (row) =>
         applyDropdown([row], dropdownIndex, view.dropdownMasks).length > 0 &&
-        (wanted.length === 0 || matchesTags(row, wanted)),
+        ((wanted.length === 0 && excluded.length === 0) ||
+          matchesTags(row, wanted, excluded)),
     );
   }, [
     view,
@@ -175,6 +185,7 @@ export function useDerived({
     segmentIndex,
     dropdownIndex,
     tagKey,
+    excludedTagKey,
   ]);
 
   const limit = view?.meta.limit || DEFAULT_LIMIT;
