@@ -545,11 +545,14 @@ test("/.tooling is proxied while online before the first sync", async () => {
   }
 });
 
-async function navigateToRoot(router: ProxyRouter): Promise<Response> {
+async function navigateToRoot(
+  router: ProxyRouter,
+  cached = true,
+): Promise<Response> {
   const shell = new Response("precached shell");
   vi.stubGlobal("caches", {
     match: async (key: string) =>
-      key === "http://localhost/?v=cache-1" ? shell : undefined,
+      cached && key === "http://localhost/?v=cache-1" ? shell : undefined,
   });
   let responsePromise: Promise<Response> | undefined;
   router.onFetch({
@@ -603,6 +606,70 @@ test("a cold worker, not yet configured, still opens the precached shell offline
     vi.unstubAllGlobals();
   }
 });
+
+test("a cold worker uses the precached shell on a gateway error", async () => {
+  const router = new ProxyRouter("", "http://localhost/", {
+    "/": "http://localhost/?v=cache-1",
+  });
+  try {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response("Bad Gateway", { status: 502 })),
+    );
+    expect(await (await navigateToRoot(router)).text()).toBe("precached shell");
+    expect(router.online).toBe(false);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test("a gateway error without a precached shell preserves the original response", async () => {
+  const router = new ProxyRouter("", "http://localhost/", {
+    "/": "http://localhost/?v=cache-1",
+  });
+  try {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(new Response("Bad Gateway", { status: 502 }));
+    vi.stubGlobal("fetch", fetchMock);
+    expect((await navigateToRoot(router, false)).status).toBe(502);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test("a gateway error when no precache is configured preserves the original response", async () => {
+  const router = new ProxyRouter("", "http://localhost/", {});
+  try {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response("Bad Gateway", { status: 502 })),
+    );
+    expect((await navigateToRoot(router)).status).toBe(502);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test.each([401, 404, 500])(
+  "a navigation preserves an HTTP %i response",
+  async (status) => {
+    const router = new ProxyRouter("", "http://localhost/", {
+      "/": "http://localhost/?v=cache-1",
+    });
+    try {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(new Response("error", { status })),
+      );
+      expect((await navigateToRoot(router)).status).toBe(status);
+      expect(router.online).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  },
+);
 
 test("a cold worker that can't reach the server answers file reads once the page configures it", async () => {
   // The page posts its configuration while its first /.fs reads are in flight

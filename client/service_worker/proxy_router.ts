@@ -485,7 +485,16 @@ export class ProxyRouter extends EventEmitter<ProxyRouterEvents> {
   private async navigateOrShell(request: Request): Promise<Response> {
     if (this.online) {
       try {
-        return await fetch(request);
+        const response = await fetch(request);
+        // A reverse proxy may answer even when this space is unavailable.
+        if (response.status === 502 && this.precacheFiles["/"]) {
+          const shell = await caches.match(this.precacheFiles["/"]);
+          if (shell) {
+            this.online = false;
+            return shell;
+          }
+        }
+        return response;
       } catch (e: any) {
         if (e.message !== "Offline" && !isNetworkError(e)) {
           throw e;
