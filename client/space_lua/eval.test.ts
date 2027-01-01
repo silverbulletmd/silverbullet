@@ -702,3 +702,46 @@ test("Length: rawlen ignores __len", async () => {
   expect(env.get("a")).toEqual(99);
   expect(env.get("b")).toEqual(3);
 });
+
+test("JS interop: accessing static properties and methods on constructor functions", async () => {
+  const env = new LuaEnv(luaBuildStandardEnv());
+  class Box {
+    static label = "box";
+    static #secret = 42;
+    static from(value: string) {
+      return new this(value);
+    }
+    static secret() {
+      // biome-ignore lint/complexity/noThisInStatic: verifies static receiver is the unwrapped class
+      return this.#secret;
+    }
+    constructor(public value: string) {}
+    describe() {
+      return `${Box.label}:${this.value}`;
+    }
+  }
+  env.setLocal("ns", { Box });
+
+  await evalBlock(
+    `
+      keys = js.window.Object.keys(js.tojs({ a = 1, b = 2 }))
+      isArr = js.window.Array.isArray(js.window.JSON.parse("[1, 2]"))
+      resolved = js.window.Promise.resolve(7)
+      label = ns.Box.label
+      secret = ns.Box.secret()
+      fromBox = ns.Box.from("hi")
+      desc = fromBox.describe()
+      d = js.new(js.window.Date, "2024-03-14T00:00:00Z")
+      year = d.getUTCFullYear()
+    `,
+    env,
+  );
+
+  expect(env.get("keys")).toEqual(["a", "b"]);
+  expect(env.get("isArr")).toBe(true);
+  expect(env.get("resolved")).toBe(7);
+  expect(env.get("label")).toBe("box");
+  expect(env.get("secret")).toBe(42);
+  expect(env.get("desc")).toBe("box:hi");
+  expect(env.get("year")).toBe(2024);
+});
