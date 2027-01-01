@@ -21,18 +21,20 @@ export class LimitedMap<V> {
    */
   set(key: string, value: V, ttl?: number) {
     const entry: LimitedMapRecord<V> = { value, la: Date.now() };
+    const existingEntry = this.map.get(key);
+    if (existingEntry?.expTimer) {
+      clearTimeout(existingEntry.expTimer);
+    }
     if (ttl) {
-      const existingEntry = this.map.get(key);
-      if (existingEntry?.expTimer) {
-        clearTimeout(existingEntry.expTimer);
-      }
       entry.expTimer = setTimeout(() => {
         this.map.delete(key);
       }, ttl);
     }
-    if (this.map.size >= this.maxSize) {
+    // Updating an existing key does not grow the map, so it must not
+    // evict another entry to make room.
+    if (!existingEntry && this.map.size >= this.maxSize) {
       const oldestKey = this.getOldestKey();
-      this.map.delete(oldestKey!);
+      this.remove(oldestKey!);
     }
     this.map.set(key, entry);
   }
@@ -47,6 +49,10 @@ export class LimitedMap<V> {
   }
 
   remove(key: string) {
+    const entry = this.map.get(key);
+    if (entry?.expTimer) {
+      clearTimeout(entry.expTimer);
+    }
     this.map.delete(key);
   }
 
