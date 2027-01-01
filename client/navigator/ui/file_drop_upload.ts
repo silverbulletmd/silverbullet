@@ -26,6 +26,7 @@ export type UploadDependencies = {
   exists: (path: string) => Promise<boolean>;
   writePage: (name: string, content: string) => Promise<unknown>;
   writeDocument: (name: string, content: Uint8Array) => Promise<unknown>;
+  writeDocumentStream?: (name: string, content: Blob) => Promise<unknown>;
   notify: (message: string, type?: "error" | "info") => void;
   refresh: () => void;
   maxSizeBytes: number;
@@ -83,6 +84,7 @@ export async function uploadFiles(
     exists,
     writePage,
     writeDocument,
+    writeDocumentStream,
     notify,
     refresh,
     maxSizeBytes,
@@ -137,6 +139,8 @@ export async function uploadFiles(
       if (item.path.endsWith(".md")) {
         const text = await item.file.text();
         await writePage(item.path.slice(0, -3), text);
+      } else if (writeDocumentStream) {
+        await writeDocumentStream(item.path, item.file);
       } else {
         await writeDocument(
           item.path,

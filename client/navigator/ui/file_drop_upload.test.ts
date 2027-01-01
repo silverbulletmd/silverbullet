@@ -252,3 +252,23 @@ test("an extensionless file keeps its name inside a folder containing a dot", as
     new Uint8Array([116, 101, 114, 109, 115]),
   );
 });
+
+test("streams non-markdown files directly via writeDocumentStream without buffering", async () => {
+  const writeDocument = vi.fn();
+  const writeDocumentStream = vi.fn();
+  const uploaded = file("video.bin", "payload");
+  const arrayBufferSpy = vi.spyOn(uploaded, "arrayBuffer");
+  await uploadFiles([{ path: "video.bin", file: uploaded }], "", {
+    prompt: async () => "Media",
+    exists: async () => false,
+    writePage: vi.fn(),
+    writeDocument,
+    writeDocumentStream,
+    notify: vi.fn(),
+    refresh: vi.fn(),
+    maxSizeBytes: 1024,
+  });
+  expect(writeDocumentStream).toHaveBeenCalledWith("Media/video.bin", uploaded);
+  expect(writeDocument).not.toHaveBeenCalled();
+  expect(arrayBufferSpy).not.toHaveBeenCalled();
+});

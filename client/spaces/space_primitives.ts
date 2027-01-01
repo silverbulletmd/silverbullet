@@ -47,6 +47,16 @@ export type SpacePrimitives = {
     meta?: FileMeta,
   ): Promise<FileMeta>;
 
+  /**
+   * Streams a Blob/File directly to the backend without buffering into a
+   * Uint8Array first. Implemented by HTTP-backed primitives.
+   */
+  writeFileStream?(
+    path: string,
+    data: Blob,
+    meta?: FileMeta,
+  ): Promise<FileMeta>;
+
   deleteFile(path: string): Promise<void>;
 
   /**

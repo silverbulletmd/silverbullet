@@ -448,6 +448,35 @@ export class HttpSpacePrimitives implements SpacePrimitives {
     return resultMeta;
   }
 
+  async writeFileStream(
+    path: string,
+    data: Blob,
+    meta?: FileMeta,
+  ): Promise<FileMeta> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/octet-stream",
+      ...this.clientHeaders(),
+    };
+    if (meta) {
+      headers["X-Created"] = `${meta.created}`;
+      headers["X-Last-Modified"] = `${meta.lastModified}`;
+      headers["X-Perm"] = `${meta.perm}`;
+    }
+    const res = await this.authenticatedFetch(
+      `${this.url}/${encodePageURI(path)}`,
+      {
+        method: "PUT",
+        headers,
+        body: data,
+      },
+      0, // No timeout for uploads — transfer time depends on file size and connection speed
+    );
+    if (!res.ok) {
+      throw new Error(`Failed to write file: ${res.status}`);
+    }
+    return headersToFileMeta(path, res.headers)!;
+  }
+
   async writeFileConditional(
     path: string,
     data: Uint8Array,

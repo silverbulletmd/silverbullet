@@ -634,6 +634,8 @@ export function NavRoot({
                             client.space.writePage(name, content),
                           writeDocument: (name, content) =>
                             client.space.writeDocument(name, content),
+                          writeDocumentStream: (name, content) =>
+                            client.space.writeDocument(name, content),
                           notify: (message, type) =>
                             client.ui.flashNotification(message, type),
                           refresh: () => refresh.current(),

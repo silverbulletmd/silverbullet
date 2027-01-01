@@ -295,6 +295,42 @@ export class EventedSpacePrimitives implements SpacePrimitives {
     }
   }
 
+  async writeFileStream(
+    path: string,
+    data: Blob,
+    meta?: FileMeta,
+  ): Promise<FileMeta> {
+    const write = () =>
+      this.wrapped.writeFileStream
+        ? this.wrapped.writeFileStream(path, data, meta)
+        : data
+            .arrayBuffer()
+            .then((buf) =>
+              this.wrapped.writeFile(path, new Uint8Array(buf), meta),
+            );
+    if (!this.enabled) {
+      return write();
+    }
+
+    this.operationCount++;
+    const created = this.spaceSnapshot[path] === undefined;
+    try {
+      const newMeta = await write();
+      if (this.operationCount === 1) {
+        await this.triggerEventsAndCache(path, newMeta.lastModified, true);
+      }
+      if (path.endsWith(".md")) {
+        const pageName = path.substring(0, path.length - 3);
+        await this.dispatchEvent("page:saved", pageName, newMeta, created);
+      }
+
+      return newMeta;
+    } finally {
+      this.operationCount--;
+      this.checkDeferredFetchFileList();
+    }
+  }
+
   /**
    * A writeFile whose content the backend merges with what it holds (see
    * SpacePrimitives.reconcile), firing the same events as one. The revision

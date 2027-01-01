@@ -321,10 +321,20 @@ export class Space {
     );
   }
 
-  async writeDocument(name: string, data: Uint8Array): Promise<DocumentMeta> {
-    return fileMetaToDocumentMeta(
-      await this.spacePrimitives.writeFile(name, data),
-    );
+  async writeDocument(
+    name: string,
+    data: Uint8Array | Blob,
+  ): Promise<DocumentMeta> {
+    const meta =
+      data instanceof Blob
+        ? this.spacePrimitives.writeFileStream
+          ? await this.spacePrimitives.writeFileStream(name, data)
+          : await this.spacePrimitives.writeFile(
+              name,
+              new Uint8Array(await data.arrayBuffer()),
+            )
+        : await this.spacePrimitives.writeFile(name, data);
+    return fileMetaToDocumentMeta(meta);
   }
 
   deleteDocument(name: string): Promise<void> {

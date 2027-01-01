@@ -35,6 +35,21 @@ export class FilteredSpacePrimitives implements SpacePrimitives {
     return this.wrapped.writeFile(path, data, meta);
   }
 
+  async writeFileStream(
+    path: string,
+    data: Blob,
+    meta?: FileMeta,
+  ): Promise<FileMeta> {
+    if (this.wrapped.writeFileStream) {
+      return this.wrapped.writeFileStream(path, data, meta);
+    }
+    return this.wrapped.writeFile(
+      path,
+      new Uint8Array(await data.arrayBuffer()),
+      meta,
+    );
+  }
+
   deleteFile(path: string): Promise<void> {
     return this.wrapped.deleteFile(path);
   }

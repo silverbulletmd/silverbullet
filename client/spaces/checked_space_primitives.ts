@@ -146,6 +146,24 @@ export class CheckedSpacePrimitives implements SpacePrimitives {
     return this.wrapped.writeFile(path, data, meta);
   }
 
+  async writeFileStream(
+    path: string,
+    data: Blob,
+    meta?: FileMeta,
+  ): Promise<FileMeta> {
+    if (!(await this.isWritable(path))) {
+      throw new Error("Couldn't write file, path is not writable");
+    }
+    if (this.wrapped.writeFileStream) {
+      return this.wrapped.writeFileStream(path, data, meta);
+    }
+    return this.wrapped.writeFile(
+      path,
+      new Uint8Array(await data.arrayBuffer()),
+      meta,
+    );
+  }
+
   async reconcile(
     path: string,
     req: ReconcileRequest,
