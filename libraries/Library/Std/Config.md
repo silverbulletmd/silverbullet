@@ -693,6 +693,7 @@ config.define("view.defaults", {
       collapsed = { type = "boolean" },
       width = { type = "number", minimum = 160, maximum = 600 },
       height = { type = "number", minimum = 160 },
+      foldersFirst = { type = "boolean" },
     },
     additionalProperties = false,
   },
