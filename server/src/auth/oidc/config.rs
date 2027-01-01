@@ -29,8 +29,9 @@ impl ProviderConfig {
         }
         self.central_origin = central.origin().ascii_serialization();
         validated_url(&self.issuer)?;
-        if self.client_id.trim().is_empty() || self.client_secret.is_empty() {
-            return Err("Client ID and client secret are required".into());
+        // No secret makes a public client, which PKCE alone protects.
+        if self.client_id.trim().is_empty() {
+            return Err("Client ID is required".into());
         }
         if self.button_label.trim().is_empty() || self.button_label.len() > 100 {
             return Err("Enter a login button label of at most 100 characters".into());
@@ -109,9 +110,11 @@ mod tests {
         assert_eq!(c.workspace_domain, "example.com");
     }
     #[test]
-    fn missing_credentials_are_rejected() {
+    fn missing_client_id_is_rejected_and_missing_secret_is_public() {
         let mut c = config();
         c.client_secret.clear();
+        assert!(c.validate().is_ok());
+        c.client_id.clear();
         assert!(c.validate().is_err());
     }
 }
