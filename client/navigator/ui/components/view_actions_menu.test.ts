@@ -3,6 +3,8 @@ import { createElement, render } from "preact";
 import { act } from "preact/test-utils";
 import type { Path } from "@silverbulletmd/silverbullet/lib/ref";
 import { afterEach, expect, test, vi } from "vitest";
+import * as sass from "sass";
+import { DockMenu } from "./dock_menu.tsx";
 import { ViewActionsMenu } from "./view_actions_menu.tsx";
 
 afterEach(() => {
@@ -50,6 +52,29 @@ test("only the actions a view has are offered", () => {
   const host = mount({ client: { navigate: vi.fn() }, copy: vi.fn() });
   host.querySelector<HTMLButtonElement>("button")!.click();
   expect(items()).toEqual(["Copy as Markdown"]);
+});
+
+test("sidebar actions and dock menus occupy separate grid areas", () => {
+  const style = document.createElement("style");
+  style.textContent = sass.compile("client/styles/_navigator.scss").css;
+  document.body.append(style);
+  const host = document.createElement("div");
+  host.className = "sb-nav-root-rhs";
+  document.body.append(host);
+  const client = { navigate: vi.fn() };
+  const menus = [
+    createElement(ViewActionsMenu, { client, copy: vi.fn() }),
+    createElement(DockMenu, {
+      name: "test",
+      current: "rhs",
+      supported: ["lhs", "rhs"],
+    }),
+  ];
+  void act(() => render(menus, host));
+  const [actions, placement] = host.querySelectorAll(".sb-dock-menu-anchor");
+  expect(getComputedStyle(actions).gridArea).not.toBe(
+    getComputedStyle(placement).gridArea,
+  );
 });
 
 test("unmounting closes an open ⋯ menu", () => {

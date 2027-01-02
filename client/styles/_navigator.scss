@@ -575,8 +575,8 @@
 .sb-nav-root-rhs {
   .sb-nav-header {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto auto;
-    grid-template-areas: "segments dock close" "filter filter filter";
+    grid-template-columns: minmax(0, 1fr) auto auto auto;
+    grid-template-areas: "segments actions dock close" "filter filter filter filter";
     align-items: center;
     gap: 8px 2px;
     padding: 10px 10px 6px;
@@ -625,6 +625,14 @@
 
   .sb-dock-menu-anchor {
     grid-area: dock;
+
+    &:has(> .sb-nav-actions) {
+      grid-area: actions;
+    }
+  }
+
+  .sb-nav-header-row .sb-segments-wrap {
+    grid-area: filter;
   }
 
   .sb-nav-header-row .sb-nav-close {
