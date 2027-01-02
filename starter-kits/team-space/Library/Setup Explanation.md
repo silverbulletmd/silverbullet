@@ -4,7 +4,7 @@ Here’s how things are set up:
 [[^Library/Space Tree Outline]] defines the tree organization. You can change it on that page, or simply drag and drop items and use the context menu to make changes.
 
 # Page templates
-To quickly create various types of pages, there are page templates defined (you can also find these in the “Library” tab of the Space Tree, under `Library/Page Tempaltes`):
+To quickly create various types of pages, there are page templates defined (you can also find these in the “Library” tab of the Space Tree, under `Library/Page Templates`):
 ${query[[
   from p = index.libraryPages("meta/template/page")
   where p.perm == "rw"
