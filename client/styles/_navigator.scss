@@ -631,6 +631,10 @@
     }
   }
 
+  .sb-nav-header-row .sb-segments-wrap {
+    grid-area: filter;
+  }
+
   .sb-nav-header-row .sb-nav-close {
     grid-area: close;
   }
